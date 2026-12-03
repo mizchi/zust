@@ -231,6 +231,15 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
                 k = m + 1;
                 continue;
             }
+            // A match or block in the condition can be followed by an operator.
+            // After the complete statement, a token such as && may start a
+            // separate expression instead.
+            if b == b"{" && matches!(t(j), b"if" | b"while") && cond_goes_on(s, toks, m + 1)
+                && std::str::from_utf8(&s[toks[j].1..toks[m].2]).is_ok_and(|prefix| !crate::parse::valid_expr_fragment(prefix))
+            {
+                k = m + 1;
+                continue;
+            }
             if b == b"{" && !semi_item {
                 // (Things that end with a block. A following `,` is removed too: variants, match arms)
                 return if t(m + 1) == b"," { m + 1 } else { m };
@@ -241,6 +250,21 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
         k += 1;
     }
     toks.len() - 1
+}
+
+/// Whether toks[k] can continue an expression after a block.
+fn cond_goes_on(s: &[u8], toks: &[Tok], k: usize) -> bool {
+    let Some(&(kind, a, b)) = toks.get(k) else { return false };
+    let w = &s[a..b];
+    if kind != 1 {
+        return w == b"as";
+    }
+    match w {
+        b"." | b"?" | b"<" | b">" => true,
+        b"&" | b"|" | b"=" => joint(s, toks, k, w[0]),
+        b"!" => joint(s, toks, k, b'='),
+        _ => false,
+    }
 }
 
 /// Whether toks[k] is a symbol and the token after it is the symbol `next`, starting where toks[k] ends (`::`, `=>`,
@@ -772,7 +796,9 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // The insides of macro calls and macro_rules! are not looked at (evaluated after expansion: cfg_if!'s `if #[cfg(..)] { .. }`).
         // std's formatting macros (`println!("{}", cfg!(unix))`) are not expanded later, so their insides are evaluated too
-        if toks[i].0 == 0 && t(i) != b"cfg" && t(i + 1) == b"!" && !format_like(t(i)) {
+        // (and `thread_local!`'s, statics written as items: a cfg'd field of an initializer's struct literal, tokio's
+        //  `static CONTEXT: Context = const { Context { #[cfg(feature = "rt")] thread_id: .., .. } }`)
+        if toks[i].0 == 0 && t(i) != b"cfg" && t(i) != b"thread_local" && t(i + 1) == b"!" && !format_like(t(i)) {
             *env |= matches!(t(i), b"env" | b"option_env");
             let g = if t(i + 2) == b"(" || t(i + 2) == b"[" || t(i + 2) == b"{" {
                 Some(i + 2)
@@ -931,6 +957,12 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn cfg_on_if_keeps_the_next_reference_statement() {
+        let src = "fn f() { #[cfg(any())] if true {} &&side_effect(); }";
+        assert_eq!(run(src, &[]), "fn f() { &&side_effect(); }");
     }
 
     #[test]

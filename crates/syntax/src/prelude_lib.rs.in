@@ -109,6 +109,20 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
     }
     a
 }
+// `[T; N]::map(f)`: each element moved out once, in order, into the new array
+pub fn __exr_array_map<T, const N: usize, U, F: FnMut(T) -> U>(a: [T; N], mut f: F) -> [U; N] {
+    // (MaybeUninit, not ManuallyDrop: it never drops what it holds either, and selects far less of the prelude)
+    let a = MaybeUninit::new(a);
+    let src = a.as_ptr() as *const T;
+    let mut out: [U; N] = unsafe { core::mem::zeroed() };
+    let p = &mut out as *mut [U; N] as *mut U;
+    let mut i = 0;
+    while i < N {
+        unsafe { p.add(i).write(f(src.add(i).read())) };
+        i += 1;
+    }
+    out
+}
 pub fn __core_forget<T>(x: T) {
     let _m = ManuallyDrop::new(x);
 }
@@ -678,6 +692,18 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(v) => f(v),
             Err(e) => Err(e),
+        }
+    }
+    pub fn and<U>(self, res: Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(_) => res,
+            Err(e) => Err(e),
+        }
+    }
+    pub fn or<F>(self, res: Result<T, F>) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(_) => res,
         }
     }
     pub fn unwrap_or_else<F: FnOnce(E) -> T>(self, f: F) -> T {
@@ -3029,6 +3055,10 @@ impl String {
             vec: self.vec.clone(),
         }
     }
+    /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
+    pub fn to_owned(&self) -> String {
+        self.clone()
+    }
     pub fn eq(&self, other: &String) -> bool {
         self.vec.eq(&other.vec)
     }
@@ -3624,6 +3654,24 @@ impl<T> Iterator for __IterEmpty<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}
+// (std's Empty is double-ended, exact-size and Clone for any T: syn's punctuated.rs boxes one as a `dyn IterTrait`)
+impl<T> __IterEmpty<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        None
+    }
+    pub fn clone(&self) -> __IterEmpty<T> {
+        __IterEmpty { _p: PhantomData }
+    }
+}
+// (std's: no bound on T)
+impl<T> ExactSizeIterator for __IterEmpty<T> {
+    fn len(&self) -> usize {
+        0
     }
 }
 pub type Empty<T> = __IterEmpty<T>;
@@ -4450,6 +4498,10 @@ impl<T> Iter<T> {
         } else {
             None
         }
+    }
+    // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
+    pub fn clone(&self) -> Iter<T> {
+        Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
 
@@ -6994,23 +7046,60 @@ impl<const N: usize> Seek for Cursor<[u8; N]> {
     }
 }
 
+// (a cursor over a Vec grows it: zeros up to the position, then the bytes)
+fn __exr_cursor_write_vec(v: &mut Vec<u8>, pos: &mut u64, buf: &[u8]) -> usize {
+    let at = *pos as usize;
+    while v.len() < at {
+        v.push(0);
+    }
+    let mut i = 0;
+    while i < buf.len() {
+        if at + i < v.len() {
+            v[at + i] = buf[i];
+        } else {
+            v.push(buf[i]);
+        }
+        i += 1;
+    }
+    *pos += buf.len() as u64;
+    buf.len()
+}
+
+// (a cursor over a slice writes what fits: std's `Cursor<&mut [u8]>` / `Cursor<Box<[u8]>>`)
+fn __exr_cursor_write_slice(dst: &mut [u8], pos: &mut u64, buf: &[u8]) -> usize {
+    let at = if (*pos as usize) < dst.len() { *pos as usize } else { dst.len() };
+    let room = dst.len() - at;
+    let n = if buf.len() < room { buf.len() } else { room };
+    let mut i = 0;
+    while i < n {
+        dst[at + i] = buf[i];
+        i += 1;
+    }
+    *pos += n as u64;
+    n
+}
+
 impl Write for Cursor<Vec<u8>> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        let at = self.pos as usize;
-        while self.inner.len() < at {
-            self.inner.push(0);
-        }
-        let mut i = 0;
-        while i < buf.len() {
-            if at + i < self.inner.len() {
-                self.inner[at + i] = buf[i];
-            } else {
-                self.inner.push(buf[i]);
-            }
-            i += 1;
-        }
-        self.pos += buf.len() as u64;
-        Ok(buf.len())
+        Ok(__exr_cursor_write_vec(&mut self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<&mut Vec<u8>> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_vec(self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<&mut [u8]> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_slice(self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<Box<[u8]>> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_slice(&mut self.inner, &mut self.pos, buf))
     }
 }
 
@@ -7018,6 +7107,32 @@ pub trait BufRead {
     fn fill_buf(&mut self) -> Result<&[u8], IoError>;
     fn consume(&mut self, amt: usize);
     fn read_line(&mut self, line: &mut String) -> Result<usize, IoError> { __exr_buf_read_line(self, line) }
+    fn lines(self) -> IoLines<Self> where Self: Sized { IoLines { buf: self } }
+}
+
+// std::io::Lines: a BufRead's lines, each without its "\n" / "\r\n"
+pub struct IoLines<B> {
+    buf: B,
+}
+
+impl<B: BufRead> Iterator for IoLines<B> {
+    type Item = Result<String, IoError>;
+    fn next(&mut self) -> Option<Result<String, IoError>> {
+        let mut s = String::new();
+        match self.buf.read_line(&mut s) {
+            Ok(0) => None,
+            Ok(_) => {
+                if s.vec.len > 0 && s.vec[s.vec.len - 1] == 10 {
+                    s.vec.pop();
+                    if s.vec.len > 0 && s.vec[s.vec.len - 1] == 13 {
+                        s.vec.pop();
+                    }
+                }
+                Some(Ok(s))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
 }
 
 impl Read for &[u8] {
@@ -7215,7 +7330,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -8 {
+        return if code <= -5 && code >= -9 {
             "InvalidInput"
         } else if code == -1 {
             "InvalidData"
@@ -7418,6 +7533,8 @@ impl IoError {
             "append and truncate cannot both be enabled"
         } else if self.code == -8 {
             "file name contained an unexpected NUL byte"
+        } else if self.code == -9 {
+            "the source path is neither a regular file nor a symlink to a regular file"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -7457,8 +7574,8 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, self.__custom().dbg.as_str());
             __exr_fmt_str::<()>(f, " }");
         } else {
-            // (OpenOptions' errors, -5 .. -7, are std's io::Error::new ones: `Custom { kind, error }`)
-            let c = self.code <= -5 && self.code >= -7;
+            // (OpenOptions' and copy's custom errors use `Custom { kind, error }`.)
+            let c = self.code <= -5 && self.code >= -7 || self.code == -9;
             __exr_fmt_str::<()>(f, if c { "Custom { kind: " } else { "Error { kind: " });
             __exr_fmt_str::<()>(f, __exr_io_kind::<()>(self.code, false));
             __exr_fmt_str::<()>(f, if c { ", error: " } else { ", message: " });
@@ -7636,6 +7753,44 @@ pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
         __exr_close(fd);
     }
     r
+}
+
+unsafe extern "C" {
+    #[link_name = "fchmod"]
+    fn __exr_fchmod(fd: i32, mode: u32) -> i32;
+}
+
+// Copy a regular file's contents and permissions to the destination.
+pub fn __exr_fs_copy<P, Q>(from: P, to: Q) -> Result<u64, IoError> {
+    let mut source = File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(IoError { code: -9, os: false, cx: 0 });
+    }
+    let mode = metadata.__mode() & 0o7777;
+    // O_WRONLY | O_CREAT | O_TRUNC. A new file starts with the source mode.
+    let mut dest = __exr_file_open::<()>(to.__as_bytes(), 0x241, mode as i32)?;
+    if dest.metadata()?.is_file() {
+        loop {
+            if unsafe { __exr_fchmod(dest.__f_fd, mode) } == 0 {
+                break;
+            }
+            let error = IoError::last_os_error();
+            if error.code != 4 {
+                return Err(error);
+            }
+        }
+    }
+    let mut buffer = [0u8; 8192];
+    let mut copied = 0u64;
+    loop {
+        let n = Read::read(&mut source, &mut buffer[..])?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        Write::write_all(&mut dest, &buffer[..n])?;
+        copied += n as u64;
+    }
 }
 
 pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
@@ -7913,6 +8068,35 @@ impl From<String> for __CowStr {
 pub enum __CowStr {
     Borrowed(&str),
     Owned(String),
+}
+
+// (std's `From<..> for String` beside the inherent `String::from(&str)`: a `char` / `Cow<str>` / `Box<str>` argument
+// (a String's own is the reflexive `From<T> for T`), and the bound `R: From<Cow<'a, str>>` (serde's borrow_cow_str) of a String)
+impl From<&str> for String {
+    fn from(s: &str) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(s);
+        r
+    }
+}
+impl From<char> for String {
+    fn from(c: char) -> String {
+        let mut r = String::new();
+        r.push(c);
+        r
+    }
+}
+impl From<__CowStr> for String {
+    fn from(s: __CowStr) -> String {
+        s.into_owned()
+    }
+}
+impl From<Box<str>> for String {
+    fn from(s: Box<str>) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(&s);
+        r
+    }
 }
 
 impl __CowStr {
@@ -8659,6 +8843,33 @@ impl FromStr for SocketAddrV6 {
     }
 }
 
+// (`SocketAddr::from(v4)` / `SocketAddr::from((ip, port))`, as std's)
+impl From<SocketAddrV4> for SocketAddr {
+    fn from(a: SocketAddrV4) -> SocketAddr {
+        SocketAddr::V4(a)
+    }
+}
+impl From<SocketAddrV6> for SocketAddr {
+    fn from(a: SocketAddrV6) -> SocketAddr {
+        SocketAddr::V6(a)
+    }
+}
+impl From<(IpAddr, u16)> for SocketAddr {
+    fn from(p: (IpAddr, u16)) -> SocketAddr {
+        SocketAddr::new(p.0, p.1)
+    }
+}
+impl From<(Ipv4Addr, u16)> for SocketAddr {
+    fn from(p: (Ipv4Addr, u16)) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(p.0, p.1))
+    }
+}
+impl From<(Ipv6Addr, u16)> for SocketAddr {
+    fn from(p: (Ipv6Addr, u16)) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(p.0, p.1, 0, 0))
+    }
+}
+
 impl FromStr for SocketAddr {
     type Err = AddrParseError;
     fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
@@ -9043,7 +9254,7 @@ pub trait __PathExt {
     fn display(&self) -> &str;
     fn is_absolute(&self) -> bool;
     fn is_relative(&self) -> bool;
-    fn join(&self, p: &str) -> PathBuf;
+    fn join<P: __AsPathStr>(&self, p: P) -> PathBuf;
     fn file_name(&self) -> Option<&str>;
     fn file_stem(&self) -> Option<&str>;
     fn extension(&self) -> Option<&str>;
@@ -9056,6 +9267,8 @@ pub trait __PathExt {
     fn exists(&self) -> bool;
     fn is_file(&self) -> bool;
     fn is_dir(&self) -> bool;
+    fn read_dir(&self) -> Result<ReadDir, IoError>;
+    fn as_encoded_bytes(&self) -> &[u8];
 }
 
 impl __PathExt for str {
@@ -9068,9 +9281,10 @@ impl __PathExt for str {
     fn is_relative(&self) -> bool {
         !self.starts_with('/')
     }
-    fn join(&self, p: &str) -> PathBuf {
+    // (`p: impl AsRef<Path>`, as std's: a `&str`, a String, a PathBuf or a reference to one)
+    fn join<P: __AsPathStr>(&self, p: P) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
-        b.push(p);
+        b.push(p.__as_path_str());
         b
     }
     fn file_name(&self) -> Option<&str> {
@@ -9124,6 +9338,9 @@ impl __PathExt for str {
     fn to_str(&self) -> Option<&str> {
         Some(self)
     }
+    fn as_encoded_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
     fn as_os_str(&self) -> &str {
         self
     }
@@ -9139,6 +9356,10 @@ impl __PathExt for str {
     fn is_dir(&self) -> bool {
         __exr_path_mode::<()>(self) == 0o040000
     }
+    // (`path.read_dir()`: `fs::read_dir(path)`)
+    fn read_dir(&self) -> Result<ReadDir, IoError> {
+        __core_read_dir(self)
+    }
 }
 
 impl PathBuf {
@@ -9146,7 +9367,8 @@ impl PathBuf {
         PathBuf { s: String::new() }
     }
     // (std と同じく、絶対パスを足すと置き換え)
-    pub fn push(&mut self, p: &str) {
+    pub fn push<P: __AsPathStr>(&mut self, p: P) {
+        let p = p.__as_path_str();
         if p.starts_with('/') {
             self.s = String::from(p);
             return;
@@ -9250,6 +9472,11 @@ impl __AsBytes for PathBuf {
 // `Path::new(s)`: 同じ文字列
 pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
     p.__as_path_str()
+}
+
+// `OsStr::from_encoded_bytes_unchecked(b)`: the bytes as a str (an OsStr is a str here)
+pub unsafe fn __exr_os_from_bytes(b: &[u8]) -> &str {
+    unsafe { core::str::from_utf8_unchecked(b) }
 }
 
 unsafe extern "C" {
@@ -10712,6 +10939,17 @@ impl<T: ?Sized> Arc<T> {
     pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
         Arc { p: ptr as *mut T }
     }
+    // (a count more / less for the Arc that into_raw gave: as std's, through one taken back and forgotten)
+    pub unsafe fn increment_strong_count(ptr: *const T) {
+        let a = Arc { p: ptr as *mut T };
+        let b = a.clone();
+        __core_forget(a);
+        __core_forget(b);
+    }
+    pub unsafe fn decrement_strong_count(ptr: *const T) {
+        let a = Arc { p: ptr as *mut T };
+        drop(a);
+    }
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
@@ -11987,6 +12225,14 @@ fn __exr_futex_wake(p: *mut u32, n: u32) {
 fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
     unsafe {
         __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+    }
+}
+// (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
+fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
+    // (libc's syscall returns -1 and sets errno: ETIMEDOUT is 110)
+    unsafe {
+        let r = __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        r == -110 || (r == -1 && *__exr_errno_location() == 110)
     }
 }
 fn __exr_futex_wake_all(p: *mut u32) {
@@ -13578,21 +13824,106 @@ impl<T> Poll<T> {
     }
 }
 
-pub struct Waker {
-    _w: u8,
+// (`std::task::RawWaker` / `RawWakerVTable`: a waker is a data pointer and a table of the four functions, as std's;
+// the no-op one has no table)
+#[derive(Debug)]
+pub struct RawWakerVTable {
+    clone: unsafe fn(*const ()) -> RawWaker,
+    wake: unsafe fn(*const ()),
+    wake_by_ref: unsafe fn(*const ()),
+    drop: unsafe fn(*const ()),
 }
 
-static __EXR_NOOP_WAKER: Waker = Waker { _w: 0 };
+impl RawWakerVTable {
+    pub const fn new(clone: unsafe fn(*const ()) -> RawWaker, wake: unsafe fn(*const ()), wake_by_ref: unsafe fn(*const ()), drop: unsafe fn(*const ())) -> RawWakerVTable {
+        RawWakerVTable { clone, wake, wake_by_ref, drop }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RawWaker {
+    data: *const (),
+    vtable: *const RawWakerVTable,
+}
+
+impl RawWaker {
+    pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
+        RawWaker { data, vtable: vtable as *const RawWakerVTable }
+    }
+    pub fn data(&self) -> *const () {
+        self.data
+    }
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        unsafe { &*self.vtable }
+    }
+}
+
+pub struct Waker {
+    data: *const (),
+    vtable: *const RawWakerVTable,
+}
+
+static __EXR_NOOP_WAKER: Waker = Waker { data: 0 as *const (), vtable: 0 as *const RawWakerVTable };
+// (the no-op waker's table as `vtable()` shows it: four functions that do nothing, whose clone keeps this table)
+unsafe fn __exr_noop_waker_clone(p: *const ()) -> RawWaker {
+    RawWaker { data: p, vtable: &__EXR_NOOP_WAKER_VTABLE as *const RawWakerVTable }
+}
+unsafe fn __exr_noop_waker_fn(_p: *const ()) {}
+static __EXR_NOOP_WAKER_VTABLE: RawWakerVTable = RawWakerVTable {
+    clone: __exr_noop_waker_clone,
+    wake: __exr_noop_waker_fn,
+    wake_by_ref: __exr_noop_waker_fn,
+    drop: __exr_noop_waker_fn,
+};
 
 impl Waker {
     pub fn noop() -> &'static Waker {
         &__EXR_NOOP_WAKER
     }
-    pub fn wake(self) {}
-    pub fn wake_by_ref(&self) {}
-    // (every Waker here is the no-op one, which std's will_wake also finds the same: its data and vtable)
-    pub fn will_wake(&self, _other: &Waker) -> bool {
-        true
+    pub unsafe fn from_raw(raw: RawWaker) -> Waker {
+        Waker { data: raw.data, vtable: raw.vtable }
+    }
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker {
+        Waker { data, vtable: vtable as *const RawWakerVTable }
+    }
+    pub fn wake(self) {
+        let (data, vtable) = (self.data, self.vtable);
+        core::mem::forget(self);
+        if !vtable.is_null() {
+            unsafe { ((*vtable).wake)(data) }
+        }
+    }
+    pub fn wake_by_ref(&self) {
+        if !self.vtable.is_null() {
+            unsafe { ((*self.vtable).wake_by_ref)(self.data) }
+        }
+    }
+    pub fn will_wake(&self, other: &Waker) -> bool {
+        self.data == other.data && self.vtable == other.vtable
+    }
+    pub fn data(&self) -> *const () {
+        self.data
+    }
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        if self.vtable.is_null() {
+            return &__EXR_NOOP_WAKER_VTABLE;
+        }
+        unsafe { &*self.vtable }
+    }
+    pub fn clone(&self) -> Waker {
+        if self.vtable.is_null() {
+            return Waker { data: self.data, vtable: self.vtable };
+        }
+        let r = unsafe { ((*self.vtable).clone)(self.data) };
+        Waker { data: r.data, vtable: r.vtable }
+    }
+}
+
+impl Drop for Waker {
+    fn drop(&mut self) {
+        if !self.vtable.is_null() {
+            unsafe { ((*self.vtable).drop)(self.data) }
+        }
     }
 }
 
@@ -13612,6 +13943,52 @@ impl<'a> Context<'a> {
 pub trait Future {
     type Output;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+}
+
+// (`std::future::Ready<T>` / `ready(v)`: a future that is ready at its first poll)
+pub struct __FutReady<T> {
+    v: Option<T>,
+}
+impl<T> __FutReady<T> {
+    pub fn into_inner(self) -> T {
+        self.v.expect("`Ready` polled after completion")
+    }
+}
+impl<T> Future for __FutReady<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        Poll::Ready(self.get_mut().v.take().expect("`Ready` polled after completion"))
+    }
+}
+pub fn __exr_future_ready<T>(t: T) -> __FutReady<T> {
+    __FutReady { v: Some(t) }
+}
+// (`std::future::Pending<T>` / `pending()`: a future that is never ready)
+pub struct __FutPending<T> {
+    _t: Option<T>,
+}
+impl<T> Future for __FutPending<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        Poll::Pending
+    }
+}
+pub fn __exr_future_pending<T>() -> __FutPending<T> {
+    __FutPending { _t: None }
+}
+// (`std::future::poll_fn(f)`: a future whose poll is f's call)
+pub struct __PollFn<F, T> {
+    f: F,
+    _t: Option<T>,
+}
+impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for __PollFn<F, T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (self.get_mut().f)(cx)
+    }
+}
+pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> __PollFn<F, T> {
+    __PollFn { f, _t: None }
 }
 
 impl<P> Pin<P> {
@@ -14112,6 +14489,15 @@ pub struct Condvar {
     __cv_n: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitTimeoutResult(bool);
+
+impl WaitTimeoutResult {
+    pub fn timed_out(&self) -> bool {
+        self.0
+    }
+}
+
 impl Condvar {
     pub const fn new() -> Condvar {
         Condvar { __cv_n: 0 }
@@ -14133,6 +14519,17 @@ impl Condvar {
             g = self.wait(g).unwrap();
         }
         Ok(g)
+    }
+    // (one wait of at most dur, as std's: it may return early; timed out when the monotonic clock says so)
+    pub fn wait_timeout<T>(&self, guard: MutexGuard<T>, dur: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
+        let n = __exr_atomic_load(self.__p());
+        __exr_unlock(guard.m);
+        let ts = [if dur.secs > 9223372036854775807 { 9223372036854775807 } else { dur.secs as i64 }, dur.nanos as i64];
+        // (timed out by the wait's own outcome, before the mutex is taken again: a notified wait that relocks late is
+        // not a timeout)
+        let timed_out = __exr_futex_wait_timed_out(self.__p(), n, &ts);
+        __exr_lock(guard.m);
+        Ok((guard, WaitTimeoutResult(timed_out)))
     }
     pub fn notify_one(&self) {
         __exr_atomic_xadd(self.__p(), 1);
@@ -15959,6 +16356,34 @@ impl<K, V> HashMap<K, V> {
         }
         let (_, found) = self.find(k);
         found
+    }
+    // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (regex-automata's
+    // `HashMap<State, _>` looked up by `&[u8]`, #304): acg passes the impl's `borrow` as f. The keys are compared
+    // through it one by one: the hash of a `&Q` is not known to be the key's)
+    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
+        let mut i = 0;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 && unsafe { f(&*self.ks.add(i)) == q } {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&*self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&mut *self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.__find_by_borrow(q, f).is_some()
     }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         if self.len == 0 {
@@ -18231,6 +18656,14 @@ fn __exr_str_get_sub<G>(s: &str, a: usize, b: usize) -> Option<&str> {
     Some(__exr_sub::<()>(unsafe { s.as_ptr().add(a) }, b - a))
 }
 
+// (a slice's `strip_prefix` / `strip_suffix`: the rest after / before a matching part, clap_lex's
+// `bytes.strip_prefix(prefix.as_bytes())`)
+fn __exr_slice_strip_prefix<T: PartialEq>(s: &[T], p: &[T]) -> Option<&[T]> {
+    if __exr_slice_starts_with::<T>(s, p) { Some(&s[p.len()..]) } else { None }
+}
+fn __exr_slice_strip_suffix<T: PartialEq>(s: &[T], p: &[T]) -> Option<&[T]> {
+    if __exr_slice_ends_with::<T>(s, p) { Some(&s[..s.len() - p.len()]) } else { None }
+}
 // (a slice's `starts_with` / `ends_with`: by the elements' PartialEq)
 fn __exr_slice_starts_with<T: PartialEq>(s: &[T], p: &[T]) -> bool {
     if p.len() > s.len() {
@@ -19821,6 +20254,81 @@ fn __exr_str_lines<G>(s: &str) -> Split {
     Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 10, mode: 2, done: false, bk: false }
 }
 
+pub struct SplitTerminator {
+    p: *const u8,
+    len: usize,
+    i: usize,
+    sep: u32,
+    width: usize,
+    done: bool,
+}
+
+// Callers check that width bytes remain before testing a separator.
+fn __exr_split_term_matches<G>(p: *const u8, sep: u32, width: usize) -> bool {
+    let mut j = 0;
+    while j < width {
+        if unsafe { *p.add(j) } != (sep >> (j * 8)) as u8 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn __exr_str_split_terminator<G>(s: &str, c: char) -> SplitTerminator {
+    let mut bytes = [0u8; 4];
+    __exr_char_utf8::<()>(c, bytes.as_mut_ptr());
+    let sep = u32::from_le_bytes(bytes);
+    let width = __exr_char_len_utf8::<()>(c);
+    let mut len = s.len();
+    let done = len == 0;
+    let p = s.as_ptr();
+    if len >= width && __exr_split_term_matches::<()>(unsafe { p.add(len - width) }, sep, width) {
+        len -= width;
+    }
+    SplitTerminator { p, len, i: 0, sep, width, done }
+}
+
+impl SplitTerminator {
+    pub fn next_back(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        let mut end = self.len;
+        while end - self.i >= self.width {
+            let start = end - self.width;
+            if __exr_split_term_matches::<()>(unsafe { self.p.add(start) }, self.sep, self.width) {
+                let len = self.len - end;
+                self.len = start;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(end) }, len));
+            }
+            end -= 1;
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(self.i) }, self.len - self.i))
+    }
+}
+
+impl Iterator for SplitTerminator {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        if self.done {
+            return None;
+        }
+        let start = self.i;
+        let mut end = start;
+        while self.len - end >= self.width {
+            if __exr_split_term_matches::<()>(unsafe { self.p.add(end) }, self.sep, self.width) {
+                self.i = end + self.width;
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, end - start));
+            }
+            end += 1;
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(start) }, self.len - start))
+    }
+}
+
 fn __exr_str_trim<G>(s: &str) -> &str {
     let b = s.as_bytes();
     let mut a = 0;
@@ -19989,6 +20497,42 @@ pub trait BuildHasher {
         let mut h = self.build_hasher();
         x.hash(&mut h);
         h.finish()
+    }
+}
+
+// (`std::hash::RandomState`: SipHash-1-3 keys of its own, as std's, from the monotonic clock and a count, so two
+// states hash a value differently. The prelude's HashMap takes no hasher, so this is for hash_one / build_hasher)
+#[derive(Clone, Debug)]
+pub struct RandomState {
+    k0: u64,
+    k1: u64,
+}
+
+static mut __EXR_RS_N: u64 = 0;
+
+impl RandomState {
+    pub fn new() -> RandomState {
+        let n = __exr_atomic_xadd(unsafe { &mut __EXR_RS_N as *mut u64 }, 1);
+        let t = __exr_mono_ns_or_max() as u64;
+        RandomState { k0: t ^ 0x9e3779b97f4a7c15, k1: n.wrapping_mul(0xbf58476d1ce4e5b9) ^ (t >> 17) }
+    }
+}
+
+impl RandomState {
+    pub fn default() -> RandomState {
+        RandomState::new()
+    }
+}
+
+impl BuildHasher for RandomState {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher {
+        let mut h = DefaultHasher::new();
+        h.v0 ^= self.k0;
+        h.v1 ^= self.k1;
+        h.v2 ^= self.k0;
+        h.v3 ^= self.k1;
+        h
     }
 }
 

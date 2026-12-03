@@ -1,0 +1,5 @@
+0 Some(1) 2
+0 Some(3) Some(2)
+None None None
+0 0
+None None (0, Some(0)) 0

@@ -1,0 +1,1 @@
+4:5: the trait bound `Box<[Vec<NoClone>]>: From<& 'static [Vec<NoClone>]>` is not satisfied (for `T`)
