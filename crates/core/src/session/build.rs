@@ -1398,9 +1398,11 @@ impl Session {
     ) -> String {
         let c = &crates[i];
         // The source: own + the dependency crates (appended after it)
-        let (own, own_map) = loaded[i].clone().unwrap();
+        let (own, own_map) = loaded[i].as_ref().unwrap();
         let mut src = own.clone();
         let mut map = own_map.clone();
+        let own_lines = n_lines(own) + 1;
+        let mut at = own_lines + 1;
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
@@ -1421,7 +1423,6 @@ impl Session {
                 }
                 _ => t0.as_str(),
             };
-            let at = n_lines(&src) + 1;
             let f0 = map.files.len() as u32;
             for &(s, f, first) in &m.segs {
                 map.segs.push((s + at - 1, f + f0, first));
@@ -1429,7 +1430,9 @@ impl Session {
             map.files.extend(m.files.iter().cloned());
             src.push_str(t);
             src.push('\n');
-            ranges.push((at, n_lines(&src) + 1, vec![], crate_tag(&crates[j].name)));
+            let end = at + n_lines(t) + 1;
+            ranges.push((at, end, vec![], crate_tag(&crates[j].name)));
+            at = end;
         }
         // (the crates visible from dependency crate j: j itself and j's transitive dependencies)
         for (k, &j) in deps.iter().enumerate() {
@@ -1461,11 +1464,18 @@ impl Session {
             let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
             externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
         }
+        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(self.opts.edition);
+        let edition = effective_edition(c);
+        let dep_editions = if deps.iter().any(|&j| effective_edition(&crates[j]) != edition) {
+            deps.iter().map(|&j| effective_edition(&crates[j])).collect()
+        } else {
+            Vec::new()
+        };
         self.ctx = CrateCtx {
             edition: c.edition,
             lib: if c.lib { Some(c.name.clone()) } else { None },
-            own_lines: n_lines(&own) + 1,
-            map: map.clone(),
+            own_lines,
+            map,
             deps: deps.iter().map(|&j| crates[j].name.clone()).collect(),
             externs,
             features: Some(c.features.clone()),
@@ -1473,7 +1483,7 @@ impl Session {
             env: c.env.clone(),
             test_harness: c.test,
             dep_ranges: ranges,
-            dep_editions: deps.iter().map(|&j| crates[j].edition.unwrap_or(self.opts.edition)).collect(),
+            dep_editions,
         };
         src
     }

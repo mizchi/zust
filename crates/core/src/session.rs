@@ -912,7 +912,7 @@ pub struct CrateCtx {
     pub test_harness: bool,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
-    /// The effective editions in the same order as `dep_ranges`.
+    /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
     pub dep_editions: Vec<u16>,
 }
 

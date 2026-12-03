@@ -1997,6 +1997,7 @@ impl Program {
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
     fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool, item_editions: Vec<u16>) -> R<Program> {
+        let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
         //  when it would be, so not under `--test`. First, as it was when the summary reported it)
@@ -2235,7 +2236,7 @@ impl Program {
                 // std's (resolve_with))
                 if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
-                    if !p.item_editions.is_empty() {
+                    if mixed_editions {
                         p.alias_editions.insert(n.clone(), p.edition_of_item(si, edition));
                     }
                     if !sm.adt_defaults.is_empty() {
@@ -2579,7 +2580,9 @@ impl Program {
             if sm.assocs.is_empty() || !of_trait {
                 continue;
             }
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             for (k, a) in sm.assocs.iter().enumerate() {
                 if syn_has_app(&a.self_ty, &p.aliases) || syn_has_app(&a.value, &p.aliases) {
                     continue;
@@ -2631,7 +2634,9 @@ impl Program {
             if sm.assocs.is_empty() || !of_trait {
                 continue;
             }
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             for (k, a) in sm.assocs.iter().enumerate() {
                 if early.contains(&(ii, k)) {
                     continue;
@@ -2775,7 +2780,9 @@ impl Program {
         // The types of consts / statics
         let mut k = 0;
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
                     if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
@@ -2841,7 +2848,9 @@ impl Program {
         // Associated types (first, since they resolve `Self::Item` in fn signatures)
         let early: FxSet<(usize, usize)> = early.into_iter().collect();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             for (k, a) in sm.assocs.iter().enumerate() {
                 // (registered above)
                 if early.contains(&(ii, k)) {
@@ -2881,7 +2890,9 @@ impl Program {
         // (twice: a value may name one read again here)
         for _ in 0..2 {
             for &(at, ii, k) in &reread {
-                p.edition = p.edition_of_item(ii, edition);
+                if mixed_editions {
+                    p.edition = p.edition_of_item(ii, edition);
+                }
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
                 if let Ok(v) = p.resolve_g(&a.value, &gn) {
@@ -2928,7 +2939,9 @@ impl Program {
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             let first = p.names.len() as u32;
             let cnames: Vec<String> = sm.closures.iter().map(|c| format!("{}::call", c.name)).collect();
             let fns = sm
@@ -3392,7 +3405,9 @@ impl Program {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
-            p.edition = p.edition_of_item(ii, edition);
+            if mixed_editions {
+                p.edition = p.edition_of_item(ii, edition);
+            }
             // A concrete implementation can overlap an unbounded blanket.
             if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
                 let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
@@ -10587,12 +10602,13 @@ impl Program {
                 _ => {}
             }
         }
+        let edition = self.edition_of_item(*ii, self.edition);
         let res = |this: &Program, fs: &[(String, TySyn)]| -> R<Vec<(String, Ty)>> {
             fs.iter()
                 .map(|(n, t)| {
                     Ok((
                         n.clone(),
-                        this.resolve_g_edition(t, &gnames, this.edition_of_item(*ii, this.edition))
+                        this.resolve_g_edition(t, &gnames, edition)
                             .map_err(|e| format!("{line}:1: {e}"))?,
                     ))
                 })
