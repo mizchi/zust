@@ -11584,7 +11584,7 @@ fn name_line(e: &str, src: &str, items: &[SrcItem]) -> String {
         let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
         return format!("{}:{col}: {m}", src[..at].matches('\n').count() + 1);
     }
-    // (`\u{6}part\u{6}msg`: at that part of the method's signature, as sig_part reads it)
+    // (`\u{6}part\u{6}msg`: at a specific part of the item, as sig_part reads it)
     if let Some((part, m)) = rest.strip_prefix('\u{6}').and_then(|r| r.split_once('\u{6}')) {
         let at = items.iter().find(|it| it.line == line).and_then(|it| Some(it.start + sig_part(src.get(it.start..it.end.min(src.len()))?, part)?));
         let Some(at) = at else { return format!("{line}:1: {m}") };
@@ -11812,6 +11812,16 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
+    if let Some(variant) = part.strip_prefix("discriminant ") {
+        let file = crate::parse::parse_file(text).ok()?;
+        let [item] = file.items.as_slice() else { return None };
+        let crate::parse::ItemKind::Enum(_, _, variants) = &item.kind else { return None };
+        let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
+        let pos = crate::parse::expr_pos(discriminant.as_ref()?);
+        let line = pos.line.checked_sub(1)? as usize;
+        let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
+        return text[start..].char_indices().nth(pos.col as usize).map(|(i, _)| start + i);
+    }
     let toks = crate::lexer::tokenize(text.as_bytes());
     let tk = |k: usize| &text[toks[k].1..toks[k].2];
     // (the attributes: `#` and its bracketed group)

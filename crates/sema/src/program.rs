@@ -10595,7 +10595,9 @@ impl Program {
                     } else {
                         // (other constants, and the variants before it: `Y = Foo::X as isize - 3`)
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
-                        let x = self.eval_const_as(&subst_consts(&e, &env), dt).map_err(|e| format!("{line}:1: {e}"))?;
+                        let x = self.eval_const_as(&subst_consts(&e, &env), dt).map_err(|e| {
+                            format!("{line}:1: \u{6}discriminant {}\u{6}{e}", v.name)
+                        })?;
                         i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
                     };
                     if !v.discr_src.is_empty() || vs.iter().any(|w| !w.discr_src.is_empty()) {
