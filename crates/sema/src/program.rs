@@ -2436,7 +2436,7 @@ impl Program {
                 }
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
-                let early = p.early_int_ty(t).unwrap_or(Ty::Unit);
+                let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
                 if early == Ty::Unit && matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..)) {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
                 }
@@ -2454,6 +2454,17 @@ impl Program {
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
+            let generics = sm.adt_bounds.iter().chain(&sm.trait_generics).chain(&sm.impl_generics)
+                .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics));
+            for (_, bounds) in generics {
+                if let Some(decl) = bounds.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':')) {
+                    let ty = p.const_decl_ty(decl);
+                    if !ty.is_some_and(|t| t.is_int() || matches!(t, Ty::Bool | Ty::Char)) {
+                        let decl = ty.map_or_else(|| decl.to_string(), |t| p.tn(t));
+                        return Err(format!("{}:1: `{decl}` is forbidden as the type of a const generic parameter", it.line));
+                    }
+                }
+            }
             let adts = sm
                 .structs
                 .iter()
@@ -5370,10 +5381,10 @@ impl Program {
         self.alias_defaults.insert(n.to_string(), ds.to_vec());
     }
 
-    /// Determine an integer width before layouts and the full type resolver are available.
+    /// Resolve a primitive type before layouts and the full type resolver are available.
     /// Follow just the alias body and the arguments it actually uses. An explicit argument
     /// keeps its caller's bindings. A default can see the earlier parameters of its alias.
-    fn early_int_ty<'a>(&'a self, mut ty: &'a TySyn) -> Option<Ty> {
+    fn early_prim_ty<'a>(&'a self, mut ty: &'a TySyn) -> Option<Ty> {
         struct Binding<'a> {
             name: &'a str,
             value: &'a TySyn,
@@ -5398,7 +5409,7 @@ impl Program {
                 break;
             }
             let (name, args) = match ty {
-                TySyn::Prim(p) => return It::of_ty(*p).map(|_| *p),
+                TySyn::Prim(p) => return Some(*p),
                 TySyn::Named(n) => (n, &[][..]),
                 TySyn::App(n, args) => (n, args.as_slice()),
                 _ => return None,
@@ -5452,7 +5463,7 @@ impl Program {
                 if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
                     continue;
                 }
-                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| Ty::prim(&x.1)).unwrap_or(Ty::Usize);
+                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| self.const_decl_ty(&x.1)).unwrap_or(Ty::Usize);
                 let Ok(e) = crate::parse::parse_expr(text) else { continue };
                 match self.eval_const_as(&e, ty) {
                     Err(m) if m.ends_with("(E0080)") => return Err(format!("{}:1: {m}", items[ii as usize].line)),
@@ -7938,7 +7949,7 @@ impl Program {
             (TySyn::Tuple(xs), Some(k)) => xs.get(k)?,
             _ => return None,
         };
-        self.early_int_ty(e).and_then(It::of_ty)
+        self.early_prim_ty(e).and_then(It::of_ty)
     }
 
     /// e's integer type as written, without evaluating it (a suffix, a cast, a constant's declared type, `u8::MAX`,
@@ -12963,9 +12974,22 @@ impl Program {
 
     /// a const parameter's declared type name, through an alias (`type Switch = bool;` with `const B: Switch`: bool)
     pub fn const_decl<'a>(&self, n: &'a str) -> std::borrow::Cow<'a, str> {
-        match self.aliases.get(n) {
-            Some((_, TySyn::Prim(t))) if Ty::prim(n).is_none() => std::borrow::Cow::Owned(self.tn(*t)),
-            _ => std::borrow::Cow::Borrowed(n),
+        if Ty::prim(n).is_none() {
+            if let Some(ty) = self.const_decl_ty(n) {
+                return std::borrow::Cow::Owned(self.tn(ty));
+            }
+        }
+        std::borrow::Cow::Borrowed(n)
+    }
+
+    fn const_decl_ty(&self, name: &str) -> Option<Ty> {
+        if let Some(ty) = Ty::prim(name) {
+            return Some(ty);
+        }
+        match self.aliases.get(name) {
+            Some((params, body)) if params.is_empty() => self.early_prim_ty(body),
+            Some(_) => self.early_prim_ty(&TySyn::Named(name.to_string())),
+            None => crate::ast_types::ffi_alias(name),
         }
     }
 

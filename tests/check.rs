@@ -206,6 +206,66 @@ fn constants_checked_where_defined() {
     assert!(s.check(&fixed).is_empty(), "{:?}", s.check(&fixed));
 }
 
+#[test]
+fn const_parameter_types_follow_aliases() {
+    let src = r#"
+mod widths { pub type Register = core::ffi::c_uint; }
+type Code = widths::Register;
+type SwitchBase = bool;
+type DefaultSwitch<T = SwitchBase> = T;
+type Switch = DefaultSwitch;
+
+struct Command<const CODE: Code>;
+impl<const CODE: Code> Command<CODE> {
+    fn code(&self) -> Code { CODE }
+}
+struct Flag<const VALUE: Switch>;
+fn flag<const VALUE: Switch>() -> Switch { VALUE }
+type CommandAlias<const CODE: Code> = Command<CODE>;
+trait Requested<const CODE: Code> {}
+impl<const CODE: Code> Requested<CODE> for Command<CODE> {}
+fn check_requested<const CODE: Code, T: Requested<CODE>>(_t: T) {}
+
+fn main() {
+    let command = Command::<7>;
+    assert_eq!(command.code(), 7);
+    let _: Flag<false> = Flag::<false>;
+    assert!(flag::<true>());
+    let _: Option<CommandAlias<3>> = None;
+    check_requested::<7, _>(command);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for bad in [src.replace("Flag::<false>", "Flag::<3>"), src.replace("flag::<true>", "flag::<3>")] {
+        let diagnostics = session.check(&bad);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn const_parameter_aliases_are_validated_after_resolution() {
+    let cases = [
+        (
+            "type Width = u8;\ntype CopyWidth = Width;\nstruct Number<const X: CopyWidth = { 250 + 10 }>;\nfn main() {}",
+            "which would overflow (E0080)",
+        ),
+        (
+            "type Bad = f32;\ntype AlsoBad = Bad;\ntype Use<const N: AlsoBad> = ();\nfn main() {}",
+            "`f32` is forbidden as the type of a const generic parameter",
+        ),
+        (
+            "struct Data;\ntype AlsoBad = Data;\nfn bad<const N: AlsoBad>() {}\nfn main() {}",
+            "is forbidden as the type of a const generic parameter",
+        ),
+    ];
+    for (src, message) in cases {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains(message)), "{diagnostics:?}");
+    }
+}
+
 /// An enum's discriminants are of its `#[repr(..)]` integer type (isize without one), and a constant or an enum
 /// written in a fn body is reported at the line it was written on (not where it was hoisted to)
 #[test]
