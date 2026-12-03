@@ -3437,9 +3437,10 @@ impl Program {
                         p.slice_impl_pats.push((t, tr.clone(), gn.len()));
                     }
                 }
-                // (`impl Ext<u8> for dyn Obj {}` of a generic trait of the program's: its arguments, for a default
-                // method's parameters through the object (`x.value()` with `fn value(&self) -> Option<T>`))
-                if sn.starts_with("__dyn_") && !sm.impl_trait_args.is_empty() && p.traits.contains_key(tr) {
+                // Generic trait impls for arrays, slices and objects supply trait arguments to inherited methods.
+                if (matches!(sn.as_str(), "__array" | "__slice") || sn.starts_with("__dyn_"))
+                    && !sm.impl_trait_args.is_empty() && p.traits.contains_key(tr)
+                {
                     let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     let st = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
                     let args: Option<Vec<Ty>> = sm.impl_trait_args.iter().map(|a| p.resolve_g(a, &gn).ok()).collect();
