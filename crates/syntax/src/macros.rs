@@ -4060,6 +4060,10 @@ fn may_use_std_macro_alias(src: &str) -> bool {
 }
 
 fn may_import_std_macro_alias(src: &str) -> bool {
+    // Use the substring check to skip the occurrence iterator on sources without imports.
+    if !src.contains("use") {
+        return false;
+    }
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     src.match_indices("use").any(|(at, _)| {
