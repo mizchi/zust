@@ -2320,7 +2320,7 @@ impl Program {
                 .map(|(n, t, e)| (n, t, e, None))
                 .chain(sm.statics.iter().map(|(n, t, e, m)| (n, t, e, Some(*m))));
             for (n, t, e, stat) in cs {
-                // (`const _: () = { assert!(..) };` is only a compile-time check: skipped)
+                // Anonymous constants are evaluated later without entering their names in the index.
                 if anon_const(n) {
                     continue;
                 }
@@ -2763,7 +2763,7 @@ impl Program {
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
-                    if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
+                    if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains('!')) {
                         if let Ok(ty) = p.resolve(t) {
                             p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
                         }
@@ -7434,6 +7434,56 @@ impl Program {
         })
     }
 
+    /// Evaluates the compile-time failure of a built-in panic or assertion.
+    /// Macro expansion has already resolved user macro names in the initializer.
+    #[cold]
+    pub fn const_macro_failure(&self, e: &crate::parse::Expr, depth: u32) -> Option<String> {
+        use crate::parse::Expr;
+        let Expr::Macro(path, group, span) = e else { return None };
+        if depth > 64 || !path.segs.iter().all(|seg| seg.args.is_empty()) {
+            return None;
+        }
+        let name = match path.segs.as_slice() {
+            [name] if !path.global => name.name.as_str(),
+            [owner, name] if matches!(owner.name.as_str(), "std" | "core") => name.name.as_str(),
+            _ => return None,
+        };
+        let default = match name {
+            "panic" => "explicit panic",
+            "unreachable" => "internal error: entered unreachable code",
+            "unimplemented" => "not implemented",
+            "todo" => "not yet implemented",
+            "assert" => "",
+            _ => return None,
+        };
+        let args = crate::ast_closure::macro_args(group)?;
+        let error = |message| placed_at(message, span.start);
+        if name == "assert" {
+            let [condition] = args.as_slice() else { return None };
+            if !is_bool_expr(condition) && self.const_ty_of(condition) != Some(Ty::Bool) {
+                return None;
+            }
+            return match self.eval_t(condition, depth + 1, None) {
+                Ok((value, _)) if value & 1 == 0 => Some(error("assertion failed (E0080)".to_string())),
+                Err(e) if e.ends_with("(E0080)") => Some(error(unplaced(e))),
+                _ => None,
+            };
+        }
+        let message = match args.as_slice() {
+            [] => default.to_string(),
+            [Expr::Lit(text, _)] => {
+                let (byte, bytes) = crate::ast_consteval::str_lit(text)?;
+                let text = String::from_utf8(bytes).ok()?;
+                if byte || text.contains(['{', '}']) {
+                    return None;
+                }
+                if name == "panic" { text } else { format!("{default}: {text}") }
+            }
+            _ => return None,
+        };
+        Some(error(format!("evaluation panicked: {message} (E0080)")))
+    }
+
     /// A constant expression's value and its integer type, when it has one (a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
@@ -7457,6 +7507,7 @@ impl Program {
                     None => (v, None),
                 })
             }
+            Expr::Macro(..) => Err(self.const_macro_failure(e, depth).unwrap_or_else(|| "unsupported expression in constant".to_string())),
             Expr::Paren(x) => self.eval_t(x, depth, want),
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {

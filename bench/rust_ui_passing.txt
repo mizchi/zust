@@ -2017,6 +2017,9 @@ compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
 compile-fail	consts/const-eval/const-eval-span.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
+compile-fail	consts/const-eval/const_panic.rs
+compile-fail	consts/const-eval/const_panic_2021.rs
+compile-fail	consts/const-eval/const_panic_track_caller.rs
 check-pass	consts/const-eval/const_prop_errors.rs
 check-pass	consts/const-eval/const_signed_pat.rs
 check-pass	consts/const-eval/double_check.rs
@@ -2144,6 +2147,7 @@ compile-fail	consts/const_refs_to_static_fail_invalid.rs
 check-pass	consts/const_short_circuit.rs
 run-pass	consts/const_unsafe_unreachable.rs
 run-pass	consts/consts-in-patterns.rs
+compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
 check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
 run-pass	consts/control-flow/short-circuit-let.rs
@@ -2205,6 +2209,7 @@ check-pass	consts/issue-62045.rs
 compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
 compile-fail	consts/issue-66693-panic-in-array-len.rs
+compile-fail	consts/issue-66693.rs
 compile-fail	consts/issue-68542-closure-in-array-len.rs
 check-pass	consts/issue-68684.rs
 compile-fail	consts/issue-69310-array-size-lit-wrong-ty.rs

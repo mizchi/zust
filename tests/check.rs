@@ -3604,6 +3604,33 @@ fn extern_statics_in_a_static_value() {
 /// parentheses included): each constant's, used or not, not only the first one a fn reads; one that reads such a
 /// constant has no error of its own
 #[test]
+fn evaluated_constant_panics_and_assertions_are_reported() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+const BAD: () = std::panic!("message");
+const _: () = { assert!(false); };
+const fn bad() -> u8 { core::panic!("const fn") }
+const VIA_FN: u8 = bad();
+const _: () = assert!(true);
+const SAFE: u8 = if true { 7 } else { panic!("untaken") };
+const TODO: () = todo!("detail");
+fn main() {}
+"#;
+    let errors = check(src);
+    let diagnostics = errors.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [
+        (2, "evaluation panicked: message (E0080)"),
+        (3, "assertion failed (E0080)"),
+        (5, "evaluation panicked: const fn (E0080)"),
+        (8, "evaluation panicked: not yet implemented: detail (E0080)"),
+    ]);
+
+    let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
+    let errors = check(shadowed);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn constant_index_out_of_bounds_reports_e0080() {
     let src = r#"
 const EMPTY: [u8; 0] = [];
