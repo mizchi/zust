@@ -1677,6 +1677,9 @@ impl Cx<'_> {
         }
         // (where the return value is written: not passed to calls inside the field expressions)
         let hint = self.dst_hint.take();
+        // (nor the object a `Box::new(..)` argument is coerced to: that binds the boxed value's own type, not a call's
+        // in its fields, `Box::new(W(iter::empty()))` as `Box<dyn Iterator<Item = Option<u8>>>`)
+        self.unsize_to = None;
         let fields_of = |this: &Self, sid: u32| -> Vec<(String, Ty, u32)> {
             let sd = &this.prog.structs[sid as usize];
             match vi {

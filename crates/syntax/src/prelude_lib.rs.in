@@ -12213,6 +12213,10 @@ fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
         __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
     }
 }
+// (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
+fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
+    unsafe { __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0) == -110 }
+}
 fn __exr_futex_wake_all(p: *mut u32) {
     __exr_futex_wake(p, 2147483647);
 }
@@ -13842,6 +13846,17 @@ pub struct Waker {
 }
 
 static __EXR_NOOP_WAKER: Waker = Waker { data: 0 as *const (), vtable: 0 as *const RawWakerVTable };
+// (the no-op waker's table as `vtable()` shows it: four functions that do nothing, whose clone keeps this table)
+unsafe fn __exr_noop_waker_clone(p: *const ()) -> RawWaker {
+    RawWaker { data: p, vtable: &__EXR_NOOP_WAKER_VTABLE as *const RawWakerVTable }
+}
+unsafe fn __exr_noop_waker_fn(_p: *const ()) {}
+static __EXR_NOOP_WAKER_VTABLE: RawWakerVTable = RawWakerVTable {
+    clone: __exr_noop_waker_clone,
+    wake: __exr_noop_waker_fn,
+    wake_by_ref: __exr_noop_waker_fn,
+    drop: __exr_noop_waker_fn,
+};
 
 impl Waker {
     pub fn noop() -> &'static Waker {
@@ -13872,6 +13887,9 @@ impl Waker {
         self.data
     }
     pub fn vtable(&self) -> &'static RawWakerVTable {
+        if self.vtable.is_null() {
+            return &__EXR_NOOP_WAKER_VTABLE;
+        }
         unsafe { &*self.vtable }
     }
     pub fn clone(&self) -> Waker {
@@ -14486,15 +14504,14 @@ impl Condvar {
     }
     // (one wait of at most dur, as std's: it may return early; timed out when the monotonic clock says so)
     pub fn wait_timeout<T>(&self, guard: MutexGuard<T>, dur: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
-        let start = __exr_mono_ns_or_max();
         let n = __exr_atomic_load(self.__p());
         __exr_unlock(guard.m);
         let ts = [if dur.secs > 9223372036854775807 { 9223372036854775807 } else { dur.secs as i64 }, dur.nanos as i64];
-        __exr_futex_wait_for(self.__p(), n, &ts);
+        // (timed out by the wait's own outcome, before the mutex is taken again: a notified wait that relocks late is
+        // not a timeout)
+        let timed_out = __exr_futex_wait_timed_out(self.__p(), n, &ts);
         __exr_lock(guard.m);
-        let want = dur.secs as u128 * 1000000000 + dur.nanos as u128;
-        let now = __exr_mono_ns_or_max();
-        Ok((guard, WaitTimeoutResult(now - start >= want)))
+        Ok((guard, WaitTimeoutResult(timed_out)))
     }
     pub fn notify_one(&self) {
         __exr_atomic_xadd(self.__p(), 1);

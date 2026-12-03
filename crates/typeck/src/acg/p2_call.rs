@@ -850,6 +850,9 @@ impl Cx<'_> {
                 let pt = Ty::Struct(sid);
                 let cand = (0..self.prog.names.len()).find(|&i| self.prog.names[i].ends_with(&suffix) && self.prog.sigs[i].params.first() == Some(&pt));
                 if let Some(c) = cand {
+                    // (an `unsafe fn` of the impl: E0133 at the method call outside `unsafe`, as the path call below has no
+                    // position of its own)
+                    self.check_unsafe_call(c as u32, msp.start)?;
                     let f = self.prog.names[c].clone();
                     let mut args = vec![(**recv).clone()];
                     args.extend(margs.iter().cloned());
@@ -872,17 +875,12 @@ impl Cx<'_> {
                         n.rsplit("::").next() == Some(method.as_str()) && matches!(sg.params.first(), Some(Ty::Struct(ps)) if self.prog.base_of(*ps) == base)
                     })
             }) {
-                // (the reference the pin's pointer points at, read into a local of its type, whose method is called)
-                let d: &Expr = self.keep_expr(Expr::Unary("*".into(), recv.clone(), Default::default()));
-                let (v, _) = self.expr(d, Some(pt))?;
-                let Some(v) = v else { return Ok((None, Ty::Never)) };
-                let n = "__exr_pinrecv".to_string();
-                self.scopes.push(vec![]);
-                self.bind(n.clone(), pt, Some(v));
-                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(path_expr(&n)), method.clone(), gargs.clone(), margs.clone(), msp));
-                let r = self.expr(ne, expected);
-                self.scopes.pop();
-                return r;
+                // (called on the pin's own pointer, `p.pointer.m()` of type `&mut &[u8]`: a `&mut self` method of the
+                // reference's impl writes the reference the pin points at, not a copy of it)
+                let _ = pt;
+                let d = Expr::Field(recv.clone(), "pointer".into(), Default::default());
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.clone(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
             }
         }
         // A receiver's autoref selects Index or IndexMut before the indexed place

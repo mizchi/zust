@@ -4791,11 +4791,10 @@ impl Program {
                     let x = plain(x);
                     let en = plain(&self.tn(e));
                     let u8s = e == Ty::U8;
-                    let fits = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>"), format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")]
-                        .iter()
-                        .any(|f| *f == x)
-                        || (x.starts_with(&format!("[{en};")) || x.starts_with(&format!("&[{en};")))
-                        || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
+                    // (the borrowed forms clone the elements: std has them for `E: Clone` only)
+                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};"));
+                    let owned = [format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("[{en};"));
+                    let fits = owned || (borrowed && self.implements(e, "Clone")) || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
                     if fits {
                         return true;
                     }
