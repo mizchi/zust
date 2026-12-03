@@ -2099,7 +2099,7 @@ impl Parser {
         while !self.is_close() {
             let p = self.pat()?;
             // (`[a @ 3.., ..]`: a nightly feature)
-            if close == "]" {
+            if !self.fragment && close == "]" {
                 let sub = match &p {
                     Pat::Ident(_, _, _, Some(b)) => &**b,
                     p => p,
@@ -2143,7 +2143,7 @@ impl Parser {
 
     fn range_pat(&self, lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, incl: bool) -> R<Pat> {
         let is_str = |e: &Option<Box<Expr>>| matches!(e.as_deref(), Some(Expr::Lit(t, _)) if t.starts_with('"') || t.starts_with("b\"") || t.starts_with('r'));
-        if is_str(&lo) || is_str(&hi) {
+        if !self.fragment && (is_str(&lo) || is_str(&hi)) {
             return Err(self.err("only `char` and numeric types are allowed in range patterns"));
         }
         Ok(Pat::Range(lo, hi, incl))

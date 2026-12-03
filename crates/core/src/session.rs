@@ -1170,7 +1170,7 @@ impl Session {
             let cfg = self.opts.cfg_with(&self.opts.features);
             let mut ext = vec![];
             let mut cfg_syntax_error = None;
-            let configured = crate::cfg::strip_validating(src0, &cfg, &mut None, &mut ext, &mut cfg_syntax_error);
+            let configured = crate::cfg::strip_configured_validating(src0, &cfg, &mut ext, &mut cfg_syntax_error);
             if cfg_err.is_none() {
                 cfg_err = crate::cfg::fn_qualifier_order(src0)
                     .or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg))

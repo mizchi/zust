@@ -592,9 +592,7 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
 /// Configures written items and reports the first syntax error in a removed item.
 pub fn strip_validating(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
     strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(&mut |start, end| {
-        if syntax_error.is_none() {
-            *syntax_error = disabled_item_error(src, start, end);
-        }
+        record_disabled_error(src, start, end, syntax_error);
     }))
 }
 
@@ -638,8 +636,19 @@ fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut V
 
 /// Configures items without collecting environment macro uses.
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    strip_configured_items(src, c, externs, None)
+}
+
+/// Configures and validates written items when the caller does not need an environment macro scan.
+pub fn strip_configured_validating(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
+    strip_configured_items(src, c, externs, Some(&mut |start, end| {
+        record_disabled_error(src, start, end, syntax_error);
+    }))
+}
+
+fn strip_configured_items(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     if !may_strip_items(src, c, src.contains("cfg")) { return None; }
-    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, None)
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, disabled)
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
@@ -975,10 +984,16 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 let e = thing_end(s, &toks, rb + 1);
                 if let Some(record) = disabled.as_deref_mut() {
                     let head = item_head(s, &toks, rb + 1);
-                    if matches!(t(head), b"fn" | b"struct" | b"union" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"auto" | b"default")
-                        || t(head) == b"const" && t(head + 1) != b"{"
-                        || t(rb + 1) == b"extern" && t(head) == b"{"
-                    {
+                    let item = match t(head) {
+                        b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" => true,
+                        // Weak keywords can name a field or variant. An item
+                        // has a name or another declaration keyword after them.
+                        b"union" | b"auto" | b"default" => toks.get(head + 1).is_some_and(|tok| tok.0 == 0),
+                        b"const" => t(head + 1) != b"{",
+                        b"{" => t(rb + 1) == b"extern",
+                        _ => false,
+                    };
+                    if item {
                         record(toks[rb + 1].1, toks[e].2);
                     }
                 }
@@ -990,6 +1005,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         i += 1;
     }
     if changed { String::from_utf8(out).ok() } else { None }
+}
+
+fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option<String>) {
+    if error.is_none() {
+        *error = disabled_item_error(src, start, end);
+    }
 }
 
 /// Place the parser's item-relative diagnostic at the original source position.
@@ -1030,6 +1051,9 @@ mod tests {
             "fn main() { #[cfg(any())] const { 1 }; }",
             "fn main() {}\n#[cfg(any())] type Hidden = dyn Trait<Assoc: Copy>;",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let box x = y; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let \"a\"..=\"z\" = x; let [a @ 3.., ..] = y; }",
+            "struct S { #[cfg(any())] union: u8 } fn main() {}",
+            "enum E { #[cfg(any())] default, Other } fn main() {}",
         ] {
             let mut err = None;
             let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
