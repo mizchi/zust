@@ -4681,17 +4681,10 @@ impl Cx<'_> {
                         None if self.prog.structs[sid as usize].name == "String" => Some(Ty::Ref(m, intern(Ty::Str))),
                         // (a type that derefs to a slice or a str, `&c[a..b]` of a `Cow<[u8]>` (data-encoding's
                         // `self.0[0 .. 256].try_into()`): the range of what it points to)
-                        None if self.unsized_deref_method(b).is_some() => {
-                            let id = self.prog.method(sid, "deref")?;
-                            let sig = &self.prog.sigs[id as usize];
-                            let mut sol = vec![None; sig.generics.len()];
-                            self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol);
-                            match self.prog.partial_subst(sig.ret, &sol) {
-                                Ty::Ref(_, t @ (Ty::Slice(_) | Ty::Str)) if !self.prog.has_param(*t) => Some(Ty::Ref(m, t)),
-                                _ => None,
-                            }
-                        }
-                        None => None,
+                        None => self.unsized_deref_method(b, m).and_then(|(_, _, ret)| match ret {
+                            Ty::Ref(_, inner) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
+                            _ => None,
+                        }),
                     },
                     _ => None,
                 }

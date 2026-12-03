@@ -2022,22 +2022,28 @@ impl Cx<'_> {
     }
 
     /// The trait method that takes `*x` to a slice or str place.
-    pub(crate) fn unsized_deref_method(&self, e: &Expr) -> Option<(&'static str, &'static str)> {
+    pub(crate) fn unsized_deref_method(&self, e: &Expr, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
         let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
         if self.vec_fields(sid).is_some() {
             return None;
         }
         let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
         let find = |name, tr| {
-            self.trait_candidate_where(&format!("{base}::{name}"), tr, |id| {
+            let id = self.trait_candidate_where(&format!("{base}::{name}"), tr, |id| {
                 self.self_fits(id, t) && matches!(self.prog.sigs[id as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
-            })
+            })?;
+            let sig = &self.prog.sigs[id as usize];
+            if !self.prog.has_param(sig.ret) {
+                return Some(sig.ret);
+            }
+            let mut sol = vec![None; sig.generics.len()];
+            self.prog.match_ty(sig.self_ty?, t, &mut sol);
+            Some(self.prog.partial_subst(sig.ret, &sol))
         };
-        if self.bk.place_mut && find("deref_mut", "DerefMut").is_some() {
-            Some(("deref_mut", "DerefMut"))
-        } else {
-            find("deref", "Deref").map(|_| ("deref", "Deref"))
+        if mutable && let Some(ret) = find("deref_mut", "DerefMut") {
+            return Some(("deref_mut", "DerefMut", ret));
         }
+        find("deref", "Deref").map(|ret| ("deref", "Deref", ret))
     }
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
@@ -2188,6 +2194,17 @@ impl Cx<'_> {
         let bt = base_ty.map(|t| self.strip_refs(t));
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
+        if matches!(base_ty, Some(Ty::Struct(_)))
+            && let Some((method, trait_name, ret)) = self.unsized_deref_method(base, m)
+            && (!m || matches!(ret, Ty::Ref(true, _)))
+            && !self.prog.has_param(ret)
+        {
+            let deref = self.keep_expr(mcall(paren(base), method, vec![]));
+            let key = deref as *const Expr as usize;
+            self.lets.insert(key, ret);
+            self.explicit_traits.insert(key, trait_name.to_string());
+            return self.slice_range(deref, rg, m);
+        }
         // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
         if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
             if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
