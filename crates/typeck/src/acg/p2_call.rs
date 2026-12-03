@@ -6427,6 +6427,7 @@ impl Cx<'_> {
         }
         // (each argument's expected type with a `dyn` type's parameters by their names, where it has them)
         let mut unmarked_exp: Vec<Option<Ty>> = vec![None; args.len()];
+        let mut deferred_dyn = Vec::new();
         // An impl for `&T` can take the reference itself as `self`. Method probing lowers this to a call
         // with the receiver as its first argument, which must stay live through the remaining arguments.
         let hold_ref_self = self.bk_on()
@@ -6442,10 +6443,15 @@ impl Cx<'_> {
             // (a `dyn` type's parameters not known yet: by their names, as written (`Box<dyn Fn(T) -> T>`))
             let given = self.prog.partial_subst(pt, &sol);
             let um = self.prog.dyn_unmarked(given);
-            if um != given {
+            // A regular trait object's vtable needs the concrete trait
+            // arguments. Later arguments can still determine them.
+            let defer_dyn = um != given && matches!(um, Ty::Ref(_, Ty::Dyn(tr)) if crate::ast_summary::parse_fn_bound(tr).is_none());
+            if defer_dyn {
+                deferred_dyn.push(i + skip);
+            } else if um != given {
                 unmarked_exp[i] = Some(um);
             }
-            let mut exp = Some(um).filter(|&t| !self.prog.has_param(t));
+            let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
             let to_param = exp.is_none() && matches!(pt, Ty::Param(_));
@@ -6998,7 +7004,6 @@ impl Cx<'_> {
             // (a block argument's type is its tail's: rustc points there, `f({ String::new() })`)
             vals.push((v, t, value_pos(a)));
         }
-        let arg_tys: Vec<Ty> = vals.iter().map(|v| v.1).collect();
         // 引数の型から改めて解く。引数に現れない型パラメータ (クロージャの戻り値など) は sol から
         let mut sol0 = self.turbofish_sol(&sig0, turbofish)?;
         for (a, b) in sol0.iter_mut().zip(&sol) {
@@ -7006,6 +7011,17 @@ impl Cx<'_> {
                 *a = *b;
             }
         }
+        for i in deferred_dyn {
+            let (v, t, sp) = &mut vals[i];
+            let want = self.prog.partial_subst(sig0.params[i], &sol0);
+            if let (Ty::Ref(from_mut, inner), Ty::Ref(to_mut, Ty::Dyn(tr))) = (*t, want)
+                && !inner.is_unsized() && !self.prog.has_param(want) && (from_mut || !to_mut)
+            {
+                *v = self.to_dyn(*v, *inner, tr, *sp)?;
+                *t = want;
+            }
+        }
+        let arg_tys: Vec<Ty> = vals.iter().map(|v| v.1).collect();
         // (E0277: a type parameter of the program's fn that is not `?Sized` takes a sized type; a placeholder of a
         // caller's `?Sized` parameter may be unsized (`fn f1<X: ?Sized>(x: &X) { f2::<X>(x) }`))
         if let Some(ks) = self.prog.fn_sized_gens.get(&id) {
