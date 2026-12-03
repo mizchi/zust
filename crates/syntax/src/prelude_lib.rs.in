@@ -2820,6 +2820,11 @@ fn __core_from_utf8<G>(b: &[u8]) -> Result<&str, Utf8Error> {
     }
 }
 
+// The caller guarantees that the bytes are UTF-8. The string borrows the same mutable slice.
+unsafe fn __core_from_utf8_unchecked_mut(b: &mut [u8]) -> &mut str {
+    unsafe { &mut *(b as *mut [u8] as *mut str) }
+}
+
 impl String {
     // 要素が char / &char / &str / String のどれでも (codegen の __push_piece が型で選ぶ)
     pub fn extend<I: Iterator>(&mut self, it: I) {
@@ -9632,6 +9637,10 @@ unsafe extern "C" {
     fn __exr_execvp(file: *const u8, argv: *const *const u8) -> i32;
 }
 unsafe extern "C" {
+    #[link_name = "environ"]
+    static mut __exr_environ: *const *const u8;
+}
+unsafe extern "C" {
     #[link_name = "pipe2"]
     fn __exr_pipe2(fds: *mut i32, flags: i32) -> i32;
 }
@@ -9655,6 +9664,7 @@ unsafe extern "C" {
 pub struct Command {
     prog: String,
     args: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9699,7 +9709,7 @@ impl Command {
     // (by value, as std's `S: AsRef<OsStr>`: `Command::new(prog)` with a String (version_check, #304); a `&str` /
     // `&String` is one through the impl for references)
     pub fn new<S: __AsPathStr>(prog: S) -> Command {
-        Command { prog: String::from(prog.__as_path_str()), args: Vec::new() }
+        Command { prog: String::from(prog.__as_path_str()), args: Vec::new(), env: Vec::new() }
     }
     pub fn arg<S: __AsPathStr>(&mut self, a: S) -> &mut Command {
         self.args.push(String::from(a.__as_path_str()));
@@ -9711,8 +9721,60 @@ impl Command {
         }
         self
     }
+    pub fn env<K: __AsPathStr, V: __AsPathStr>(&mut self, key: K, val: V) -> &mut Command {
+        let k = key.__as_path_str();
+        for pair in self.env.iter_mut() {
+            if pair.0.as_str() == k {
+                pair.1 = String::from(val.__as_path_str());
+                return self;
+            }
+        }
+        self.env.push((String::from(k), String::from(val.__as_path_str())));
+        self
+    }
     pub fn get_program(&self) -> &str {
         self.prog.as_str()
+    }
+    fn __child_env(&self) -> Result<(Vec<Vec<u8>>, Vec<*const u8>), IoError> {
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        let mut envp: Vec<*const u8> = Vec::new();
+        if self.env.is_empty() {
+            return Ok((entries, envp));
+        }
+        for pair in self.env.iter() {
+            let key = pair.0.as_bytes();
+            let val = pair.1.as_bytes();
+            if __exr_has_nul::<()>(key) || __exr_has_nul::<()>(val) {
+                return Err(IoError { code: -8, os: false, cx: 0 });
+            }
+            let mut entry = key.to_vec();
+            entry.push(b'=');
+            entry.__extend_copy(val);
+            entry.push(0);
+            entries.push(entry);
+        }
+        // Preserve inherited entries as raw bytes. Process-wide environment changes use the same Unix
+        // safety rules as std::env::set_var.
+        unsafe {
+            let mut slot = __exr_environ;
+            while !slot.is_null() && !(*slot).is_null() {
+                let entry = *slot;
+                let mut len = 0;
+                while *entry.add(len) != 0 && *entry.add(len) != b'=' {
+                    len += 1;
+                }
+                let key = core::slice::from_raw_parts(entry, len);
+                if !self.env.iter().any(|pair| pair.0.as_bytes() == key) {
+                    envp.push(entry);
+                }
+                slot = slot.add(1);
+            }
+        }
+        for entry in entries.iter() {
+            envp.push(entry.as_ptr());
+        }
+        envp.push(core::ptr::null());
+        Ok((entries, envp))
     }
     // 子を起動する。capture なら stdout / stderr を pipe にして (fd の組を返す)
     fn __spawn(&self, capture: bool) -> Result<(i32, i32, i32), IoError> {
@@ -9726,6 +9788,7 @@ impl Command {
             argv.push(c.as_ptr());
         }
         argv.push(core::ptr::null());
+        let (_env_entries, envp) = self.__child_env()?;
         let mut out = [0i32; 2];
         let mut err = [0i32; 2];
         let mut ex = [0i32; 2];
@@ -9742,6 +9805,10 @@ impl Command {
                 return Err(IoError::last_os_error());
             }
             if pid == 0 {
+                // Update the forked child's environment before execvp searches PATH.
+                if !envp.is_empty() {
+                    __exr_environ = envp.as_ptr();
+                }
                 if capture {
                     __exr_dup2(out[1], 1);
                     __exr_dup2(err[1], 2);
@@ -20201,19 +20268,19 @@ impl Error for CharTryFromError {
 
 // (each source its own error, as std's impls: a u8's is Infallible, a u32's CharTryFromError)
 pub trait __CharCode {
-    type Err;
-    fn __char(self) -> Result<char, Self::Err>;
+    type CodeError;
+    fn __char(self) -> Result<char, Self::CodeError>;
 }
 
 impl __CharCode for u8 {
-    type Err = Infallible;
+    type CodeError = Infallible;
     fn __char(self) -> Result<char, Infallible> {
         Ok(self as char)
     }
 }
 
 impl __CharCode for u32 {
-    type Err = CharTryFromError;
+    type CodeError = CharTryFromError;
     fn __char(self) -> Result<char, CharTryFromError> {
         match __exr_char_from_u32_checked::<()>(self) {
             Some(c) => Ok(c),
@@ -20222,7 +20289,7 @@ impl __CharCode for u32 {
     }
 }
 
-fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::Err> {
+fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::CodeError> {
     x.__char()
 }
 

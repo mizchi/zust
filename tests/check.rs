@@ -206,6 +206,66 @@ fn constants_checked_where_defined() {
     assert!(s.check(&fixed).is_empty(), "{:?}", s.check(&fixed));
 }
 
+#[test]
+fn const_parameter_types_follow_aliases() {
+    let src = r#"
+mod widths { pub type Register = core::ffi::c_uint; }
+type Code = widths::Register;
+type SwitchBase = bool;
+type DefaultSwitch<T = SwitchBase> = T;
+type Switch = DefaultSwitch;
+
+struct Command<const CODE: Code>;
+impl<const CODE: Code> Command<CODE> {
+    fn code(&self) -> Code { CODE }
+}
+struct Flag<const VALUE: Switch>;
+fn flag<const VALUE: Switch>() -> Switch { VALUE }
+type CommandAlias<const CODE: Code> = Command<CODE>;
+trait Requested<const CODE: Code> {}
+impl<const CODE: Code> Requested<CODE> for Command<CODE> {}
+fn check_requested<const CODE: Code, T: Requested<CODE>>(_t: T) {}
+
+fn main() {
+    let command = Command::<7>;
+    assert_eq!(command.code(), 7);
+    let _: Flag<false> = Flag::<false>;
+    assert!(flag::<true>());
+    let _: Option<CommandAlias<3>> = None;
+    check_requested::<7, _>(command);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for bad in [src.replace("Flag::<false>", "Flag::<3>"), src.replace("flag::<true>", "flag::<3>")] {
+        let diagnostics = session.check(&bad);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn const_parameter_aliases_are_validated_after_resolution() {
+    let cases = [
+        (
+            "type Width = u8;\ntype CopyWidth = Width;\nstruct Number<const X: CopyWidth = { 250 + 10 }>;\nfn main() {}",
+            "which would overflow (E0080)",
+        ),
+        (
+            "type Bad = f32;\ntype AlsoBad = Bad;\ntype Use<const N: AlsoBad> = ();\nfn main() {}",
+            "`f32` is forbidden as the type of a const generic parameter",
+        ),
+        (
+            "struct Data;\ntype AlsoBad = Data;\nfn bad<const N: AlsoBad>() {}\nfn main() {}",
+            "is forbidden as the type of a const generic parameter",
+        ),
+    ];
+    for (src, message) in cases {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains(message)), "{diagnostics:?}");
+    }
+}
+
 /// An enum's discriminants are of its `#[repr(..)]` integer type (isize without one), and a constant or an enum
 /// written in a fn body is reported at the line it was written on (not where it was hoisted to)
 #[test]
@@ -2555,6 +2615,25 @@ fn duplicate_items_in_an_impl() {
 }
 
 #[test]
+fn into_alias_preserves_nested_reference_mutability() {
+    let src = r#"
+struct W<T>(T);
+type Target = W<&'static mut u8>;
+impl From<()> for W<&'static u8> {
+    fn from(_: ()) -> Self { W(&3) }
+}
+fn take(_: impl Into<Target>) {}
+fn main() { take(()); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    assert!(errors.iter().any(|d| d.msg.contains("Into<Target>")), "{errors:?}");
+    let legal = src.replace("W<&'static mut u8>", "W<&'static u8>");
+    let errors = session.check(&legal);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_bounds_that_name_no_trait_in_scope() {
     // (E0405 / E0404 at a fn's bound; each expected line and column is rustc 1.100's on the same source)
     let first = |src: &str| {
@@ -3244,6 +3323,9 @@ fn projections_are_goals() {
     bad("fn f<I: Iterator<Item = u8>>(_: I) {}\nfn main() { let v = vec![1u8]; f(v.iter()); }", "E0271");
     ok("fn f<I: Iterator<Item = u8>>(_: I) {}\nfn main() { let v = vec![1u8]; f(v.iter().copied()); f(v.into_iter()); }");
     ok("fn main() { let v = vec![1i32, 2]; let a: i32 = v.iter().sum(); let b = v.iter().product::<i32>(); println!(\"{a} {b}\"); }");
+    // The standard slice-to-array conversion requires a matching, Copy element.
+    bad("fn f<A: TryFrom<&'static [u8]>>() {}\nfn main() { f::<[u16; 2]>(); }", "the trait bound `[u16; 2]: TryFrom");
+    bad("struct S; fn f<A: TryFrom<&'static [S]>>() {}\nfn main() { f::<[S; 2]>(); }", "the trait bound `[S; 2]: TryFrom");
     // (where clauses on a projection, and on another type)
     let wb = format!("{tr}trait Bar {{}}\nimpl Bar for i16 {{}}\n");
     bad(&format!("{wb}fn f<X: Tr>(_: X) where X::A: Bar {{}}\nfn main() {{ f(1u8); }}"), "the trait bound `u16: Bar` is not satisfied");

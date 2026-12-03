@@ -51,6 +51,17 @@ fn blane<const BIG: i32>(a: __m128i) -> i32 {
 
 #[target_feature(enable = "avx2,fma")]
 fn run() {
+    let mut bytes = [0u8; 33];
+    for i in 0..bytes.len() {
+        bytes[i] = i as u8;
+    }
+    let p = unsafe { bytes.as_mut_ptr().add(1) };
+    let p128 = p as *const _;
+    let p256 = p.cast();
+    h("lddqu 128", unsafe { _mm_lddqu_si128(p128) });
+    h2("lddqu 256", unsafe { _mm256_lddqu_si256(p256) });
+    h("cvtsi32", _mm_cvtsi32_si128(i32::MIN + 7));
+    h("cvtsi64", _mm_cvtsi64_si128(i64::MIN + 7));
     let l = _mm_setr_epi32(10, 11, 12, 13);
     println!("const lanes {} {} {} {}", _mm_extract_epi32::<LANE>(l), lane::<1>(l), lane::<3>(l), _mm_extract_epi32::<CAST>(l));
     println!(
@@ -229,5 +240,14 @@ fn run() {
 }
 
 fn main() {
+    let mut called = 0;
+    unsafe {
+        _mm_prefetch::<_MM_HINT_T0>({
+            called += 1;
+            core::ptr::null::<i8>()
+        });
+        _mm_prefetch(core::ptr::null::<i8>(), core::arch::x86_64::_MM_HINT_NTA);
+    }
+    assert_eq!(called, 1);
     unsafe { run() }
 }

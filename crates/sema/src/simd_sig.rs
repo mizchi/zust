@@ -100,6 +100,9 @@ pub fn simd_sig(name: &str) -> Option<(Vec<SArg>, Ty)> {
     if !maybe_simd(name) {
         return None;
     }
+    if name == "_mm_prefetch" {
+        return Some((vec![pc(Ty::I8)], Ty::Unit));
+    }
     if let Some(x) = x86_split(name) {
         return x86_sig(x);
     }
@@ -163,6 +166,9 @@ pub struct X86<'a> {
 }
 
 pub fn x86_split(name: &str) -> Option<X86<'_>> {
+    if name == "_mm_prefetch" {
+        return Some(X86 { bits: 128, op: "prefetch", suffix: "" });
+    }
     let (bits, rest) = if let Some(r) = name.strip_prefix("_mm256_") {
         (256, r)
     } else {
@@ -227,6 +233,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
     let scalar = matches!(x.suffix, "ss" | "sd");
     match x.op {
         "loadu" | "load" if lane_suffix => Some((vec![pc(mem)], Ty::Vec(x.bits))),
+        "lddqu" if matches!((x.bits, x.suffix), (128, "si128") | (256, "si256")) => Some((vec![pc(mem)], Ty::Vec(x.bits))),
         "maskload" if lane_suffix => Some((vec![pc(mem), V(x.bits)], Ty::Vec(x.bits))),
         "maskstore" if lane_suffix => Some((vec![pm(mem), V(x.bits), V(x.bits)], Ty::Unit)),
         // (`_mm_set_ss(a)`: lane 0, the rest 0; `_mm_move_ss(a, b)`; `_mm_sqrt_sd(a, b)`: sqrt of b's lane 0 into a's)
@@ -264,6 +271,8 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "extract" => to(1, if x.suffix == "epi64" { Ty::I64 } else { Ty::I32 }),
         "cvtss" if x.suffix == "f32" => to(1, Ty::F32),
         "cvtsd" if x.suffix == "f64" => to(1, Ty::F64),
+        "cvtsi32" if x.bits == 128 && x.suffix == "si128" => Some((vec![S(Ty::I32)], Ty::Vec(128))),
+        "cvtsi64" if x.bits == 128 && x.suffix == "si128" => Some((vec![S(Ty::I64)], Ty::Vec(128))),
         "cvtsi128" | "cvtsi256" => to(1, if x.suffix == "si64" { Ty::I64 } else { Ty::I32 }),
         "broadcast" if matches!(x.suffix, "ss" | "sd") => Some((vec![R(lt)], Ty::Vec(x.bits))),
         // (casts: between lane types of one width, or to the low half / from a half)

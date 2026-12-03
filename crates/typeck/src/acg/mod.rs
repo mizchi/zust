@@ -2790,6 +2790,7 @@ impl Cx<'_> {
                 }
             },
         };
+        let initialized = !self.bk.uninit_next;
         self.bk_local(loc, &name, ty);
         if self.gen_pending.as_ref().is_some_and(|p| p.0 == name && p.1 == self.scopes.len()) {
             if let Some((_, _, g)) = self.gen_pending.take() {
@@ -2799,7 +2800,7 @@ impl Cx<'_> {
         self.scopes.last_mut().unwrap().push((name, loc, ty));
         if self.needs_drop(ty) {
             self.owned_binds += 1;
-            self.own_local(loc, ty);
+            self.own_local(loc, ty, initialized);
         }
     }
 
@@ -2861,7 +2862,7 @@ impl Cx<'_> {
                 // 呼び出し側がコピー済みなので、そのメモリをそのまま使う (値渡しの引数は呼び出された側が drop する)
                 self.bk_local(Loc::Ptr(v), &name, ty);
                 self.scopes.last_mut().unwrap().push((name, Loc::Ptr(v), ty));
-                self.own_local(Loc::Ptr(v), ty);
+                self.own_local(Loc::Ptr(v), ty, true);
             } else {
                 self.bind(name, ty, Some(v));
             }
@@ -3146,7 +3147,7 @@ impl Cx<'_> {
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
                 if !by_ref {
-                    if owns_env { self.own_local(loc, t); }
+                    if owns_env { self.own_local(loc, t, true); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);
                     if self.bk.locals.len() as u32 > id {
@@ -3876,18 +3877,12 @@ impl Cx<'_> {
                         (Some(i), Some(o)) if ann.is_none() && hintable(i) => self.lookup(o).map(|x| x.1),
                         _ => None,
                     };
-                    // `let x;` (後で代入する): 0 で埋めて置く
+                    // A deferred binding has storage but its drop flag stays clear until assignment.
                     let Some(init) = init else {
                         let ann = ann.filter(|&a| !has_hole(self.prog, a));
                         let Some(ty) = ann.filter(|&t| !self.prog.has_param(t)) else {
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
-                        // (the zeroed value stands for "not initialized yet", which a value that is dropped must be
-                        // able to: a build cannot make it of such a type. A check runs nothing: the zeroed value is
-                        // only a placeholder)
-                        if self.needs_drop(ty) && !self.zeroable(ty) && !self.inl.check_only {
-                            return err(SP, "`let` without initializer is not supported for this type");
-                        }
                         let v = if ty.is_agg() {
                             let a = self.temp(ty);
                             self.zero(a, ty);

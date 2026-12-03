@@ -27,8 +27,8 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 
 | kind | intrinsics |
 |---|---|
-| memory | `loadu` / `load` / `storeu` / `store` (`ps`, `pd`, `si128`, `si256`), `loadl_epi64` / `storel_epi64` (the low 64 bits), `broadcast_ss` / `_sd` |
-| constructors | `setzero`, `set1`, `set` / `setr` (every lane type), `set_m128` / `setr_m128` (and `i` / `d`) |
+| memory | `loadu` / `load` / `storeu` / `store` (`ps`, `pd`, `si128`, `si256`), `lddqu_si128` / `lddqu_si256` (unaligned), `loadl_epi64` / `storel_epi64` (the low 64 bits), `broadcast_ss` / `_sd` |
+| constructors | `setzero`, `set1`, `set` / `setr` (every lane type), `set_m128` / `setr_m128` (and `i` / `d`), `cvtsi32_si128` / `cvtsi64_si128` (low lane, zero elsewhere) |
 | float | `add`, `sub`, `mul`, `div`, `sqrt`, `min`, `max`, `and`, `or`, `xor`, `andnot`, `cmpeq` .. `cmpge`, `cmp::<_CMP_*>` (all 32 predicates), `blendv`, `fmadd` / `fmsub` / `fnmadd` / `fnmsub`, `movemask`, `cvtss_f32` / `cvtsd_f64` |
 | integer | `add`, `sub`, `mullo`, `adds` / `subs` (`epi` / `epu`), `avg_epu8` / `16`, `min` / `max` (`epi` / `epu`), `abs`, `and` / `or` / `xor` / `andnot`, `cmpeq`, `cmpgt`, `cmplt`, `slli` / `srli` / `srai::<N>`, `blendv_epi8`, `packs` / `packus`, `madd_epi16`, `movemask_epi8`, `testz`, `extract::<N>`, `cvtsi128_si32` / `si64` |
 | conversions | `cvtepi32_ps`, `cvtepi32_pd`, `cvtps_pd`, `cvtpd_ps`, `cvttps_epi32`, `cvtps_epi32`, `cvtepi8_epi16` .. `cvtepu32_epi64` |
@@ -50,11 +50,12 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES / SHA / CLMUL, F16C, streaming stores and prefetches. AVX-512 is left out for now: few
+and CRC instructions, AES / SHA / CLMUL, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and evaluates its pointer argument. The backends ignore the cache hint. AVX-512 is left out for now: few
 machines have it, and implementations of it differ in problems (the ISA leaves it out too, above). The gathers and
 `sllv` / `srav` are lane by lane, a few instructions per lane rather than one `vpgatherdd` / `vpsllvd`. `#[target_feature]` is accepted and changes
-nothing (the intrinsics are always available), and an intrinsic needs `unsafe` only when it reads or writes through a
-raw pointer. A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,
+nothing (the intrinsics are always available). Intrinsics that read, write, or prefetch through a raw pointer need `unsafe`.
+A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,
 `*mut T` for `*const T`); `broadcast_ss` takes `&f32`. A call is an intrinsic only when nothing of the program has the
 name: a local (a closure, a fn pointer), the program's function, a qualified path of its own (`Ops::_mm_add_ps`); and
 `__m128` / `v128` are vector types only when the program has no type of the name. Another `_mm` name is an error that

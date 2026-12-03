@@ -204,6 +204,22 @@ fn impl_keyword_in(t: &str) -> bool {
     t.match_indices("impl").any(|(i, _)| (i == 0 || !(id(b[i - 1]) || b[i - 1] == b'#')) && b.get(i + 4).is_none_or(|&c| !id(c)))
 }
 
+fn const_param_type(t: &PTy) -> Option<&str> {
+    let PTy::Path(None, path) = t else { return None };
+    if path.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) {
+        return None;
+    }
+    match path.segs.as_slice() {
+        [s] => Some(&s.name),
+        [root, module, s] if matches!(root.name.as_str(), "core" | "std") => match module.name.as_str() {
+            "primitive" if Ty::prim(&s.name).is_some() => Some(&s.name),
+            "ffi" if crate::ast_types::ffi_alias(&s.name).is_some() => Some(&s.name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
     for p in &g.params {
@@ -238,10 +254,12 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
             }
             GParam::Ty(n, _, _) | GParam::Const(n, ..) => {
                 after_ty = true;
-                // (the type of a const parameter: integers, bool, char)
+                // (a named type may be an alias; Program checks it once the aliases are collected)
                 if let GParam::Const(_, t, _) = p {
-                    let ok = matches!(t, PTy::Path(None, q) if q.segs.len() == 1 && matches!(q.segs[0].name.as_str(),
-                        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool" | "char"));
+                    let ok = const_param_type(t).is_some_and(|decl| {
+                        !g.params.iter().any(|p| matches!(p, GParam::Ty(n, ..) if n == decl))
+                            && !out.iter().any(|(n, _)| n == decl)
+                    });
                     if !ok {
                         let tn = ty_compact(t);
                         let tn = if tn.is_empty() { "this type".to_string() } else { format!("`{tn}`") };
@@ -264,8 +282,8 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
             GParam::Lifetime(_) => {}
             GParam::Ty(n, bs, _) => out.push((n.clone(), bound_names(bs)?)),
             // (`const B: bool`: the parameter's type when it is not usize, as `__const:bool` after the mark)
-            GParam::Const(n, t, _) => out.push((n.clone(), match t {
-                PTy::Path(None, q) if q.segs.len() == 1 && q.segs[0].name != "usize" => vec![CONST_GENERIC.to_string(), format!("{CONST_GENERIC}:{}", q.segs[0].name)],
+            GParam::Const(n, t, _) => out.push((n.clone(), match const_param_type(t) {
+                Some(decl) if decl != "usize" => vec![CONST_GENERIC.to_string(), format!("{CONST_GENERIC}:{decl}")],
                 _ => vec![CONST_GENERIC.to_string()],
             })),
         }
@@ -422,9 +440,9 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
         // (`struct Flag<const B: bool>`: a const parameter's declared type when it is not usize, `__const:bool`)
-        if let GParam::Const(n, PTy::Path(None, q), _) = p {
-            if q.segs.len() == 1 && q.segs[0].name != "usize" {
-                v.push((n.clone(), vec![format!("{CONST_GENERIC}:{}", q.segs[0].name)]));
+        if let GParam::Const(n, t, _) = p {
+            if let Some(decl) = const_param_type(t).filter(|&decl| decl != "usize") {
+                v.push((n.clone(), vec![format!("{CONST_GENERIC}:{decl}")]));
             }
         }
         if let GParam::Ty(n, bs, _) = p {
@@ -3872,7 +3890,13 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     if !consts.is_empty() && const_param_in_op(t, &consts) {
         return err("generic parameters may not be used in const operations");
     }
-    let names: Vec<String> = gs.into_iter().map(|x| x.0).collect();
+    let mut names = Vec::with_capacity(gs.len());
+    for (name, bounds) in gs {
+        if bounds.iter().any(|b| b.starts_with(CONST_GENERIC)) {
+            sm.adt_bounds.push((name.clone(), bounds));
+        }
+        names.push(name);
+    }
     // (the defaults of its parameters, `type Result<T, E = Error>`, in adt_defaults, which an alias's summary does not
     // use otherwise: a use may leave them out, `Result<()>`)
     sm.adt_defaults = adt_defaults(g, &names)?;

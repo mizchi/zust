@@ -2049,7 +2049,8 @@ impl Session {
                     let mut cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
                     cfg.test_harness |= crates[i].test;
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
-                    let expanded = crate::macros::expand_with(&full, Some(&cfg), &pms).and_then(|expanded| {
+                    let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                    let expanded = crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module).and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {

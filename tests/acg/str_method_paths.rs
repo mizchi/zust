@@ -40,6 +40,10 @@ fn module_fns() {
     let b: &[u8] = b"ok";
     let s = unsafe { str::from_utf8_unchecked(b) };
     println!("{} {:?}", s, str::from_utf8(&b[..1]));
+    let mut bytes = *b"ok";
+    let text = unsafe { str::from_utf8_unchecked_mut(&mut bytes) };
+    text.make_ascii_uppercase();
+    assert_eq!(bytes, *b"OK");
 }
 
 // (a chain whose closures' types come from the method values: autocfg's RUSTFLAGS)

@@ -986,21 +986,6 @@ pub struct Parser {
 
 type R<T> = Result<T, String>;
 
-fn bin_prec(op: &str) -> u32 {
-    match op {
-        "||" => 3,
-        "&&" => 4,
-        "==" | "!=" | "<" | ">" | "<=" | ">=" => 5,
-        "|" => 6,
-        "^" => 7,
-        "&" => 8,
-        "<<" | ">>" => 9,
-        "+" | "-" => 10,
-        "*" | "/" | "%" => 11,
-        _ => 0,
-    }
-}
-
 /// The text of the tokens toks, after (the token that follows them, if any) only telling whether the last one is
 /// joint: a token apart from the next by one space, a joint punctuation's next and a group's contents not (as
 /// proc_macro2's Display)
@@ -2350,10 +2335,12 @@ impl Parser {
     fn assign_expr(&mut self, ss: bool) -> R<Expr> {
         let start = self.pos();
         let l = self.range_expr(ss)?;
-        if !self.tok(0).is_some_and(|t| t.kind == TokKind::Punct) {
+        let Some(t) = self.tok(0) else { return Ok(l) };
+        if t.kind != TokKind::Punct {
             return Ok(l);
         }
-        if self.is_punct("=") && !self.punct_at(0, "==") && !self.punct_at(0, "=>") {
+        let joint = t.joint;
+        if t.text == "=" && !(joint && (self.punct_at(1, "=") || self.punct_at(1, ">"))) {
             self.i += 1;
             let r = self.assign_expr(ss)?;
             // (`_ = e;` too: `{ let _ = e; }`)
@@ -2365,6 +2352,9 @@ impl Parser {
                 }
             }
             return Ok(Expr::Assign(Box::new(l), Box::new(r)));
+        }
+        if !joint {
+            return Ok(l);
         }
         for op in ["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|="] {
             if self.punct_at(0, op) {
@@ -2415,53 +2405,57 @@ impl Parser {
         Ok(l)
     }
 
-    /// The binary operator at the current position (None if there is none)
-    fn bin_op(&self) -> Option<String> {
-        // (not punctuation means not an operator: what follows an expression is usually `)` / `,` / `;` / an identifier)
-        let t0 = self.tok(0)?;
-        if t0.kind != TokKind::Punct {
-            return None;
-        }
-        for op in ["||", "&&", "==", "!=", "<=", ">=", "<<", ">>"] {
-            if self.punct_at(0, op) {
-                // (`<<=` / `>>=` are assignments)
-                if (op == "<<" || op == ">>") && self.punct_at(0, &format!("{op}=")) {
-                    return None;
-                }
-                return Some(op.to_string());
-            }
-        }
+    /// The binary operator at the current position and its precedence.
+    fn bin_op(&self) -> Option<(&'static str, u32)> {
         let t = self.tok(0)?;
         if t.kind != TokKind::Punct {
             return None;
         }
-        let c = t.text.as_str();
-        if !matches!(c, "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "<" | ">") {
-            return None;
-        }
-        // (`+=` etc. are assignments)
+        let op = match t.text.as_str() {
+            "|" if t.joint && self.punct_at(1, "|") => return Some(("||", 3)),
+            "&" if t.joint && self.punct_at(1, "&") => return Some(("&&", 4)),
+            "=" if t.joint && self.punct_at(1, "=") => return Some(("==", 5)),
+            "!" if t.joint && self.punct_at(1, "=") => return Some(("!=", 5)),
+            "<" if t.joint && self.punct_at(1, "=") => return Some(("<=", 5)),
+            ">" if t.joint && self.punct_at(1, "=") => return Some((">=", 5)),
+            // `<<=` and `>>=` are assignments.
+            "<" if t.joint && self.punct_at(1, "<") => {
+                return if self.punct_at(1, "<=") { None } else { Some(("<<", 9)) };
+            }
+            ">" if t.joint && self.punct_at(1, ">") => {
+                return if self.punct_at(1, ">=") { None } else { Some((">>", 9)) };
+            }
+            "<" => ("<", 5),
+            ">" => (">", 5),
+            "|" => ("|", 6),
+            "^" => ("^", 7),
+            "&" => ("&", 8),
+            "+" => ("+", 10),
+            "-" => ("-", 10),
+            "*" => ("*", 11),
+            "/" => ("/", 11),
+            "%" => ("%", 11),
+            _ => return None,
+        };
+        // A joint `=` after a single-character arithmetic or bitwise operator makes an assignment.
         if t.joint && self.punct_at(1, "=") {
             return None;
         }
-        Some(c.to_string())
+        Some(op)
     }
 
     fn bin_expr(&mut self, min: u32, ss: bool) -> R<Expr> {
         let start = self.pos();
         let mut l = self.cast_expr(ss)?;
         loop {
-            let Some(op) = self.bin_op() else { break };
-            let p = bin_prec(&op);
-            if p <= min && !(p == 0) {
-                break;
-            }
-            if p == 0 {
+            let Some((op, p)) = self.bin_op() else { break };
+            if p <= min {
                 break;
             }
             let at = self.pos();
             self.i += op.len();
             let r = self.bin_expr(p, ss)?;
-            l = Expr::Binary(op, Box::new(l), Box::new(r), Span { start, at });
+            l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
         }
         Ok(l)
     }
@@ -2476,15 +2470,11 @@ impl Parser {
             l = Expr::Cast(Box::new(l), Box::new(t));
         }
         loop {
-            let Some(op) = self.bin_op() else { break };
-            let p = bin_prec(&op);
-            if p == 0 {
-                break;
-            }
+            let Some((op, p)) = self.bin_op() else { break };
             let at = self.pos();
             self.i += op.len();
             let r = self.bin_expr(p, true)?;
-            l = Expr::Binary(op, Box::new(l), Box::new(r), Span { start, at });
+            l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
         }
         Ok(l)
     }
