@@ -1064,6 +1064,10 @@ mod tests {
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = <T as Trait<A = u8>>::F; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { try { foo()? }; }",
             "fn main() {}\n#[cfg(any())] type Hidden = fn(#[allow(unused)] u8);",
+            "fn main() {}\n#[cfg(any())] type Hidden = unsafe extern \"C\" fn(u8, ...,);",
+            "fn main() {}\n#[cfg(any())] type Hidden = unsafe extern \"C\" fn(u8, args: ..., u8);",
+            "fn main() {}\n#[cfg(any())] #[derive(Default)] enum Hidden { #[default = \"x\"] A }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |x| #[track_caller] { x }; }",
             "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {
             let mut err = None;

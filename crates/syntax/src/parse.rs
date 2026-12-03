@@ -1988,13 +1988,19 @@ impl Parser {
                 if self.is_punct("#") {
                     self.attrs()?;
                 }
-                // (a C variadic function pointer, `extern "C" fn(u8, ...)`)
-                if self.punct_at(0, "...") {
-                    self.i += 3;
-                    break;
-                }
-                if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
+                let variadic = self.punct_at(0, "...");
+                let named = self.tok(0).is_some_and(|t| t.kind == TokKind::Ident)
+                    && self.punct_at(1, ":") && !self.punct_at(1, "::");
+                if named {
                     self.i += 2;
+                }
+                // A variadic parameter's position is checked after configuration.
+                if variadic || self.fragment && named && self.punct_at(0, "...") {
+                    self.i += 3;
+                    if self.fragment && self.eat_punct(",") {
+                        continue;
+                    }
+                    break;
                 }
                 let param = if self.fragment { self.fragment_fn_param()? } else { self.ty()? };
                 ps.push(param);
@@ -2361,6 +2367,9 @@ impl Parser {
 
     /// ss: whether struct literals may be taken (not in the x of `if x {`)
     pub fn expr(&mut self, ss: bool) -> R<Expr> {
+        if self.fragment && self.is_punct("#") {
+            self.attrs()?;
+        }
         self.assign_expr(ss)
     }
 
@@ -3841,7 +3850,7 @@ impl Parser {
         let line = self.tok(0).map(|t| t.line).unwrap_or(0);
         let vis = self.vis()?;
         self.init_text = String::new();
-        let derive_default = if self.is_ident("enum") {
+        let derive_default = if self.is_ident("enum") && !self.fragment {
             // Find Default in the derive that requests it. Other attributes can also name it.
             let mut i = attr_start;
             attrs.iter().find_map(|attr| {
