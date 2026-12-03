@@ -1026,7 +1026,17 @@ impl Cx<'_> {
                 Err(_) => {}
             }
         }
-        let ce: Expr = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
+        let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
+        // A literal binding in an initializer can take its type from a later use, such as an array index.
+        let infer_locals = crate::program::names_word(&src, "let");
+        let ce = match ce {
+            Expr::Block(..) => ce,
+            ce if infer_locals => Expr::Block(None, false, PBlock {
+                stmts: vec![crate::parse::Stmt::Expr(ce, false)],
+                spos: Default::default(),
+            }),
+            ce => ce,
+        };
         let ce = self.keep_expr(ce);
         // (no line numbers for now: Sp carries no location)
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
@@ -1090,11 +1100,22 @@ impl Cx<'_> {
             }
             self.env.self_ty = Some(st);
         }
-        let r = if has_hole(prog, t) {
-            self.expr(ce, hint.filter(|&h| !has_hole(prog, h))).map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name))
-        } else {
-            self.expr(ce, Some(t)).map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name))
-        };
+        let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
+        let r = match ce {
+            Expr::Block(_, _, body) if infer_locals => {
+                let ((lets, _, _), margs, texts) = crate::ast_infer::infer_const(prog, &self.env, body, want);
+                let saved = (
+                    std::mem::replace(&mut self.lets, lets),
+                    std::mem::replace(&mut self.margs, std::sync::Arc::new(margs)),
+                    std::mem::replace(&mut self.texts, texts),
+                    std::mem::replace(&mut self.addr_taken, addr_taken(body, &prog.prim_mut_methods)),
+                );
+                let r = self.expr(ce, want);
+                (self.lets, self.margs, self.texts, self.addr_taken) = saved;
+                r
+            }
+            _ => self.expr(ce, want),
+        }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         if let Some(ps) = saved_params {
