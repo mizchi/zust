@@ -1869,8 +1869,7 @@ pub fn const_ident_pat<'a>(prog: &Program, p: &'a Pat) -> Option<&'a str> {
 /// 識別子のパターンが unit バリアント (`None` など) に解決されるなら、そのパス
 pub fn unit_variant_ident(prog: &Program, p: &Pat) -> Option<Path> {
     let Pat::Ident(false, false, n, None) = p else { return None };
-    let path = path_of(n);
-    let Some((sid, vi)) = prog.variant_by_p(&PPath::of(&path), None) else {
+    let Some((sid, vi)) = prog.variant_by_name(n) else {
         // (a const whose value is a unit variant, `const C: E = E::A;`: the pattern is that variant)
         let ci = *prog.const_index.get(n.as_str())?;
         let c = &prog.consts[ci as usize];
@@ -1883,7 +1882,7 @@ pub fn unit_variant_ident(prog: &Program, p: &Pat) -> Option<Path> {
         let (sid, vi) = prog.variant_by_p(&PPath::of(&cp), None)?;
         return (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then_some(cp);
     };
-    (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then_some(path)
+    (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then(|| path_of(n))
 }
 
 pub fn has_bindings(p: &Pat) -> bool {
