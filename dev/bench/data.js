@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796342020151,
+  "lastUpdate": 1796342025728,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -257274,6 +257274,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5819,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be4eaf0d607ce83999b5b0141ca0e632b7a1f2fb",
+          "message": "Lay out packed Rust structs and reject unaligned borrows (#761)\n\nRefs #5 and #87.\n\nGroup fields of Rust packed structs by capped alignment while keeping declaration indices and the unsized tail. Reject explicit unaligned references to packed fields and preserve raw address-taking.\n\nRust test/ui gains two run-pass and four compile-fail cases. The checker regression test, CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:44:04+09:00",
+          "tree_id": "8d168b24ed36887074bccea7dcf79a9544210f29",
+          "url": "https://github.com/mizchi/zust/commit/be4eaf0d607ce83999b5b0141ca0e632b7a1f2fb"
+        },
+        "date": 1796342024681,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2079,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5823,
             "unit": "tests"
           }
         ]
