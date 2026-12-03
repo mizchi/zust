@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn renamed_value(x: u32) -> u32;
 }
 
+#[unsafe(export_name = "renamed_entry")]
 fn main() {
     assert_eq!(exports::value(1), 2);
     assert_eq!(exports::other_value(2), 4);

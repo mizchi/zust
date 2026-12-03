@@ -4411,8 +4411,11 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
     note_const_fn(item, sm, fs, &name, false);
-    let exported_symbol = export_name(&item.attrs);
-    let export = exported_symbol.is_some() || has_attr(&item.attrs, "no_mangle");
+    let no_mangle = has_attr(&item.attrs, "no_mangle");
+    // The executable uses the root main directly as its native entry point.
+    // A renamed module function has already received its flattened Rust name.
+    let exported_symbol = if name != "main" || no_mangle { export_name(&item.attrs) } else { None };
+    let export = exported_symbol.is_some() || no_mangle;
     // (`zustc --test`'s entry point, crate::test_harness: a `main` too. The program keeps it as the one, and
     //  the crate's own `main` as an ordinary function: sema::program)
     let entry = has_attr(&item.attrs, "zust_test_entry");
