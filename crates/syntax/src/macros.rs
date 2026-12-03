@@ -3205,8 +3205,10 @@ fn expand_joined(
             // (a label or a lifetime is no path segment: `break 'done ::std::stringify!(..)`. The tokens keep only its
             // name; the quote is the byte before it)
             let label = |k: usize| toks[k].1 > 0 && b[toks[k].1 - 1] == b'\'';
-            let bare_stringify = tk(i) == b"stringify" && !colons(i);
-            let key = if bare_stringify { origins.stringify_name(toks[i].1) } else { std::str::from_utf8(tk(i)).unwrap_or("") };
+            let (_, ident_start, ident_end) = toks[i];
+            let name = text.get(ident_start..ident_end).unwrap_or("");
+            let bare_stringify = name == "stringify" && !colons(i);
+            let key = if bare_stringify { origins.stringify_name(ident_start) } else { name };
             let mut rules = macros.get(key).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
@@ -3220,7 +3222,7 @@ fn expand_joined(
                 };
                 macros.get(aliases.binding(key, i, qualifier)?.target)
             });
-            if tk(i) == b"stringify"
+            if name == "stringify"
                 && ((bare_stringify && rules.is_none())
                     || (i >= 3
                         && toks[i - 3].0 == 0
@@ -3242,7 +3244,7 @@ fn expand_joined(
             // `re::answer!()`), is that crate's even beside a `macro_rules! answer`)
             let pm_bang = match &pm_scope {
                 Some(sc) if tk(i) != b"macro_rules" => {
-                    let mut segs = vec![std::str::from_utf8(tk(i)).unwrap_or("")];
+                    let mut segs = vec![name];
                     let mut k = i;
                     while k >= 3 && toks[k - 3].0 == 0 && path_seg(tk(k - 3)) && sym(k - 2, b':') && sym(k - 1, b':') {
                         segs.insert(0, std::str::from_utf8(tk(k - 3)).unwrap_or(""));
@@ -3258,7 +3260,7 @@ fn expand_joined(
                 _ => None,
             };
             if rules.is_none() && pm_bang.is_none() {
-                if tk(i) == b"concat" && (!colons(i) || std_path(b, &toks, i)) {
+                if name == "concat" && (!colons(i) || std_path(b, &toks, i)) {
                     eager_concat.push((close[i + 2], depth[i] + 1));
                 }
                 i += 1;
@@ -3266,18 +3268,16 @@ fn expand_joined(
             }
             // Each enclosing eager builtin uses a recursion level of its own.
             if !eager_concat.is_empty() && round.saturating_add(eager_concat.len()) >= depth_limit {
-                let name = String::from_utf8_lossy(tk(i)).into_owned();
-                return Err(too_deep(src, Some((name, origins.source_offset(toks[i].1))), depth_limit));
+                return Err(too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit));
             }
             // (textual scope: a `macro_rules!` macro is usable only after its definition; E0433-like
             // "cannot find macro" for `m!()` above the only `macro_rules! m` (not `crate::m!` / exported ones))
             if rules.is_some() && round == 0 && !(i >= 2 && sym(i - 1, b':')) {
-                let nm = std::str::from_utf8(tk(i)).unwrap_or("");
                 // (`use m;` after the definition makes it a path-scoped item, usable above too)
-                let later = first.get(nm).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
+                let later = first.get(name).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
                     && !(0..toks.len().saturating_sub(1)).any(|k| toks[k].0 == 0 && tk(k) == b"use" && {
                         let mut j = k + 1;
-                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == nm.as_bytes()) {
+                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == name.as_bytes()) {
                             j += 1;
                         }
                         j < toks.len() && !sym(j, b';')
@@ -3292,7 +3292,7 @@ fn expand_joined(
                     if vis {
                         return Err(format!("{line}:{}: can't qualify macro invocation with `pub`", col + 1));
                     }
-                    return Err(format!("{line}:{}: cannot find macro `{nm}` in this scope", col + 1));
+                    return Err(format!("{line}:{}: cannot find macro `{name}` in this scope", col + 1));
                 }
             }
             let ge = close[i + 2];
