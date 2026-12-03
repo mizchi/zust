@@ -1111,7 +1111,10 @@ impl Cx<'_> {
                     std::mem::replace(&mut self.addr_taken, addr_taken(body, &prog.prim_mut_methods)),
                 );
                 let r = self.expr(ce, want);
-                (self.lets, self.margs, self.texts, self.addr_taken) = saved;
+                self.lets = saved.0;
+                self.margs = saved.1;
+                self.texts = saved.2;
+                self.addr_taken = saved.3;
                 r
             }
             _ => self.expr(ce, want),
