@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796331819846,
+  "lastUpdate": 1796331823594,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -252411,6 +252411,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/38f7fb6ced8154e45d143745c493169f376f07b7"
         },
         "date": 1796330571805,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2063,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5794,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d22e5334f165a4dc4ffb2f870c4075a0d0823148",
+          "message": "Add a browser Rust playground to GitHub Pages (#749)\n\n* Add a browser Rust playground to GitHub Pages\n\n* Request a GitHub Pages build after publishing",
+          "timestamp": "2026-12-04T05:56:09+09:00",
+          "tree_id": "78493ba0299aece9f75cc485293236ca386c06b9",
+          "url": "https://github.com/mizchi/zust/commit/d22e5334f165a4dc4ffb2f870c4075a0d0823148"
+        },
+        "date": 1796331823163,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
