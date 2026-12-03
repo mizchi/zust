@@ -315,6 +315,16 @@ pub fn bound_text(b: &str) -> String {
 /// its bounds
 const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 
+/// The iterator traits' declared supertraits. This describes bounds on a
+/// generic parameter, independently of which iterator impls the prelude loads.
+pub(crate) fn iterator_supertraits(tr: &str) -> Option<&'static [&'static str]> {
+    match tr {
+        "Iterator" | "IntoIterator" => Some(&[]),
+        "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator" => Some(&["Iterator"]),
+        _ => None,
+    }
+}
+
 /// The recursion limit (rustc's is 128; zustc's goals are smaller)
 const FUEL: u32 = 48;
 /// The most goals one question may visit
@@ -1607,9 +1617,20 @@ impl Cx<'_> {
         if !self.db.user.contains(tr) {
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
-                return if bs.iter().any(|b| self.p.bound_implies(b, &[tr], true, 0)) || self.p.implements(t, raw) {
+                let iterator_trait = iterator_supertraits(tr).is_some();
+                return if bs.iter().any(|b| self.p.bound_implies(b, &[tr], !iterator_trait, 0)) || self.p.implements(t, raw) {
                     Ans::Yes
-                } else if bs.iter().all(|b| self.known(b)) && STD_EXACT.contains(&tr) && !raw.contains('<') {
+                } else if (iterator_trait || STD_EXACT.contains(&tr))
+                    && !raw.contains('<')
+                    && bs.iter().all(|b| {
+                        self.known(b) || iterator_trait && {
+                            // An associated type binding further constrains the
+                            // iterator without implying any additional trait.
+                            let name = trait_name(b);
+                            iterator_supertraits(name).is_some() && !self.db.user.contains(name)
+                        }
+                    })
+                {
                     Ans::No
                 } else {
                     Ans::Overflow

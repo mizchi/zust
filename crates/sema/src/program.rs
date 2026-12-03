@@ -8746,6 +8746,10 @@ impl Program {
                 });
                 continue;
             }
+            if let Some(supers) = crate::traits::iterator_supertraits(tr) && !self.user_traits.contains(tr) {
+                stack.extend(supers.iter().copied());
+                continue;
+            }
             if self.trait_marker_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()) || (m == "Copy" && want.contains(&"Clone")))) {
                 return true;
             }

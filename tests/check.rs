@@ -2061,6 +2061,19 @@ fn bare_return_at_its_keyword() {
     assert_eq!(first(src), at(3, 21, "mismatched types: expected `u8`, found `&str`"), "with a value");
 }
 
+#[test]
+fn blanket_impls_must_prove_iterator_supertraits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    let src = "trait Ext: Iterator + Sized + ExactSizeIterator {}\nimpl<I: Iterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 2);
+    assert!(errors[0].msg.contains("I: ExactSizeIterator"), "{errors:?}");
+    let src = "trait Ext: Iterator {}\nimpl<I: DoubleEndedIterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// An impl is for a type only when the type meets the impl's bounds, its where clauses' too (issue #2): nested goals of
 /// traits of the program's. Also a trait's supertraits must be implemented by an impl's self type, and an impl for a
 /// reference is not for the type it refers to. Each was checked against rustc 1.97
