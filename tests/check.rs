@@ -3865,6 +3865,16 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 }
 
 #[test]
+fn byte_literals_participate_in_integer_pattern_checks() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check("fn main() { match 0u8 { b'a' => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns")), "{errors:?}");
+
+    let errors = check("#![deny(unreachable_patterns)]\nfn main() { match b'a' { b'a' => {}, 97 => {}, _ => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("unreachable pattern")), "{errors:?}");
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)

@@ -431,9 +431,10 @@ impl Cx<'_> {
         };
         match lit {
             Expr::Lit(s, _) => {
-                let Some(super::lit::Lit::Int(i)) = super::lit::lit(s) else { return Err(Unknown) };
-                if !i.suffix().is_empty() && Ty::from_suffix(i.suffix()) != Some(t) {
-                    return Err(Unknown);
+                match super::lit::lit(s) {
+                    Some(super::lit::Lit::Byte(b)) if t == Ty::U8 && matches!(e, Expr::Lit(..)) => return Ok(u128::from(b)),
+                    Some(super::lit::Lit::Int(i)) if i.suffix().is_empty() || Ty::from_suffix(i.suffix()) == Some(t) => {}
+                    _ => return Err(Unknown),
                 }
             }
             Expr::Path(None, path) => {
