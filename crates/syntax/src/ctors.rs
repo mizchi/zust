@@ -104,17 +104,17 @@ const PRIM_UNARY: &[&str] = &[
     "is_ascii_digit", "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
     "is_ascii_whitespace", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control", "is_ascii",
     "to_ascii_uppercase", "to_ascii_lowercase", "count_ones", "count_zeros", "leading_zeros", "trailing_zeros",
-    "leading_ones", "trailing_ones", "is_power_of_two", "next_power_of_two", "swap_bytes", "reverse_bits", "to_be", "to_le",
+    "leading_ones", "trailing_ones", "is_power_of_two", "next_power_of_two", "checked_next_power_of_two", "swap_bytes", "reverse_bits", "to_be", "to_le",
     "signum", "is_positive", "is_negative", "abs", "unsigned_abs", "wrapping_neg", "wrapping_abs", "checked_neg",
     "checked_abs", "saturating_neg", "saturating_abs", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "isqrt", "ilog2",
     "ilog10", "sqrt", "floor", "ceil", "round", "trunc", "fract", "is_nan", "is_finite", "is_infinite", "exp", "ln",
     "log10", "log2", "sin", "cos", "tan", "to_bits", "recip", "is_sign_negative", "is_sign_positive",
 ];
 
-pub fn rewrite_ctor_values(src: &str) -> Option<String> {
+pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
-    let quick = src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("::") || src.contains("struct");
+    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct");
     if !quick {
         return None;
     }
@@ -361,7 +361,13 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
                     match tok(m) {
                         b"for" => name = None,
                         b"where" => break,
-                        t if name.is_none() && t.first().is_some_and(u8::is_ascii_uppercase) => name = Some(m),
+                        // (a crate's item, flattened, is `a__Handle`: its own part is the name)
+                        t if name.is_none()
+                            && (t.first().is_some_and(u8::is_ascii_uppercase)
+                                || t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))) =>
+                        {
+                            name = Some(m)
+                        }
                         _ => {}
                     }
                 }

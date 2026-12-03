@@ -93,6 +93,8 @@ impl<'p> Cx<'p> {
         if root == self.root && base_k > 0 {
             return Ok(None);
         }
+        // (the callee's body is typed and compiled with the traits in scope where it is written: Program::blanket_method)
+        let _scope = self.prog.scope_guard(body_id);
         let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
         let cached = self.inl.inferred.lock().unwrap().get(&target).cloned();
         let (lets, margs, texts) = match cached {

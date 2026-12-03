@@ -1474,6 +1474,10 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String]) -> 
                     && !(k > 0
                         && matches!(&body[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.')
                         && !(k > 1 && matches!(&body[k - 2], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.')))
+                    // (nor a macro's name, `vec![..]` beside `let mut vec` (smallvec's `smallvec!`): `!` and a group
+                    // after it, which `vec != x` has not)
+                    && !(matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == '!' && q.spacing() == Spacing::Alone)
+                        && matches!(body.get(k + 2), Some(Pt::Group(..))))
                     // (nor a path's segment, `ptr::read(ptr)` beside `let ptr` (yoke): a module's or a type's name)
                     && !(matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == ':' && q.spacing() == Spacing::Joint)
                         && punct(k + 2, ':'))

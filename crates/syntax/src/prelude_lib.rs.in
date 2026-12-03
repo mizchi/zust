@@ -282,6 +282,52 @@ impl Option<String> {
     }
 }
 
+// (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
+// (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
+// kind of Ok value, as an Option's above)
+impl<E> Result<String, E> {
+    pub fn as_deref<G>(&self) -> Result<&str, &E> {
+        match self {
+            Ok(x) => Ok(x.as_str()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut str, &mut E> {
+        match self {
+            Ok(x) => Ok(x.as_mut_str()),
+            Err(e) => Err(e),
+        }
+    }
+}
+impl<T, E> Result<Vec<T>, E> {
+    pub fn as_deref<G>(&self) -> Result<&[T], &E> {
+        match self {
+            Ok(v) => Ok(v.as_slice()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut [T], &mut E> {
+        match self {
+            Ok(v) => Ok(v.as_mut_slice()),
+            Err(e) => Err(e),
+        }
+    }
+}
+impl<T: ?Sized, E> Result<Box<T>, E> {
+    pub fn as_deref<G>(&self) -> Result<&T, &E> {
+        match self {
+            Ok(b) => Ok(&**b),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut T, &mut E> {
+        match self {
+            Ok(b) => Ok(&mut **b),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
@@ -1381,17 +1427,44 @@ impl<T> Vec<T> {
     }
 }
 
+// (the bytes of `Copy` elements, appended: what the prelude's own code calls, so that a program that names no
+// `extend_from_slice` selects nothing of `clone`)
 impl<T: Copy> Vec<T> {
-    pub fn extend_from_slice(&mut self, xs: &[T]) {
+    pub fn __extend_copy(&mut self, xs: &[T]) {
         let n = xs.len();
         self.reserve(n);
-        // (T: Copy なのでバイト列として写す)
         if n > 0 {
             unsafe {
                 __exr_memcpy(self.ptr.add(self.len) as *mut u8, xs.as_ptr() as *const u8, n * core::mem::size_of::<T>());
             }
         }
         self.len += n;
+    }
+}
+
+impl<T: Clone> Vec<T> {
+    pub fn extend_from_slice(&mut self, xs: &[T]) {
+        let n = xs.len();
+        self.reserve(n);
+        // Elements that can be cloned by copying are copied as bytes. Other elements
+        // are cloned one by one, updating the length so a panic drops the initialized elements.
+        if __exr_is_copy::<T>() {
+            if n > 0 {
+                unsafe {
+                    __exr_memcpy(self.ptr.add(self.len) as *mut u8, xs.as_ptr() as *const u8, n * core::mem::size_of::<T>());
+                }
+            }
+            self.len += n;
+        } else {
+            let mut i = 0;
+            while i < n {
+                unsafe {
+                    core::ptr::write(self.ptr.add(self.len), xs[i].clone());
+                }
+                self.len += 1;
+                i += 1;
+            }
+        }
     }
 }
 
@@ -2787,11 +2860,11 @@ impl String {
         loop {
             match __exr_utf8_check::<()>(rest) {
                 Ok(()) => {
-                    out.vec.extend_from_slice(rest);
+                    out.vec.__extend_copy(rest);
                     return out;
                 }
                 Err(e) => {
-                    out.vec.extend_from_slice(&rest[..e.valid_up_to]);
+                    out.vec.__extend_copy(&rest[..e.valid_up_to]);
                     out.push_str("\u{FFFD}");
                     match e.error_len {
                         Some(n) => rest = &rest[e.valid_up_to + n as usize..],
@@ -2808,7 +2881,7 @@ impl String {
         }
     }
     pub fn push_str(&mut self, s: &str) {
-        self.vec.extend_from_slice(s.as_bytes());
+        self.vec.__extend_copy(s.as_bytes());
     }
     // UTF-8 に符号化して足す
     pub fn push(&mut self, c: char) {
@@ -2987,9 +3060,9 @@ impl String {
             panic!("assertion failed: self.is_char_boundary(n)");
         }
         let mut v: Vec<u8> = Vec::with_capacity(b.len() - (end - start) + with.len());
-        v.extend_from_slice(&b[..start]);
-        v.extend_from_slice(with.as_bytes());
-        v.extend_from_slice(&b[end..]);
+        v.__extend_copy(&b[..start]);
+        v.__extend_copy(with.as_bytes());
+        v.__extend_copy(&b[end..]);
         self.vec = v;
     }
     // (`s.drain(a..b)`: the range's chars, taken out of the string now; the string is borrowed while the Drain
@@ -3036,7 +3109,7 @@ impl String {
         }
         // (the range's bytes out, the rest moved down in the string's own buffer, as std's: no copy of what stays)
         let mut out: Vec<u8> = Vec::with_capacity(hi - lo);
-        out.extend_from_slice(&b[lo..hi]);
+        out.__extend_copy(&b[lo..hi]);
         unsafe {
             let p = self.vec.ptr;
             core::ptr::copy(p.add(hi), p.add(lo), n - hi);
@@ -4729,6 +4802,7 @@ impl DoubleEndedIterator for StrDrain {
 }
 
 // UTF-8 を char に復号しながら回す
+#[derive(Clone)]
 pub struct Chars {
     ptr: *const u8,
     len: usize,
@@ -5339,7 +5413,7 @@ fn __exr_fmt_int<G>(f: &mut Formatter, mag: u64, neg: bool) {
                 *p.add(k) = b'-';
             }
         }
-        f.buf.vec.extend_from_slice(unsafe { core::slice::from_raw_parts(p.add(k) as *const u8, 24 - k) });
+        f.buf.vec.__extend_copy(unsafe { core::slice::from_raw_parts(p.add(k) as *const u8, 24 - k) });
         return;
     }
     let base = __exr_fmt_base::<()>(f);
@@ -6373,7 +6447,7 @@ fn __exr_parse_float<G>(s: &str, is32: bool) -> Result<f64, ParseFloatError> {
         }
     }
     let mut t = Vec::with_capacity(b.len() + 1);
-    t.extend_from_slice(b);
+    t.__extend_copy(b);
     t.push(0u8);
     let v = if is32 {
         unsafe { __exr_strtof(t.ptr as *const u8, 0usize as *mut *mut u8) as f64 }
@@ -6913,7 +6987,7 @@ pub trait Write {
 
 impl Write for Vec<u8> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        self.extend_from_slice(buf);
+        self.__extend_copy(buf);
         Ok(buf.len())
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
@@ -6921,7 +6995,7 @@ impl Write for Vec<u8> {
         let mut written = 0;
         while i < bufs.len() {
             let buf = bufs[i].buf;
-            self.extend_from_slice(buf);
+            self.__extend_copy(buf);
             written += buf.len();
             i += 1;
         }
@@ -7156,7 +7230,7 @@ impl Read for &[u8] {
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> {
         let n = self.len();
-        buf.extend_from_slice(*self);
+        buf.__extend_copy(*self);
         *self = &[];
         Ok(n)
     }
@@ -7716,7 +7790,7 @@ impl __AsBytes for Vec<u8> {
 // NUL で終わるコピー
 fn __exr_c_path<G>(p: &[u8]) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::with_capacity(p.len() + 1);
-    v.extend_from_slice(p);
+    v.__extend_copy(p);
     v.push(0);
     v
 }
@@ -9735,9 +9809,9 @@ impl Command {
                         __exr_close(fd);
                     }
                 } else if k == 0 {
-                    so.extend_from_slice(&buf[..n as usize]);
+                    so.__extend_copy(&buf[..n as usize]);
                 } else {
-                    se.extend_from_slice(&buf[..n as usize]);
+                    se.__extend_copy(&buf[..n as usize]);
                 }
             }
         }
@@ -12982,6 +13056,67 @@ impl<T> Bound<T> {
             Bound::Unbounded => Bound::Unbounded,
         }
     }
+}
+
+/// `std::slice::SliceIndex`: what indexes a slice or a str, and the type it gives (`impl<I: SliceIndex<[T]>> Index<I>
+/// for SmallVec<..> { type Output = I::Output; .. }`). Sealed in std, so a program only names it in bounds and
+/// reads its `Output`; the indexing itself is the builtin one, of the instance's index type
+/// (`__slice_ix`: the member the prelude's selection picks the trait and its impls by)
+pub trait SliceIndex<T: ?Sized> {
+    type Output: ?Sized;
+    fn __slice_ix(&self);
+}
+impl<T> SliceIndex<[T]> for usize {
+    type Output = T;
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for Range<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeFrom<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeTo<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeFull {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for Range<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeInclusive<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeFrom<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeTo<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeToInclusive<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeFull {
+    type Output = str;
+    fn __slice_ix(&self) {}
 }
 
 /// `std::ops::RangeBounds`: where a range starts and ends (`fn subspan<R: RangeBounds<usize>>(&self, range: R)`)
@@ -18871,6 +19006,7 @@ fn __exr_str_splitn<G>(s: &str, n: usize, t: &str) -> SplitNStr {
 }
 
 // `s.char_indices()` / `s.bytes()`
+#[derive(Clone)]
 pub struct CharIndices {
     ptr: *const u8,
     len: usize,
@@ -18925,6 +19061,7 @@ fn __exr_str_char_indices<G>(s: &str) -> CharIndices {
     CharIndices { ptr: s.as_ptr(), len: s.len(), i: 0 }
 }
 
+#[derive(Clone)]
 pub struct Bytes {
     ptr: *const u8,
     len: usize,
@@ -21536,7 +21673,7 @@ fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, root: bool) -> Result<(), IoE
             continue;
         }
         let mut child: Vec<u8> = Vec::new();
-        child.extend_from_slice(n);
+        child.__extend_copy(n);
         if let Err(x) = __exr_remove_at::<()>(dfd, &child, false) {
             r = Err(x);
             break;
@@ -21585,7 +21722,7 @@ fn __exr_buf_read_line<B: BufRead + ?Sized>(reader: &mut B, line: &mut String) -
         while n < chunk.len() && chunk[n] != b'\n' { n += 1; }
         let found = n < chunk.len();
         if found { n += 1; }
-        bytes.extend_from_slice(&chunk[..n]);
+        bytes.__extend_copy(&chunk[..n]);
         reader.consume(n);
         if found { break Ok(bytes.len()); }
     };
@@ -21616,7 +21753,7 @@ fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<u
         if n == 0 {
             return Ok(buf.len() - start);
         }
-        buf.extend_from_slice(&chunk[..n]);
+        buf.__extend_copy(&chunk[..n]);
     }
 }
 

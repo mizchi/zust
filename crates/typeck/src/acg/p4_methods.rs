@@ -111,6 +111,20 @@ impl Cx<'_> {
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
         if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(self.peek(mc_recv), Some(Ty::Array(..))) {
             let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
+            // (the closure's types that inference gave the written one, by its address and its parameters' (the
+            // return type from the expected array: `let r: [u32; 2] = a.map(|_| mk())`), now the copy's)
+            if let (Expr::Call(_, ca), Expr::Closure(_, ps, ..)) = (call, &mc_args[0]) {
+                if let Expr::Closure(_, cps, ..) = &ca[1] {
+                    let pairs: Vec<(usize, usize)> = std::iter::once((&mc_args[0] as *const Expr as usize, &ca[1] as *const Expr as usize))
+                        .chain(ps.iter().zip(cps).map(|(p, q)| (&p.0 as *const Pat as usize, &q.0 as *const Pat as usize)))
+                        .collect();
+                    for (from, to) in pairs {
+                        if let Some(t) = self.lets.get(&from).copied() {
+                            self.lets.insert(to, t);
+                        }
+                    }
+                }
+            }
             return Ok(Some(self.expr(call, None)?));
         }
         // sort / binary_search of arrays / slices: prelude fns (`__exr_slice_sort(&mut a)`)
@@ -1286,7 +1300,7 @@ impl Cx<'_> {
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name.as_str(), "div_ceil" | "wrapping_add_signed" | "checked_add_signed");
+        let unsigned_only = matches!(name.as_str(), "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
@@ -1837,6 +1851,21 @@ impl Cx<'_> {
                 let small = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, one);
                 (Some(self.b.ins().select(small, one, p)), t)
             }
+            // (None past the type's highest power of two, `1 << (bits - 1)`)
+            "checked_next_power_of_two" => {
+                let one = self.iconst_t(ct, 1);
+                let xm = self.b.ins().isub(a, one);
+                let lz = self.b.ins().clz(xm);
+                let bits = self.iconst_t(ct, t.bits() as i64);
+                let sh = self.b.ins().isub(bits, lz);
+                let p = self.b.ins().ishl(one, sh);
+                let small = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, one);
+                let v = self.b.ins().select(small, one, p);
+                let top_sh = self.iconst_t(ct, t.bits() as i64 - 1);
+                let top = self.b.ins().ishl(one, top_sh);
+                let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, top);
+                self.option_if(v, t, bad)?
+            }
             // (0 and negative numbers panic: a negative signed value is treated as 0 and left to ilog's panic)
             "ilog2" => {
                 let lz = self.b.ins().clz(a);
@@ -2098,7 +2127,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
-    "next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
+    "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",

@@ -4959,3 +4959,12 @@ fn trait_path_call_under_a_self_bound() {
     let d = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+/// An index of a parameter bound by std's `SliceIndex`, in a generic body with no caller: the place is the
+/// projection's, `<I as SliceIndex<[A::Item]>>::Output` (smallvec's `Index` / `IndexMut`)
+#[test]
+fn slice_index_parameter_in_a_generic_body() {
+    let src = "use std::ops;\nuse std::ptr;\nuse std::slice::SliceIndex;\npub unsafe trait Array {\n    type Item;\n    fn size() -> usize;\n}\nunsafe impl<T, const N: usize> Array for [T; N] {\n    type Item = T;\n    fn size() -> usize { N }\n}\npub struct SV<A: Array> { v: Vec<A::Item> }\nimpl<A: Array> ops::Deref for SV<A> {\n    type Target = [A::Item];\n    fn deref(&self) -> &[A::Item] { &self.v }\n}\nimpl<A: Array> ops::DerefMut for SV<A> {\n    fn deref_mut(&mut self) -> &mut [A::Item] { &mut self.v }\n}\nimpl<A: Array, I: SliceIndex<[A::Item]>> ops::Index<I> for SV<A> {\n    type Output = I::Output;\n    fn index(&self, index: I) -> &I::Output { &(**self)[index] }\n}\nimpl<A: Array, I: SliceIndex<[A::Item]>> ops::IndexMut<I> for SV<A> {\n    fn index_mut(&mut self, index: I) -> &mut I::Output { &mut (&mut **self)[index] }\n}\nimpl<A: Array> SV<A> {\n    fn zap(&mut self) {\n        unsafe { ptr::drop_in_place(&mut self[..]); }\n        unsafe { self.v.set_len(0); }\n    }\n}\npub fn main() {}\n";
+    let d = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    assert!(d.is_empty(), "{d:?}");
+}

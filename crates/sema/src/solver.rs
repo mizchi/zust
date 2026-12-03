@@ -838,7 +838,9 @@ impl Solver<'_> {
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
-            Some(Shape::Ref(..)) => {
+            // (and of an impl for arrays, slices, pointers or Boxes, once the type is known: `A::Item` with `A = [u32;
+            // 4]` and `impl<T, const N: usize> Array for [T; N]` (smallvec))
+            Some(Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(..) | Shape::Ptr(..) | Shape::Bx(..)) => {
                 let t = self.resolve(v)?;
                 let a = self.prog.assoc_of(t, name)?;
                 Some(self.known(a))
@@ -875,9 +877,12 @@ impl Solver<'_> {
                     let w = self.known_g(want, pv);
                     // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
                     // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
-                    let actual = match self.assoc_var(v, &an) {
+                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("IntoIterator"));
+                    let r = self.find(v);
+                    let array_item = into_iter_item && matches!(self.shape[r as usize], Some(Shape::Arr(..)));
+                    let actual = match if array_item { self.elem_of(v) } else { self.assoc_var(v, &an) } {
                         Some(a) => Some(a),
-                        None if an == "Item" && b.trim_start().starts_with("IntoIterator") => {
+                        None if into_iter_item => {
                             let r = self.find(v);
                             let by_value = match self.shape[r as usize] {
                                 Some(Shape::Arr(..)) => true,
@@ -1232,6 +1237,20 @@ impl Solver<'_> {
         let d = self.prog.method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
             Some(Ty::Ref(_, t)) if !self.prog.has_param(*t) && *t != Ty::Struct(sid) => self.known(*t),
+            // (a target that names the impl's parameters, `impl<A: Array> Deref for SmallVec<A> { type Target =
+            // [A::Item]; }`, of a known instance: with the instance's arguments)
+            Some(Ty::Ref(_, t)) if !matches!(t, Ty::Param(_)) && matches!(self.shape[r as usize], Some(Shape::Known(_))) && !self.prog.has_param(Ty::Struct(sid)) => {
+                let sig = &self.prog.sigs[d.unwrap() as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                let full = sig
+                    .self_ty
+                    .filter(|&st| crate::traits::mtch(self.prog, st, Ty::Struct(sid), &mut sol, false, 0))
+                    .and_then(|_| sol.iter().copied().collect::<Option<Vec<Ty>>>());
+                match full.map(|f| self.prog.subst(*t, &f)) {
+                    Some(x) if !self.prog.has_param(x) && x != Ty::Struct(sid) => self.known(x),
+                    _ => self.var(),
+                }
+            }
             Some(Ty::Ref(_, Ty::Param(i))) => {
                 let vars = self.adt_view(v, self.prog.base_of(sid));
                 match d.and_then(|d| self.deref_arg(d, *i)).and_then(|k| vars.get(k)) {
