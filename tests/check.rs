@@ -2072,6 +2072,9 @@ fn blanket_impls_must_prove_iterator_supertraits() {
     let src = "trait Ext: Iterator {}\nimpl<I: DoubleEndedIterator<Item = u8>> Ext for I {}\nfn main() {}\n";
     let errors = check(src);
     assert!(errors.is_empty(), "{errors:?}");
+    let src = "trait Ext: IntoIterator {}\nimpl<I: Iterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// An impl is for a type only when the type meets the impl's bounds, its where clauses' too (issue #2): nested goals of

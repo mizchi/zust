@@ -1618,7 +1618,12 @@ impl Cx<'_> {
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
                 let iterator_trait = iterator_supertraits(tr).is_some();
-                return if bs.iter().any(|b| self.p.bound_implies(b, &[tr], !iterator_trait, 0)) || self.p.implements(t, raw) {
+                // std also supplies `impl<I: Iterator> IntoIterator for I`.
+                let from_iterator = tr == "IntoIterator"
+                    && !raw.contains('<')
+                    && !self.db.user.contains("Iterator")
+                    && bs.iter().any(|b| self.p.bound_implies(b, &["Iterator"], false, 0));
+                return if from_iterator || bs.iter().any(|b| self.p.bound_implies(b, &[tr], !iterator_trait, 0)) || self.p.implements(t, raw) {
                     Ans::Yes
                 } else if (iterator_trait || STD_EXACT.contains(&tr))
                     && !raw.contains('<')
