@@ -60,6 +60,8 @@ enum Plan {
     StoreLane(Shape, u8),
     /// an x86 intrinsic (its const argument, if it has one)
     X86(u32),
+    /// A cache hint. Evaluate its pointer without issuing a memory operation.
+    Prefetch,
 }
 
 impl Cx<'_> {
@@ -67,14 +69,15 @@ impl Cx<'_> {
     fn simd_const(&mut self, seg: &crate::parse::Seg, k: usize, name: &str) -> R<u32> {
         // (a single name, written bare, as a type, or in braces: `::<_CMP_LT_OQ>`, `::<{ _CMP_LT_OQ }>`, `::<LANE>`)
         let single = |p: &Path| (p.segs.len() == 1 && p.segs[0].args.is_empty()).then(|| p.segs[0].name.clone());
-        let one: Option<String> = match seg.args.get(k) {
-            Some(GArg::Const(Expr::Path(None, p))) | Some(GArg::Ty(crate::parse::Ty::Path(None, p))) => single(p),
+        let path = match seg.args.get(k) {
+            Some(GArg::Const(Expr::Path(None, p))) | Some(GArg::Ty(crate::parse::Ty::Path(None, p))) => Some(p),
             Some(GArg::Const(Expr::Block(None, false, b))) if b.stmts.len() == 1 => match &b.stmts[0] {
-                crate::parse::Stmt::Expr(Expr::Path(None, p), false) => single(p),
+                crate::parse::Stmt::Expr(Expr::Path(None, p), false) => Some(p),
                 _ => None,
             },
             _ => None,
         };
+        let one = path.and_then(single);
         // (a const parameter of the function shadows the program's constants and the predicates: resolved below. A type
         // parameter is not a constant, also in braces: `::<{ T }>` with `T = [(); 1]`)
         if let Some(n) = &one {
@@ -93,6 +96,19 @@ impl Cx<'_> {
             if let Some(v) = cmp_predicate(n) {
                 return Ok(v);
             }
+            if name == "_mm_prefetch" && self.lookup(n).is_none() && let Some(v) = prefetch_hint(n) {
+                return Ok(v);
+            }
+        }
+        if name == "_mm_prefetch"
+            && let Some([root, arch, cpu, hint]) = path.map(|p| p.segs.as_slice())
+            && matches!(root.name.as_str(), "std" | "core")
+            && arch.name == "arch"
+            && matches!(cpu.name.as_str(), "x86" | "x86_64")
+            && [root, arch, cpu, hint].iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+            && let Some(v) = prefetch_hint(&hint.name)
+        {
+            return Ok(v);
         }
         let ts = match seg.args.get(k) {
             Some(GArg::Const(e)) => crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?,
@@ -181,11 +197,14 @@ impl Cx<'_> {
         }
         let (pre, rest) = split(name);
         let plan = if let Some(x) = x86_split(name) {
+            if x.op == "prefetch" && last.args.len() > 1 {
+                return err(SP, format!("`{name}` takes one const argument"));
+            }
             // (the const argument: a predicate, a lane, a shift, a half)
             let imm = if matches!(
                 x.op,
                 "cmp" | "extract" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
-                    | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp"
+                    | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch"
             ) || (x.op == "shuffle" && x.suffix != "epi8")
                 || crate::simd_sig::x86_gather(x).is_some()
             {
@@ -197,6 +216,7 @@ impl Cx<'_> {
             // predicate 5 bits; a 128-bit half 1 bit; the other immediates 8 bits)
             let max = match x.op {
                 "cmp" => 31,
+                "prefetch" => 7,
                 "extractf128" | "extracti128" | "insertf128" | "inserti128" => 1,
                 "extract" => u32::MAX,
                 // (a blend's bits are its lanes': blend_pd 2, blend_ps / blend_epi32 / _mm256_blend_pd 4;
@@ -214,7 +234,7 @@ impl Cx<'_> {
             } else if imm > max {
                 return err(SP, format!("`{name}`: the immediate {imm} is out of range (0..={max})"));
             }
-            Plan::X86(imm)
+            if x.op == "prefetch" { Plan::Prefetch } else { Plan::X86(imm) }
         } else if pre == "v128" {
             match rest {
                 "not" => Plan::Op(Shape::I8X16, VOp::Not),
@@ -343,7 +363,7 @@ impl Cx<'_> {
         if cargs.len() != args.len() {
             return err(SP, format!("`{name}` takes {} argument(s), found {}", args.len(), cargs.len()));
         }
-        // (what reads or writes memory through a raw pointer is unsafe)
+        // Raw-pointer memory intrinsics need unsafe. Prefetch also requires an SSE target-feature context in Rust.
         if args.iter().any(|a| matches!(a, SArg::P(..))) {
             self.check_unsafe_op(name, p.pos)?;
         }
@@ -395,6 +415,7 @@ impl Cx<'_> {
         }
         let m = &mut self.b.m;
         let r = match plan {
+            Plan::Prefetch => return Ok(Some((None, Ty::Unit))),
             Plan::X86(imm) => {
                 let x = x86_split(name).unwrap();
                 let before = m.ops.len();
@@ -450,6 +471,18 @@ impl Cx<'_> {
         };
         Ok(Some((Some(r), ret)))
     }
+}
+
+fn prefetch_hint(name: &str) -> Option<u32> {
+    Some(match name {
+        "_MM_HINT_NTA" => 0,
+        "_MM_HINT_T2" => 1,
+        "_MM_HINT_T1" => 2,
+        "_MM_HINT_T0" => 3,
+        "_MM_HINT_ET1" => 6,
+        "_MM_HINT_ET0" => 7,
+        _ => return None,
+    })
 }
 
 /// An AVX comparison predicate's value (`_CMP_LT_OQ`)

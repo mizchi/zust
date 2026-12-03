@@ -240,5 +240,14 @@ fn run() {
 }
 
 fn main() {
+    let mut called = 0;
+    unsafe {
+        _mm_prefetch::<_MM_HINT_T0>({
+            called += 1;
+            core::ptr::null::<i8>()
+        });
+        _mm_prefetch(core::ptr::null::<i8>(), core::arch::x86_64::_MM_HINT_NTA);
+    }
+    assert_eq!(called, 1);
     unsafe { run() }
 }

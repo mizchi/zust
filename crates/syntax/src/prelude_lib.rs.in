@@ -2820,6 +2820,11 @@ fn __core_from_utf8<G>(b: &[u8]) -> Result<&str, Utf8Error> {
     }
 }
 
+// The caller guarantees that the bytes are UTF-8. The string borrows the same mutable slice.
+unsafe fn __core_from_utf8_unchecked_mut(b: &mut [u8]) -> &mut str {
+    unsafe { &mut *(b as *mut [u8] as *mut str) }
+}
+
 impl String {
     // 要素が char / &char / &str / String のどれでも (codegen の __push_piece が型で選ぶ)
     pub fn extend<I: Iterator>(&mut self, it: I) {
