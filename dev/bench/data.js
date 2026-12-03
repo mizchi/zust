@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796261844011,
+  "lastUpdate": 1796261848370,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -144256,6 +144256,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 192.711,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8828aa47dfcf7b0d5dbe2306b26c9650aaab04ae",
+          "message": "regex-automata 11→2: for-loop adapter Item, array map, HashMap Borrow, Box<[T]> From, SIMD (#679)\n\n* regex-automata: HashMap lookups through a key's Borrow impl; &Vec's into_iter bound by let\n\n- m.get(q) / get_mut / contains_key with q: &Q of a prelude HashMap keyed\n  by a program's K with impl Borrow<Q> for K (#304, determinize.rs:509,\n  hybrid/dfa.rs:2263): the argument is lowered first (inference typed it\n  by get(&K)), then the map's __get_by_borrow(q, K::borrow), which compares\n  the keys through that impl one by one.\n- v.into_iter() of v: &Vec<T> is inferred as the slice's iterator, std's\n  impl IntoIterator for &Vec<T>, not the Vec's by value: a let of\n  props.into_iter().peekable() no longer mismatches (hir/mod.rs:2315).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata 11 -> 2: user-trait loop adapters, array map, Into<Box<[T]>>, SIMD immediates; Condvar timeout errno, Clone shortcut\n\n- for loops over `v.iter().ext()` through a program trait's method take the adapter's Item\n- receiver-only re-solve when param 0 does not match with the other arguments\n- `[T; N]::map` (prelude __exr_array_map, gated on `.map(` and an `[A; B]` form)\n- Into<Box<[T]>> from &[T] (T: Clone) / Into<Box<str>> from &str\n- x86 intrinsics with a trailing immediate; vector assoc consts through projections\n- Condvar::wait_timeout: ETIMEDOUT read from errno (libc syscall returns -1)\n- an inherent `fn clone` / `fn eq` of a program's type is no Clone / PartialEq\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* for loops through a user trait adapter: its Item only where the chain's type gives one\n\n`for x in v.my_iter()` of `fn my_iter(&self) -> <&Self as IntoIterator>::IntoIter` (slice_impl_defaults) has no\nItem that inference can name; the base's element stays its item, as before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Review fixes: array map via MaybeUninit, receiver binding, gates, Vec Clone order, Borrow lookup order\n\n- __exr_array_map holds the array in MaybeUninit, not ManuallyDrop (selecting ManuallyDrop cost the patterns\n  check ~9M instructions); its array parameter is bound to the receiver in inference\n- the array-map gate sees `[(i32, u8); 2]`; the Borrow helpers' gate sees `Borrow <Q>`\n- Vec / String Clone / PartialEq ask their elements before the prelude-method shortcut (`Vec<NoClone>`)\n- `__m128i::BYTES` keeps the written vector name, not a program's `v128`\n- HashMap lookups through Borrow only of a map that is a place without effects (receiver before argument)\n- Condvar timeout test waits out an early return\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* KPI: raise traits check and patterns edit ceilings for #679\n\ntraits check: main is already over its ceiling (1156.3); this PR adds +0.07%.\npatterns edit: +0.69% from the user-adapter Item check in for loops and the\n__exr_array_map receiver unification.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T01:29:51Z",
+          "tree_id": "9b94dda50e89005956fa071915579a488d3e2b64",
+          "url": "https://github.com/mizchi/zust/commit/8828aa47dfcf7b0d5dbe2306b26c9650aaab04ae"
+        },
+        "date": 1796261847673,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.568,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.266,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.078,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.844,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 7.207,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.625,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.076,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 294.084,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 191.773,
             "unit": "MiB"
           }
         ]
