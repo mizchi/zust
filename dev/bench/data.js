@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796297562821,
+  "lastUpdate": 1796297567252,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -240569,6 +240569,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui build-pass passing",
             "value": 111,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "28441f70f9575e7f1d06304a68f1d06892900834",
+          "message": "Allow unit values as hash keys (#711)",
+          "timestamp": "2026-12-03T20:20:59+09:00",
+          "tree_id": "b0df5bbe6109eb6b8bc52760ac0a037dc538d0c9",
+          "url": "https://github.com/mizchi/zust/commit/28441f70f9575e7f1d06304a68f1d06892900834"
+        },
+        "date": 1796297566534,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2051,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1631,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 82.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 112,
             "unit": "tests"
           },
           {
