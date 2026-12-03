@@ -4736,6 +4736,7 @@ check-pass	lint/unknown-lints/allow-unknown-unstable-lint-inline.rs
 check-pass	lint/unknown-lints/suggestions.rs
 check-pass	lint/unknown-lints/warn-unknown-unstable-lint-inline.rs
 check-pass	lint/unreachable-async-fn.rs
+compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
 check-pass	lint/unused-braces-while-let-with-mutable-value.rs
 check-pass	lint/unused-parens-labeled-break-issue-143256.rs
@@ -4764,6 +4765,7 @@ compile-fail	lint/unused/issue-67691-unused-field-in-or-pattern.rs
 run-pass	lint/unused/issue-70041.rs
 check-pass	lint/unused/issue-71290-unused-paren-binop.rs
 compile-fail	lint/unused/issue-81314-unused-span-ident.rs
+compile-fail	lint/unused/issue-85913.rs
 compile-fail	lint/unused/issue-90807-unused-paren-error.rs
 check-pass	lint/unused/issue-90807-unused-paren.rs
 compile-fail	lint/unused/issue-92751.rs
@@ -4776,6 +4778,7 @@ check-pass	lint/unused/must-use-block-expr.rs
 check-pass	lint/unused/must-use-box-from-raw.rs
 check-pass	lint/unused/must-use-macros.rs
 check-pass	lint/unused/must-use-ops.rs
+compile-fail	lint/unused/must_use-tuple.rs
 compile-fail	lint/unused/must_use-unit.rs
 run-pass	lint/unused/no-unused-parens-return-block.rs
 check-pass	lint/unused/underscore-capture-issue-149889.rs
