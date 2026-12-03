@@ -2717,7 +2717,7 @@ pub fn has_inline_item(src: &str) -> bool {
         }
         let mut t = &src[j..];
         // (after attributes on the same line too: `{ #[inline] fn f() {} }`)
-        while let Some(rest) = t.strip_prefix("#[") {
+        while let Some(rest) = t.strip_prefix('#').and_then(|rest| rest.trim_start_matches([' ', '\t']).strip_prefix('[')) {
             let Some(end) = rest.find(']') else { break };
             // (an attribute with a string or brackets in it (`#[doc = "]"]`) is not followed: taken as an item, the
             // full preparation decides)
