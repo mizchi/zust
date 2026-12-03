@@ -710,17 +710,38 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         }
                         // (a match of an integer on literals, ranges and `_`, each arm a value: utf_types' `let lane =
                         // match first { 0xC2..=0xDF | 0xE1..=0xEC => 1 << 3, 0xE0 => { 1 << 4 } _ => 1 << 2 }`)
+                        // (the arms in order: a pattern that is none of those is unsupported, as is a guarded arm the
+                        // value reaches, whose guard is not evaluated here)
                         Expr::Match(x, arms) => {
                             let (v, _) = eval(prog, x, env, None)?;
-                            let arm = arms.iter().find(|a| a.guard.is_none() && pat_has(prog, &a.pat, v).unwrap_or(false)).ok_or_else(bad)?;
-                            let body = match &arm.body {
-                                Expr::Block(None, false, b) => match &b.stmts[..] {
-                                    [Stmt::Expr(x, false)] => x,
-                                    _ => return Err(bad()),
-                                },
-                                x => x,
+                            let mut arm = None;
+                            for a in arms {
+                                if pat_has(prog, &a.pat, v)? {
+                                    if a.guard.is_some() {
+                                        return Err(bad());
+                                    }
+                                    arm = Some(a);
+                                    break;
+                                }
+                            }
+                            let arm = arm.ok_or_else(bad)?;
+                            // (an arm's value: its expression, or a block of one)
+                            fn body_of(a: &crate::parse::Arm) -> Option<&Expr> {
+                                match &a.body {
+                                    Expr::Block(None, false, b) => match &b.stmts[..] {
+                                        [Stmt::Expr(x, false)] => Some(x),
+                                        _ => None,
+                                    },
+                                    x => Some(x),
+                                }
+                            }
+                            // (the match's type: the written one, or that of the first arm whose value has one, as
+                            // `match c { 0 => 1u8, _ => !0 >> 4 }` is a u8 (15))
+                            let want = match want {
+                                Some(t) => Some(t),
+                                None => arms.iter().find_map(|a| body_of(a).and_then(|b| eval(prog, b, env, None).ok()).and_then(|(_, t)| t)),
                             };
-                            let (v, t) = eval(prog, body, env, want)?;
+                            let (v, t) = eval(prog, body_of(arm).ok_or_else(bad)?, env, want)?;
                             CVal::Int(v, t)
                         }
                         // (a bool, by its written type or its form: `let b = true`, `let c = i < n && b`)

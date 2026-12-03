@@ -3930,10 +3930,18 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
                 let semi_only = matches!(t, b"const" | b"static" | b"type" | b"use");
                 let mut j = ik + 1;
                 let mut d = 0i32;
+                // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<S, {1}> for S {`:
+                // its body is the `{` outside `<..>`, as below)
+                let angled = matches!(t, b"impl" | b"trait");
+                let mut ang = 0i32;
                 while j < toks.len() {
-                    if is_sym(j, b"(") || is_sym(j, b"[") || (semi_only && is_sym(j, b"{")) {
+                    if angled && d == 0 && is_sym(j, b"<") {
+                        ang += 1;
+                    } else if angled && d == 0 && is_sym(j, b">") && !(toks[j].1 > 0 && matches!(s[toks[j].1 - 1], b'-' | b'=')) {
+                        ang -= 1;
+                    } else if is_sym(j, b"(") || is_sym(j, b"[") || (semi_only && is_sym(j, b"{")) || (angled && ang > 0 && is_sym(j, b"{")) {
                         d += 1;
-                    } else if is_sym(j, b")") || is_sym(j, b"]") || (semi_only && is_sym(j, b"}")) {
+                    } else if is_sym(j, b")") || is_sym(j, b"]") || (semi_only && is_sym(j, b"}")) || (angled && ang > 0 && d > 0 && is_sym(j, b"}")) {
                         d -= 1;
                     } else if d == 0 && is_sym(j, b";") {
                         break;

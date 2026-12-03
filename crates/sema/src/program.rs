@@ -2688,9 +2688,21 @@ impl Program {
                         .is_some_and(|c| sums[h as usize].impl_generics.iter().any(|g| g.0 == c)),
                     _ => false,
                 };
+                // (and one whose type names an impl parameter that a const or type of the program also names,
+                // `impl<const N: usize> S<N> { const A: [u8; N] = [0; N]; }` beside `const N: usize = 2;`: the
+                // parameter, not that const)
+                let names_param = || match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => {
+                        let ts = format!("{t:?}");
+                        sums[h as usize].impl_generics.iter().any(|g| names_word(&ts, &g.0))
+                    }
+                    _ => false,
+                };
+                let hole_ok = n.contains("::") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(");
                 p.consts[k].ty = match p.resolve(t) {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
-                    Err(e) if n.contains("::") && (e.starts_with("cannot find type") || impl_const(&e)) && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
+                    Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
+                    Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {

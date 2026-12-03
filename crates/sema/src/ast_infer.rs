@@ -1870,7 +1870,8 @@ impl Inf<'_> {
                 let sig = &prog.sigs[c as usize];
                 let [p0, p1] = sig.params[..] else { return false };
                 let mut sol = vec![None; sig.generics.len()];
-                prog.match_ty(p0, lt, &mut sol)
+                // (Self exactly: a `*const T` impl is not one for `&T`)
+                prog.match_ty_exact(p0, lt, &mut sol)
                     && prog.match_ty(p1, rt, &mut sol)
                     && sig.generics.iter().zip(&sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
             })

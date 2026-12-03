@@ -147,14 +147,39 @@ impl Cx<'_> {
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r) {
-                    // (a place through an index is borrowed first, into a local the call then reads through)
+                    // (a place through an index is taken before the argument, as the receiver is: a reference the
+                    // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
+                    // into the slot does not change the map searched); a map in the place is borrowed (`&maps[0]`: an
+                    // argument may only read it). For `get_mut` through an array's or a slice's own indexing, whose
+                    // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
+                    // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let re: &Expr = self.keep_expr(Expr::Ref(m == "get_mut", r.clone()));
-                        let (rv, rt) = self.expr(re, None)?;
-                        let Some(rv) = rv else { return Ok((None, Ty::Never)) };
-                        let rn = format!("__bk_recv{}", self.keep.len());
-                        self.bind(rn.clone(), rt, Some(rv));
-                        Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
+                        let mutable = m == "get_mut";
+                        let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
+                        match held {
+                            None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
+                                Some(p) => Box::new(p),
+                                None => return Ok((None, Ty::Never)),
+                            },
+                            Some(rm) if !mutable || rm => {
+                                let re: &Expr = self.keep_expr(Expr::Ref(mutable, Box::new(Expr::Unary("*".into(), r.clone(), *sp))));
+                                let (rv, rt) = self.expr(re, None)?;
+                                let Some(rv) = rv else { return Ok((None, Ty::Never)) };
+                                let rn = format!("__bk_recv{}", self.keep.len());
+                                self.bind(rn.clone(), rt, Some(rv));
+                                Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
+                            }
+                            None => {
+                                let re: &Expr = self.keep_expr(Expr::Ref(mutable, r.clone()));
+                                let (rv, rt) = self.expr(re, None)?;
+                                let Some(rv) = rv else { return Ok((None, Ty::Never)) };
+                                let rn = format!("__bk_recv{}", self.keep.len());
+                                self.bind(rn.clone(), rt, Some(rv));
+                                Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
+                            }
+                            // (`get_mut` through a `&` the place holds: rejected by the call, as written)
+                            Some(_) => r.clone(),
+                        }
                     } else {
                         r.clone()
                     };
@@ -8999,6 +9024,47 @@ impl Cx<'_> {
 }
 
 /// Whether a place reads through an index (`maps[i].x`): the index is read when the place is, and may panic
+impl Cx<'_> {
+    /// Whether each index in the place e is an array's or a slice's own (through references), not an `Index` impl's
+    fn builtin_indexing(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Index(b, _, _) => {
+                self.peek(b).is_some_and(|t| matches!(self.strip_refs(t), Ty::Array(..) | Ty::Slice(_))) && (!place_has_index(b) || self.builtin_indexing(b))
+            }
+            Expr::Field(b, _, _) | Expr::Paren(b) | Expr::Unary(_, b, _) => self.builtin_indexing(b),
+            _ => true,
+        }
+    }
+
+    /// The place e with each index in it evaluated now, in order, into a local: `maps[i].f[j]` as `maps[__bk_ix1].f[__bk_ix2]`
+    /// (None when an index diverges)
+    fn hoist_indices(&mut self, e: &Expr) -> R<Option<Expr>> {
+        Ok(Some(match e {
+            Expr::Index(b, ix, sp) => {
+                let Some(nb) = self.hoist_indices(b)? else { return Ok(None) };
+                let (iv, it) = self.expr(ix, None)?;
+                let Some(iv) = iv else { return Ok(None) };
+                let n = format!("__bk_ix{}", self.keep.len());
+                self.bind(n.clone(), it, Some(iv));
+                Expr::Index(Box::new(nb), Box::new(Expr::Path(None, path_of(&n))), *sp)
+            }
+            Expr::Field(b, f, sp) => {
+                let Some(nb) = self.hoist_indices(b)? else { return Ok(None) };
+                Expr::Field(Box::new(nb), f.clone(), *sp)
+            }
+            Expr::Paren(b) => {
+                let Some(nb) = self.hoist_indices(b)? else { return Ok(None) };
+                Expr::Paren(Box::new(nb))
+            }
+            Expr::Unary(op, b, sp) => {
+                let Some(nb) = self.hoist_indices(b)? else { return Ok(None) };
+                Expr::Unary(op.clone(), Box::new(nb), *sp)
+            }
+            other => other.clone(),
+        }))
+    }
+}
+
 fn place_has_index(e: &Expr) -> bool {
     match e {
         Expr::Index(..) => true,
