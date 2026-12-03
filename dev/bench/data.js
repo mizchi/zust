@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796329615464,
+  "lastUpdate": 1796329619680,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -208629,6 +208629,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/79fdc2d286dfc960197fe79d1a6bd95eba1a874e"
         },
         "date": 1796329087395,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.264,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0f6b247142de0c4040d3e70c758ca3deb42f5212",
+          "message": "#86: honor Rust UI run flags and test harness output (#746)",
+          "timestamp": "2026-12-04T05:17:31+09:00",
+          "tree_id": "17182bfd71e545829cd0bd3d9866481fd72eb1f3",
+          "url": "https://github.com/mizchi/zust/commit/0f6b247142de0c4040d3e70c758ca3deb42f5212"
+        },
+        "date": 1796329619174,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
