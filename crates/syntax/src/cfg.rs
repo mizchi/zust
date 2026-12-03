@@ -1078,6 +1078,7 @@ mod tests {
             "fn main() {}\n#[cfg(any())] fn Hidden(_: impl Trait<Assoc<{ loop {} }> = [u8]>) {}",
             "fn main() {}\n#[cfg(any())] fn Hidden() { auto(); match r { &1...2 => (), _ => () } }",
             "fn main() {}\n#[cfg(any())] mod Hidden { union!(); macro_rules! {} }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let union = 1; union as u8; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = Re\u{301}sume\u{301}; }",
             "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {
