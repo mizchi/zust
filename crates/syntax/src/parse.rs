@@ -2482,7 +2482,8 @@ impl Parser {
             None => false,
             Some(t) => match t.kind {
                 TokKind::Close => false,
-                TokKind::Punct => matches!(t.text.as_str(), "-" | "*" | "!" | "&" | "|" | "<" | ":") && !(t.text == "=" ),
+                TokKind::Punct => matches!(t.text.as_str(), "-" | "*" | "!" | "&" | "|" | "<" | ":")
+                    || self.fragment && t.text == "#",
                 // (`{` too: `(1..{ 2 })`; the callers do not take it where a block follows (`for i in 0.. {`))
                 TokKind::Open => true,
                 _ => !(t.kind == TokKind::Ident && t.text == "as"),

@@ -1069,6 +1069,7 @@ mod tests {
             "fn main() {}\n#[cfg(any())] #[derive(Default)] enum Hidden { #[default = \"x\"] A }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |x| #[track_caller] { x }; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { x = #[allow(unused)] x + #[allow(unused)] -#[allow(unused)] y; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = (0..#[allow(unused)] 1, ..#[allow(unused)] 1); }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |#[allow(unused)] x: u8| x; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { match x { S { 0: x, .. } => () } }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { S { x, .. } = s; }",
