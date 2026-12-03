@@ -7251,7 +7251,13 @@ impl Program {
                     let t = lt.or(t);
                     // (untyped (`let x = !0 >> 4;`): kept as its expression too, which takes the type of its use; as a
                     // marker, so a chain of them does not grow)
-                    let lazy = if t.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
+                    let lazy = if t.is_some() {
+                        None
+                    } else if failed.is_none() && (ty.as_ref().is_some_and(|ty| self.cast_prim(ty) == "bool") || self.const_expr_is_bool(&x)) {
+                        Some(const_bool_literal(v))
+                    } else {
+                        Some(self.lazy_marker(x, failed)?)
+                    };
                     env.push((name.clone(), t.map_or(v, |it| it.wrap(v)), t, lazy));
                 }
                 Stmt::Expr(x, false) if k + 1 == n => {
@@ -7281,7 +7287,13 @@ impl Program {
                     };
                     env[slot].1 = v;
                     env[slot].2 = st.or(t);
-                    env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
+                    env[slot].3 = if env[slot].2.is_some() {
+                        None
+                    } else if failed.is_none() && env[slot].3.as_ref().is_some_and(is_bool_expr) {
+                        Some(const_bool_literal(v))
+                    } else {
+                        Some(self.lazy_marker(x, failed)?)
+                    };
                 }
                 _ => return Err("unsupported statement in a const fn".into()),
             }
@@ -7434,6 +7446,38 @@ impl Program {
         })
     }
 
+    /// The boolean type of an expression in the constant evaluator.
+    fn const_expr_is_bool(&self, e: &crate::parse::Expr) -> bool {
+        use crate::parse::{Expr, Stmt};
+        let block_is_bool = |b: &crate::parse::Block| {
+            matches!(b.stmts.last(), Some(Stmt::Expr(tail, false)) if self.const_expr_is_bool(tail))
+        };
+        match strip_parens(e) {
+            Expr::Unary(op, x, _) if op == "!" => self.const_expr_is_bool(x),
+            Expr::Binary(op, x, y, _) if matches!(op.as_str(), "&" | "|" | "^") => {
+                self.const_expr_is_bool(x) && self.const_expr_is_bool(y)
+            }
+            Expr::Block(_, _, b) => block_is_bool(b),
+            Expr::If(_, then, Some(other)) => block_is_bool(then) && self.const_expr_is_bool(other),
+            Expr::Call(f, _) => match &**f {
+                Expr::Path(None, p) if p.segs.len() == 1 => {
+                    self.const_fn_tys.get(&p.segs[0].name).is_some_and(|(_, result)| result == "bool")
+                }
+                _ => false,
+            },
+            Expr::Index(base, _, _) => match strip_parens(base) {
+                Expr::Array(values) => values.first().is_some_and(|value| self.const_expr_is_bool(value)),
+                Expr::Repeat(value, _) => self.const_expr_is_bool(value),
+                _ => matches!(self.const_ty_of(base), Some(Ty::Array(Ty::Bool, _))),
+            },
+            Expr::Path(None, p) if p.segs.len() == 2 => {
+                let name = format!("{}::{}", p.segs[0].name, p.segs[1].name);
+                self.const_index.get(&name).is_some_and(|&i| self.consts[i as usize].ty == Ty::Bool)
+            }
+            e => is_bool_expr(e) || self.const_ty_of(e) == Some(Ty::Bool),
+        }
+    }
+
     /// Evaluates the compile-time failure of a built-in panic or assertion.
     /// Macro expansion has already resolved user macro names in the initializer.
     #[cold]
@@ -7460,7 +7504,7 @@ impl Program {
         let error = |message| placed_at(message, span.start);
         if name == "assert" {
             let [condition] = args.as_slice() else { return None };
-            if !is_bool_expr(condition) && self.const_ty_of(condition) != Some(Ty::Bool) {
+            if !self.const_expr_is_bool(condition) {
                 return None;
             }
             return match self.eval_t(condition, depth + 1, None) {
@@ -7641,10 +7685,12 @@ impl Program {
                 let int_of = |n: &str| It::of_name(&self.prim_of_name(n));
                 let mut env: Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)> = vec![];
                 for (k, (n, a)) in ps.iter().zip(args).enumerate() {
-                    let pt = pts.get(k).and_then(|t| int_of(t));
+                    let primitive = pts.get(k).map(|t| self.prim_of_name(t));
+                    let pt = primitive.as_deref().and_then(It::of_name);
                     let (v, t) = self.eval_t(a, depth + 1, pt)?;
                     let t = pt.or(t);
-                    env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
+                    let boolean = (primitive.as_deref() == Some("bool")).then(|| const_bool_literal(v));
+                    env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, boolean));
                 }
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
@@ -7725,7 +7771,7 @@ impl Program {
                 }
             }
             // (`!` of a bool is the logical not: `(!true) as u8` is 0, not the complement of 1)
-            Expr::Unary(op, x, _) if op == "!" && is_bool_expr(x) => {
+            Expr::Unary(op, x, _) if op == "!" && self.const_expr_is_bool(x) => {
                 let (v, _) = self.eval_t(x, depth, None)?;
                 un((v == 0) as i128)
             }
@@ -13539,6 +13585,11 @@ pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate
     } else {
         Expr::Lit(format!("{v}{sfx}"), pos)
     }
+}
+
+fn const_bool_literal(value: i128) -> crate::parse::Expr {
+    let text = if value & 1 == 0 { "false" } else { "true" };
+    crate::parse::Expr::Lit(text.to_string(), Default::default())
 }
 
 /// e with the names bound in env (the latest binding of each) replaced by their values (typed literals)

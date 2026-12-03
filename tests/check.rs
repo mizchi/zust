@@ -3614,6 +3614,19 @@ const VIA_FN: u8 = bad();
 const _: () = assert!(true);
 const SAFE: u8 = if true { 7 } else { panic!("untaken") };
 const TODO: () = todo!("detail");
+const FLAG: bool = false;
+const _: () = assert!(!FLAG == true);
+const _: () = assert!(!(FLAG | false));
+const _: () = assert!(!{ FLAG } == true);
+const fn flip(value: bool) -> bool {
+    let mut local = value;
+    local = !local;
+    local
+}
+const _: () = assert!(flip(false) == true);
+struct Flags;
+impl Flags { const OFF: bool = false; }
+const _: () = assert!(!Flags::OFF == true);
 fn main() {}
 "#;
     let errors = check(src);
