@@ -508,7 +508,9 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
 /// The levels of a lint in the `unused` group that cover more than the item
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
-/// members are items of their own), or an inner one past the crate's head. Each keeps the byte range of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
+/// members are items of their own), or an inner one past the crate's head. For unused_attributes also read
+/// function scopes, for nested items moved out of their enclosing function by hoisting. Each keeps the byte range
+/// of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
 /// mod x;`) and an unknown scope should suppress the lint.
 pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
@@ -569,18 +571,44 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                 if word(j, "unsafe") {
                     j = skip(j + 6);
                 }
-                if !(word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto")) {
-                    continue;
-                }
-                // (its block: the first `{` on, before any `;`)
-                while j < b.len() && b[j] != b'{' {
-                    if b[j] == b';' {
-                        if require_known_scope && level == 0 {
-                            return None;
-                        }
-                        break;
+                let container = word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto");
+                if !container {
+                    if lint_name != "unused_attributes" {
+                        continue;
                     }
-                    j = super::literal_or_comment_end(b, j).unwrap_or(j + 1).max(j + 1);
+                    // Function qualifiers, including an optional ABI after extern.
+                    while let Some(qualifier) = ["default", "const", "async", "unsafe", "extern"].into_iter().find(|q| word(j, q)) {
+                        j = skip(j + qualifier.len());
+                        if qualifier == "extern" && b.get(j) == Some(&b'"') {
+                            j = skip(super::literal_or_comment_end(b, j)?);
+                        }
+                    }
+                    if !word(j, "fn") {
+                        continue;
+                    }
+                }
+                // Find the body past delimiters in the signature, including const generic expressions.
+                let mut stack = Vec::new();
+                while j < b.len() {
+                    if let Some(end) = super::literal_or_comment_end(b, j) {
+                        j = end.max(j + 1);
+                        continue;
+                    }
+                    let outside = stack.is_empty();
+                    match b[j] {
+                        b'{' | b';' if outside => break,
+                        b'(' => stack.push(b')'),
+                        b'[' => stack.push(b']'),
+                        b'{' => stack.push(b'}'),
+                        b'<' if outside || stack.last() == Some(&b'>') => stack.push(b'>'),
+                        b'>' if stack.last() == Some(&b'>') && j > 0 && !matches!(b[j - 1], b'-' | b'=') => { stack.pop(); }
+                        c if c != b'>' && stack.last() == Some(&c) => { stack.pop(); }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if b.get(j) == Some(&b';') && require_known_scope && level == 0 {
+                    return None;
                 }
                 if b.get(j) == Some(&b'{') {
                     waiting.push((at, j, level, names));

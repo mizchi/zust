@@ -1161,6 +1161,9 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#![deny(warnings)]\nmod m { #![allow(unused_attributes)] #[warn(unused_attributes)] mod n { #[crate_name = \"example\"] pub fn f() {} } pub fn run() { n::f(); } }\nfn main() { m::run(); }"), error(2));
     assert_eq!(check("#[forbid(unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] mod m { pub fn f() { #[crate_name = \"example\"] fn nested() {} nested(); } }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), None);
+    assert_eq!(check("#[deny(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[deny(unused_attributes)] #[crate_name = \"example\"] fn nested() {} nested(); }"), error(2));
 }
 
 #[test]

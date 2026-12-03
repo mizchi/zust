@@ -6319,23 +6319,23 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             // An outer spelling of a crate-only attribute is an unused_attributes lint.
             if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins") {
                 let mut levels = unused_levels;
+                let row = line();
+                let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
+                let written_row = moved.unwrap_or(row);
                 let scopes = around.get_or_init(|| parens::levels_around(src0, 0, "unused_attributes", false).unwrap_or_default());
                 if !scopes.is_empty() {
                     let lines: &Vec<_> = written_lines.get_or_init(|| {
                         std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect()
                     });
-                    let row = line();
-                    let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
-                    if let Some(&start) = lines.get(moved.unwrap_or(row) - 1) {
+                    if let Some(&start) = lines.get(written_row - 1) {
                         let original = src0[start..].split('\n').next().unwrap_or("");
-                        let lowered = split[..it.start + at].rsplit('\n').next().unwrap_or("");
-                        let column = map.fix_col(row as u32, lowered.chars().count() as u32) as usize;
-                        let same_col = || original.char_indices().nth(column).map(|(col, _)| col);
                         let col = if moved.is_some() {
                             let attr = text[at..].split(['\n', ']']).next().unwrap_or("").trim_end();
                             original.find(attr).filter(|_| !attr.is_empty())
                         } else {
-                            same_col()
+                            let lowered = split[..it.start + at].rsplit('\n').next().unwrap_or("");
+                            let column = map.fix_col(row as u32, lowered.chars().count() as u32) as usize;
+                            original.char_indices().nth(column).map(|(col, _)| col)
                         };
                         if let Some(col) = col {
                             parens::apply_surrounding(&mut levels, scopes, start + col);
@@ -6346,7 +6346,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                     apply_unused(&mut levels, lint, input);
                 }
                 if parens::denied(levels) {
-                    return Some(format!("{}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`", line()));
+                    return Some(format!("{written_row}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"));
                 }
             }
             // (`#[test]` on what is no free fn, `--test` or not, at the attribute: rustc's test macro; a macro call's is
