@@ -6242,10 +6242,8 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
         })
     };
     let outside_unsafe_denied = edition >= 2024 || matches!(crate_level(&["unsafe_attr_outside_unsafe", "rust_2024_compatibility"]), Some("deny" | "forbid")) && !lowered();
-    let apply_unused = |levels: &mut parens::Levels, name, input: &str| {
-        if matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid")
-            && (input.contains("unused") || input.contains("warnings"))
-        {
+    let apply_unused = |levels: &mut parens::Levels, name: &str, input: &str| {
+        if input.contains("unused") || input.contains("warnings") {
             let input = crate::cfg::blank_comments(input);
             let attr: String = name.chars().chain(input.chars().filter(|c| !c.is_whitespace())).collect();
             // Configuring cfg_attr can leave several attributes within the original brackets.

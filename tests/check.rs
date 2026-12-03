@@ -1183,6 +1183,12 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] fn main() { #![allow(unused_attributes)] }"), None);
     assert_eq!(check("#[crate_name = \"example\"] fn main() { #![deny(unused_attributes)] }"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), doc = \"docs\", allow(unused_attributes))] #[crate_name = \"example\"] fn main() {}"), None);
+    let configured_module = "#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }";
+    assert_eq!(check(configured_module), None);
+    assert_eq!(check(&configured_module.replace("allow(unused_attributes), allow(dead_code)", "doc = \"docs\", allow(unused_attributes)")), None);
+    assert_eq!(check(&configured_module.replace("allow(dead_code)", "deny(unused_attributes)")), error(2));
+    assert_eq!(check(&configured_module.replace("allow(dead_code)", "allow(r#unused_attributes)").replace("allow(unused_attributes)", "deny(unused_attributes)")), None);
 }
 
 #[test]

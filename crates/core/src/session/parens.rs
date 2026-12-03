@@ -545,19 +545,29 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                 let text = &src0[if inner { at + 3 } else { at + 2 }..close];
                 let text = crate::cfg::blank_comments(text);
                 let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-                let lint = super::lint_attr(&text, lint_name);
+                // cfg_attr preserves its expanded attribute entries in the same bracket pair.
+                let entries = if text.contains(',') && (text.contains("unused") || text.contains("warnings")) {
+                    crate::cfg::attr_entries(&text)
+                } else {
+                    Vec::new()
+                };
+                let one = text.as_str();
+                let entries = if entries.is_empty() { std::slice::from_ref(&one) } else { &entries };
+                let mut lints = entries.iter().filter_map(|entry| super::lint_attr(entry, lint_name)).peekable();
                 if inner {
-                    match (lint, open.last()) {
-                        (None, _) => {}
-                        // (the crate's own, in its levels)
-                        (Some(_), None) if head => {}
-                        (Some(_), None) => return None,
-                        (Some((level, names)), Some(&o)) => waiting.push((at, o, level, names)),
+                    if lints.peek().is_some() {
+                        if let Some(&body) = open.last() {
+                            waiting.extend(lints.map(|(level, names)| (at, body, level, names)));
+                        } else if !head {
+                            return None;
+                        }
                     }
                     continue;
                 }
                 head = false;
-                let Some((level, names)) = lint else { continue };
+                if lints.peek().is_none() {
+                    continue;
+                }
                 // (what it is on: past the attributes after it, the visibility and `unsafe`)
                 let mut j = skip(i);
                 while b[j..].starts_with(b"#[") {
@@ -586,7 +596,7 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                         }
                     }
                     if !word(j, "fn") {
-                        statements.push((at, statement, level, names));
+                        statements.extend(lints.map(|(level, names)| (at, statement, level, names)));
                         continue;
                     }
                 }
@@ -610,11 +620,10 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                     }
                     j += 1;
                 }
-                if b.get(j) == Some(&b';') && require_known_scope && level == 0 {
-                    return None;
-                }
                 if b.get(j) == Some(&b'{') {
-                    waiting.push((at, j, level, names));
+                    waiting.extend(lints.map(|(level, names)| (at, j, level, names)));
+                } else if b.get(j) == Some(&b';') && require_known_scope && lints.any(|(level, _)| level == 0) {
+                    return None;
                 }
                 continue;
             }
