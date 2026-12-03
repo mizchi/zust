@@ -4216,6 +4216,18 @@ fn unreachable_slice_patterns() {
 }
 
 #[test]
+fn const_patterns_with_required_reference_cycles() {
+    let first = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let cyclic = "#[derive(PartialEq)]\nstruct Node(&'static Node);\nstatic LOOP: Node = Node(&LOOP);\nconst C: &Node = &LOOP;\nfn main() {\n    if let C = C {}\n}\n";
+    assert_eq!(first(cyclic), Some((6, "constant C cannot be used as pattern: its type references itself".to_string())));
+    let finite = "#[derive(PartialEq)]\nstruct Node(Option<&'static Node>);\nstatic END: Node = Node(None);\nconst C: &Node = &END;\nfn main() {\n    if let C = C {}\n}\n";
+    assert_eq!(first(finite), None);
+}
+
+#[test]
 fn a_macro_export_beside_a_reexport_of_std_s_macro() {
     // (rustc 1.100: `pub use std::panic;` brings the macro `panic!` too, so a `#[macro_export] macro_rules! panic` is
     // E0255 at the macro; a re-export of a fn or a module of another name is no conflict)
