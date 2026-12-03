@@ -356,11 +356,18 @@ impl Session {
         // (and the output was linked from that object: not older than it)
         // (a regular file: a directory at the output path is not an executable)
         let mtime = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-        // (and readable: an output with mode 000 is relinked; opened only once it is a regular file, as a FIFO's open
-        // would block)
+        // Open the regular output only after checking its metadata so a FIFO cannot block the build.
+        // The object can be byte-identical when switching between an executable and an archive.
         let same = std::fs::read(&obj_path).is_ok_and(|old| old == obj)
             && matches!((mtime(output), mtime(&obj_path)), (Some(e), Some(o)) if e >= o)
-            && std::fs::File::open(output).is_ok();
+            && std::fs::File::open(output).is_ok_and(|mut f| {
+                use std::io::Read;
+                let mut header = [0; 8];
+                match f.read_exact(&mut header) {
+                    Ok(()) => (header == *b"!<arch>\n") == a.archive,
+                    Err(_) => false,
+                }
+            });
         if same {
             tm.lap("link", "skipped (object unchanged)".to_string());
         } else {
@@ -901,7 +908,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         if let Some(l) = &ctx.lib {
             bytes[8..16].copy_from_slice(&(crate_tag(l) as u64).to_le_bytes());
         }
-        datas.push((tname, bytes, rs, true));
+        // Standalone archives' code reads its own table, including when several archives are linked together.
+        datas.push((tname, bytes, rs, !a.archive));
     }
     match writer {
         Some(w) => w(&funcs, &datas),
