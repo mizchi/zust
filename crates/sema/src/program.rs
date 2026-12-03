@@ -5492,11 +5492,11 @@ impl Program {
     /// parameter through its resolved argument. Other names come from the declaration's scope.
     #[cold]
     #[inline(never)]
-    fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>) -> R<()> {
+    fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
         for d in &defaults[vals.len()..] {
             let d = d.as_ref().ok_or("generic parameter without a default")?;
             let earlier = &params[..vals.len()];
-            let v = self.resolve_with(d, &|name| earlier.iter().position(|p| p == name).map(|i| vals[i]))?;
+            let v = self.resolve_with_edition(d, &|name| earlier.iter().position(|p| p == name).map(|i| vals[i]), edition)?;
             vals.push(v);
         }
         Ok(())
@@ -6890,7 +6890,7 @@ impl Program {
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
-                    self.fill_defaults(&g, &self.alias_defaults[n], &mut vals)?;
+                    self.fill_defaults(&g, &self.alias_defaults[n], &mut vals, alias_edition)?;
                 }
                 let sub = |x: &str| match g.iter().position(|y| y == x) {
                     Some(i) => Some(vals[i]),
@@ -6925,7 +6925,8 @@ impl Program {
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
-                        self.fill_defaults(&self.structs[id as usize].generics, ds, &mut args)?;
+                        let declaring_edition = self.struct_item.get(id as usize).map_or(edition, |&item| self.edition_of_item(item as usize, edition));
+                        self.fill_defaults(&self.structs[id as usize].generics, ds, &mut args, declaring_edition)?;
                     }
                 }
                 let mut id = id;

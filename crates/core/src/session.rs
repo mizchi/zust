@@ -1384,12 +1384,19 @@ impl Session {
             }
             crate::ast_summary::parse_and_summarize(&src, &items[i], owner)
         };
-        // (the keys' common prefix, hashed once)
-        let seed = {
+        // What a closure captures depends on its edition. Seed both keys once when editions are mixed.
+        let modern_captures = edition >= 2021;
+        let (seed, other_seed) = {
             let mut h = KeyHasher::new();
             h.add(&cid);
             h.add(&0u8);
-            h
+            let other = (!item_editions.is_empty()).then(|| {
+                let mut h = h.clone();
+                h.add(&!modern_captures);
+                h
+            });
+            h.add(&modern_captures);
+            (h, other)
         };
         for pass in 0..2 {
             // (キャッシュにないもの: (番号, キー))
@@ -1399,9 +1406,10 @@ impl Session {
                 if header != (pass == 0) {
                     continue;
                 }
-                let mut h = seed.clone();
-                // What a closure captures depends on the edition of its item.
-                h.add(&(item_edition(i) >= 2021));
+                let mut h = other_seed.as_ref()
+                    .filter(|_| (item_edition(i) >= 2021) != modern_captures)
+                    .unwrap_or(&seed)
+                    .clone();
                 h.add(&it.hash);
                 let k = h.finish();
                 if let Some(keep) = &mut keep {
@@ -1588,7 +1596,9 @@ impl Session {
             h.add(&self.ctx.dep_ranges.len());
             // (the edition changes what a body's check finds: tail temporaries)
             h.add(&edition);
-            h.add(&item_editions);
+            if !item_editions.is_empty() {
+                h.add(&item_editions);
+            }
             let mut new_fp: FxMap<Key, u64> = FxMap::default();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
@@ -11364,6 +11374,7 @@ impl Session {
         };
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
         let fmt_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains(".fmt")).then_some(a.prog.fmt_imports);
@@ -11378,8 +11389,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&3u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint_bits(&a.prog));
-            h.add(&a.prog.edition_of_fn(id as u32));
+            h.add(&lint);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
@@ -11455,8 +11465,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint_bits(&a.prog));
-            h.add(&a.prog.edition_of_fn(id as u32));
+            h.add(&lint);
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -11473,8 +11482,7 @@ impl Session {
         h.add(&self.cid);
         h.add(&1u8);
         h.add(&(self.opts.opt as u8));
-        h.add(&lint_bits(&a.prog));
-        h.add(&a.prog.edition_of_fn(id as u32));
+        h.add(&lint);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         h.add(&(self.opts.backend_id()));
         h.add(&a.items[ii].hash);
@@ -20608,9 +20616,13 @@ fn first_accidentally_stable(src: &str, items: &[SrcItem]) -> Option<String> {
 /// The lint levels codegen checks (`#![deny(unused_must_use)]`, `trivial_casts` ..) as one byte for the cache keys: a
 /// function compiled before such a `#![deny]` was added is not reused without its check
 fn lint_bits(p: &Program) -> u16 {
-    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((p.edition >= 2024) as u8) << 5
+    lint_bits_for_edition(p, p.edition)
+}
+
+fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
+    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
-        | ((p.edition >= 2021) as u8) << 6
+        | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9

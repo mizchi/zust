@@ -974,6 +974,8 @@ fn workspace_uses_the_edition_of_each_crate() {
     std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
     std::fs::write(dir.join("legacy.rs"), r#"
 pub type Object<'a> = &'a std::fmt::Debug;
+pub type ObjectWithDefault<T = &'static std::fmt::Debug> = (T,);
+pub struct WrapperWithDefault<T = &'static std::fmt::Debug>(pub T);
 pub fn one(_: &std::fmt::Debug) -> u8 { 1 }
 pub fn two(object: Object<'_>) -> u8 {
     let _: &std::fmt::Debug = object;
@@ -983,12 +985,39 @@ pub fn two(object: Object<'_>) -> u8 {
 macro_rules! count_patterns {
     ($a:pat | $b:pat) => { 3u8 };
 }
+#[macro_export]
+macro_rules! pass_item {
+    ($item:item) => { $item };
+}
+#[macro_export]
+macro_rules! generate_patterns {
+    () => {
+        $crate::pass_item! {
+            macro_rules! generated_patterns {
+                ($a:pat) => { 99u8 };
+                ($a:pat | $b:pat) => { 5u8 };
+            }
+        }
+    };
+}
 "#).unwrap();
     let app = dir.join("app.rs");
     std::fs::write(&app, r#"
+legacy::generate_patterns!();
+legacy::pass_item! {
+    macro_rules! forwarded_patterns {
+        ($a:pat) => { 6u8 };
+        ($($rest:tt)*) => { 99u8 };
+    }
+}
+
+fn with_defaults(_: legacy::ObjectWithDefault, _: legacy::WrapperWithDefault) -> u8 { 4 }
+
 fn main() {
-    let debug: &dyn std::fmt::Debug = &0u8;
+    let debug: &'static dyn std::fmt::Debug = &0u8;
     println!("{} {} {}", legacy::one(debug), legacy::two(debug), legacy::count_patterns!(Some(_) | None));
+    println!("{} {} {}", with_defaults((debug,), legacy::WrapperWithDefault(debug)),
+        generated_patterns!(Some(_) | None), forwarded_patterns!(Some(_) | None));
 }
 "#).unwrap();
     let mut crates = zustc::session::read_workspace(&ws).unwrap();
@@ -998,7 +1027,7 @@ fn main() {
     assert!(check.iter().all(|c| c.errors.is_empty()), "{check:?}");
     s.build_workspace(&crates, &target).unwrap();
     let (out, err, code) = run(&target.join("app"), &dir, 0);
-    assert_eq!((out.as_str(), code), ("1 2 3\n", Some(0)), "{err}");
+    assert_eq!((out.as_str(), code), ("1 2 3\n4 5 6\n", Some(0)), "{err}");
 
     crates[0].edition = Some(2024);
     let err = s.build_workspace(&crates, &target).unwrap_err();

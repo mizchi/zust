@@ -544,6 +544,7 @@ impl<'p> Cx<'p> {
             caps: vec![],
             fake_reads: vec![],
             root: u32::MAX,
+            edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
             gen_lets: vec![],
@@ -737,6 +738,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root);
         if root != body_id {
@@ -1505,6 +1507,7 @@ pub struct Cx<'p> {
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
     pub root: u32,
+    edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
     pub generic_args: Vec<(String, String)>,
     /// The fn's parameters (`self` too) with their types as its generic signature has them (`n: N` → Param), when the
@@ -2541,7 +2544,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn edition(&self) -> u16 {
-        self.prog.edition_of_fn(self.root)
+        self.edition
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
