@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796325647097,
+  "lastUpdate": 1796325651814,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -154060,6 +154060,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 197.281,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c4da6d3cec5377500d8a26edc8ed2db3deff18e",
+          "message": "#84: support numeric fields in tuple struct patterns (#735)\n\n* #84: support numeric fields in tuple struct patterns\n\n* Resolve types of brace-form tuple variants and Box patterns\n\n* Keep numeric field support focused on patterns and tuple structs",
+          "timestamp": "2026-12-04T04:08:59+09:00",
+          "tree_id": "717ed28c9972ba10eea90d62ee5da11174c23967",
+          "url": "https://github.com/mizchi/zust/commit/1c4da6d3cec5377500d8a26edc8ed2db3deff18e"
+        },
+        "date": 1796325651107,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.029,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.655,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.082,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.283,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 9.099,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.721,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 26.533,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 366.809,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 195.477,
             "unit": "MiB"
           }
         ]
