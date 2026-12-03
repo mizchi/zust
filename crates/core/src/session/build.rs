@@ -45,7 +45,7 @@ impl Session {
         // (at least 16 per child; ZUSTC_BUILD_PAR_MIN for tests: 1 splits nearly every wave)
         let per_job = std::env::var("ZUSTC_BUILD_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).max(1);
         let jobs = self.opts.jobs.min(ids.len() / per_job).max(1);
-        if jobs <= 1 {
+        if cfg!(target_arch = "wasm32") || jobs <= 1 {
             let mut out = vec![];
             for &id in ids {
                 out.push(compile_id(a, insts, id)?);
@@ -318,20 +318,36 @@ impl Session {
         emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, self.opts.module_writer)
     }
 
-    /// Builds the crate's native or WebAssembly output from source.
-    pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
-        let t0 = now_ns();
-        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+    fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
-        let obj = self.compile_object(&a, src, &mut rep, Some(&mut tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
         }
         tm.lap("object", format!("{} bytes", obj.len()));
         rep.object_bytes = obj.len();
+        Ok((a, obj, rep))
+    }
+
+    /// Emits a WebAssembly module directly to memory with the configured backend.
+    pub fn build_module(&mut self, src: &str) -> R<Vec<u8>> {
+        if self.opts.module_writer.is_none() {
+            return Err("no module writer configured".into());
+        }
+        let t0 = now_ns();
+        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+        let (_, bytes, _) = self.build_output(src, &mut tm)?;
+        Ok(bytes)
+    }
+
+    /// Builds the crate's native or WebAssembly output from source.
+    pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
+        let t0 = now_ns();
+        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+        let (a, obj, mut rep) = self.build_output(src, &mut tm)?;
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {

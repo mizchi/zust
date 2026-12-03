@@ -1,0 +1,89 @@
+name: Playground
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'playground/**'
+      - 'site/playground/**'
+      - '.github/workflows/playground.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'playground/**'
+      - 'site/playground/**'
+      - '.github/workflows/playground.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: playground-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: playground/wasm -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and test the WebAssembly compiler
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path playground/wasm/Cargo.toml
+          wasm=playground/wasm/target/wasm32-unknown-unknown/release/zust_playground.wasm
+          node playground/test.mjs "$wasm"
+          cp "$wasm" site/playground/zustc.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playground
+          path: site/playground/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+      - uses: actions/download-artifact@v4
+        with:
+          name: playground
+          path: ${{ runner.temp }}/playground
+      - name: Update /playground on GitHub Pages
+        env:
+          FROM: ${{ runner.temp }}/playground
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4; do
+            git fetch -q origin gh-pages
+            git reset -q --hard origin/gh-pages
+            rm -rf playground
+            cp -R "$FROM" playground
+            git add -A playground
+            if git diff --cached --quiet; then break; fi
+            git commit -q -m "Publish playground from ${GITHUB_SHA::7}"
+            if git push -q origin HEAD:gh-pages; then break; fi
+            if [ "$attempt" = 4 ]; then exit 1; fi
+          done
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
