@@ -201,9 +201,8 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
 }
 
 /// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
-fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
+fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
-    let j = item_head(s, toks, i);
     let function = t(j) == b"fn";
     // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
     let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type");
@@ -936,7 +935,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             scopes_at = i;
             let head = item_head(s, &toks, rb + 1);
             if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
-                let e = thing_end(s, &toks, rb + 1);
+                let e = thing_end(s, &toks, rb + 1, head);
                 blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
                 changed = true;
                 i = e + 1;
@@ -981,9 +980,9 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             } else {
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
-                let e = thing_end(s, &toks, rb + 1);
+                let head = item_head(s, &toks, rb + 1);
+                let e = thing_end(s, &toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
-                    let head = item_head(s, &toks, rb + 1);
                     let item = match t(head) {
                         b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" => true,
                         // Weak keywords can name a field or variant. An item
