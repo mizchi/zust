@@ -519,6 +519,7 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
     let word = |i: usize, w: &str| b[i..].starts_with(w.as_bytes()) && !b.get(i + w.len()).is_some_and(|&c| id(c));
     // (the blocks open, and the attributes waiting for the end of theirs: where each is, its `{`, level and names)
     let (mut open, mut waiting, mut out) = (vec![], vec![], vec![]);
+    let mut statements = Vec::new();
     // (in the crate's head, before its first item: its inner attributes are the crate's levels (crate_levels))
     let mut head = true;
     let mut i = head_start(b);
@@ -562,6 +563,7 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                 while b[j..].starts_with(b"#[") {
                     j = skip(super::attr_close(b, j + 1)? + 1);
                 }
+                let statement = j;
                 if word(j, "pub") {
                     j = skip(j + 3);
                     if b.get(j) == Some(&b'(') {
@@ -584,12 +586,7 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                         }
                     }
                     if !word(j, "fn") {
-                        let end = super::scope_end(b, j);
-                        if j < end {
-                            out.push(ScopedLevel {
-                                attr: offset + at, start: offset + j, end: offset + end, level, names,
-                            });
-                        }
+                        statements.push((at, statement, level, names));
                         continue;
                     }
                 }
@@ -628,6 +625,15 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
     }
     if !open.is_empty() {
         return None;
+    }
+    if !statements.is_empty() {
+        let ends = crate::parse::statement_ends(src0, statements.iter().map(|&(_, start, _, _)| start)).unwrap_or_default();
+        for (i, (at, start, level, names)) in statements.into_iter().enumerate() {
+            let end = ends.get(i).copied().flatten().unwrap_or_else(|| super::scope_end(b, start));
+            if start < end {
+                out.push(ScopedLevel { attr: offset + at, start: offset + start, end: offset + end, level, names });
+            }
+        }
     }
     out.sort_by_key(|level| level.attr);
     Some(out)

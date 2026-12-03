@@ -1171,6 +1171,10 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check(block), None);
     assert_eq!(check(&block.replace("allow(unused_attributes)", "deny(unused_attributes)")), error(2));
     assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if false {} /* branch */ else { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
+    let generic_let = "#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] let _: Result<(), ()> = { #[crate_name = \"example\"] fn nested() {} nested(); Ok(()) }; }";
+    assert_eq!(check(generic_let), None);
+    assert_eq!(check(&generic_let.replace("Ok(()) };", "Ok(()) }; #[crate_name = \"next\"] fn next() {} next();")), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if { true } { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
 }
 
 #[test]

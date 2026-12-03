@@ -1093,6 +1093,23 @@ fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File
     Ok((File { attrs, items }, p.parens))
 }
 
+/// End offsets of statements starting at the given source offsets. Tokenize the source
+/// once, and parse each statement with a fresh fragment context.
+pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<Vec<Option<usize>>> {
+    let mut toks = tokenize(src)?;
+    Ok(starts.into_iter().map(|start| {
+        let i = toks.partition_point(|tok| (tok.lo as usize) < start);
+        let mut p = Parser { parens: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let end = if p.stmt().is_ok() && p.i > i {
+            Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
+        } else {
+            None
+        };
+        toks = p.toks;
+        end
+    }).collect())
+}
+
 /// The source position of byte offset off in text (which starts at position base)
 pub fn pos_at(text: &str, off: usize, base: Pos) -> Pos {
     let before = &text[..off.min(text.len())];
