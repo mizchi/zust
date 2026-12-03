@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-03, 850a492<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-03, c039bb4<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -1263,7 +1263,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x6d6b2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x2693f2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
@@ -1301,15 +1301,6 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 1 | [const-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/const-param.rs) |
 | run | cannot infer type parameter `…` | 1 | [fn-arg-incomplete-pattern-drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/fn-arg-incomplete-pattern-drop-order.rs) |
 | run | range patterns need an integer or char | 1 | [match-range.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binding/match-range.rs) |
-
-</details>
-
-<details><summary><code>box</code>: 4 failing (pass tests 21 / 22 · compile-fail 4 / 7)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 3 | [box-lifetime-argument-not-allowed.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/box-lifetime-argument-not-allowed.rs), [unit/unique-object-noncopyable.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/unit/unique-object-noncopyable.rs), [unit/unique-pinned-nocopy.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/unit/unique-pinned-nocopy.rs) |
-| run | cannot infer type parameter `…`; annotate the type | 1 | [unit/unique-send.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/unit/unique-send.rs) |
 
 </details>
 
@@ -1456,6 +1447,14 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 2 | [uninhabited-pin-field.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/uninhabited-pin-field.rs), [void-branch.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/void-branch.rs) |
 | check | cannot find type `…` | 1 | [unreachable.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/unreachable.rs) |
 | run | cannot infer type parameter `…` | 1 | [uninhabited-transparent-return-abi.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uninhabited/uninhabited-transparent-return-abi.rs) |
+
+</details>
+
+<details><summary><code>box</code>: 3 failing (pass tests 22 / 22 · compile-fail 4 / 7)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 3 | [box-lifetime-argument-not-allowed.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/box-lifetime-argument-not-allowed.rs), [unit/unique-object-noncopyable.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/unit/unique-object-noncopyable.rs), [unit/unique-pinned-nocopy.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/box/unit/unique-pinned-nocopy.rs) |
 
 </details>
 

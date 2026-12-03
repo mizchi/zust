@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-03 08:07 UTC on `850a492`: 120 of 273 crates build (47.2% of their downloads); 1074 errors in 121 packages.
+Survey of 2026-12-03 08:35 UTC on `c039bb4`: 120 of 273 crates build (47.2% of their downloads); 1054 errors in 119 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.6% | 6 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.6% | 2 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 2 |
 | 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 2.4% | 5 |
 | 4 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.9% | 1 |
 | 5 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
@@ -40,7 +40,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 8.3% | 29 | prelude: type `Weak` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.6% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.6% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 2.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.9% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
@@ -53,18 +53,18 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.8% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.6% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.4% | 1 | `**x` through a Deref impl |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.4% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.0% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.0% | 1 | deref coercion through a program's own `Deref` impl |
 
-No issue yet, the next to file: build: `…` without initializer is not supported for this typ… (1.3%); macro `…` is not supported (1.1%); lifetime may not live long enough (`…` must outlive `…`) (0.9%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.7%).
+No issue yet, the next to file: build: `…` without initializer is not supported for this typ… (1.3%); macro `…` is not supported (1.1%); lifetime may not live long enough (`…` must outlive `…`) (0.9%); unsupported raw pointer method `…` (0.8%); cannot find struct `…` for impl (0.8%).
 
 <!-- /crate-priorities -->
 
