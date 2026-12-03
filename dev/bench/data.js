@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796285237302,
+  "lastUpdate": 1796285241025,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -195790,6 +195790,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.438,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "850a492282af60bbbffd7b7409f56c4cc6b9b932",
+          "message": "Diagnose deny-level outer crate-only attributes (#671)\n\n* Diagnose deny-level outer crate-only attributes\n\n* Apply warnings levels only to warn-level attribute lints\n\n* Honor enclosing lint levels for crate-only attributes\n\n* Carry function lint levels into hoisted nested items\n\n* Track attributed blocks and repeated hoist origins\n\n* Use Rust statement boundaries for inherited lint scopes\n\n* Normalize raw lint names and retain item-local overrides\n\n* Apply every configured lint attribute in enclosing scopes\n\n* Preserve container lint levels and parse lint reasons correctly\n\n* Recognize trivia between tokens in lint attributes\n\n* Apply foreign-block inner levels to outer attributes\n\n* Keep expanded lint scopes through module flattening",
+          "timestamp": "2026-12-03T17:00:17+09:00",
+          "tree_id": "466025f9df3abaa1df82b6252adecf28d1f79000",
+          "url": "https://github.com/mizchi/zust/commit/850a492282af60bbbffd7b7409f56c4cc6b9b932"
+        },
+        "date": 1796285240485,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80.952,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.479,
             "unit": "%"
           }
         ]
