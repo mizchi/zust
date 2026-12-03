@@ -933,8 +933,10 @@ pub struct BuildReport {
 // (read / write は std と同じ名前の libc の関数。ポインタを *mut u8 で受ける: zustc でもコンパイルできるように)
 #[allow(suspicious_runtime_symbol_definitions)]
 unsafe extern "C" {
+    #[cfg(not(target_arch = "wasm32"))]
     #[link_name = "sysconf"]
     fn c_sysconf(name: i32) -> i64;
+    #[cfg(not(target_arch = "wasm32"))]
     #[link_name = "stat"]
     fn c_stat(path: *const u8, buf: *mut u8) -> i32;
     #[link_name = "fork"]
@@ -957,25 +959,31 @@ unsafe extern "C" {
 }
 
 /// 使える CPU の数
+#[cfg(not(target_arch = "wasm32"))]
 pub fn cpu_count() -> usize {
     // SAFETY: _SC_NPROCESSORS_ONLN (84)
     let n = unsafe { c_sysconf(84) };
     if n < 1 { 1 } else { n as usize }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn cpu_count() -> usize { 1 }
+
 /// 単調時計 (ナノ秒)
 
 /// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
 fn compiler_id() -> Key {
-    let mut buf = [0u8; 256];
-    // SAFETY: "/proc/self/exe" は NUL で終わる。buf は struct stat (144 byte) より大きい
-    let r = unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) };
     let mut h = KeyHasher::new();
     h.add("session-1");
-    if r == 0 {
-        // (x86-64: st_size は 48、st_mtim は 88 / 96)
-        h.add(&buf[48..56]);
-        h.add(&buf[88..104]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the path is NUL-terminated and the buffer fits Linux's struct stat.
+        if unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) } == 0 {
+            // (x86-64: st_size は 48、st_mtim は 88 / 96)
+            h.add(&buf[48..56]);
+            h.add(&buf[88..104]);
+        }
     }
     h.finish()
 }
@@ -1445,7 +1453,7 @@ impl Session {
             }
             // (多ければ fork して分けて作る: 子 k は j % jobs == k のものを作り、直列化して返す)
             // (not in a process of more threads than this one: single_threaded)
-            let jobs = if single_threaded() { self.opts.jobs.min(miss.len() / 32).max(1) } else { 1 };
+            let jobs = if !cfg!(target_arch = "wasm32") && single_threaded() { self.opts.jobs.min(miss.len() / 32).max(1) } else { 1 };
             let mut got: Vec<Option<Summary>> = vec![None; miss.len()];
             if jobs > 1 {
                 let mut kids: Vec<(i32, i32)> = vec![];
@@ -12218,7 +12226,7 @@ impl Session {
         let per_job = std::env::var("ZUSTC_CHECK_FORK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1);
         // (not when recording types: a child's records would stay in it)
         let jobs = if check_only && a.inl.record.is_none() { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
-        if jobs <= 1 || !single_threaded() {
+        if cfg!(target_arch = "wasm32") || jobs <= 1 || !single_threaded() {
             return ids.iter().map(|&id| one(id)).collect();
         }
         let mut kids: Vec<(i32, i32)> = vec![];

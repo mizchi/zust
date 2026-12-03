@@ -1,0 +1,18 @@
+[package]
+name = "zust-playground"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zust-core = { path = "../../crates/core" }
+zust-wasm = { path = "../../crates/wasm" }
+
+[profile.release]
+opt-level = 1
+strip = "symbols"
