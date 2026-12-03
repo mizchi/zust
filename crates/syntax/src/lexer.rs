@@ -7152,6 +7152,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 continue;
             }
         }
+        // A leading standard macro path names the external crate, even beside a source module of that name.
+        if leading && macro_ns[j] && segs.len() == 2 && matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
+            && is_std_macro(std::str::from_utf8(&segs[1]).unwrap_or(""))
+        {
+            k = j + 1;
+            continue;
+        }
         if segs.len() >= 2 {
             // 接頭辞のいちばん長いモジュールから見る
             let mut done = false;
