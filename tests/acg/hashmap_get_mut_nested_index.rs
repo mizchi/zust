@@ -1,5 +1,28 @@
+// `get_mut` on a map behind two indices: each index is hoisted into its own local (#682's review). The rewrite is
+// taken for a program-defined key with a `Borrow` impl, so `State` is the case that reaches it
+use std::borrow::Borrow;
 use std::collections::HashMap;
+#[derive(Hash, PartialEq, Eq, Debug)]
+struct State(Vec<u8>);
+impl Borrow<[u8]> for State {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
 fn main() {
+    let key: &[u8] = &[1];
+    let mut sm: [[HashMap<State, u8>; 2]; 2] = Default::default();
+    sm[0][1].insert(State(vec![1]), 10);
+    sm[1][1].insert(State(vec![1]), 20);
+    if let Some(v) = sm[0usize][1usize].get_mut(key) { *v += 1; }
+    println!("{:?} {:?}", sm[0][1].get(key), sm[1][1].get(key));
+    let mut so: [[HashMap<State, u8>; 2]; 1] = Default::default();
+    so[0][1].insert(State(vec![1]), 5);
+    if let Some(v) = so[0usize][1usize].get_mut(key) { *v += 1; }
+    println!("{:?}", so[0][1].get(key));
+    let (mut si, mut sj) = (0, 1);
+    if let Some(v) = sm[si][sj].get_mut({ si = 1; sj = 0; key }) { *v += 1; }
+    println!("{:?} {:?} {} {}", sm[0][1].get(key), sm[1][1].get(key), si, sj);
     let mut maps: [[HashMap<u8, u8>; 2]; 2] = Default::default();
     maps[0][1].insert(1, 10);
     maps[1][1].insert(1, 20);
