@@ -1176,6 +1176,7 @@ impl Cx<'_> {
         let span = SP;
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
         Ok(match t {
+            Ty::Unit => self.b.ins().iconst(types::I64, 0),
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
                 let ct = clif_ty(t).unwrap();
                 let v = self.b.ins().load(ct, mf(), x, 0);
