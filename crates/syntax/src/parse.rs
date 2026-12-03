@@ -3260,6 +3260,11 @@ impl Parser {
         Ok(Block { stmts, spos: Spos::of(spos) })
     }
 
+    fn specialization_modifier(&self, at: usize) -> bool {
+        self.fragment && self.peek_ident(at, "default")
+            && ["fn", "type", "const", "impl", "async", "unsafe", "extern"].iter().any(|q| self.peek_ident(at + 1, q))
+    }
+
     fn item_follows(&self) -> bool {
         let mut k = 0;
         if self.peek_ident(0, "pub") {
@@ -3281,6 +3286,7 @@ impl Parser {
             "async" => self.peek_ident(k + 1, "fn"),
             "macro_rules" => self.punct_at(k + 1, "!"),
             "macro" | "auto" => self.fragment,
+            "default" => self.specialization_modifier(k),
             _ => false,
         }
     }
@@ -3849,6 +3855,8 @@ impl Parser {
         loop {
             if self.is_ident("const") && (["fn", "unsafe", "extern"].iter().any(|q| self.peek_ident(1, q)) || self.fragment && self.peek_ident(1, "async")) {
                 quals.push("const".to_string());
+                self.i += 1;
+            } else if self.specialization_modifier(0) {
                 self.i += 1;
             } else if self.is_ident("safe") && (self.peek_ident(1, "fn") || self.peek_ident(1, "static")) {
                 // (`unsafe extern { safe fn f(); }`)

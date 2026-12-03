@@ -966,9 +966,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 // next item)
                 let e = thing_end(s, &toks, rb + 1);
                 if let Some(err) = syntax_error.as_deref_mut().filter(|err| err.is_none()) {
-                    let head = t(item_head(s, &toks, rb + 1));
-                    if matches!(head, b"fn" | b"struct" | b"union" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"const" | b"type" | b"macro" | b"auto" | b"default")
-                        || t(rb + 1) == b"extern" && head == b"{"
+                    let head = item_head(s, &toks, rb + 1);
+                    if matches!(t(head), b"fn" | b"struct" | b"union" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"auto" | b"default")
+                        || t(head) == b"const" && t(head + 1) != b"{"
+                        || t(rb + 1) == b"extern" && t(head) == b"{"
                     {
                         *err = disabled_item_error(src, toks[rb + 1].1, toks[e].2);
                     }
@@ -1015,11 +1016,16 @@ mod tests {
         let error = err.unwrap();
         assert!(error.starts_with("2:37:"), "{error}");
 
-        let src = "fn main() {}\n#[cfg(any())] trait Hidden { fn unsupported(_: _); }";
-        let mut err = None;
-        let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
-        assert_eq!(configured.trim(), "fn main() {}");
-        assert!(err.is_none(), "{err:?}");
+        for src in [
+            "fn main() {}\n#[cfg(any())] trait Hidden { fn unsupported(_: _); }",
+            "fn main() {}\n#[cfg(any())] impl Hidden { default fn f() {} default type Out = u8; }",
+            "fn main() { #[cfg(any())] const { 1 }; }",
+        ] {
+            let mut err = None;
+            let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
+            assert!(!configured.contains("Hidden") && !configured.contains("const"), "{configured}");
+            assert!(err.is_none(), "{err:?}");
+        }
     }
 
     #[test]
