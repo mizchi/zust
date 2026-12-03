@@ -15111,6 +15111,7 @@ impl Session {
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let m = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find("function pointer calls are not allowed in "))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");
@@ -15127,7 +15128,8 @@ impl Session {
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
-                                        let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)");
+                                        let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
+                                            .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
                                         // (at its place in the initializer, where the check's error has one in it)
                                         match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
                                             Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {diagnostic}")),

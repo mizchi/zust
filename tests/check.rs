@@ -319,6 +319,35 @@ fn main() { let _ = (GOOD, make_fn()()); }
 }
 
 #[test]
+fn constant_evaluation_rejects_function_pointer_calls() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(r#"const fn make_fn() -> fn() { || {} }
+static STAT: () = make_fn()();
+const C: () = make_fn()();
+const fn bad() { make_fn()(); }
+fn main() { make_fn()(); }
+"#);
+    assert_eq!(diagnostics.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3, 4], "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.msg.starts_with("function pointer calls are not allowed")), "{diagnostics:?}");
+}
+
+#[test]
+fn traits_and_trait_impls_reject_explicit_const_methods() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line) in [
+        ("trait T {\n    const fn f();\n}\nfn main() {}\n", 2),
+        ("trait T {\n    const fn f() {}\n}\nfn main() {}\n", 2),
+        ("trait T { fn f(); }\nstruct S;\nimpl T for S {\n    const fn f() {}\n}\nfn main() {}\n", 4),
+    ] {
+        let diagnostics = session.check(src);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.as_str()));
+        assert!(first.is_some_and(|(actual, msg)| actual == line && msg.ends_with("(E0379)")), "{diagnostics:?}");
+    }
+    let diagnostics = session.check("struct S;\nimpl S { const fn f() {} }\nconst C: () = S::f();\nfn main() {}\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }

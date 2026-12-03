@@ -5777,6 +5777,10 @@ impl Cx<'_> {
                 r
             }
             Ty::Fn(f) => {
+                if self.user_code && (self.const_fn || self.const_initializer) {
+                    let context = if self.const_initializer { "constants" } else { "constant functions" };
+                    return Err(self.at(expr_start(func), format!("function pointer calls are not allowed in {context}")));
+                }
                 let r = self.indirect_call(Indirect::Ptr(v), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);

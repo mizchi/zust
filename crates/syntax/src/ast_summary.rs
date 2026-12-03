@@ -751,6 +751,15 @@ fn check_impl_ret(sig: &PSig, owner: Option<&Owner>) -> R<()> {
 }
 
 fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) -> R<SigSyn> {
+    let is_const = sig.quals.iter().any(|q| q == "const");
+    if is_const && let Some(owner) = owner {
+        if owner.is_trait {
+            return err("functions in traits cannot be declared const (E0379)");
+        }
+        if owner.impl_trait.is_some() {
+            return err("functions in trait impls cannot be declared const (E0379)");
+        }
+    }
     check_impl_ret(sig, owner)?;
     // (E0106 in fn pointer types and `Fn() -> &T` bounds of the signature: also of trait and extern declarations,
     // which are not summarized as items)
@@ -1060,7 +1069,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
             crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
-        is_const: sig.quals.iter().any(|q| q == "const"),
+        is_const,
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
