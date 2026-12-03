@@ -7820,7 +7820,19 @@ impl Program {
                     // (`!` of a typed value: its bits only)
                     ("!", Some(it)) => Ok((it.wrap(!v), t)),
                     ("!", None) => un(!v),
-                    ("*", _) => Ok((v, t)),
+                    ("*", _) => {
+                        // An integer can form a raw pointer, but it does not give a constant access to an allocation.
+                        if let Expr::Cast(address, target) = strip_parens(x)
+                            && let crate::parse::Ty::Ptr(_, pointee) = &**target
+                            && let Expr::Lit(text, _) = strip_parens(address)
+                            && lit_int(text).is_some()
+                            && let Ok(pointee) = crate::ast_types::tysyn(pointee, None)
+                            && self.resolve(&pointee).ok().and_then(It::of_ty).is_some()
+                        {
+                            return Err(placed_at("dereferencing a dangling pointer (E0080)".to_string(), sp.start));
+                        }
+                        Ok((v, t))
+                    }
                     _ => Err("not an integer constant".into()),
                 }
             }

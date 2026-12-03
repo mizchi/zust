@@ -3891,6 +3891,21 @@ fn main() {}
 }
 
 #[test]
+fn evaluated_dereference_of_an_integer_pointer_is_rejected() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("const BAD: i32 = unsafe {\n    *(42 as *const i32)\n};\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("dereferencing a dangling pointer (E0080)")), "{errors:?}");
+    let errors = check(r#"
+const VALID: i32 = unsafe { *(&5 as *const i32) };
+const SKIP: i32 = if false { unsafe { *(42 as *const i32) } } else { 7 };
+const HOLD: *const i32 = 42 as *const i32;
+const ZST: () = unsafe { *(1 as *const ()) };
+fn main() { let _ = (VALID, SKIP, HOLD, ZST); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let all = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
