@@ -380,8 +380,14 @@ pub fn infer_ctx_margs(
 /// The concrete type before a static's pointee is coerced to a trait object.
 pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
     let body = Block { stmts: vec![Stmt::Expr(e.clone(), false)], spos: Default::default() };
-    let ((_, ty, _), _, _, _) = infer_block(prog, false, &[], &body, (&[], &[]), &TyEnv::default(), &[], None, None, &[], false);
+    let ((_, ty, _), _, _) = infer_const(prog, &TyEnv::default(), &body, None);
     ty
+}
+
+/// Infer the types within a constant initializer, with its own local bindings and expected type.
+pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], want, None, &[], false);
+    (inferred, margs, texts)
 }
 
 #[allow(clippy::too_many_arguments)]
