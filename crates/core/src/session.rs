@@ -2292,8 +2292,6 @@ impl Session {
             // (a group's `forbid(unused)` lets a member be allowed, with a warning)
             forbid_unused_vars = c.match_indices("#![forbid(").any(|(k, _)| c[k + 10..].split(')').next().is_some_and(|l| l.split(',').any(|l| l == "unused_variables")));
             deny_unused_vars = forbid_unused_vars || (levels.iter().any(|l| matches!(*l, "unused_variables" | "unused" | "warnings")) && !c.contains("#![allow(unused"));
-            deny_dead_code = levels.iter().any(|l| matches!(*l, "dead_code" | "unused" | "warnings")) && !c.contains("#![allow(dead_code") && !c.contains("#![expect(dead_code") && !c.contains("#![allow(unused");
-            deny_dead_pub = levels.contains(&"dead_code_pub_in_binary");
             deny_unused_imports = levels.iter().any(|l| matches!(*l, "unused_imports" | "unused" | "warnings")) && !c.contains("#![allow(unused");
             deny_unreachable_code = levels.iter().any(|l| matches!(*l, "unreachable_code" | "unused" | "warnings")) && !c.contains("#![allow(unreachable_code");
             deny_must_use = levels.iter().any(|l| matches!(*l, "unused_must_use" | "unused" | "warnings")) && !c.contains("#![allow(unused_must_use");
@@ -2362,6 +2360,12 @@ impl Session {
             let last_level = |names: &[&str]| {
                 ["forbid", "deny", "warn", "allow", "expect"].into_iter().filter_map(|l| last_of(l, names).map(|at| (at, l))).max().map(|(_, l)| l)
             };
+            let public_dead_names = ["dead_code_pub_in_binary"];
+            deny_dead_pub = last_of("forbid", &public_dead_names).is_some() || match last_level(&public_dead_names) {
+                Some("deny") => true,
+                Some("warn") => warn_denied,
+                _ => false,
+            };
             let ffi = |n: &str| match last_level(&[n]) {
                 Some("forbid" | "deny") => true,
                 Some("warn") | None => matches!(last_level(&["warnings"]), Some("forbid" | "deny")),
@@ -2417,13 +2421,13 @@ impl Session {
         }
         // (dead_code, in a binary: the first fn / struct / enum / const / static / trait of the program's whose name
         // appears nowhere but in its own definition and in `impl` headers)
-        if deny_dead_code && self.ctx.lib.is_none() {
-            // (a `pub` item counts as used, except in a binary under `deny(dead_code_pub_in_binary)`)
-            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], deny_dead_pub && !lib_attr, warn_denied) {
+        let check_public = deny_dead_pub && !lib_attr;
+        if (deny_dead_code || check_public) && self.ctx.lib.is_none() {
+            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], deny_dead_code, check_public, warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
             // (a field nothing reads, a variant nothing constructs, an inherent impl's const or fn nothing names)
-            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], warn_denied) {
+            if deny_dead_code && let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], warn_denied) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -10624,7 +10628,7 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
 }
 
 /// `#![deny(dead_code)]`: the first top-level item of the program that nothing uses (see the caller)
-fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
+fn first_dead_item(src: &str, items: &[SrcItem], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let region = &src[first.start..last.end];
     let b = region.as_bytes();
@@ -10634,6 +10638,7 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: b
     // (uses of each name: every occurrence but the definition's, the one after `impl` / `for` in an impl header)
     let mut uses: crate::fxhash::FxMap<&str, usize> = Default::default();
     let mut impl_uses: crate::fxhash::FxMap<&str, usize> = Default::default();
+    let mut public_refs = Vec::new();
     let mut in_impl_header = false;
     for k in 0..toks.len() {
         let w = word(k);
@@ -10651,10 +10656,39 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: b
         let impl_self = in_impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
         if !defn && !impl_self {
             *uses.entry(w).or_default() += 1;
+            if check_pub {
+                public_refs.push((toks[k].1, w));
+            }
         }
         // (a type alias an impl header names is used: `impl Tr for Alias`)
         if impl_self {
             *impl_uses.entry(w).or_default() += 1;
+        }
+    }
+    // Public dead code in a binary is checked from its entry points. References in an uncalled
+    // private function still count for the ordinary dead_code lint, which may be allowed there.
+    let mut unused_fn_refs = crate::fxhash::FxMap::<&str, usize>::default();
+    if check_pub {
+        for it in items.iter().filter(|it| matches!(it.kind, ItemKind::Normal)) {
+            let text = &src[it.start..it.end];
+            let (head, _) = after_attrs(text);
+            let Some(after_fn) = after_word(head, "fn") else { continue };
+            let name = after_fn.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).next().unwrap_or("");
+            if name.is_empty() || name == "main" || name.starts_with("__") || uses.contains_key(name) {
+                continue;
+            }
+            let Ok(Some(function)) = parse_fn(src, it) else { continue };
+            if !function.attrs.iter().all(|attr| {
+                let lint = attr.trim_start_matches("#[").split_once('(').map(|(name, _)| name.trim());
+                matches!(lint, Some("allow" | "expect" | "warn" | "deny" | "forbid"))
+            }) {
+                continue;
+            }
+            let start = public_refs.partition_point(|&(at, _)| at < it.start - first.start);
+            let end = public_refs.partition_point(|&(at, _)| at < it.end - first.start);
+            for &(_, name) in &public_refs[start..end] {
+                *unused_fn_refs.entry(name).or_default() += 1;
+            }
         }
     }
     for it in items {
@@ -10671,7 +10705,7 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: b
             Some(_) => false,
             None => text.contains("allow(dead_code") || text.contains("expect(dead_code") || text.contains("allow(unused"),
         };
-        if allowed || text.contains("no_mangle") || text.contains("#[test]") || text.contains("#[derive") || text.contains("export_name") || text.contains("#[cfg") {
+        if text.contains("no_mangle") || text.contains("#[test]") || text.contains("#[derive") || text.contains("export_name") || text.contains("#[cfg") {
             continue;
         }
         let t = crate::lexer::tokenize(text.as_bytes());
@@ -10707,7 +10741,16 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: b
             continue;
         }
         let (kw, name) = (tw(k), tw(k + 1));
-        if !check_pub && (0..k).any(|j| tw(j) == "pub") {
+        let is_public = (0..k).any(|j| tw(j) == "pub");
+        if is_public {
+            if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
+                Some("allow" | "expect") => true,
+                Some("warn") => !warn_denied,
+                _ => false,
+            } {
+                continue;
+            }
+        } else if !check_private || allowed {
             continue;
         }
         // (`_foo`, also in a flattened module: `m___foo`)
@@ -10728,7 +10771,9 @@ fn first_dead_item(src: &str, items: &[SrcItem], check_pub: bool, warn_denied: b
             _ => continue,
         };
         let alias_in_impl = kw == "type" && impl_uses.get(name).copied().unwrap_or(0) > 0;
-        if uses.get(name).copied().unwrap_or(0) == 0 && !alias_in_impl {
+        let references = uses.get(name).copied().unwrap_or(0);
+        let unused = if is_public { unused_fn_refs.get(name).copied().unwrap_or(0) } else { 0 };
+        if references == unused && !alias_in_impl {
             let line = it.line + text[..t[k].1].matches('\n').count();
             return Some((line, what));
         }
