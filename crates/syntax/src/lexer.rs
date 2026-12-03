@@ -3375,7 +3375,8 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
-                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
+                    let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || is_sym(n + 1, b'@')
+                        || (is_sym(n + 1, b':') && !is_sym(n + 2, b':')));
                     if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
@@ -5292,13 +5293,15 @@ fn future_type_imports_respect_block_local_structs() {
                   fn main() { let r: Ready = Ready { x: 3 }; struct Ready { x: u8 } }\n\
                   fn values() { fn Ready() -> u8 { 3 } let _ = Ready(); }\n\
                   fn unit() { struct Ready; let _: Ready = Ready; }\n\
-                  fn generic<Ready>(value: Ready) -> Ready { value }";
+                  fn generic<Ready>(value: Ready) -> Ready { value }\n\
+                  fn separate() { macro_rules! Ready { () => { 1 } } let Ready @ _ = 3; let _ = Ready!() + Ready; }";
     let renamed = rename_module_collisions(source).unwrap();
     assert!(renamed.contains("future::Ready<u8>"), "{renamed}");
     assert!(renamed.contains("let r: Ready = Ready { x: 3 }; struct Ready { x: u8 }"), "{renamed}");
     assert!(renamed.contains("fn Ready() -> u8 { 3 } let _ = Ready();"), "{renamed}");
     assert!(renamed.contains("struct Ready; let _: Ready = Ready;"), "{renamed}");
     assert!(renamed.contains("fn generic<Ready>(value: Ready) -> Ready"), "{renamed}");
+    assert!(renamed.contains("macro_rules! Ready { () => { 1 } } let Ready @ _ = 3; let _ = Ready!() + Ready;"), "{renamed}");
 }
 
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
@@ -6926,6 +6929,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         .filter(|(_, path)| matches!(path.strip_prefix(b"::").unwrap_or(path),
             b"std::future::Ready" | b"core::future::Ready" | b"std::future::Pending" | b"core::future::Pending"))
         .map(|(name, _)| bare_name(name)).collect();
+    let track_block_values = has_value_aliases || !future_type_imports.is_empty();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -6943,8 +6947,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
                 let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
                 let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
-                let value_item = (has_value_aliases || !future_type_imports.is_empty())
-                    && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let value_item = track_block_values && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
@@ -7063,6 +7066,12 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         // (変える名前・取り込んだ名前でもなく、パスの先頭でもないなら何もしない。A number's suffix is no name: `0u8`
         //  beside fastrand's `fn u8` (#254))
         if j == k && (!interest.contains(&name_hash(tok(k))) || number_suffix(s, toks[k].1)) {
+            k += 1;
+            continue;
+        }
+        if (k >= 2 && is_id(k - 2, b"macro_rules") && is_sym(k - 1, b'!') || k >= 1 && is_id(k - 1, b"macro"))
+            && future_type_imports.contains(tok(k))
+        {
             k += 1;
             continue;
         }

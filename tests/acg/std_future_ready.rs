@@ -25,4 +25,9 @@ fn main() {
         fn Ready() -> u8 { 9 }
         assert_eq!(Ready(), 9);
     }
+    {
+        macro_rules! Ready { () => { 1 } }
+        let Ready @ _ = 3;
+        assert_eq!(Ready!() + Ready, 4);
+    }
 }
