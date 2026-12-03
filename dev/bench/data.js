@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796318318852,
+  "lastUpdate": 1796318324087,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -152692,6 +152692,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.855,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bc6b65ea82ef261fad1c33cfbc27238f4dbcbbf3",
+          "message": "#75: diagnose malformed attributes accepted by zustc (#731)\n\nReport repeated deprecated attributes, direct paths in doc attributes, and malformed debugger_visualizer inputs. Record three new Rust UI passes.",
+          "timestamp": "2026-12-04T02:10:43+09:00",
+          "tree_id": "289af51c1bf46e69835a1df0003dac5bb9771ed9",
+          "url": "https://github.com/mizchi/zust/commit/bc6b65ea82ef261fad1c33cfbc27238f4dbcbbf3"
+        },
+        "date": 1796318323366,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.526,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.281,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.478,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 19.484,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.306,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.717,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.379,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 300.576,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 195.516,
             "unit": "MiB"
           }
         ]
