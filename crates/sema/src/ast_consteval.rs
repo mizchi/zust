@@ -700,8 +700,18 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         let t = t.or(want);
         Ok((t.map_or(v, |it| it.wrap(v)), t))
     }
+    fn pattern_int_type(prog: &Program, pat: &Pat) -> Option<It> {
+        let ty = |expr| prog.eval_t(expr, 0, None).ok()?.1;
+        match pat {
+            Pat::Lit(expr) => ty(&**expr),
+            Pat::Range(lo, hi, _) => lo.as_deref().and_then(ty).or_else(|| hi.as_deref().and_then(ty)),
+            Pat::Or(patterns, _) => patterns.iter().find_map(|p| pattern_int_type(prog, p)),
+            _ => None,
+        }
+    }
     fn selected_arm<'a>(prog: &Program, scrutinee: &Expr, arms: &'a [Arm], env: &[(String, CVal)]) -> R<&'a Arm> {
-        let (value, ty) = eval(prog, scrutinee, env, None)?;
+        let want = arms.iter().find_map(|arm| pattern_int_type(prog, &arm.pat));
+        let (value, ty) = eval(prog, scrutinee, env, want)?;
         for arm in arms {
             if matches_int(prog, &arm.pat, value, ty)?
                 && match &arm.guard {
