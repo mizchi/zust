@@ -1,7 +1,7 @@
 //! Exhaustiveness of `match` (E0004): a small version of the usefulness algorithm (Maranget, "Warnings for pattern
 //! matching"). Constructors are those of bool, enums (Option, Result ..), structs and tuples; references are looked
-//! through (match ergonomics). Literals of other types (integers, chars, strings ..) never cover their type.
-//! Patterns the check does not model (ranges, slices, macros, consts of non-enum types ..) make it give up, so it
+//! through (match ergonomics). Fixed-width integer patterns are split into disjoint intervals.
+//! Patterns the check does not model (macros and some types of constants, for example) make it give up, so it
 //! reports no false errors.
 
 use super::*;
@@ -18,6 +18,8 @@ enum N {
     /// a literal of a type with no finite constructors (it covers nothing as a whole): its value as written (an
     /// integer's in decimal), None for a const's
     Lit(Option<String>),
+    /// Inclusive endpoints, with the signed domain shifted to start at zero.
+    Int(Box<(u128, u128)>),
     Or(Vec<N>),
     /// a slice pattern of `[T]`: its elements, and with a `..` the elements after it (`[a, .., z]`: [a], Some([z])).
     /// Boxed, so N stays as small as before (rows of it are copied and grown in every match's check)
@@ -124,6 +126,7 @@ impl Cx<'_> {
                 }
                 Ok(false)
             }
+            N::Int(range) => self.useful_int_query(&rs, &q[1..], &tys[1..], **range, work),
             N::Ctor(c, subs) => {
                 let cs = self.ctors(t).ok_or(Unknown)?;
                 let fts = &cs.get(*c).ok_or(Unknown)?.1;
@@ -155,6 +158,10 @@ impl Cx<'_> {
                 self.useful_q(&spec, &q[1..], &tys[1..], work)
             }
             N::Wild => {
+                if rs.iter().any(|r| matches!(r[0], N::Int(..))) {
+                    let (_, max) = int_domain(Self::strip_ref(t)).ok_or(Unknown)?;
+                    return self.useful_int_query(&rs, &q[1..], &tys[1..], (0, max), work);
+                }
                 let ctors = self.ctors(t);
                 let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
                 let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| cs[c].1.iter().all(|&f| self.inhabited(f, 0));
@@ -182,6 +189,16 @@ impl Cx<'_> {
                 }
             }
         }
+    }
+
+    fn useful_int_query(&self, rows: &[Vec<N>], q: &[N], tys: &[Ty], range: (u128, u128), work: &mut u32) -> Result<bool, Unknown> {
+        for value in integer_partitions(rows, range)? {
+            let spec = specialize_integer(rows, value, work)?;
+            if self.useful_q(&spec, q, tys, work)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Some(witness) when the arms (those without a guard) do not cover `ty`
@@ -279,6 +296,33 @@ impl Cx<'_> {
             return Err(Unknown);
         }
         let t0 = Self::strip_ref(t);
+        if let Some((sign, max)) = int_domain(t0) {
+            let point = |e: &crate::parse::Expr| {
+                let value = self.integer_pattern_bound(e, t0, sign, max)?;
+                Ok(N::Int(Box::new((value, value))))
+            };
+            if let Some(name) = const_ident_pat(self.prog, p) {
+                return point(&path_expr(name));
+            }
+            match p {
+                Pat::Lit(e) => return point(e),
+                Pat::Path(path) => return point(&crate::parse::Expr::Path(None, path.clone())),
+                Pat::Range(lo, hi, inclusive) => {
+                    let bound = |e| self.integer_pattern_bound(e, t0, sign, max);
+                    let start = lo.as_deref().map(bound).transpose()?.unwrap_or(0);
+                    let end = match hi.as_deref().map(bound).transpose()? {
+                        Some(n) if !inclusive => n.checked_sub(1).ok_or(Unknown)?,
+                        Some(n) => n,
+                        None => max,
+                    };
+                    if start > end {
+                        return Err(Unknown);
+                    }
+                    return Ok(N::Int(Box::new((start, end))));
+                }
+                _ => {}
+            }
+        }
         Ok(match p {
             Pat::Wild | Pat::Rest => N::Wild,
             Pat::Ref(_, inner) => return self.norm(inner, t0, depth + 1),
@@ -379,6 +423,37 @@ impl Cx<'_> {
         })
     }
 
+    fn integer_pattern_bound(&self, e: &crate::parse::Expr, t: Ty, sign: u128, max: u128) -> Result<u128, Unknown> {
+        use crate::parse::Expr;
+        let lit = match e {
+            Expr::Unary(op, inner, _) if op == "-" => &**inner,
+            _ => e,
+        };
+        match lit {
+            Expr::Lit(s, _) => {
+                match super::lit::lit(s) {
+                    Some(super::lit::Lit::Byte(b)) if t == Ty::U8 && matches!(e, Expr::Lit(..)) => return Ok(u128::from(b)),
+                    Some(super::lit::Lit::Int(i)) if i.suffix().is_empty() || Ty::from_suffix(i.suffix()) == Some(t) => {}
+                    _ => return Err(Unknown),
+                }
+            }
+            Expr::Path(None, path) => {
+                let primitive_bound = matches!(path.segs.as_slice(), [owner, item]
+                    if Ty::prim(&owner.name) == Some(t) && matches!(item.name.as_str(), "MIN" | "MAX"));
+                let named_bound = self.const_of(e).is_some_and(|ci| {
+                    let c = &self.prog.consts[ci as usize];
+                    c.ty == t && c.stat.is_none()
+                });
+                if !primitive_bound && !named_bound {
+                    return Err(Unknown);
+                }
+            }
+            _ => return Err(Unknown),
+        }
+        let value = self.prog.eval_const_as(e, t).map_err(|_| Unknown)? as u128;
+        Ok((value & max) ^ sign)
+    }
+
     /// `(a, .., z)` / `V(a, b)`: positional sub-patterns, `..` filled with wildcards
     fn fields_positional(&self, v: &[Pat], fts: &[Ty], ci: usize, depth: u32) -> Result<N, Unknown> {
         let rest = v.iter().position(|p| matches!(p, Pat::Rest));
@@ -424,6 +499,26 @@ impl Cx<'_> {
             expand_or(r, &mut rs);
         }
         let t = tys[0];
+        if rs.iter().any(|r| matches!(r[0], N::Int(..))) {
+            let t = Self::strip_ref(t);
+            let (sign, max) = int_domain(t).ok_or(Unknown)?;
+            for value in integer_partitions(&rs, (0, max))? {
+                let spec = specialize_integer(&rs, value, work)?;
+                if let Some(rest) = self.useful(&spec, &tys[1..], work)? {
+                    let raw = value ^ sign;
+                    let head = if t.signed() {
+                        let extended = if value < sign { raw | !max } else { raw };
+                        (extended as i128).to_string()
+                    } else {
+                        raw.to_string()
+                    };
+                    let mut witness = vec![head];
+                    witness.extend(rest);
+                    return Ok(Some(witness));
+                }
+            }
+            return Ok(None);
+        }
         // (slices: the reachability of arms (useful_q) reads them, not the witnesses of E0004)
         if rs.iter().any(|r| matches!(r[0], N::Slice(..))) {
             return Err(Unknown);
@@ -466,6 +561,52 @@ impl Cx<'_> {
         out.extend(w);
         Ok(Some(out))
     }
+}
+
+fn int_domain(t: Ty) -> Option<(u128, u128)> {
+    if !t.is_int() || matches!(t, Ty::Isize | Ty::Usize) {
+        return None;
+    }
+    let width = t.bits();
+    let max = u128::MAX >> (128 - width);
+    let sign = if t.signed() { 1u128 << (width - 1) } else { 0 };
+    Some((sign, max))
+}
+
+/// Each endpoint is one representative of a partition where the same rows
+/// match. Clip the partitions to the query's range.
+fn integer_partitions(rows: &[Vec<N>], (lo, hi): (u128, u128)) -> Result<Vec<u128>, Unknown> {
+    let mut starts = vec![lo];
+    for row in rows {
+        match &row[0] {
+            N::Wild => {}
+            N::Int(range) => {
+                let (start, end) = **range;
+                if lo < start && start <= hi {
+                    starts.push(start);
+                }
+                if lo <= end && end < hi {
+                    starts.push(end + 1);
+                }
+            }
+            _ => return Err(Unknown),
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    Ok(starts)
+}
+
+fn specialize_integer(rows: &[Vec<N>], value: u128, work: &mut u32) -> Result<Vec<Vec<N>>, Unknown> {
+    *work += 1 + rows.len() as u32;
+    if *work > MAX_WORK {
+        return Err(Unknown);
+    }
+    Ok(rows.iter().filter(|r| match &r[0] {
+        N::Wild => true,
+        N::Int(range) => range.0 <= value && value <= range.1,
+        _ => false,
+    }).map(|r| r[1..].to_vec()).collect())
 }
 
 fn is_tuple_ty(prog: &crate::program::Program, t: Ty) -> bool {

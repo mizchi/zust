@@ -6754,6 +6754,8 @@ compile-fail	pattern/usefulness/const-partial_eq-fallback-ice.rs
 check-pass	pattern/usefulness/const-pat-ice.rs
 check-pass	pattern/usefulness/const-private-fields.rs
 compile-fail	pattern/usefulness/consts-opaque.rs
+compile-fail	pattern/usefulness/guards.rs
+compile-fail	pattern/usefulness/integer-ranges/exhaustiveness.rs
 check-pass	pattern/usefulness/integer-ranges/issue-117648-overlapping_range_endpoints-false-positive.rs
 compile-fail	pattern/usefulness/integer-ranges/reachability.rs
 run-pass	pattern/usefulness/integer-ranges/regression-switchint-sorting-with-ranges.rs
@@ -6798,6 +6800,7 @@ run-pass	pattern/usefulness/nested-exhaustive-match.rs
 compile-fail	pattern/usefulness/non-exhaustive-match-nested.rs
 compile-fail	pattern/usefulness/non-exhaustive-match.rs
 compile-fail	pattern/usefulness/non-exhaustive-pattern-witness.rs
+compile-fail	pattern/usefulness/refutable-pattern-errors.rs
 compile-fail	pattern/usefulness/refutable-pattern-in-fn-arg.rs
 compile-fail	pattern/usefulness/slice-patterns-exhaustiveness.rs
 check-pass	pattern/usefulness/slice-patterns-irrefutable.rs
