@@ -2759,11 +2759,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
     }
     // A declarative macro can write the path as `std :: env :: set_var`.
-    let env_mutation = if env_path {
-        sc.has("set_var") || sc.has("remove_var")
-    } else {
-        sc.any_pre("env_mutation", &["set_var", "remove_var"], &has_env_mutation)
-    };
+    let env_mutation = (env_path || sc.has("env"))
+        && (sc.has("set_var") || sc.has("remove_var"))
+        && (env_path || sc.any("env_mutation", &has_env_mutation));
     if env_mutation {
         need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
         need.extend(FMT_NAMES.iter().copied());

@@ -5920,17 +5920,18 @@ impl Cx<'_> {
 
     /// E0133: a call written in the source (pos.line != 0) to an `unsafe fn` outside `unsafe`
     pub(crate) fn check_unsafe_call(&self, id: u32, pos: Sp) -> R<()> {
-        self.check_unsafe_call_in_edition(id, pos, self.edition(), false)
+        self.check_unsafe_call_in_context(id, pos, None)
     }
 
     pub(crate) fn check_unsafe_path_call(&self, id: u32, path: &Path) -> R<()> {
-        let origin = path.call_origin;
-        let edition = origin.map_or_else(|| self.edition(), |origin| origin.edition);
-        self.check_unsafe_call_in_edition(id, path.pos, edition, origin.is_some_and(|origin| origin.external))
+        self.check_unsafe_call_in_context(id, path.pos, path.call_origin)
     }
 
-    fn check_unsafe_call_in_edition(&self, id: u32, pos: Sp, edition: u16, external_macro: bool) -> R<()> {
-        if self.unsafe_ok == 0 && pos.line != 0 && self.prog.sigs[id as usize].is_unsafe {
+    fn check_unsafe_call_in_context(&self, id: u32, pos: Sp, origin: Option<crate::macro_spans::CallOrigin>) -> R<()> {
+        if self.unsafe_ok != 0 || pos.line == 0 {
+            return Ok(());
+        }
+        if self.prog.sigs[id as usize].is_unsafe {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             // (`__core_ptr_swap` is `ptr::swap`, kept apart from `mem::swap`'s `__core_swap`)
             let shown = match n.strip_prefix("__core_").unwrap_or(n) {
@@ -5941,18 +5942,20 @@ impl Cx<'_> {
         }
         // (`env::set_var` / `env::remove_var`: unsafe from edition 2024, safe before it, as std's; before it, the
         // `deprecated_safe_2024` lint's where the program denies it)
-        let denied = edition >= 2024 || self.prog.deny_deprecated_safe && !external_macro;
-        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && denied {
+        if self.user_code {
             let n = self.prog.names[id as usize].as_str();
             if let Some(shown) = match n {
                 "__exr_env_set_var" => Some("set_var"),
                 "__exr_env_remove_var" => Some("remove_var"),
                 _ => None,
             } {
-                if edition < 2024 {
+                let edition = origin.map_or_else(|| self.edition(), |origin| origin.edition);
+                if edition >= 2024 {
+                    return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
+                }
+                if self.prog.deny_deprecated_safe && !origin.is_some_and(|origin| origin.external) {
                     return err(pos, format!("call to deprecated safe function `{shown}` is unsafe and requires unsafe block"));
                 }
-                return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
             }
         }
         Ok(())
