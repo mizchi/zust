@@ -3508,6 +3508,20 @@ impl Session {
         // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
         let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
+        // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
+        // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+            let dr = &self.ctx.dep_ranges;
+            prog.item_crate = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| match (i < user, ext_items[i]) {
+                    (false, _) => u32::MAX,
+                    (true, false) => u32::MAX - 1,
+                    (true, true) => dr.iter().position(|r| r.0 <= it.line as u32 && (it.line as u32) < r.1).map_or(u32::MAX, |c| c as u32),
+                })
+                .collect();
+        }
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {

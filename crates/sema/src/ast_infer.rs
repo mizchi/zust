@@ -3834,6 +3834,21 @@ impl Inf<'_> {
             let r = self.expr(recv);
             let rv = self.deref_expr(r);
             let string = self.prog.struct_index.get("String").copied();
+            // (std's Cow, whose one AsRef is what it derefs to: `&str` of a `Cow<str>` (`__CowStr`), `&[T]` of a
+            // `Cow<[T]>` (the prelude's `Cow<T>`))
+            if let Some(Ty::Struct(sid)) = self.resolve(rv) {
+                let b = self.prog.base_of(sid);
+                let prelude = self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                match self.prog.structs[b as usize].name.as_str() {
+                    "__CowStr" if prelude => return self.known(Ty::Ref(false, intern(Ty::Str))),
+                    "Cow" if prelude => {
+                        if let Some(&e) = self.prog.structs[sid as usize].args.first() {
+                            return self.known(Ty::Ref(false, intern(Ty::Slice(intern(e)))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let text = match self.resolve(rv) {
                 Some(Ty::Str) => true,
                 Some(Ty::Ref(_, t)) => matches!(Self::strip_refs_ty(*t), Ty::Str),

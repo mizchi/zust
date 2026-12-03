@@ -111,6 +111,20 @@ impl Cx<'_> {
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
         if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(self.peek(mc_recv), Some(Ty::Array(..))) {
             let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
+            // (the closure's types that inference gave the written one, by its address and its parameters' (the
+            // return type from the expected array: `let r: [u32; 2] = a.map(|_| mk())`), now the copy's)
+            if let (Expr::Call(_, ca), Expr::Closure(_, ps, ..)) = (call, &mc_args[0]) {
+                if let Expr::Closure(_, cps, ..) = &ca[1] {
+                    let pairs: Vec<(usize, usize)> = std::iter::once((&mc_args[0] as *const Expr as usize, &ca[1] as *const Expr as usize))
+                        .chain(ps.iter().zip(cps).map(|(p, q)| (&p.0 as *const Pat as usize, &q.0 as *const Pat as usize)))
+                        .collect();
+                    for (from, to) in pairs {
+                        if let Some(t) = self.lets.get(&from).copied() {
+                            self.lets.insert(to, t);
+                        }
+                    }
+                }
+            }
             return Ok(Some(self.expr(call, None)?));
         }
         // sort / binary_search of arrays / slices: prelude fns (`__exr_slice_sort(&mut a)`)

@@ -628,6 +628,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let b = g.body_of(id);
         (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
     };
+    // (a blanket method of a name that traits of two modules give is the one whose trait is in scope at this fn's
+    // item, an instance's being its body's: Program::blanket_method)
+    let _scope = prog.scope_guard(body_id);
     // (zustc check's last round: instances with placeholders for type parameters, and those they request (only
     // there are placeholders): see below)
     let placeholder = lenient;
