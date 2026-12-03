@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796318329516,
+  "lastUpdate": 1796318336914,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -247999,6 +247999,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5774,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bc6b65ea82ef261fad1c33cfbc27238f4dbcbbf3",
+          "message": "#75: diagnose malformed attributes accepted by zustc (#731)\n\nReport repeated deprecated attributes, direct paths in doc attributes, and malformed debugger_visualizer inputs. Record three new Rust UI passes.",
+          "timestamp": "2026-12-04T02:10:43+09:00",
+          "tree_id": "289af51c1bf46e69835a1df0003dac5bb9771ed9",
+          "url": "https://github.com/mizchi/zust/commit/bc6b65ea82ef261fad1c33cfbc27238f4dbcbbf3"
+        },
+        "date": 1796318336235,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2051,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5777,
             "unit": "tests"
           }
         ]
