@@ -2,6 +2,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
+    let src = r#"
+use std::ops::Deref;
+trait Target {}
+struct Inner;
+impl Target for Inner {}
+struct Wrapper(Inner);
+impl Deref for Wrapper {
+    type Target = dyn Target;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+fn borrow(wrapper: &mut Wrapper) -> &mut dyn Target { &mut **wrapper }
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 11);
+    assert!(errors[0].msg.contains("without `DerefMut` (E0596)"), "{errors:?}");
+}
+
+#[test]
 fn dynamic_formatters_check_the_receiver_type_and_object_lifetime() {
     let cases = [
         (r#"

@@ -625,6 +625,9 @@ impl Cx<'_> {
             Expr::Unary(op, x, sp) if op == "*" => {
                 // `*g` (g: a type that implements Deref, such as MutexGuard): `*g.deref_mut()` / `*g.deref()`
                 let rewritten = if let Some((method, tr)) = self.unsized_deref_method(x) {
+                    if self.bk.place_mut && method == "deref" {
+                        return err(sp.start, "cannot borrow data as mutable through a type without `DerefMut` (E0596)");
+                    }
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
