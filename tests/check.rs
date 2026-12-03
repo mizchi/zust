@@ -1199,6 +1199,27 @@ fn malformed_attribute_input() {
 }
 
 #[test]
+fn attribute_duplicates_and_paths_as_doc_values() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let cases = [
+        ("#![deprecated]\n#![deprecated]\nfn main() {}", 2, "multiple `deprecated` attributes"),
+        ("#![allow(deprecated)]\n#[deprecated]\n#[deprecated = \"note\"]\nfn f() {}\nfn main() {}", 3, "multiple `deprecated` attributes"),
+        ("trait T {\n#[doc = T]\nfn f();\n}\nfn main() {}", 2, "attribute value must be a literal"),
+        ("#[doc =\ncrate::DOC]\nfn f() {}\nfn main() {}", 2, "attribute value must be a literal"),
+        ("#![debugger_visualizer(random_file = \"viewer\")]\nfn main() {}", 1, "malformed `debugger_visualizer` attribute input"),
+        ("#![debugger_visualizer(natvis_file = \"a\", gdb_script_file = \"b\")]\nfn main() {}", 1, "malformed `debugger_visualizer` attribute input"),
+    ];
+    for (src, line, msg) in cases {
+        let diagnostics = session.check(src);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((line, msg)), "{src}");
+    }
+    let src = "#[deprecated]\nfn f() {}\n#[deprecated]\n#[doc = concat!(\"a\", \"b\")]\nfn g() {}\nfn main() {}";
+    assert!(session.check(src).is_empty());
+    let src = "macro_rules! with_doc { ($doc:expr) => { #[doc = $doc] fn f() {} }; }\nwith_doc!(concat!(\"\"));\nfn main() {}";
+    assert!(session.check(src).is_empty());
+}
+
+#[test]
 fn crate_attribute_values() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
