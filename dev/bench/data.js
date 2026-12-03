@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796306604383,
+  "lastUpdate": 1796309307338,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -104780,6 +104780,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 40.651,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "76eaaee4e1e89d34b9d500741c83138943a7a07f",
+          "message": "Validate written Rust items before cfg removes them (#717)\n\n* Validate written Rust items before cfg removes them\n\n* Handle const blocks and specialization in disabled syntax\n\n* Reuse workspace validation of unchanged disabled items\n\n* Keep disabled syntax checks within item and configuration parsing\n\n* Reuse the declaration head while stripping disabled items\n\n* Keep semantic diagnostics out of disabled fragments\n\n* Load cache hash words directly without changing keys\n\n* Validate test and macro syntax before configuration\n\n* Parse disabled variadics and defer attribute checks\n\n* Accept Rust syntax in disabled patterns, closures, and items\n\n* Validate removed syntax across the Rust UI corpus\n\n* Keep contextual union names in disabled expressions\n\n* Parse disabled generic parameters and legacy type syntax\n\n* Preserve contextual syntax in disabled bounds and types\n\n* Accept remaining removed syntax found in Rust UI probes\n\n* Parse all higher-ranked binders in disabled types\n\n* Parse attributed range endpoints in disabled items",
+          "timestamp": "2026-12-03T23:41:01+09:00",
+          "tree_id": "cb3033e5d39d2f4faa8ca5b4aff7f9d0d44be6dc",
+          "url": "https://github.com/mizchi/zust/commit/76eaaee4e1e89d34b9d500741c83138943a7a07f"
+        },
+        "date": 1796309306875,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 134.501,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.706,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.143,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 43.401,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 26.902,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.553,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 147.174,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 797.154,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 607.717,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.695,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 68.415,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 197.106,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 59.625,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.553,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 623.448,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3923.709,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.327,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 91.109,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 41.316,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 52.84,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 95.513,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 152.852,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.378,
             "unit": "ms"
           }
         ]
