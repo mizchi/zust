@@ -680,7 +680,16 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             Expr::Cast(x, t) => Expr::Cast(r(x)?, t.clone()),
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
-            Expr::Match(scrutinee, arms) => put(prog, &selected_arm(prog, scrutinee, arms, env)?.body, env)?,
+            Expr::Match(scrutinee, arms) => {
+                let arm = selected_arm(prog, scrutinee, arms, env)?;
+                let body = put(prog, arm_body(arm).ok_or("unsupported array constant")?, env)?;
+                if let Some(ty) = match_int_type(prog, arms, env) {
+                    let (value, _) = prog.eval_t(&body, 0, Some(ty))?;
+                    lit(ty.wrap(value), Some(ty))
+                } else {
+                    body
+                }
+            }
             Expr::Lit(..) | Expr::Path(..) => e.clone(),
             _ => return Err("unsupported array constant".to_string()),
         })
@@ -704,6 +713,18 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
         }
         Err("no matching arm in array constant".to_string())
+    }
+    fn arm_body(arm: &Arm) -> Option<&Expr> {
+        match &arm.body {
+            Expr::Block(None, false, b) => match b.stmts.as_slice() {
+                [Stmt::Expr(expr, false)] => Some(expr),
+                _ => None,
+            },
+            expr => Some(expr),
+        }
+    }
+    fn match_int_type(prog: &Program, arms: &[Arm], env: &[(String, CVal)]) -> Option<It> {
+        arms.iter().find_map(|arm| eval(prog, arm_body(arm)?, env, None).ok()?.1)
     }
     fn step(steps: &mut u32) -> R<()> {
         *steps += 1;
@@ -859,23 +880,10 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         }
                         Expr::Match(x, arms) => {
                             let arm = selected_arm(prog, x, arms, env)?;
-                            // (an arm's value: its expression, or a block of one)
-                            fn body_of(a: &crate::parse::Arm) -> Option<&Expr> {
-                                match &a.body {
-                                    Expr::Block(None, false, b) => match &b.stmts[..] {
-                                        [Stmt::Expr(x, false)] => Some(x),
-                                        _ => None,
-                                    },
-                                    x => Some(x),
-                                }
-                            }
                             // (the match's type: the written one, or that of the first arm whose value has one, as
                             // `match c { 0 => 1u8, _ => !0 >> 4 }` is a u8 (15))
-                            let want = match want {
-                                Some(t) => Some(t),
-                                None => arms.iter().find_map(|a| body_of(a).and_then(|b| eval(prog, b, env, None).ok()).and_then(|(_, t)| t)),
-                            };
-                            let body = body_of(arm).ok_or_else(bad)?;
+                            let want = want.or_else(|| match_int_type(prog, arms, env));
+                            let body = arm_body(arm).ok_or_else(bad)?;
                             // (a bool's arms, `match c { 0 => true, _ => false }`: a bool, as the `let` of one below)
                             let boolean = matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool");
                             if boolean || crate::program::is_bool_expr(&put(prog, body, env)?) {

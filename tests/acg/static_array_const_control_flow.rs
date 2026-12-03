@@ -48,6 +48,13 @@ static LOOKUP: Table = Table {
     },
 };
 
+static TYPED_MATCH: [u16; 1] = {
+    let mut table = [0; 1];
+    table[0] = (match 0 { 0 => !0 >> 4, _ => 0u8 }) as u16;
+    table
+};
+
 fn main() {
     println!("{} {} {} {:?}", REVERSE[1], REVERSE[129], REVERSE[255], LOOKUP.bytes);
+    println!("{}", TYPED_MATCH[0]);
 }
