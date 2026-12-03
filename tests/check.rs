@@ -2,6 +2,35 @@
 use zustc::{Options, Session};
 
 #[test]
+fn numeric_tuple_patterns_respect_field_visibility() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+mod fields {
+    #[derive(Default)]
+    pub struct Pair(pub Option<Result<u8, u16>>, u8);
+}
+fn main() {
+    let fields::Pair { 0: _, .. } = fields::Pair::default();
+    let fields::Pair { 1: _, .. } = fields::Pair::default();
+}
+"#;
+    let errors = check(src);
+    assert!(errors.iter().any(|d| d.line == 8 && d.msg == "field `1` of struct `Pair` is private (E0451)"), "{errors:?}");
+    let public = src.replace("u16>>, u8", "u16>>, pub u8");
+    let errors = check(&public);
+    assert!(errors.is_empty(), "{errors:?}");
+    for src in [
+        "fn main() { let Box { 1: _, .. }: Box<()>; }",
+        "fn main() { let std::boxed::Box::<()> { 1: _, .. }; }",
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg == "field `1` of struct `Box` is private (E0451)"), "{errors:?}");
+    }
+    let errors = check("struct Box<T>(T, u16);\nfn main() { let Box::<()> { 1: _, .. }; }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;

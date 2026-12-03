@@ -7690,7 +7690,12 @@ fn private_path(
     if !unknown_mods {
         for (m, its) in items.iter().enumerate().skip(1) {
             for it in its {
-                if matches!(it.kind, "struct" | "union") && struct_fields(b, toks, &close, it.at, mods[m].1).iter().any(|f| !matches!(f.1, PVis::Pub | PVis::Crate)) {
+                let restricted = match it.kind {
+                    "struct" | "union" => struct_fields(b, toks, &close, it.at, mods[m].1).iter().any(|f| !matches!(f.1, PVis::Pub | PVis::Crate)),
+                    "tuple struct" => tuple_fields(b, toks, &close, it.at).is_some_and(|fields| fields.iter().any(|v| !matches!(v, PVis::Pub | PVis::Crate))),
+                    _ => false,
+                };
+                if restricted {
                     hidden_structs.insert(it.name);
                 }
             }
@@ -8479,9 +8484,14 @@ fn tuple_fields<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], a
         if k < e {
             out.push(vis);
         }
-        while k < e && t(k) != b"," {
-            if matches!(t(k), b"(" | b"[" | b"{") && close[k] != usize::MAX {
-                k = close[k];
+        let mut angles = 0;
+        while k < e {
+            match t(k) {
+                b"," if angles == 0 => break,
+                b"<" => angles += 1,
+                b">" if angles > 0 && t(k - 1) != b"-" => angles -= 1,
+                b"(" | b"[" | b"{" if close[k] != usize::MAX => k = close[k],
+                _ => {}
             }
             k += 1;
         }
@@ -9058,12 +9068,19 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let sm = x.m as usize;
         let it = &self.items[sm][x.i as usize];
         let what = match it.kind {
-            "struct" => "struct",
+            "struct" | "tuple struct" => "struct",
             "union" => "union",
             _ => return None,
         };
-        let fields = struct_fields(self.b, self.toks, self.close, it.at, self.mods[sm].1);
-        let hidden: Vec<&[u8]> = fields.iter().filter(|f| !self.visible(sm, &f.1, m)).map(|f| f.0).collect();
+        let hidden: Vec<std::borrow::Cow<'_, [u8]>> = if it.kind == "tuple struct" {
+            tuple_fields(self.b, self.toks, self.close, it.at)?.into_iter().enumerate()
+                .filter(|(_, vis)| !self.visible(sm, vis, m))
+                .map(|(i, _)| std::borrow::Cow::Owned(i.to_string().into_bytes())).collect()
+        } else {
+            struct_fields(self.b, self.toks, self.close, it.at, self.mods[sm].1).into_iter()
+                .filter(|(_, vis)| !self.visible(sm, vis, m))
+                .map(|(name, _)| std::borrow::Cow::Borrowed(name)).collect()
+        };
         if hidden.is_empty() {
             return None;
         }
@@ -9082,17 +9099,18 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 k = self.close[k + 1] + 1;
             }
             let s = if self.t(k) == b"r" && self.t(k + 1) == b"#" && self.is_id(k + 2) { k + 2 } else { k };
-            if self.is_id(s) && (self.t(s + 1) == b":" && self.t(s + 2) != b":" || matches!(self.t(s + 1), b"," | b"}")) {
+            let number = it.kind == "tuple struct" && self.t(s).first().is_some_and(u8::is_ascii_digit);
+            if (self.is_id(s) || number) && (self.t(s + 1) == b":" && self.t(s + 2) != b":" || matches!(self.t(s + 1), b"," | b"}")) {
                 let f = self.t(s);
                 named.push(f);
-                if hidden.contains(&f) && first.is_none() {
+                if hidden.iter().any(|field| field.as_ref() == f) && first.is_none() {
                     first = Some((s, msg(f), true));
                 }
             } else if self.t(k) == b"." && self.t(k + 1) == b"." {
                 rest = true;
                 // (`..base` of a literal takes the fields not named; a pattern's `..` reads none)
                 if self.t(k + 2) != b"}" && k + 2 < e && first.is_none() {
-                    if let Some(f) = hidden.iter().find(|f| !named.contains(f)) {
+                    if let Some(f) = hidden.iter().find(|f| !named.contains(&f.as_ref())) {
                         first = Some((k + 2, msg(f), true));
                     }
                 }
@@ -9107,7 +9125,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             k += 1;
         }
         // (a literal without `..base` that leaves out a field it may not see; not a union's, which names one)
-        if !pattern && !rest && what == "struct" && hidden.iter().any(|f| !named.contains(f)) {
+        if !pattern && !rest && what == "struct" && hidden.iter().any(|f| !named.contains(&f.as_ref())) {
             return Some((segs[0], format!("cannot construct `{}` with struct literal syntax due to private fields", String::from_utf8_lossy(name)), false));
         }
         first
