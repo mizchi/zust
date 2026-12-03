@@ -1,6 +1,8 @@
 # Crates surveyed besides the top N, or again with other features: name, features (comma-separated; `-default` turns
-# the default features off; empty: the defaults), category, why. `survey.py list` adds them to crates.tsv with their
-# latest stable version, after the top N. Every row must build with rustc on x86_64 Linux.
+# the default features off; empty: the defaults), category, why, optional `top`. `survey.py list` adds them to crates.tsv
+# with their latest stable version, after the top N. With `top`, it sets the features of an existing top-N row instead.
+# Every row must build with rustc on x86_64 Linux.
+derive_more	from	helpers	the crate requires at least one derive feature; probe its From derive	top
 tokio	full	async	the async runtime as applications use it (the top-N row has tokio's default features: none)
 serde	derive	serialization	serde as most crates depend on it (its derive macros re-exported)
 clap	derive	cli-log-errors	clap as most programs depend on it
