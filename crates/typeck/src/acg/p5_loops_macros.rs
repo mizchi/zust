@@ -2339,7 +2339,7 @@ impl Cx<'_> {
             };
             return Ok(Some((Some(v), Ty::U64)));
         }
-        // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)`
+        // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)` / `_mut`
         // (not `Vec::from_raw_parts(ptr, len, cap)` / `String::from_raw_parts`: the prelude's)
         let owner = p.segs.len() >= 2 && matches!(p.segs[p.segs.len() - 2].name.as_str(), "Vec" | "String");
         // (and `ptr::slice_from_raw_parts(p, n)` / `_mut`, safe: the same pair as a `*const [T]` / `*mut [T]`)
@@ -2347,16 +2347,26 @@ impl Cx<'_> {
         // (not a program's fn of the name: `S::slice_from_raw_parts(..)` of its own type, or a free fn `from_raw_parts`.
         // Looked up only for these names: the path's lookup (PPath::of, fn_by_p) is not free, and this runs for every
         // call of a path; for each one it cost the traits KPI 0.08%)
-        let own_fn = || (p.segs.len() == 1 && self.prog.index.contains_key(&name)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
-        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
+        let own_fn = || (p.segs.len() == 1 && (self.lookup(&name).is_some() || self.prog.index.contains_key(&name)))
+            || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
+        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
             if !raw {
                 self.check_unsafe_op(&name, p.pos)?;
             }
-            if name == "from_utf8_unchecked" {
-                let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+            // (`str::from_utf8_unchecked_mut(b)`: the same bytes as a `&mut str`)
+            if name.starts_with("from_utf8_unchecked") {
+                if cargs.len() != 1 {
+                    return err(SP, format!("`{name}` takes 1 argument"));
+                }
+                let m = name.ends_with("_mut");
+                let u8s = Ty::Ref(m, intern(Ty::Slice(intern(Ty::U8))));
                 let (v, t) = self.expr(&cargs[0], Some(u8s))?;
                 self.same(SP, t, u8s)?;
-                return Ok(Some((v, Ty::Ref(false, intern(Ty::Str)))));
+                let text = Ty::Ref(m, intern(Ty::Str));
+                if self.rg_on() && let Some((_, regions)) = self.rt_expr(&cargs[0]) {
+                    self.rg.calls.insert(c as *const Expr as usize, (text, regions));
+                }
+                return Ok(Some((v, text)));
             }
             if cargs.len() != 2 {
                 return err(SP, format!("`{name}` takes 2 arguments"));
@@ -2804,6 +2814,9 @@ impl Cx<'_> {
         if p.global && p.segs.first().is_some_and(|s| s.name == "crate") {
             return err(SP, "global paths cannot start with `crate` (E0433)");
         }
+        if q.is_none() && let Some(ci) = self.prog.root_const(p) {
+            return self.const_value(e, ci, _expected);
+        }
         // (`<fn(&u8) as Foo>::ASSOC`: the type must implement the trait, with its regions)
         if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
             self.rg_qpath_obligation(e);
@@ -3193,6 +3206,9 @@ impl Cx<'_> {
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
         if qself.is_none() && p.segs.len() >= 2 {
+            if let Some(ci) = self.prog.root_const(p) {
+                return Some(ci);
+            }
             if let Some(q) = self.strip_mods_path(p) {
                 let qe = Expr::Path(None, q);
                 if let Some(ci) = self.const_of_inner(&qe) {
@@ -3305,11 +3321,10 @@ impl Cx<'_> {
                 None
             };
             let base = match ty {
-                Some(Ty::Struct(sid)) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
                 // the vector names below still find the impl's const under another of its names)
                 Some(_) if crate::simd_sig::vector_name(&a).is_some() && !self.prog.struct_index.contains_key(&a) => Some(a.clone()),
-                Some(t) => Some(self.prog.tn(t)),
+                Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
             if let Some(&ci) = self.prog.const_index.get(&format!("{base}::{n}")) {

@@ -106,6 +106,34 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
 }
 
 #[test]
+fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    let input = dir.join("main.rs");
+    let target = dir.join("target");
+    std::fs::write(&manifest, "bin app main.rs\n").unwrap();
+    let valid = "fn main() {}\n#[cfg(any())] fn hidden() { let _ = 0; }\n";
+    std::fs::write(&input, valid).unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+
+    assert_eq!(session.build_workspace(&crates, &target).unwrap().linked, 1);
+    assert_eq!(session.build_workspace(&crates, &target).unwrap().linked, 0);
+
+    let changed = valid.replace("= 0;", "=  ;");
+    assert_eq!(valid.len(), changed.len());
+    std::fs::write(&input, changed).unwrap();
+    let error = session.build_workspace(&crates, &target).err().unwrap();
+    assert!(error.contains("main.rs:2:") && error.contains("expected an expression"), "{error}");
+
+    std::fs::write(&input, valid).unwrap();
+    assert_eq!(session.build_workspace(&crates, &target).unwrap().linked, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_harness_mode_changes_fingerprint() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_test_mode_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

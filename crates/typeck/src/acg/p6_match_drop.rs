@@ -790,15 +790,32 @@ impl Cx<'_> {
         Ok((None, Ty::Unit))
     }
 
-    /// A path pattern that names a constant: a const of the program's (`Num::ZERO`) or a primitive type's
-    /// (`u8::MAX`)
-    pub(crate) fn path_const_pat(&self, p: &Path) -> bool {
-        if p.segs.len() != 2 {
-            return false;
-        }
+    /// Whether a path pattern names a constant.
+    fn path_const_pat(&self, p: &Path) -> bool {
+        let [ty, item] = p.segs.as_slice() else { return false };
         let e = Expr::Path(None, p.clone());
-        self.const_of(&e).is_some()
-            || Ty::from_suffix(&p.segs[0].name).is_some_and(|t| crate::program::prim_assoc_const(t, &p.segs[1].name).is_some())
+        if let Some(ci) = self.const_of(&e) {
+            return self.prog.consts[ci as usize].stat.is_none();
+        }
+        Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
+    }
+
+    fn validate_const_pattern(&self, ty: Ty) -> R<()> {
+        if let Ty::Struct(sid) = self.strip_refs(ty) {
+            if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
+                return err(SP, "cannot use unions in constant patterns".to_string());
+            }
+        }
+        if let Some(bad) = self.non_structural(ty, 0) {
+            return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
+        }
+        if let Ty::Dyn(_) = self.strip_refs(ty) {
+            return err(SP, format!("`{}` cannot be used in patterns", self.prog.tn(self.strip_refs(ty))));
+        }
+        if self.has_fn_or_raw_ptr(ty, 0) {
+            return err(SP, "function pointers and raw pointers not derived from integers in patterns behave unpredictably".to_string());
+        }
+        Ok(())
     }
 
     pub(crate) fn no_variant_msg(&self, p: &Path) -> String {
@@ -1386,15 +1403,16 @@ impl Cx<'_> {
                 }
                 Ok(())
             }
-            // (`Num::ZERO => ..` / `u8::MAX`: a path to a constant, not a variant, is equal to its value)
             Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
                 let t = p.ty();
-                let (v, _) = self.read(p);
                 let ce = self.keep_expr(Expr::Path(None, path.clone()));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
-                let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
-                self.require(cond, fail);
+                self.validate_const_pattern(ct)?;
+                if let (Some(v), Some(c)) = (self.read(p).0, c) {
+                    let cond = self.eq_at(v, c, t, SP)?;
+                    self.require(cond, fail);
+                }
                 Ok(())
             }
             // (`X => ..` with `const X: u64 = !0 as u16 as u64;` / `const FOO: &[u8] = b"foo";`: equal to its value)
@@ -1421,20 +1439,7 @@ impl Cx<'_> {
                     return err(SP, format!("match bindings cannot shadow statics (E0530): `{n}`"));
                 }
                 let ct = c.ty;
-                if let Ty::Struct(sid) = self.strip_refs(ct) {
-                    if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
-                        return err(SP, "cannot use unions in constant patterns".to_string());
-                    }
-                }
-                if let Some(bad) = self.non_structural(ct, 0) {
-                    return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
-                }
-                if let Ty::Dyn(_) = self.strip_refs(ct) {
-                    return err(SP, format!("`{}` cannot be used in patterns", self.prog.tn(self.strip_refs(ct))));
-                }
-                if self.has_fn_or_raw_ptr(ct, 0) {
-                    return err(SP, "function pointers and raw pointers not derived from integers in patterns behave unpredictably".to_string());
-                }
+                self.validate_const_pattern(ct)?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
                 // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
@@ -2616,7 +2621,7 @@ impl Cx<'_> {
             }
             // (and `**self` of a Deref type whose target is unsized, `(**self).partial_cmp(other)` of bytes' BytesMut:
             // borrowed through its place, `*self.deref()`)
-            if op == "*" && self.unsized_deref_method(x).is_some() {
+            if op == "*" && self.unsized_deref_method(x, self.bk.place_mut).is_some() {
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, None);
             }

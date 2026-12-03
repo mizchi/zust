@@ -4332,6 +4332,18 @@ fn errors_at(src: &str, exp: &[(usize, &str)], what: &str) {
 }
 
 #[test]
+fn unchecked_utf8_conversions_borrow_the_input() {
+    errors_at(r#"fn shared<'a>(bytes: &'a [u8; 1]) -> &'static str {
+    unsafe { std::str::from_utf8_unchecked(&bytes[..]) }
+}
+fn mutable<'a>(bytes: &'a mut [u8; 1]) -> &'static mut str {
+    unsafe { std::str::from_utf8_unchecked_mut(&mut bytes[..]) }
+}
+fn main() {}
+"#, &[(2, "'a` must outlive `'static"), (5, "'a` must outlive `'static")], "slice to string lifetime");
+}
+
+#[test]
 fn part29_drop_temporaries() {
     // (a temporary whose type implements `Drop` lives to the end of its statement, also where it is a field access's
     // base or a method's receiver (`D(&*v).0.len()`, `D(&*v).iter()`), and a loop's header's to the end of the loop

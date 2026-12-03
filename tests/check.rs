@@ -2,6 +2,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
+    let src = r#"
+use std::ops::Deref;
+trait Target {}
+struct Inner;
+impl Target for Inner {}
+struct Wrapper(Inner);
+impl Deref for Wrapper {
+    type Target = dyn Target;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+fn borrow(wrapper: &mut Wrapper) -> &mut dyn Target { &mut **wrapper }
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 11);
+    assert!(errors[0].msg.contains("without `DerefMut` (E0596)"), "{errors:?}");
+}
+
+#[test]
 fn dynamic_formatters_check_the_receiver_type_and_object_lifetime() {
     let cases = [
         (r#"
@@ -204,6 +225,32 @@ fn constants_checked_where_defined() {
     assert!(d.iter().all(|d| d.msg.starts_with("mismatched types")), "{d:?}");
     let fixed = src.replace("300u16", "200").replace("[1, 2]", "[1, 2, 3]").replace("\"abc\"", "b\"abc\"");
     assert!(s.check(&fixed).is_empty(), "{:?}", s.check(&fixed));
+}
+
+#[test]
+fn const_context_rejects_non_const_calls() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const BAD: u8 = runtime();
+const fn bad() -> u8 {
+    runtime()
+}
+fn main() { let _ = const { runtime() }; }
+"#);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6]) {
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+        assert!(diagnostic.msg.contains("cannot call non-const function `runtime`"), "{diagnostic:?}");
+        assert!(diagnostic.msg.ends_with("(E0015)"), "{diagnostic:?}");
+    }
+
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const fn id<T>(value: T) -> T { value }
+const GOOD: u8 = id(7u8);
+const fn make_fn() -> fn() -> u8 { || runtime() }
+fn main() { let _ = (GOOD, make_fn()()); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -798,6 +845,25 @@ fn unused_import_after_attributes() {
     assert_eq!(first(src), Some((4, "unused import: `std::fs`".to_string())));
     assert_eq!(first("#![deny(unused_imports)]\n#[cfg(FALSE)]\nuse std::fs;\nfn main() {}\n"), None);
     assert_eq!(first("#![deny(unused_imports)]\n#[allow(unused_imports)]\nuse std::fs;\nfn main() {}\n"), None);
+}
+
+#[test]
+fn must_use_discarded_values() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (statement, message) in [
+        ("(7, (Ok::<(), ()>(()),));", "unused `Result` in tuple element"),
+        ("[Ok::<(), ()>(()); 1];", "unused array of `Result`"),
+        ("&true;", "unused borrow"),
+        ("true && false;", "unused logical operation"),
+    ] {
+        let source = format!("#![deny(unused_must_use)]\nfn main() {{\n    {statement}\n}}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.starts_with(message)), "{diagnostics:?}");
+    }
+
+    let source = "#![deny(unused_must_use)]\nstruct Wrapper(Result<(), ()>);\nfn main() {\n    Wrapper(Ok(()));\n    (7, &true);\n    [Ok::<(), ()>(()); 0];\n    let _ = true && false;\n}";
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -1679,6 +1745,15 @@ fn unresolved_imports() {
 }
 
 #[test]
+fn qualified_const_patterns_require_resolved_paths() {
+    let src = "mod known { pub mod nested { pub const KEY: i32 = 7; } }\n\
+               fn main() { let _ = match 7 { crate::missing::nested::KEY => true, _ => false }; }";
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    assert_eq!(errors.first().map(|error| error.line), Some(2), "{errors:?}");
+}
+
+#[test]
 fn field_privacy() {
     // (E0451 / E0616: a field a module may not see, in a struct literal or pattern, a `..base`, an access; each
     // expected line, column and message is rustc 1.100's on the same source, in both editions; None where rustc
@@ -2059,6 +2134,22 @@ fn bare_return_at_its_keyword() {
     }
     let src = "fn c(n: u8) -> u8 {\n    match n {\n        0 => return \"x\",\n        k => k,\n    }\n}\nfn main() { c(0); }\n";
     assert_eq!(first(src), at(3, 21, "mismatched types: expected `u8`, found `&str`"), "with a value");
+}
+
+#[test]
+fn blanket_impls_must_prove_iterator_supertraits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(src);
+    let src = "trait Ext: Iterator + Sized + ExactSizeIterator {}\nimpl<I: Iterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 2);
+    assert!(errors[0].msg.contains("I: ExactSizeIterator"), "{errors:?}");
+    let src = "trait Ext: Iterator {}\nimpl<I: DoubleEndedIterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let src = "trait Ext: IntoIterator {}\nimpl<I: Iterator<Item = u8>> Ext for I {}\nfn main() {}\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// An impl is for a type only when the type meets the impl's bounds, its where clauses' too (issue #2): nested goals of
@@ -2691,6 +2782,25 @@ fn calls_of_the_fn_traits_methods() {
     assert_ne!(first("#![feature(fn_traits)]\nfn main() {\n    let f = || ();\n    f.call(());\n}\n").map(|d| d.2), e(4, 7).map(|d| d.2), "enabled");
     assert_eq!(first("trait Call { fn call(&self, _x: ()) {} }\nimpl Call for u8 {}\nfn main() {\n    1u8.call(());\n}\n"), None, "the program's");
     assert_eq!(first("trait FnLike { fn call(&self); }\nfn c<F: FnLike>(f: F) {\n    f.call();\n}\nfn main() {}\n"), None, "a trait of the program's named Fn..");
+    let handlers = r#"
+        trait Handler { fn call(self) -> u8; }
+        impl<F: FnOnce() -> u8> Handler for F {
+            fn call(self) -> u8 { self() }
+        }
+        fn named<H: Handler>(handler: H) -> u8 { handler.call() }
+        fn opaque(handler: impl Handler) -> u8 { handler.call() }
+        fn main() {
+            assert_eq!(named(|| 6u8), 6u8);
+            assert_eq!(opaque(|| 7u8), 7u8);
+        }
+    "#;
+    assert_eq!(first(handlers), None, "a program trait used with a closure");
+    assert_eq!(
+        first("fn invoke(f: impl Fn()) { f.call(()); }\nfn main() { invoke(|| ()); }"), e(1, 29),
+        "an unstable method of an argument-position impl Fn",
+    );
+    let callable = "trait Callable where Self: Fn() {}\nimpl<F: Fn()> Callable for F {}\nfn invoke<F: Callable>(f: F) { f.call(()); }\nfn main() { invoke(|| ()); }";
+    assert_eq!(first(callable), e(3, 34), "a Fn bound inherited through where Self");
 }
 
 #[test]
@@ -2774,7 +2884,7 @@ fn returns_ranges_and_receivers_rustc_rejects() {
     assert_eq!(first("const X: () = {\n    return;\n};\nfn main() {}\n"), e(2, ret), "a const's block");
     assert_eq!(first("enum Bug {\n    V1 = return [0][0],\n}\nfn main() {}\n"), e(2, ret), "a discriminant");
     assert_eq!(first("fn main() {\n    [(); return];\n}\n"), e(2, ret), "a repeat's length");
-    assert_eq!(first("const F: fn() -> u8 = || { return 1; };\nconst G: u8 = { fn g() -> u8 { return 2; } g() };\nfn main() {}\n"), None, "a closure's or a fn's body in a const");
+    assert_eq!(first("const F: fn() -> u8 = || { return 1; };\nconst G: u8 = { const fn g() -> u8 { return 2; } g() };\nfn main() {}\n"), None, "a closure's or a fn's body in a const");
     let no_end = "inclusive range with no end (E0586)";
     assert_eq!(first("fn main() {\n    let v = [1, 2, 3];\n    let x = &v[1..=];\n}\n"), e(3, no_end), "an index");
     assert_eq!(first("fn main() {\n    for _ in 1..= {}\n}\n"), e(2, no_end), "a for loop's head");
@@ -3560,6 +3670,80 @@ fn extern_statics_in_a_static_value() {
 /// parentheses included): each constant's, used or not, not only the first one a fn reads; one that reads such a
 /// constant has no error of its own
 #[test]
+fn evaluated_constant_panics_and_assertions_are_reported() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+const BAD: () = std::panic!("message");
+const _: () = { assert!(false); };
+const fn bad() -> u8 { core::panic!("const fn") }
+const VIA_FN: u8 = bad();
+const _: () = assert!(true);
+const SAFE: u8 = if true { 7 } else { panic!("untaken") };
+const TODO: () = todo!("detail");
+const FLAG: bool = false;
+const _: () = assert!(!FLAG == true);
+const _: () = assert!(!(FLAG | false));
+const _: () = assert!(!{ FLAG } == true);
+const _: () = assert!(!{ let value = false; value } == true);
+const _: () = assert!(!{ let flag: bool = { let value = FLAG; value }; flag });
+const _: () = assert!({ let mut value = false; value = !value; value });
+const _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);
+const _: () = assert!(!(false,).0 == true);
+const _: () = assert!(![false; 1][0]);
+const _: () = assert!(!*&FLAG);
+struct Record { flag: bool }
+const _: () = assert!(!(Record { flag: false }).flag == true);
+trait Flag { const OFF: bool; }
+impl Flag for Record { const OFF: bool = false; }
+const _: () = assert!(!<Record as Flag>::OFF);
+const fn flip(value: bool) -> bool {
+    let mut local = value;
+    local = !local;
+    local
+}
+const _: () = assert!(flip(false) == true);
+struct Flags;
+impl Flags { const OFF: bool = false; }
+const _: () = assert!(!Flags::OFF == true);
+const _: () = assert!(!(true,).0 == true);
+fn main() {}
+"#;
+    let errors = check(src);
+    let diagnostics = errors.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [
+        (2, "evaluation panicked: message (E0080)"),
+        (3, "assertion failed (E0080)"),
+        (5, "evaluation panicked: const fn (E0080)"),
+        (8, "evaluation panicked: not yet implemented: detail (E0080)"),
+        (34, "assertion failed (E0080)"),
+    ]);
+
+    let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
+    let errors = check(shadowed);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn constant_index_out_of_bounds_reports_e0080() {
+    let src = r#"
+const EMPTY: [u8; 0] = [];
+const SLICE: &[u8] = &[];
+const A: u8 = EMPTY[1];
+const B: u8 = (&SLICE)[1];
+const C: u8 = [9; 0][0];
+static D: u8 = [][0];
+const E: u8 = b""[0];
+const OK: u8 = [9; 1][0];
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    let lines = errors.iter().filter(|d| d.msg.contains("the length is 0") && d.msg.contains("E0080"))
+        .map(|d| d.line).collect::<Vec<_>>();
+    assert_eq!(lines, [4, 5, 6, 7, 8], "{errors:?}");
+}
+
+#[test]
 fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let all = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
@@ -3567,6 +3751,8 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     };
     let e = |l: usize, c: usize, m: &str| (l, c, format!("{m} (E0080)"));
     let over = |l: usize, c: usize, op: &str| e(l, c, &format!("attempt to compute `{op}`, which would overflow"));
+    let src = "enum E {\n    OK = 1,\n    BAD = 1 << 99,\n}\nfn main() {}\n";
+    assert_eq!(all(src), vec![e(3, 11, "attempt to shift left by `99_i32`, which would overflow")]);
     // (rustc 1.97's errors and places)
     assert_eq!(all("const A: u8 = u8::MAX + 1;\nconst B: i32 = 1 / 0;\nfn main() { let _ = (A, B); }\n"), vec![over(1, 15, "u8::MAX + 1_u8"), e(2, 16, "attempt to divide `1_i32` by zero")], "the issue's");
     let src = "const C: u8 = 200 + 100;\nconst D: i32 = i32::MIN / -1;\nconst E: u32 = 5 % 0;\nconst F: i8 = 0 - 1 - 127 - 1;\nfn main() { let _ = (C, D, E, F); }\n";
@@ -3806,6 +3992,45 @@ fn no_rules_expected_at_the_furthest_token_a_rule_reaches() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let d = s.check("macro_rules! outer {\n    (#[$outer:meta]) => ()\n}\nouter! {\n    //! Inner\n}\nfn main() {}\n");
     assert_eq!(d.first().map(|d| (d.line, d.msg.as_str())), Some((5, "no rules expected `!`")), "{d:?}");
+}
+
+#[test]
+fn integer_ranges_in_exhaustiveness_and_usefulness() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let exhaustive = r#"
+        const CUT: i8 = -4 - 1;
+        fn main() {
+            match (-9i8, true) {
+                (i8::MIN..CUT, _) => {}
+                (CUT..=i8::MAX, true) => {}
+                (CUT..=i8::MAX, false) => {}
+            }
+            match u128::MAX {
+                0..u128::MAX => {}
+                u128::MAX => {}
+            }
+        }
+    "#;
+    let errors = check(exhaustive);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
+    let errors = check(guarded);
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+
+    let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
+    let errors = check(unreachable);
+    assert!(errors.iter().any(|d| d.msg.contains("unreachable pattern")), "{errors:?}");
+}
+
+#[test]
+fn byte_literals_participate_in_integer_pattern_checks() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check("fn main() { match 0u8 { b'a' => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns")), "{errors:?}");
+
+    let errors = check("#![deny(unreachable_patterns)]\nfn main() { match b'a' { b'a' => {}, 97 => {}, _ => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("unreachable pattern")), "{errors:?}");
 }
 
 #[test]

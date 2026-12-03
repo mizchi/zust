@@ -96,12 +96,14 @@ impl<'p> Cx<'p> {
         // (the callee's body is typed and compiled with the traits in scope where it is written: Program::blanket_method)
         let _scope = self.prog.scope_guard(body_id);
         let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
+        let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
+        let gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         let cached = self.inl.inferred.lock().unwrap().get(&target).cloned();
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
                 let ((lets, _, _), margs, texts, ambiguous) =
-                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params_of(self.prog, f, root, body_id));
+                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
                 if ambiguous.is_some() {
                     // Compile the callee at its own source location.
                     return Ok(None);
@@ -132,6 +134,8 @@ impl<'p> Cx<'p> {
         self.origin = user_origin.unwrap_or(caller_origin);
         let s_ipb = self.index_panic_block.take();
         let s_caller = std::mem::replace(&mut self.caller_loc, false);
+        let s_const_fn = std::mem::replace(&mut self.const_fn, self.prog.sigs[body_id as usize].is_const);
+        let s_const_initializer = std::mem::take(&mut self.const_initializer);
         let s_self = std::mem::replace(&mut self.self_sid, env.self_sid);
         let s_sret = std::mem::replace(&mut self.sret, if sret { args.first().copied() } else { None });
         let s_lets = std::mem::replace(&mut self.lets, lets);
@@ -141,12 +145,14 @@ impl<'p> Cx<'p> {
         let s_root = std::mem::replace(&mut self.root, root);
         let s_edition = std::mem::replace(&mut self.edition, self.prog.edition_of_fn(root));
         // (the callee's own: its parameters declared as its type parameters, and a closure's captures that are root's)
-        let mut gargs = generic_args_of(self.prog, &f.sig.params, root);
+        let mut gargs = generic_args_of(self.prog, &f.sig.params, root, root == body_id);
         if root != body_id {
             gargs.extend(super::capture_generic_args(self.prog, root, body_id));
         }
         let s_gargs = std::mem::replace(&mut self.generic_args, gargs);
-        let s_gparams = std::mem::replace(&mut self.gen_params, gen_params_of(self.prog, f, root, body_id));
+        let s_gparams = std::mem::replace(&mut self.gen_params, gen_params);
+        let s_distinguish = std::mem::replace(&mut self.distinguish_bound_receivers, distinguish_bound_receivers);
+        let s_bound_call = std::mem::take(&mut self.bound_call);
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
         let s_cix = std::mem::take(&mut self.closure_ix);
@@ -180,6 +186,8 @@ impl<'p> Cx<'p> {
         self.overflow_checks = s_ovf;
         self.index_panic_block = s_ipb;
         self.caller_loc = s_caller;
+        self.const_fn = s_const_fn;
+        self.const_initializer = s_const_initializer;
         self.self_sid = s_self;
         self.sret = s_sret;
         self.lets = s_lets;
@@ -190,6 +198,8 @@ impl<'p> Cx<'p> {
         self.edition = s_edition;
         self.generic_args = s_gargs;
         self.gen_params = s_gparams;
+        self.distinguish_bound_receivers = s_distinguish;
+        self.bound_call = s_bound_call;
         self.gen_lets = s_glets;
         self.gen_pending = s_gpend;
         self.closure_ix = s_cix;

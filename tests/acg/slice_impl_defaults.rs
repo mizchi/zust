@@ -110,7 +110,31 @@ struct W {
     a: [i64; 3],
 }
 
+trait Width<T> {
+    fn width(&self) -> usize { std::mem::size_of::<T>() }
+}
+
+impl Width<u16> for [u8; 4] {}
+impl Width<u32> for [u8; 8] {}
+impl Width<u64> for [i32] {}
+
+fn default_byte_array<const N: usize>() -> [u8; N]
+where
+    [u8; N]: Default,
+{
+    Default::default()
+}
+
 fn main() {
+    let first = default_byte_array();
+    let _: [_; 4] = first;
+    assert_eq!(Width::width(&first), 2);
+    let second = default_byte_array();
+    assert_eq!(Width::width(&second), 4);
+    let _: [_; 8] = second;
+    let storage: &[i32] = &[0, 1, 2];
+    assert_eq!(Width::width(storage), 8);
+
     let s: &[u8] = &[1, 2, 3];
     println!("{} {}", s.count(), s.twice());
     let a = [4i64, 5, 6];

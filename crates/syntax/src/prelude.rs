@@ -371,6 +371,9 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
                     // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
                     ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
+                    // (a range's `len`, `bounds.len()`: with the trait, or for a program that seems to hold a range in a
+                    // variable (`__range_len`), without the other iterators' impls)
+                    ["impl", "ExactSizeIterator", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_len"),
                     // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
                     _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
                     _ => None,
@@ -1704,6 +1707,14 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether the text reads a field `start` or `end`, as a range's are read: `r.start`, not a method `r.start()` or a
+/// longer name, `s.starts_with(..)`
+fn range_field(src: &str) -> bool {
+    [".start", ".end"].iter().any(|f| {
+        src.match_indices(f).any(|(i, m)| !src[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '('))
+    })
+}
+
 /// Whether the program names an Rc / Arc of a str or a slice: `Rc<str>`, `Arc<[u8]>`, as the byte index finds them
 /// written plainly, or spelled with a turbofish or spaces (`Arc::<str>::from`, `Arc <str>`), looked for only where the
 /// source has such a spelling at all
@@ -2607,6 +2618,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at_mut_checked", "__exr_slice_split_at_mut_checked"),
         ("to_owned", "__exr_slice_to_vec"),
         ("eq_ignore_ascii_case", "__exr_slice_eq_ignore_ascii_case"),
+        ("is_ascii", "__exr_slice_is_ascii"),
     ] {
         if need.contains(m) {
             need.insert(f);
@@ -2766,8 +2778,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
-    if sc.has("Range<") && sc.has(".len()") {
-        need.insert("ExactSizeIterator");
+    let mut range_len = false;
+    if need.contains("len") && sc.has(".len()") {
+        if sc.has("Range<") {
+            need.insert("ExactSizeIterator");
+        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
+            // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`
+            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable. The ranges' impls alone)
+            need.insert("__range_len");
+            range_len = true;
+        }
     }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
@@ -3313,7 +3333,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // Iterator's (default) methods only when Iterator is used (the max of `a.max(b)` does not look them up)
             if let ItemKind::TraitMember(h) = it.kind {
-                if !iter_lib && is_iterator_trait(h as usize) {
+                // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
+                if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
                 }
                 // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
@@ -3332,7 +3353,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
                 // (declarations of Hash / Hasher and so on only when the trait's name is needed: not by names like `fn write`)
                 if let Some(tn) = gated_trait(h as usize) {
-                    if !need.contains(tn) || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes")) {
+                    // (ExactSizeIterator also for a range's `len` alone)
+                    let wanted = need.contains(tn) || (range_len && tn == "ExactSizeIterator");
+                    if !wanted || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes")) {
                         continue;
                     }
                 }
@@ -3340,7 +3363,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // (impls such as `impl Read for &[u8]` also only when the trait's name is needed)
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
-                    if !need.contains(tn) {
+                    if !need.contains(tn) && !(tn == "__range_len" && need.contains("ExactSizeIterator")) {
                         continue;
                     }
                 }

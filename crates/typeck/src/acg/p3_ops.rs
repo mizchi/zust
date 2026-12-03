@@ -2021,23 +2021,29 @@ impl Cx<'_> {
         Some(d)
     }
 
-    /// The trait method that takes `*x` to a slice or str place.
-    pub(crate) fn unsized_deref_method(&self, e: &Expr) -> Option<(&'static str, &'static str)> {
+    /// The trait method that takes `*x` to an unsized place, with its return type.
+    pub(crate) fn unsized_deref_method(&self, e: &Expr, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
         let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
         if self.vec_fields(sid).is_some() {
             return None;
         }
         let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
         let find = |name, tr| {
-            self.trait_candidate_where(&format!("{base}::{name}"), tr, |id| {
-                self.self_fits(id, t) && matches!(self.prog.sigs[id as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
-            })
+            let id = self.trait_candidate_where(&format!("{base}::{name}"), tr, |id| {
+                self.self_fits(id, t) && matches!(self.prog.sigs[id as usize].ret, Ty::Ref(_, target) if target.is_unsized())
+            })?;
+            let sig = &self.prog.sigs[id as usize];
+            if !self.prog.has_param(sig.ret) {
+                return Some(sig.ret);
+            }
+            let mut sol = vec![None; sig.generics.len()];
+            self.prog.match_ty(sig.self_ty?, t, &mut sol);
+            Some(self.prog.partial_subst(sig.ret, &sol))
         };
-        if self.bk.place_mut && find("deref_mut", "DerefMut").is_some() {
-            Some(("deref_mut", "DerefMut"))
-        } else {
-            find("deref", "Deref").map(|_| ("deref", "Deref"))
+        if mutable && let Some(ret) = find("deref_mut", "DerefMut") {
+            return Some(("deref_mut", "DerefMut", ret));
         }
+        find("deref", "Deref").map(|ret| ("deref", "Deref", ret))
     }
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
@@ -2188,6 +2194,17 @@ impl Cx<'_> {
         let bt = base_ty.map(|t| self.strip_refs(t));
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
+        if matches!(base_ty, Some(Ty::Struct(_)))
+            && let Some((method, trait_name, ret)) = self.unsized_deref_method(base, m)
+            && matches!(ret, Ty::Ref(mut_ref, Ty::Str | Ty::Slice(_)) if !m || mut_ref)
+            && !self.prog.has_param(ret)
+        {
+            let deref = self.keep_expr(mcall(paren(base), method, vec![]));
+            let key = deref as *const Expr as usize;
+            self.lets.insert(key, ret);
+            self.explicit_traits.insert(key, trait_name.to_string());
+            return self.slice_range(deref, rg, m);
+        }
         // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
         if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
             if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
@@ -2429,7 +2446,7 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
         // (`[0; _]`: the length the expected array type has)
         let infer = matches!(strip_paren(len), Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_");
@@ -2483,18 +2500,26 @@ impl Cx<'_> {
             self.rg_repeat_copy(x);
         }
         let t = Ty::Array(intern(elem), n);
+        // The operand has been evaluated and type checked. A discarded repeat with no drop glue needs no storage.
+        if discard && !self.needs_drop(elem) {
+            return Ok((None, t));
+        }
         let base = self.temp(t);
         let (size, _) = self.prog.size_align(elem);
+        if size == 0 {
+            return Ok((Some(base), t));
+        }
+        let bytes = u64::from(size) * u64::from(n);
         // (an array of a constant integer (`[0u8; 24]`): written 8 bytes at a time, the values side by side)
         // (small arrays per element: accessed at the element width, so the slot's elements can become variables (SROA))
         // (large ones (over 256 bytes) loop: `[0u8; 4_000_000_000]` does not become a sequence of writes)
-        if let (Some(c), true) = (v.and_then(|v| self.iconst_of(v)), elem.is_int() && size <= 4 && size * n >= 8 && n > 16 && (size as u64) * (n as u64) <= 256) {
+        if let (Some(c), true) = (v.and_then(|v| self.iconst_of(v)), elem.is_int() && size <= 4 && n > 16 && bytes <= 256) {
             let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
             let mut pat = 0u64;
             for k in 0..(8 / size) {
                 pat |= ((c as u64) & mask) << (k * size * 8);
             }
-            let total = size * n;
+            let total = bytes as u32;
             let mut fl = MemFlagsData::new();
             fl.set_notrap();
             let mut off = 0;

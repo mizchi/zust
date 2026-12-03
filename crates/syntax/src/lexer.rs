@@ -5217,18 +5217,24 @@ fn renames_std(src: &str) -> bool {
             if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
                 continue;
             }
-            if !b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()) {
+            if !b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/') {
                 continue;
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
-            if !(r.starts_with("Option::") || r.starts_with("Result::")
-                || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::"))))
-            {
+            let standard_root = r.starts_with("Option::") || r.starts_with("Result::")
+                || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::")));
+            if !standard_root && !r.starts_with(['{', '/']) {
                 continue;
             }
             let stmt = &r[..r.find(';').unwrap_or(r.len())];
             let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
+                return true;
+            }
+            if !standard_root {
+                continue;
+            }
             if stmt.match_indices(" as ").any(|(j, _)| stmt[j + 4..].trim_start().starts_with(|c: char| c.is_alphabetic())) {
                 return true;
             }
@@ -5265,6 +5271,46 @@ fn unaliased_file_copy_import_keeps_its_module() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn unaliased_future_type_imports_keep_their_module() {
+    for (import, name, path) in [
+        ("use std::future::{Future, Ready};", "Ready", "::std::future::Ready"),
+        ("use {std::future::Ready};", "Ready", "::std::future::Ready"),
+        ("use ::core::r#future::{r#Pending};", "Pending", "::core::future::Pending"),
+    ] {
+        let source = format!("{import}\nfn f(_: {name}<u8>) {{}}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains(&format!("fn f(_: {path}<u8>)")), "{renamed}");
+    }
+    let source = "use std::future::{Ready as R, Future}; type Output = <R<u8> as Future>::Output;";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("<::std::future::Ready<u8> as Future>::Output"), "{renamed}");
+}
+
+#[cfg(test)]
+#[test]
+fn future_type_imports_respect_block_local_structs() {
+    let source = "use std::future::Ready;\nfn future() -> Ready<u8> { loop {} }\n\
+                  fn main() { let r: Ready = Ready { x: 3 }; struct Ready { x: u8 } }\n\
+                  fn values() { fn Ready() -> u8 { 3 } let _ = Ready(); }\n\
+                  fn unit() { struct Ready; let _: Ready = Ready; }\n\
+                  fn generic<Ready>(value: Ready) -> Ready { value }\n\
+                  fn separate() { macro_rules! Ready { () => { 1 } } let (Ready @ _,) = (3,); let _ = Ready!() + Ready; }";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("future::Ready<u8>"), "{renamed}");
+    assert!(renamed.contains("let r: Ready = Ready { x: 3 }; struct Ready { x: u8 }"), "{renamed}");
+    assert!(renamed.contains("fn Ready() -> u8 { 3 } let _ = Ready();"), "{renamed}");
+    assert!(renamed.contains("struct Ready; let _: Ready = Ready;"), "{renamed}");
+    assert!(renamed.contains("fn generic<Ready>(value: Ready) -> Ready"), "{renamed}");
+    assert!(renamed.contains("macro_rules! Ready { () => { 1 } } let (Ready @ _,) = (3,); let _ = Ready!() + Ready;"), "{renamed}");
+}
+
+fn is_standard_future_type(path: &[u8]) -> bool {
+    matches!(path.strip_prefix(b"::").unwrap_or(path),
+        b"std::future::Ready" | b"core::future::Ready" | b"std::future::Pending" | b"core::future::Pending")
+}
+
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
 /// than the one zustc reads that bare name as, or 0: fmt's and io's `Result` / `Error` and thread's `Result` (`use
 /// core::fmt::{Formatter, Result};` makes `Result` fmt's alias, which has no parameters, not the prelude's enum). The
@@ -5279,6 +5325,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
+        (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,
         _ => 0,
@@ -5387,7 +5434,8 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         src.contains("r#")
     } else {
         src.match_indices('#').any(|(at, _)| {
-            at > 0 && s[at - 1] == b'r' && (s[at + 1..].starts_with(b"fs") || s[at + 1..].starts_with(b"copy"))
+            at > 0 && s[at - 1] == b'r'
+                && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
     let mut toks = tokenize(s);
@@ -5605,7 +5653,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    if renamed.is_empty() && !variant_aliases && !src.contains(" as ") && !(std_renames || renames_std(src)) {
+    let module_consts: LSet<(usize, &[u8])> = defs.iter()
+        .filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
+        .map(|d| (d.1, d.0.as_slice()))
+        .collect();
+    if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
+    {
         return None;
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
@@ -6527,7 +6581,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
-                && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
+                && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // Keep imports of shared function names tied to the module they name.
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
@@ -6543,6 +6597,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {
                 let mut full = vec![];
+                let future_type = matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
+                    && module == b"future" && matches!(name[0].as_slice(), b"Ready" | b"Pending"));
+                if future_type {
+                    full.extend_from_slice(b"::");
+                }
                 for (i, seg) in path.iter().enumerate() {
                     if i > 0 {
                         full.extend_from_slice(b"::");
@@ -6555,7 +6614,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     [_, sync, atomic] => sync == b"sync" && atomic == b"atomic",
                     _ => false,
                 };
-                let ns = if std_sync_module {
+                let ns = if std_sync_module || future_type {
                     NS_TYPE
                 } else if shadows {
                     shadow_ns
@@ -6853,7 +6912,10 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     {
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
         // is the local)
-        let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
+        let std_path = |nn: &[u8]| {
+            let nn = nn.strip_prefix(b"::").unwrap_or(nn);
+            [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p))
+        };
         let renamed_names: Vec<&[u8]> = renamed
             .iter()
             .map(|r| r.1.as_slice())
@@ -6869,6 +6931,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let has_value_aliases = !value_variant_aliases.is_empty();
     let has_record_aliases = !record_variant_paths.is_empty();
+    let future_type_imports: LSet<&[u8]> = imports.iter().map(|(_, name, path)| (name, path))
+        .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
+        .filter(|(_, path)| is_standard_future_type(path))
+        .map(|(name, _)| bare_name(name)).collect();
+    let track_block_values = has_value_aliases || !future_type_imports.is_empty();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -6884,13 +6951,14 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 let kw = tok(k);
                 let base_type = matches!(kw, b"enum" | b"trait" | b"type" | b"union");
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
-                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type);
-                let value_item = has_value_aliases && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
+                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
+                let value_item = track_block_values && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
-                let ty = base_type || atomic_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
-                let value = value_item && value_variant_aliases.contains(tok(name))
+                let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
+                let value = value_item && (value_variant_aliases.contains(tok(name)) || future_type_imports.contains(tok(name)))
                     // A const generic is scoped to its own item.
                     && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
                     && item_ns(k, name) & NS_VALUE != 0;
@@ -7084,6 +7152,10 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 continue;
             }
         }
+        let external_std_macro = || {
+            leading && segs.len() == 2 && matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
+                && is_std_macro(std::str::from_utf8(&segs[1]).unwrap_or(""))
+        };
         if segs.len() >= 2 {
             // 接頭辞のいちばん長いモジュールから見る
             let mut done = false;
@@ -7104,6 +7176,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     let w = if cut + 1 < segs.len() {
                         NS_TYPE
                     } else if macro_ns[j] {
+                        // A leading standard macro path names the external crate beside a source module of that name.
+                        if external_std_macro() {
+                            done = true;
+                            break;
+                        }
                         NS_MACRO
                     } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
                         NS_TYPE
@@ -7113,6 +7190,16 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     if let Some(nn) = names.lookup_from(sc, m, &segs[cut], w) {
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
+                        done = true;
+                    } else if cut + 1 == segs.len() && w & NS_VALUE != 0 && !module_consts.is_empty()
+                        && let GlobHit::Own(owner) = names.item_at(m, m, &segs[cut], NS_VALUE)
+                        && module_consts.contains(&(owner, segs[cut].as_slice()))
+                    {
+                        // Keep this a path in a pattern, where a bare lowercase name
+                        // could introduce a binding instead of testing the constant.
+                        let mut nn = b"crate::".to_vec();
+                        nn.extend_from_slice(&segs[cut]);
+                        repl.push((start, j, nn));
                         done = true;
                     }
                     break;
@@ -7261,10 +7348,18 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // (`::f` / `::E::V` whose first segment names no module: an item of the crate root, as in 2015; in a crate
             //  module (a dependency's), that crate's root, where its items are renamed `dep__E`)
             let nn = if leading {
-                names.lookup(crate_root(sc), n, w)
+                names.lookup(crate_root(sc), n, w).filter(|_| !(macro_ns[j] && external_std_macro()))
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
+            // These future types always need a type argument and have no publicly accessible value constructor.
+            let nn = nn.filter(|name| {
+                !is_standard_future_type(name)
+                    || is_sym(k + 1, b':') && is_sym(k + 2, b':')
+                    || is_sym(k + 1, b'<') && turbofish_end(&toks, s, k + 1).is_some_and(|end| {
+                        toks.get(end + 1).is_none_or(|next| next.0 == 1 || matches!(&s[next.1..next.2], b"where" | b"as"))
+                    })
+            });
             // A named-field variant supplies a record constructor or pattern. Its alias can
             // independently name a local value, including in a field binding or condition.
             let nn = nn.filter(|name| {
@@ -7321,6 +7416,50 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let mut t = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(n)).into_bytes();
             t.extend_from_slice(tok(*start));
             repl.push((*start, *start, t));
+        }
+    }
+    if !renamed_map.is_empty() && src.contains("no_mangle") {
+        for (n, scope, def) in &defs {
+            let head = def - 1;
+            if !is_id(head, b"fn") {
+                continue;
+            }
+            if !renamed_map.contains_key(&(*scope, n.clone())) {
+                continue;
+            }
+            let mut start = qualifiers_start(&toks, s, head);
+            if start > 0 && is_id(start - 1, b"pub") {
+                start -= 1;
+            } else if start > 0 && is_sym(start - 1, b')')
+                && let Some(open) = (0..start - 1).rev().find(|&i| is_sym(i, b'('))
+                && open > 0 && is_id(open - 1, b"pub")
+            {
+                start = open - 1;
+            }
+            let mut no_mangle = None;
+            let mut explicit = false;
+            while start > 0 && is_sym(start - 1, b']') {
+                let end = start - 1;
+                let mut depth = 1;
+                let Some(open) = (0..end).rev().find(|&i| {
+                    depth += i32::from(is_sym(i, b']')) - i32::from(is_sym(i, b'['));
+                    depth == 0
+                }) else { break };
+                if open == 0 || !is_sym(open - 1, b'#') {
+                    break;
+                }
+                let name = if open + 2 < end && is_id(open + 1, b"unsafe") && is_sym(open + 2, b'(') { open + 3 } else { open + 1 };
+                if name < end && is_id(name, b"no_mangle") {
+                    no_mangle = Some(name);
+                }
+                explicit |= name < end && is_id(name, b"export_name");
+                start = open - 1;
+            }
+            if !explicit && let Some(name) = no_mangle {
+                // Rename Rust's path without changing the native symbol.
+                let original = std::str::from_utf8(n).ok()?;
+                repl.push((name, name, format!("export_name = {original:?}").into_bytes()));
+            }
         }
     }
     if repl.is_empty() {
@@ -8219,10 +8358,7 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
 fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
-    let mut q = kw;
-    while q >= 1 && (toks[q - 1].0 == 2 || ["unsafe", "async", "const", "extern", "default", "safe"].iter().any(|w| id(q - 1, w.as_bytes()))) {
-        q -= 1;
-    }
+    let q = qualifiers_start(toks, s, kw);
     if q >= 1 && id(q - 1, b"pub") {
         return true;
     }
@@ -8236,6 +8372,17 @@ fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
         return j >= 1 && id(j - 1, b"pub") && !only_self;
     }
     false
+}
+
+fn qualifiers_start(toks: &[(u8, usize, usize)], s: &[u8], mut kw: usize) -> usize {
+    while kw > 0 {
+        let (kind, start, end) = toks[kw - 1];
+        if kind != 2 && (kind != 0 || !matches!(&s[start..end], b"unsafe" | b"async" | b"const" | b"extern" | b"default" | b"safe")) {
+            break;
+        }
+        kw -= 1;
+    }
+    kw
 }
 
 /// Whether token q is in the head of an `if` / `while` / `match` / `for .. in` (lexer tokens, s their text), back to

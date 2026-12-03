@@ -1,0 +1,51 @@
+name: Self-host
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/selfhost.yml
+      - .cargo/**
+      - Cargo.*
+      - build.rs
+      - crates/**
+      - src/**
+      - tests/minclif.rs
+      - tests/selfhost/build_minclif.py
+      - tests/selfhost_minclif.sh
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/selfhost.yml
+      - .cargo/**
+      - Cargo.*
+      - build.rs
+      - crates/**
+      - src/**
+      - tests/minclif.rs
+      - tests/selfhost/build_minclif.py
+      - tests/selfhost_minclif.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhost-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_RELEASE_LTO: "off"
+
+jobs:
+  minclif:
+    name: Self-host minclif
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build seed compiler
+        run: time cargo build --locked --release --bin zustc
+      - name: Compile and test the self-hosted backend
+        run: time tests/selfhost_minclif.sh

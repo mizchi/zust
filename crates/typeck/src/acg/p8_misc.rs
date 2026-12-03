@@ -992,7 +992,9 @@ impl Cx<'_> {
             return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", self.prog.consts[ci as usize].name));
         }
         EVALUATING.with(|v| v.borrow_mut().push(ci));
+        let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
+        self.const_initializer = saved;
         EVALUATING.with(|v| {
             v.borrow_mut().pop();
         });
@@ -1070,6 +1072,17 @@ impl Cx<'_> {
                 }
                 ty
             };
+            if let (Some((params, ret)), Ty::Fn(f)) = (&decl.fn_bound, self_ty)
+                && params.len() == f.params.len()
+            {
+                // A bound such as `F: FnOnce() -> T` identifies T from the callable's signature.
+                let mut candidate = sol.clone();
+                if params.iter().zip(&f.params).all(|(&pat, &arg)| prog.match_ty_exact(pat, arg, &mut candidate))
+                    && prog.match_ty_exact(*ret, f.ret, &mut candidate)
+                {
+                    sol = candidate;
+                }
+            }
             let value_ty = decl.value_ty.map(|ty| prog.partial_subst(ty, &sol)).filter(|&ty| !prog.has_param(ty));
             let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
             Some((self_ty, value_ty, bound))

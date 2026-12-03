@@ -173,6 +173,8 @@ impl Cx<'_> {
             "strip_suffix" if self.slice_recv(mc_recv) => Some(("__exr_slice_strip_suffix", false)),
             // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
             "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
+            // (`[u8]::is_ascii`, data-encoding's `output.is_ascii()`)
+            "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));

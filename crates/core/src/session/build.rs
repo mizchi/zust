@@ -141,6 +141,11 @@ impl Session {
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
         let mut live = a.prog.reachable(&a.refs);
+        if a.archive {
+            for (id, seen) in live.iter_mut().enumerate() {
+                *seen |= a.archive_fn(id);
+            }
+        }
         let mut user_live: Vec<u32> = (0..a.prog.names.len()).filter(|&i| live[i] && concrete(&a.prog, i) && !a.is_ext(i as u32)).map(|i| i as u32).collect();
         let insts = Mutex::new(Insts::new(&a.prog));
         let mut blobs: FxMap<u32, Blob> = FxMap::default();
@@ -148,8 +153,15 @@ impl Session {
         let mut graph = ObjectGraph::default();
         let mut roots: Vec<u32> = user_live.iter().copied().filter(|&id| {
             let s = &a.prog.sigs[id as usize];
-            s.is_main || s.export
+            s.is_main || s.export || a.archive_fn(id as usize)
         }).collect();
+        let mut static_roots = if a.archive {
+            a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
+                (c.stat.is_some() && a.archive_export(c.item)).then_some(id as u32)
+            }).collect()
+        } else {
+            Vec::new()
+        };
         let mut wave = user_live.clone();
         // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
         // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
@@ -175,7 +187,7 @@ impl Session {
             v.dedup();
             v
         };
-        while !wave.is_empty() {
+        while !wave.is_empty() || !static_roots.is_empty() {
             let cur = wave.clone();
             let mut misses = vec![];
             let mut keys: FxMap<u32, Key> = FxMap::default();
@@ -286,7 +298,7 @@ impl Session {
                 gdone[g as usize] = true;
             }
             if wave.is_empty() {
-                roots = graph.follow(a, &self.ctx, &insts, &blobs, roots)?;
+                roots = graph.follow(a, &self.ctx, &insts, &blobs, roots, std::mem::take(&mut static_roots))?;
                 for &f in &roots {
                     if (f as usize) < live.len() && !live[f as usize] {
                         live[f as usize] = true;
@@ -306,7 +318,7 @@ impl Session {
         emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, self.opts.module_writer)
     }
 
-    /// Makes an executable from source. Does not link if the .o is the same as last time
+    /// Builds the crate's native or WebAssembly output from source.
     pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
@@ -344,19 +356,31 @@ impl Session {
         // (and the output was linked from that object: not older than it)
         // (a regular file: a directory at the output path is not an executable)
         let mtime = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-        // (and readable: an output with mode 000 is relinked; opened only once it is a regular file, as a FIFO's open
-        // would block)
+        // Open the regular output only after checking its metadata so a FIFO cannot block the build.
+        // The object can be byte-identical when switching between an executable and an archive.
         let same = std::fs::read(&obj_path).is_ok_and(|old| old == obj)
             && matches!((mtime(output), mtime(&obj_path)), (Some(e), Some(o)) if e >= o)
-            && std::fs::File::open(output).is_ok();
+            && std::fs::File::open(output).is_ok_and(|mut f| {
+                use std::io::Read;
+                let mut header = [0; 8];
+                match f.read_exact(&mut header) {
+                    Ok(()) => (header == *b"!<arch>\n") == a.archive,
+                    Err(_) => false,
+                }
+            });
         if same {
             tm.lap("link", "skipped (object unchanged)".to_string());
         } else {
             std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
-            let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
-            let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
-            objs.extend(libs.iter().map(|l| l.as_path()));
-            let used = crate::link::link_many(self.opts.linker.as_deref(), &objs, output)?;
+            let used = if a.archive {
+                write_archive(&obj_path, output)?;
+                "ar".to_string()
+            } else {
+                let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
+                let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
+                objs.extend(libs.iter().map(|l| l.as_path()));
+                crate::link::link_many(self.opts.linker.as_deref(), &objs, output)?
+            };
             rep.linked = true;
             tm.lap("link", used);
         }
@@ -365,6 +389,52 @@ impl Session {
         }
         Ok(rep)
     }
+}
+
+impl Analysis {
+    fn archive_fn(&self, id: usize) -> bool {
+        self.archive && self.prog.item_of[id].is_some_and(|it| self.archive_export(it))
+    }
+
+    fn archive_export(&self, item: u32) -> bool {
+        if !self.archive || item >= self.prog.prelude_from || self.ext_items[item as usize] {
+            return false;
+        }
+        let item = &self.items[item as usize];
+        let text = &self.src[item.start..item.end];
+        leading_pub(text).is_some_and(|at| !crate::cfg::trim_trivia(&text[at + 3..]).starts_with('('))
+    }
+}
+
+/// Start a fresh archive so removed members cannot survive a rebuild. Replace
+/// the output only once the archiver has produced a complete file.
+fn write_archive(obj: &std::path::Path, output: &std::path::Path) -> R<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let obj = std::path::absolute(obj).map_err(|e| e.to_string())?;
+    let output = std::path::absolute(output).map_err(|e| e.to_string())?;
+    let parent = output.parent().ok_or("archive output has no parent directory")?;
+    let dir = loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".zust-archive-{}-{serial}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    };
+    let temp = dir.join("archive.a");
+    let result = (|| {
+        let status = std::process::Command::new("ar").arg("crs").arg(&temp).arg(&obj).status()
+            .map_err(|e| format!("failed to run ar: {e}"))?;
+        if !status.success() {
+            return Err(format!("ar failed: {status}"));
+        }
+        std::fs::rename(&temp, &output).map_err(|e| format!("{}: {e}", output.display()))
+    })();
+    let _ = std::fs::remove_file(&temp);
+    let _ = std::fs::remove_dir(&dir);
+    result
 }
 
 /// Compiles one fn (instance)
@@ -383,10 +453,22 @@ struct ObjectGraph {
 }
 
 impl ObjectGraph {
-    fn follow(&mut self, a: &Analysis, ctx: &CrateCtx, insts: &Mutex<Insts>, blobs: &FxMap<u32, Blob>, mut functions: Vec<u32>) -> R<Vec<u32>> {
+    fn follow(&mut self, a: &Analysis, ctx: &CrateCtx, insts: &Mutex<Insts>, blobs: &FxMap<u32, Blob>, mut functions: Vec<u32>, mut statics: Vec<u32>) -> R<Vec<u32>> {
         let mut missing = vec![];
-        let mut statics = vec![];
-        while let Some(f) = functions.pop() {
+        loop {
+            while let Some(ci) = statics.pop() {
+                if self.statics.contains_key(&ci) || a.is_ext_static(ci) {
+                    continue;
+                }
+                let c = &a.prog.consts[ci as usize];
+                if c.expr.starts_with(crate::parse::EXTERN_STATIC_SYM) || matches!(c.name.as_str(), "__EXR_TRAP_TABLE" | "__EXR_EXE_TABLE")
+                    || (ctx.lib.is_some() && matches!(c.name.as_str(), "__EXR_CALLER" | "__EXR_CALLER_TAB")) {
+                    continue;
+                }
+                self.read_static(a, insts, ci, &mut statics, &mut functions)
+                    .map_err(|e| format!("in static `{}`: {e}", c.name))?;
+            }
+            let Some(f) = functions.pop() else { break };
             if !self.functions.insert(f) {
                 continue;
             }
@@ -404,18 +486,6 @@ impl ObjectGraph {
                 }
             }
             functions.extend(b.vtables.iter().flatten().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
-            while let Some(ci) = statics.pop() {
-                if self.statics.contains_key(&ci) || a.is_ext_static(ci) {
-                    continue;
-                }
-                let c = &a.prog.consts[ci as usize];
-                if c.expr.starts_with(crate::parse::EXTERN_STATIC_SYM) || matches!(c.name.as_str(), "__EXR_TRAP_TABLE" | "__EXR_EXE_TABLE")
-                    || (ctx.lib.is_some() && matches!(c.name.as_str(), "__EXR_CALLER" | "__EXR_CALLER_TAB")) {
-                    continue;
-                }
-                self.read_static(a, insts, ci, &mut statics, &mut functions)
-                    .map_err(|e| format!("in static `{}`: {e}", c.name))?;
-            }
         }
         for f in &missing {
             self.functions.remove(f);
@@ -602,6 +672,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         todo.extend(prog.const_index.get("__EXR_CALLER").copied());
         todo.extend(prog.const_index.get("__EXR_CALLER_TAB").copied());
     }
+    if a.archive {
+        todo.extend(graph.statics.keys().copied());
+    }
     todo.sort_unstable();
     todo.dedup();
     let mut done_static: FxSet<u32> = FxSet::default();
@@ -670,7 +743,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         let n0 = datas.len();
         place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
         // (a library's statics are exported)
-        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) {
+        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
                 d.3 = true;
             }
@@ -724,7 +797,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             })
             .collect();
         let s = &prog.sigs.get(uid as usize);
-        let global = insts.get(uid).is_none() && s.is_some_and(|s| s.is_main || s.export);
+        let global = insts.get(uid).is_none() && (s.is_some_and(|s| s.is_main || s.export)
+            || a.archive && prog.item_of[uid as usize].is_some_and(|it| a.archive_export(it)));
         text_end = (text_end + 15) / 16 * 16;
         fn_off.push((uid, text_end));
         text_end += blob.code.len() as u64;
@@ -834,7 +908,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         if let Some(l) = &ctx.lib {
             bytes[8..16].copy_from_slice(&(crate_tag(l) as u64).to_le_bytes());
         }
-        datas.push((tname, bytes, rs, true));
+        // Standalone archives' code reads its own table, including when several archives are linked together.
+        datas.push((tname, bytes, rs, !a.archive));
     }
     match writer {
         Some(w) => w(&funcs, &datas),
@@ -1892,9 +1967,16 @@ impl Session {
             h.add(&self.opts.backend_id());
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
-            h.add(&loaded[i].as_ref().unwrap().0);
-            for f in &loaded[i].as_ref().unwrap().1.files {
+            let (text, map) = loaded[i].as_mut().unwrap();
+            h.add(text);
+            for f in &map.files {
                 h.add(f);
+            }
+            let disabled_items = std::mem::take(&mut map.disabled_items);
+            // The configured text has spaces in place of these items. Include
+            // their written syntax so an edit of the same length is checked.
+            for text in disabled_items.iter().flat_map(|file| file.texts()) {
+                h.add(text);
             }
             for &j in &deps {
                 h.add(&crates[j].name);
@@ -1914,6 +1996,13 @@ impl Session {
                 }
                 rep.crates.push((c.name.clone(), BuildReport::default()));
                 continue;
+            }
+            if let Some(e) = disabled_items.iter().find_map(crate::srcmap::DisabledItems::error) {
+                if checking {
+                    prep_err[i].get_or_insert(e);
+                } else {
+                    return Err(e);
+                }
             }
             stale.push((i, fp));
         }
@@ -2135,6 +2224,8 @@ impl Session {
                         Err(e) => return Err(format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e))),
                     }
                 };
+                let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                let exp = crate::macros::lower_std_macro_aliases(&exp, crate_module).unwrap_or(exp);
                 let stub = crate::stub::interface_text(&exp);
                 if !self.opts.no_cache {
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{exp}{stub}", exp.len()));

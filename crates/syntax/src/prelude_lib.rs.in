@@ -2821,7 +2821,7 @@ fn __core_from_utf8<G>(b: &[u8]) -> Result<&str, Utf8Error> {
 }
 
 // The caller guarantees that the bytes are UTF-8. The string borrows the same mutable slice.
-unsafe fn __core_from_utf8_unchecked_mut(b: &mut [u8]) -> &mut str {
+unsafe fn __core_from_utf8_unchecked_mut<'a>(b: &'a mut [u8]) -> &'a mut str {
     unsafe { &mut *(b as *mut [u8] as *mut str) }
 }
 
@@ -4385,6 +4385,30 @@ impl ExactSizeIterator for Range<i32> {
 impl ExactSizeIterator for Range<isize> {
     fn len(&self) -> usize {
         if self.start < self.end { (self.end as usize).wrapping_sub(self.start as usize) } else { 0 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<u8> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<i8> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<u16> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<i16> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
     }
 }
 
@@ -18512,6 +18536,18 @@ fn __exr_slice_eq_ignore_ascii_case<G>(a: &[u8], b: &[u8]) -> bool {
     let mut i = 0;
     while i < a.len() {
         if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// `[u8]::is_ascii`: every byte below 0x80
+fn __exr_slice_is_ascii<G>(a: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] >= 0x80 {
             return false;
         }
         i += 1;

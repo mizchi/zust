@@ -66,13 +66,7 @@ impl Hasher for KeyState {
             }
         }
         while i + 8 <= bytes.len() {
-            let mut w = 0u64;
-            let mut j = 0;
-            while j < 8 {
-                w |= (bytes[i + j] as u64) << (8 * j);
-                j += 1;
-            }
-            self.word(w);
+            self.word(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
             i += 8;
         }
         while i < bytes.len() {
