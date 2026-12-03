@@ -6410,8 +6410,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                             "{" => { depth -= 1; depth == 0 }
                             _ => false,
                         }).filter(|&body| {
-                            let attrs = leading_attrs(text).len();
-                            (0..body).any(|k| tokens[k].1 >= attrs && token(k) == "fn" && tokens.get(k + 1).is_some_and(|t| t.0 == 0))
+                            let header = leading_attrs(text).len();
+                            extern_block(text.as_bytes(), header)
+                                || (0..body).any(|k| tokens[k].1 >= header && token(k) == "fn" && tokens.get(k + 1).is_some_and(|t| t.0 == 0))
                         }).map(|k| it.start + tokens[k].2)
                     } else {
                         None

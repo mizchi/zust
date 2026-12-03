@@ -1184,12 +1184,15 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m {}\nfn main() {}"), error(2));
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m { #![allow(unused_attributes)] }\nfn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] #[cfg(any())] mod m {}\nfn main() {}"), None);
-    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), crate_name = \"example\")] pub(crate) mod r#gen {}\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), no_std)] pub(crate) mod r#gen {}\nfn main() {}"),
+        Some((2, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![no_std]`".into())));
     assert_eq!(check("#![deny(unused_attributes)]\nmacro_rules! unused { () => { #[crate_name = \"example\"] mod m {} }; }\nfn main() {}"), None);
     assert_eq!(check("#[crate_name = \"example\"] fn main() { #![deny(unused_attributes)] }"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\nstruct S;\n#[crate_name = \"example\"] impl S { #![allow(unused_attributes)] fn f() {} }\nfn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] trait Tr { #![allow(unused_attributes)] fn f(); }\nfn main() {}"), None);
     assert_eq!(check("#[crate_name = \"example\"] trait Tr { #![deny(unused_attributes)] fn f(); }\nfn main() {}"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] extern \"C\" { #![allow(unused_attributes)] }\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"] unsafe extern \"C\" { # /* lint */ ! [deny(unused_attributes)] }\nfn main() {}"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] #[crate_name = \"example\"] fn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), doc = \"docs\", allow(unused_attributes))] #[crate_name = \"example\"] fn main() {}"), None);
     let configured_module = "#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }";
