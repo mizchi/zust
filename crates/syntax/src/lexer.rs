@@ -7323,6 +7323,50 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             repl.push((*start, *start, t));
         }
     }
+    if !renamed_map.is_empty() && src.contains("no_mangle") {
+        for (n, scope, def) in &defs {
+            let head = def - 1;
+            if !is_id(head, b"fn") {
+                continue;
+            }
+            if !renamed_map.contains_key(&(*scope, n.clone())) {
+                continue;
+            }
+            let mut start = qualifiers_start(&toks, s, head);
+            if start > 0 && is_id(start - 1, b"pub") {
+                start -= 1;
+            } else if start > 0 && is_sym(start - 1, b')')
+                && let Some(open) = (0..start - 1).rev().find(|&i| is_sym(i, b'('))
+                && open > 0 && is_id(open - 1, b"pub")
+            {
+                start = open - 1;
+            }
+            let mut no_mangle = None;
+            let mut explicit = false;
+            while start > 0 && is_sym(start - 1, b']') {
+                let end = start - 1;
+                let mut depth = 1;
+                let Some(open) = (0..end).rev().find(|&i| {
+                    depth += i32::from(is_sym(i, b']')) - i32::from(is_sym(i, b'['));
+                    depth == 0
+                }) else { break };
+                if open == 0 || !is_sym(open - 1, b'#') {
+                    break;
+                }
+                let name = if open + 2 < end && is_id(open + 1, b"unsafe") && is_sym(open + 2, b'(') { open + 3 } else { open + 1 };
+                if name < end && is_id(name, b"no_mangle") {
+                    no_mangle = Some(name);
+                }
+                explicit |= name < end && is_id(name, b"export_name");
+                start = open - 1;
+            }
+            if !explicit && let Some(name) = no_mangle {
+                // Rename Rust's path without changing the native symbol.
+                let original = std::str::from_utf8(n).ok()?;
+                repl.push((name, name, format!("export_name = {original:?}").into_bytes()));
+            }
+        }
+    }
     if repl.is_empty() {
         return None;
     }
@@ -8219,10 +8263,7 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
 fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
-    let mut q = kw;
-    while q >= 1 && (toks[q - 1].0 == 2 || ["unsafe", "async", "const", "extern", "default", "safe"].iter().any(|w| id(q - 1, w.as_bytes()))) {
-        q -= 1;
-    }
+    let q = qualifiers_start(toks, s, kw);
     if q >= 1 && id(q - 1, b"pub") {
         return true;
     }
@@ -8236,6 +8277,17 @@ fn pub_before(toks: &[(u8, usize, usize)], s: &[u8], kw: usize) -> bool {
         return j >= 1 && id(j - 1, b"pub") && !only_self;
     }
     false
+}
+
+fn qualifiers_start(toks: &[(u8, usize, usize)], s: &[u8], mut kw: usize) -> usize {
+    while kw > 0 {
+        let (kind, start, end) = toks[kw - 1];
+        if kind != 2 && (kind != 0 || !matches!(&s[start..end], b"unsafe" | b"async" | b"const" | b"extern" | b"default" | b"safe")) {
+            break;
+        }
+        kw -= 1;
+    }
+    kw
 }
 
 /// Whether token q is in the head of an `if` / `while` / `match` / `for .. in` (lexer tokens, s their text), back to
