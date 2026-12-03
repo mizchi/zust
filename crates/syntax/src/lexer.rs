@@ -5237,6 +5237,9 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
+            if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
+                return true;
+            }
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
@@ -5265,6 +5268,19 @@ fn unaliased_file_copy_import_keeps_its_module() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn unaliased_future_type_imports_keep_their_module() {
+    for (import, name) in [
+        ("use std::future::{Future, Ready};", "Ready"),
+        ("use ::core::r#future::{r#Pending};", "Pending"),
+    ] {
+        let source = format!("{import}\nfn f(_: {name}<u8>) {{}}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains(&format!("future::{name}<u8>")), "{renamed}");
+    }
+}
+
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
 /// than the one zustc reads that bare name as, or 0: fmt's and io's `Result` / `Error` and thread's `Result` (`use
 /// core::fmt::{Formatter, Result};` makes `Result` fmt's alias, which has no parameters, not the prelude's enum). The
@@ -5279,6 +5295,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
+        (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,
         _ => 0,
@@ -5387,7 +5404,8 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         src.contains("r#")
     } else {
         src.match_indices('#').any(|(at, _)| {
-            at > 0 && s[at - 1] == b'r' && (s[at + 1..].starts_with(b"fs") || s[at + 1..].starts_with(b"copy"))
+            at > 0 && s[at - 1] == b'r'
+                && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
     let mut toks = tokenize(s);
