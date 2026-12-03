@@ -5389,7 +5389,18 @@ impl Cx<'_> {
             (false, false, _) => "RangeFull",
         };
         let &base = self.prog.struct_index.get(name)?;
-        if name == "RangeFull" { Some(Ty::Struct(base)) } else { self.prog.instantiate(base, vec![Ty::Usize]).ok().map(Ty::Struct) }
+        if name == "RangeFull" {
+            return Some(Ty::Struct(base));
+        }
+        let endpoint = lo.iter().chain(hi.iter()).find_map(|e| {
+            let t = self.peek(e)?;
+            // Unsuffixed integer literals use the ordinary usize range unless a bound supplies its type.
+            match strip_paren(e) {
+                Expr::Lit(text, _) if t == Ty::I32 && !text.ends_with("i32") => None,
+                _ => Some(t),
+            }
+        }).unwrap_or(Ty::Usize);
+        self.prog.instantiate(base, vec![endpoint]).ok().map(Ty::Struct)
     }
 
     /// `a..b` / `a..=b` as a value: the prelude's Range / RangeInclusive
