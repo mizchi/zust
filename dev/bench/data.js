@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796320190570,
+  "lastUpdate": 1796320194981,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -152920,6 +152920,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 195.516,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9635d45895ec76a6dd4ec7bf3bc242680f547d4e",
+          "message": "#86: support unsigned raw pointer distances (#732)\n\nSupport offset_from_unsigned in constant and runtime expressions, and load pointer receivers through references. Record the passing Rust UI test.",
+          "timestamp": "2026-12-04T02:42:35+09:00",
+          "tree_id": "888beb3a2c1fc9289a33cdb3c0730cf6fb049a81",
+          "url": "https://github.com/mizchi/zust/commit/9635d45895ec76a6dd4ec7bf3bc242680f547d4e"
+        },
+        "date": 1796320194549,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.729,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.478,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.309,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 19.845,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.494,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.432,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.869,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 302.811,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 195.234,
             "unit": "MiB"
           }
         ]
