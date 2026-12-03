@@ -3622,6 +3622,14 @@ const _: () = assert!(!{ let value = false; value } == true);
 const _: () = assert!(!{ let flag: bool = { let value = FLAG; value }; flag });
 const _: () = assert!({ let mut value = false; value = !value; value });
 const _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);
+const _: () = assert!(!(false,).0 == true);
+const _: () = assert!(![false; 1][0]);
+const _: () = assert!(!*&FLAG);
+struct Record { flag: bool }
+const _: () = assert!(!(Record { flag: false }).flag == true);
+trait Flag { const OFF: bool; }
+impl Flag for Record { const OFF: bool = false; }
+const _: () = assert!(!<Record as Flag>::OFF);
 const fn flip(value: bool) -> bool {
     let mut local = value;
     local = !local;
@@ -3631,6 +3639,7 @@ const _: () = assert!(flip(false) == true);
 struct Flags;
 impl Flags { const OFF: bool = false; }
 const _: () = assert!(!Flags::OFF == true);
+const _: () = assert!(!(true,).0 == true);
 fn main() {}
 "#;
     let errors = check(src);
@@ -3640,6 +3649,7 @@ fn main() {}
         (3, "assertion failed (E0080)"),
         (5, "evaluation panicked: const fn (E0080)"),
         (8, "evaluation panicked: not yet implemented: detail (E0080)"),
+        (34, "assertion failed (E0080)"),
     ]);
 
     let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
