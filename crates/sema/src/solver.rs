@@ -100,6 +100,11 @@ pub struct Solver<'p> {
     /// the variables of `mem::transmute` named as a value: an intrinsic, which has no fn pointer type, so none is
     /// inferred for it, nor for a generic fn's value it meets (`if c { transmute } else { other }`, E0308)
     pub intrinsic_vals: Vec<u32>,
+    /// an array whose length is a callee's const parameter (`[Mask<V>; BYTES]` of `fn from_teddy<const BYTES: usize,
+    /// V>() -> [Mask<V>; BYTES]`), made at a call: the array's variable → that parameter's variable, whose type is
+    /// `[(); N]` once the length is known (a const argument's form). The length the shape has is the callee's own
+    /// mark, which means nothing in the caller: a later use gives it (`Slim { teddy, masks }`, aho-corasick)
+    pub len_vars: crate::fxhash::FxMap<u32, u32>,
 }
 
 impl<'p> Solver<'p> {
@@ -137,6 +142,7 @@ impl<'p> Solver<'p> {
             unsize_later: vec![],
             gen_fns: vec![],
             intrinsic_vals: vec![],
+            len_vars: Default::default(),
         }
     }
 }
@@ -345,6 +351,11 @@ impl Solver<'_> {
         false
     }
 
+    fn is_closure_var(&mut self, v: u32) -> bool {
+        let r = self.find(v);
+        matches!(self.shape[r as usize], Some(Shape::Clo(..)))
+    }
+
     fn can_infer_array_length(&mut self, generic_elem: u32, concrete_elem: u32) -> bool {
         let elem = self.find(concrete_elem) as usize;
         self.int_lit[elem] || self.float_lit[elem] || self.resolve(generic_elem).is_some()
@@ -482,6 +493,31 @@ impl Solver<'_> {
                 }
             }
             (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
+            // (an array whose length is a callee's const parameter (len_vars): the other's length is that parameter's)
+            // (not an untyped closure's array, as below: `[|s| s.len()]` for `[F; N]` gives E0282)
+            (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m)))
+                if !self.len_vars.is_empty() && (self.len_vars.contains_key(&a) || self.len_vars.contains_key(&b)) && !self.is_closure_var(x) && !self.is_closure_var(y) =>
+            {
+                let (la, lb) = (self.len_vars.get(&a).copied(), self.len_vars.get(&b).copied());
+                match (la, lb) {
+                    (Some(p), Some(q)) => {
+                        self.link(a, b);
+                        self.unify(p, q);
+                    }
+                    (Some(p), None) => {
+                        self.link(a, b);
+                        let k = self.known(Ty::Array(intern(Ty::Unit), m));
+                        self.unify(p, k);
+                    }
+                    (None, Some(q)) => {
+                        self.link(b, a);
+                        let k = self.known(Ty::Array(intern(Ty::Unit), n));
+                        self.unify(q, k);
+                    }
+                    (None, None) => unreachable!(),
+                }
+                self.unify(x, y);
+            }
             (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m))) if n == m => {
                 self.link(a, b);
                 self.unify(x, y);
@@ -1129,7 +1165,17 @@ impl Solver<'_> {
             Some(Shape::Known(t)) => Some(t),
             Some(Shape::Ref(m, i)) => Some(Ty::Ref(m, intern(self.resolve(i)?))),
             Some(Shape::Bx(i)) => Some(Ty::Box(intern(self.resolve(i)?))),
-            Some(Shape::Arr(e, n)) => Some(Ty::Array(intern(self.resolve(e)?), n)),
+            Some(Shape::Arr(e, n)) => {
+                // (a callee's const parameter's length: what its variable became, see len_vars)
+                let n = match self.len_vars.get(&r).copied() {
+                    Some(lv) => match self.resolve(lv)? {
+                        Ty::Array(_, l) => l,
+                        _ => return None,
+                    },
+                    None => n,
+                };
+                Some(Ty::Array(intern(self.resolve(e)?), n))
+            }
             Some(Shape::Slc(e)) => Some(Ty::Slice(intern(self.resolve(e)?))),
             Some(Shape::Ptr(m, e)) => Some(Ty::Ptr(m, intern(self.resolve(e)?))),
             Some(Shape::Adt(b, st, l)) => {
@@ -1368,6 +1414,27 @@ impl Solver<'_> {
             }
             Ty::Array(e, n) => {
                 let i = self.known_g(*e, pv);
+                // (a length that is a const parameter of what is instantiated: its variable, see len_vars)
+                if n >= crate::types::CONST_LEN_BASE && !pv.is_empty() {
+                    let k = (n - crate::types::CONST_LEN_BASE) as usize;
+                    let lv = match pv.get(k).copied().flatten() {
+                        Some(v) => v,
+                        None => {
+                            let v = self.var();
+                            if pv.len() <= k {
+                                pv.resize(k + 1, None);
+                            }
+                            pv[k] = Some(v);
+                            v
+                        }
+                    };
+                    if let Some(Ty::Array(_, l)) = self.resolve(lv) {
+                        return self.with(Shape::Arr(i, l));
+                    }
+                    let a = self.with(Shape::Arr(i, n));
+                    self.len_vars.insert(a, lv);
+                    return a;
+                }
                 self.with(Shape::Arr(i, n))
             }
             Ty::Ptr(m, e) => {

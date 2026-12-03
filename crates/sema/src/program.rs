@@ -19,6 +19,39 @@ pub type R<T> = Result<T, String>;
 /// `zustc --test`'s entry point (zust_syntax::test_harness): the program's `main` when it is there
 pub const TEST_ENTRY: &str = "__zust_test_entry";
 
+/// A pre-2021 bare trait path keeps its lifetime arguments in the region summary.
+/// Once its name resolves to a trait, use the same type and slots as an explicit dyn object.
+fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+    let (name, inner, offset) = match (syn, *ty) {
+        (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) => (n, inner.as_ref(), 1),
+        (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) => (n, inner.as_ref(), 0),
+        (TySyn::App(b, args), Ty::Box(Ty::Dyn(n))) if b == "Box" && args.len() == 1 => (n, &args[0], 1),
+        _ => return,
+    };
+    let TySyn::Named(written) = inner else { return };
+    // An alias already resolves to a complete type. Its written lifetime
+    // arguments belong to the alias and must not be appended to the object.
+    if aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
+    let Some(codes) = slots.get(offset..).filter(|c| !c.is_empty()) else { return };
+    let names: Option<Vec<&str>> = codes.iter().map(|&c| match c {
+        R_STATIC => Some("'static"), R_ELIDED => Some("'_"), _ => lts.get(c as usize).map(String::as_str),
+    }).collect();
+    let Some(names) = names else { return };
+    let Some(text) = crate::parse::norm_tokens(&format!("{name}<{}>", names.join(", "))) else { return };
+    let mut named = Vec::new();
+    for &code in codes {
+        if (code as usize) < lts.len() && !named.contains(&code) { named.push(code); }
+    }
+    let inner = intern(Ty::Dyn(intern_str(&text)));
+    *ty = match ty { Ty::Ref(m, _) => Ty::Ref(*m, inner), Ty::Ptr(m, _) => Ty::Ptr(*m, inner), _ => Ty::Box(inner) };
+    slots.truncate(offset);
+    slots.push(R_DYN_DEFAULT);
+    if !named.is_empty() && named.len() < 16 {
+        slots.extend([R_DYN_ARGS, named.len() as u8]);
+        slots.extend(named);
+    }
+}
+
 /// The character collections that `str::split` accepts as a pattern.
 pub fn is_split_chars_pattern(ty: Ty) -> bool {
     matches!(ty, Ty::Array(Ty::Char, _) | Ty::Ref(false, Ty::Array(Ty::Char, _) | Ty::Slice(Ty::Char)))
@@ -57,6 +90,31 @@ impl FnSig {
     /// Whether it needs monomorphization (it is not compiled directly)
     pub fn is_generic(&self) -> bool {
         !self.generics.is_empty()
+    }
+
+    /// Whether the method's regions can be compared with the corresponding trait signature.
+    pub fn comparable_method_regions(&self) -> bool {
+        self.regions.as_deref().is_none_or(|r| {
+            let region = |c: u8| {
+                matches!(c, R_STATIC | R_ELIDED | R_ELIDED_ADT | R_DYN_DEFAULT)
+                    || (c >= r.outer && (c as usize) < r.lts.len())
+            };
+            r.outlives.is_empty() && r.ty_outlives.is_empty() && r.slots.iter().all(|codes| {
+                let mut codes = codes.as_slice();
+                while let Some((&code, rest)) = codes.split_first() {
+                    if code == R_DYN_ARGS {
+                        let Some((&len, args)) = rest.split_first() else { return false; };
+                        let Some((args, next)) = args.split_at_checked(len as usize) else { return false; };
+                        if !args.iter().copied().all(region) { return false; }
+                        codes = next;
+                    } else {
+                        if !region(code) { return false; }
+                        codes = rest;
+                    }
+                }
+                true
+            })
+        })
     }
 }
 
@@ -853,6 +911,9 @@ pub struct Program {
     pub trait_lt_supers: FxMap<String, (Vec<String>, Vec<String>)>,
     /// What a trait's `Self` must outlive (`trait Tr<'a>: 'a`): "static", or the index of the trait's lifetime parameter
     pub trait_self_outlives: FxMap<String, Vec<String>>,
+    /// For a trait's type parameter with a single lifetime bound, its default
+    /// object lifetime is that lifetime argument of the enclosing trait.
+    pub trait_object_defaults: FxMap<String, Vec<(usize, u8)>>,
     /// The program (not the prelude) has a static not declared `mut`: an assignment is checked against it
     pub any_immutable_static: bool,
     /// An alias of the program's names a lifetime that is not its own (`type S = &'static u8;`): see
@@ -1895,6 +1956,7 @@ impl Program {
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
             trait_self_outlives: FxMap::default(),
+            trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
             static_copy: FxSet::default(),
             static_self_consts: FxMap::default(),
@@ -2618,16 +2680,35 @@ impl Program {
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
+                // (the impl's const parameter in the type, `[MaybeUninit<T>; N]` (arrayvec): a hole too)
+                let impl_const = |e: &str| match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => e
+                        .strip_prefix("cannot find constant `")
+                        .and_then(|r| r.strip_suffix('`'))
+                        .is_some_and(|c| sums[h as usize].impl_generics.iter().any(|g| g.0 == c)),
+                    _ => false,
+                };
+                // (and one whose type names an impl parameter that a const or type of the program also names,
+                // `impl<const N: usize> S<N> { const A: [u8; N] = [0; N]; }` beside `const N: usize = 2;`: the
+                // parameter, not that const)
+                let names_param = || match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => {
+                        let ts = format!("{t:?}");
+                        sums[h as usize].impl_generics.iter().any(|g| names_word(&ts, &g.0))
+                    }
+                    _ => false,
+                };
+                let hole_ok = n.contains("::") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(");
                 p.consts[k].ty = match p.resolve(t) {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
-                    Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
+                    Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
+                    Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
-                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
-                    if !gn.is_empty() && only_tys {
+                    if !gn.is_empty() {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
                         let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
                         if (value_ty.is_some() || init_uses_params)
@@ -3023,6 +3104,14 @@ impl Program {
                         std::sync::Arc::new(r)
                     }),
                 });
+                if p.edition < 2021 {
+                    let f = p.sigs.last_mut().unwrap();
+                    if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
+                        for ((syn, ty), slots) in ss.params.iter().zip(&mut f.params).chain(std::iter::once((&ss.ret, &mut f.ret))).zip(&mut r.slots) {
+                            bare_sig_lifetimes(&p.aliases, syn, ty, slots, &r.lts);
+                        }
+                    }
+                }
                 if ss.panic_handler {
                     p.panic_handler = Some(p.names.len() as u32 - 1);
                 }
@@ -3093,6 +3182,14 @@ impl Program {
                 if let Some((_, so)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::SELF_OUTLIVES) {
                     p.trait_self_outlives.insert(tr.clone(), so.clone());
                 }
+                if let Some(header) = sm.hdr_regions.as_deref().filter(|h| !h.ty_outlives.is_empty()) {
+                    let defaults: Vec<_> = sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).enumerate().filter_map(|(i, (n, _))| {
+                        let mut bounds = header.ty_outlives.iter().filter(|(name, _)| name == n).map(|(_, l)| *l);
+                        let first = bounds.next()?;
+                        bounds.all(|l| l == first).then_some((i, first))
+                    }).collect();
+                    if !defaults.is_empty() { p.trait_object_defaults.insert(tr.clone(), defaults); }
+                }
                 p.trait_ngen.insert(tr.clone(), 1 + sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count());
             }
         }
@@ -3150,21 +3247,46 @@ impl Program {
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
         let mut ref_blankets: HashSet<(String, bool)> = Default::default();
         let mut bare_blankets: HashSet<String> = Default::default();
+        // (the bare and reference blanket impls of each trait, by item: two with trait arguments overlap only when
+        // their headers unify, `impl<B: U> SB<B> for B` and `impl<B: U> SB<B> for &B` do not, B is no &B)
+        let mut blanket_items: FxMap<String, Vec<usize>> = Default::default();
+        let heads_unify = |p: &Program, a: usize, b: usize| {
+            if sums[a].impl_trait_args.is_empty() && sums[b].impl_trait_args.is_empty() {
+                return true;
+            }
+            let key = |sm: &Summary| {
+                let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
+                v.extend(sm.impl_trait_args.iter().cloned());
+                let mut header = TySyn::Tuple(v);
+                normalize_impl_collection_args(p, &mut header);
+                (header, impl_unification_generics(sm))
+            };
+            let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
+            syn_unify(&x, &gx, &y, &gy, &mut vec![])
+        };
+        let mut blanket_overlaps = |p: &Program, tr: &String, ii: usize| {
+            let l = blanket_items.entry(tr.clone()).or_default();
+            let r = l.is_empty() || l.iter().any(|&k| heads_unify(p, k, ii));
+            l.push(ii);
+            r
+        };
         // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
         let mut box_impls: Vec<(String, usize, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
         let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
-        // (unbounded blanket impls (trait, line), and every impl of the program's (trait, line))
-        let mut unbounded_blankets: Vec<(String, usize)> = vec![];
-        let mut other_impls: Vec<(String, usize)> = vec![];
+        // Unbounded blankets record whether they cover unsized types. Other
+        // impls record whether their self type is unsized.
+        let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
+        let mut other_impls: Vec<(String, usize, bool)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
-            // (an impl for a type, not another blanket one: whose where clauses the summary may not keep)
+            // A concrete implementation can overlap an unbounded blanket.
             if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
-                other_impls.push((tr.clone(), it.line));
+                let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
+                other_impls.push((tr.clone(), it.line, unsized_self));
             }
             // (comparison impls with a right-hand type and impls for arrays / slices are not counted: `==` picks the fn)
             // (an impl for a trait object, `impl<A, R> Tr for dyn Fn(A) -> R`: by the object's trait's name; one with no
@@ -3334,7 +3456,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -3347,9 +3469,17 @@ impl Program {
                 // (one for a reference to a Box, `impl Tr for &Box<str>`, is a reference's, which a blanket impl of
                 // `T` can also cover only when the reference meets its bounds)
                 if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
-                    // (its self type when it has no parameters, `impl Tr for Box<Pat>`: a type the blankets' bounds are
-                    //  asked of)
-                    let st = sm.impl_self_ty.clone().filter(|_| sm.impl_generics.is_empty());
+                    // A generic Box<T> may cover a downstream local type.
+                    // A slice inside Box cannot make it local to that crate.
+                    let st = sm.impl_self_ty.as_ref().and_then(|t| {
+                        if sm.impl_generics.is_empty() {
+                            return Some(t.clone());
+                        }
+                        let TySyn::App(_, args) = t else { return None };
+                        let [TySyn::Slice(_)] = args.as_slice() else { return None };
+                        let generics: Vec<_> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
+                        Some(subst_tysyn(t, &generics, &vec![TySyn::Infer; generics.len()]))
+                    });
                     box_impls.push((tr.clone(), it.line as usize, st));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
@@ -3378,7 +3508,8 @@ impl Program {
             if ref_of_param {
                 // (`impl<T> Foo for T` covers `&U` too; `&T` and `&mut T` are two types)
                 let m = matches!(&sm.impl_self_ty, Some(TySyn::Ref(true, _)));
-                if bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m)) {
+                let o = blanket_overlaps(&p, tr, ii);
+                if (bare_blankets.contains(tr) || !ref_blankets.insert((tr.clone(), m))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&{}_` (E0119)", it.line, if m { "mut " } else { "" }));
                 }
                 p.blanket_selfs.insert(sn.clone());
@@ -3389,9 +3520,10 @@ impl Program {
             if sm.impl_generics.iter().any(|g| g.0 == *sn) && matches!(sm.impl_self_ty, Some(TySyn::Named(_))) {
                 // (`impl<T> Tr for T` with no bound and no where clause: every other impl of Tr overlaps it, E0119)
                 if ii < user && sm.impl_generics.iter().any(|g| g.0 == *sn && g.1.is_empty()) && sm.where_types.is_empty() && sm.impl_trait_args.is_empty() {
-                    unbounded_blankets.push((tr.clone(), it.line));
+                    unbounded_blankets.push((tr.clone(), it.line, sm.adt_unsized.contains(sn)));
                 }
-                if ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true)) {
+                let o = blanket_overlaps(&p, tr, ii);
+                if (ref_blankets.contains(&(tr.clone(), false)) || ref_blankets.contains(&(tr.clone(), true))) && o {
                     return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `&_` (E0119)", it.line));
                 }
                 bare_blankets.insert(tr.clone());
@@ -3462,7 +3594,7 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
-            if impl_overlaps(&mut self_tys, sums, user, ii, sn, tr, dup)
+            if impl_overlaps(&p, &mut self_tys, sums, user, ii, sn, tr, dup)
                 && !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
@@ -3480,8 +3612,8 @@ impl Program {
         }
 
         // (an unbounded blanket impl and any other impl of its trait in the program)
-        for (tr, bl) in &unbounded_blankets {
-            if let Some(line) = other_impls.iter().filter(|(t, l)| t == tr && l != bl).map(|(_, l)| *l).min() {
+        for (tr, bl, accepts_unsized) in &unbounded_blankets {
+            if let Some(line) = other_impls.iter().filter(|(t, l, unsized_self)| t == tr && l != bl && (*accepts_unsized || !unsized_self)).map(|(_, l, _)| *l).min() {
                 let at = line.max(*bl);
                 return Err(format!("{at}:1: conflicting implementations of trait `{tr}` (E0119)"));
             }
@@ -3566,6 +3698,14 @@ impl Program {
                 }
             }
         }
+        let header = |ii: usize| match items.get(ii).map(|it| it.kind) {
+            Some(crate::lexer::ItemKind::ImplMember(h)) => Some(h as usize),
+            _ => None,
+        };
+        let impl_regions = |ii: u32| {
+            let i = ii as usize;
+            sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
+        };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
         let derived: HashSet<(u32, String)> = sums
             .iter()
@@ -3594,7 +3734,7 @@ impl Program {
                 if let Some(e) = early_mismatch(ds, ms, m) {
                     return Err(format!("{}:1: {e}", items[ii as usize].line));
                 }
-                if let Some(at) = sig_incompatible(&p, ds, ms, tr) {
+                if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii), user as u32) {
                     return Err(format!("{}:1: \u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)", items[ii as usize].line));
                 }
             }
@@ -3640,7 +3780,7 @@ impl Program {
                         };
                         // (at the receiver, or the part sig_incompatible names)
                         let at = (ds.has_self && ms.has_self && kind(&p, ds.params[0]) != kind(&p, ms.params[0])).then(|| "p0".to_string());
-                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr)) {
+                        if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
                             return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
@@ -3819,10 +3959,6 @@ impl Program {
         if !p.struct_defaults.is_empty() {
             p.const_default_errs(items, user)?;
         }
-        let header = |ii: usize| match items.get(ii).map(|it| it.kind) {
-            Some(crate::lexer::ItemKind::ImplMember(h)) => Some(h as usize),
-            _ => None,
-        };
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
         // `struct W<T: Tr>` and no `impl Tr for u8` (E0277))
@@ -3943,7 +4079,7 @@ impl Program {
                     }
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
-                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _)| u == *tr)).count() as u32;
+                let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _, _)| u == *tr)).count() as u32;
                 let ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
                 if !ts.is_empty() {
                     amb.insert(n.to_string(), ts);
@@ -3952,7 +4088,7 @@ impl Program {
             p.ambiguous_methods = amb;
         }
         p.multi_trait_methods = multi;
-        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _)| tr).collect();
+        p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         Ok(p)
     }
 
@@ -4076,6 +4212,16 @@ impl Program {
                 Some(true)
             }
             (Ty::Ref(true, i), "ExactSizeIterator") => Some(self.implements(*i, tr)),
+            // (and std's DoubleEndedIterator of those whose `next_back` the prelude gives as their own method (iter::Empty,
+            // which syn's punctuated.rs boxes as a `dyn IterTrait` through a blanket impl bounded by it))
+            (Ty::Struct(sid), "DoubleEndedIterator")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "next").is_some()
+                    && self.method(sid, "next_back").is_some() =>
+            {
+                Some(true)
+            }
             // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
             // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
             // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
@@ -4654,6 +4800,26 @@ impl Program {
                 }
             }
         }
+        // (std's `From<X> for Vec<E>`, which zustc's `Vec::from` builds by X's type (vec_from), as a bound:
+        // `R: From<Cow<'a, [u8]>>` with R = Vec<u8> (serde's borrow_cow_bytes), `R: From<&str>`)
+        if let (Ty::Struct(sid), Some(x)) = (t, tr.strip_prefix("From").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))) {
+            let base = self.base_of(sid);
+            if self.structs[base as usize].name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                if let Some(&e) = self.structs[sid as usize].args.first() {
+                    let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+                    let x = plain(x);
+                    let en = plain(&self.tn(e));
+                    let u8s = e == Ty::U8;
+                    // (the borrowed forms clone the elements: std has them for `E: Clone` only)
+                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};"));
+                    let owned = [format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("[{en};"));
+                    let fits = owned || (borrowed && self.implements(e, "Clone")) || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
+                    if fits {
+                        return true;
+                    }
+                }
+            }
+        }
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
         // itself, or the program's `impl Into<X> for t`; anything else as before)
         if let Some(x) = tr.strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(str::trim) {
@@ -4683,6 +4849,14 @@ impl Program {
                 match self.structs[self.base_of(sid) as usize].name.as_str() {
                     "Vec" if self.structs[sid as usize].args.first().is_some_and(|&e| target == plain(&format!("Box<[{}]>", self.tn(e)))) => return true,
                     "String" if target == "Box<str>" => return true,
+                    _ => {}
+                }
+            }
+            // (std's `From<&[T]> for Box<[T]>` (T: Clone) and `From<&str> for Box<str>`)
+            if target.starts_with("Box<") {
+                match t {
+                    Ty::Ref(_, Ty::Slice(e)) if self.implements(**e, "Clone") && target == plain(&format!("Box<[{}]>", self.tn(**e))) => return true,
+                    Ty::Ref(_, Ty::Str) if target == "Box<str>" => return true,
                     _ => {}
                 }
             }
@@ -4756,19 +4930,25 @@ impl Program {
             {
                 true
             }
-            // Types with eq / clone methods (the prelude's String / Vec and so on)
-            Ty::Struct(sid)
-                if (tr == "PartialEq" && self.method(sid, "eq").is_some())
-                    || (tr == "Clone" && self.method(sid, "clone").is_some()) =>
-            {
-                true
-            }
-            // Vec / String compare depending on their elements
+            // Vec / String compare depending on their elements (before the methods below: `Vec<NoClone>` has a clone method)
             Ty::Struct(sid)
                 if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
                     && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String") =>
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
+            }
+            // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
+            // the trait: an inherent `fn clone` alone is no Clone)
+            Ty::Struct(sid)
+                if ((tr == "PartialEq" && self.method(sid, "eq").is_some())
+                    || (tr == "Clone" && self.method(sid, "clone").is_some()))
+                    && {
+                        let b = self.base_of(sid);
+                        !self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from)
+                            || self.impls.contains(&(b, tr.to_string()))
+                    } =>
+            {
+                true
             }
             // (an impl for the struct, whose self type t matches and whose bounds t's arguments meet: `impl<T: Bar> Foo
             // for W<T>` is not for W<u8> without `impl Bar for u8`, `impl Foo for W<i32>` is not for W<u8> (issue #2))
@@ -5788,6 +5968,16 @@ impl Program {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
     }
 
+    /// Whether a generic trait tr that declares a method m has impls for one type that differ in the trait's arguments,
+    /// `impl Contains<&'a Net> for Net` beside `impl Contains<&'a Addr> for Net`. A path call `Contains::contains(self, x)`
+    /// in `fn contains<T>(&self, x: T) where Self: Contains<T>` takes the trait's arguments from the bound, where the
+    /// method call `self.contains(x)` would take one of the impls (ipnet).
+    pub fn trait_impls_differ_by_args(&self, tr: &str, m: &str) -> bool {
+        let Some(imps) = self.impl_targs.get(tr) else { return false };
+        let declares = self.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.names[d as usize].rsplit("::").next() == Some(m)));
+        declares && imps.iter().enumerate().any(|(i, (st, args, _))| imps[..i].iter().any(|(t, a, _)| t == st && a != args))
+    }
+
     /// A dot call could select a builtin with this name before the trait named by the path.
     pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
         self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)
@@ -6541,11 +6731,7 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
-                // `HashMap<K, V, S>` / `HashSet<K, S>`: ignore the hasher type (BuildHasherDefault<..>), use the default hash
-                let mut args = args.as_slice();
-                if matches!(n.as_str(), "HashMap" | "HashSet") && args.len() == self.structs[id as usize].generics.len() + 1 {
-                    args = &args[..args.len() - 1];
-                }
+                let args = collection_args_without_hasher(n, self.structs[id as usize].generics.len(), args);
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
@@ -9594,11 +9780,18 @@ impl Program {
         }
     }
 
+    /// Whether this is the prelude's eager std::future::Ready wrapper.
+    pub fn is_std_ready(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "__FutReady"
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
-    fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+    pub(crate) fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {
@@ -9614,7 +9807,8 @@ impl Program {
         let slice_iter = |m: bool, e: Ty| {
             let (s, f) = if m { ("IterMut", "__exr_slice_iter_mut") } else { ("Iter", "__exr_slice_iter") };
             let &b = self.struct_index.get(s)?;
-            self.index.contains_key(f).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
+            // (or before the fns are read: a struct's field, `<&'a [Content<'de>] as IntoIterator>::IntoIter` (serde))
+            (self.prelude_from == u32::MAX || self.index.contains_key(f)).then(|| self.instantiate(b, vec![e]).ok().map(Ty::Struct)).flatten()
         };
         let it = match t {
             // (an iterator is its own, and `&mut I` of one: its Item was looked for already, by the Iterator impl)
@@ -9644,7 +9838,32 @@ impl Program {
                 };
                 ret_of(*sid, own, t)?
             }
-            Ty::Struct(sid) => ret_of(sid, "into_iter", t)?,
+            // (or, before the methods are there, a prelude collection's own iterator by name: a struct's field of type
+            // `<Vec<Content> as IntoIterator>::IntoIter` (serde) is laid out before any method is read)
+            Ty::Struct(sid) => match ret_of(sid, "into_iter", t) {
+                Some(it) => it,
+                None => {
+                    let sd = &self.structs[sid as usize];
+                    let base = &self.structs[self.base_of(sid) as usize];
+                    let std_collection = self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from);
+                    if sd.base.is_none() || !std_collection {
+                        return None;
+                    }
+                    let iter = match base.name.as_str() {
+                        "Vec" => "IntoIter",
+                        "VecDeque" => "DqIntoIter",
+                        "HashMap" => "HmIntoIter",
+                        "HashSet" => "SetIntoIter",
+                        "BTreeMap" => "BtIntoIter",
+                        _ => return None,
+                    };
+                    let &b = self.struct_index.get(iter)?;
+                    if self.structs[b as usize].generics.len() != sd.args.len() {
+                        return None;
+                    }
+                    Ty::Struct(self.instantiate(b, sd.args.clone()).ok()?)
+                }
+            },
             _ => return None,
         };
         if name == "IntoIter" {
@@ -10629,6 +10848,12 @@ impl Program {
         }
     }
 
+    /// The variance of the prelude's ADT parameters. Its modeled interior-mutability types are invariant.
+    fn prelude_adt_covariant(&self, base: u32, prelude_from: u32) -> Option<bool> {
+        self.struct_item.get(base as usize).filter(|&&i| i >= prelude_from)?;
+        Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
+    }
+
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
@@ -10923,6 +11148,9 @@ impl Program {
             // The vtable order (the trait's method order) is embedded in the code too
             Ty::Dyn(s) => {
                 h.add(&(108u8, s));
+                if let Some((tr, _)) = s.split_once('<') && let Some(defaults) = self.trait_object_defaults.get(tr.trim()) {
+                    h.add(defaults);
+                }
                 // (the trait's methods: of `Tr` for a `dyn Tr + Send`)
                 for &f in self.traits.get(crate::types::dyn_autos(s).0).map(|v| &v[..]).unwrap_or(&[]) {
                     h.add(&self.names[f as usize]);
@@ -11253,16 +11481,60 @@ pub fn char_lit(s: &str) -> Option<char> {
     })
 }
 
+/// The prelude collections use their default hasher regardless of a trailing hasher argument.
+fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn]) -> &'a [TySyn] {
+    if matches!(name, "HashMap" | "HashSet") && args.len() == arity + 1 {
+        &args[..arity]
+    } else {
+        args
+    }
+}
+
+/// Compare impl headers with the same collection arguments that method dispatch uses.
+fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
+    match ty {
+        TySyn::App(name, args) => {
+            if matches!(name.as_str(), "HashMap" | "HashSet")
+                && let Some(&base) = p.struct_index.get(name)
+            {
+                let arity = p.structs[base as usize].generics.len();
+                args.truncate(collection_args_without_hasher(name, arity, args).len());
+            }
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for arg in args {
+                normalize_impl_collection_args(p, arg);
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
+            normalize_impl_collection_args(p, inner);
+        }
+        _ => {}
+    }
+}
+
+/// The syntactic unifier marks parameters exempt from the implicit Sized bound.
+fn impl_unification_generics(summary: &Summary) -> Vec<String> {
+    summary.impl_generics.iter().map(|(name, _)| {
+        if summary.adt_unsized.contains(name) { format!("?{name}") } else { name.clone() }
+    }).collect()
+}
+
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
         v.extend(sm.impl_trait_args.iter().cloned());
-        let gs: Vec<String> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
-        (TySyn::Tuple(v), gs)
+        let gs = impl_unification_generics(sm);
+        let mut header = TySyn::Tuple(v);
+        normalize_impl_collection_args(p, &mut header);
+        (header, gs)
     };
     let r = dup && {
         let (t, gs) = key(&sums[ii]);
@@ -11318,7 +11590,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     }
     let user = user.min(sums.len());
     let applies = |s: &Summary, st: &TySyn| {
-        let gs: Vec<String> = s.impl_generics.iter().map(|g| g.0.clone()).collect();
+        let gs = impl_unification_generics(s);
         let mut sub = vec![];
         syn_unify(st, &gs, c, &[], &mut sub)
             && (d >= 3
@@ -11362,23 +11634,27 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
 /// The self types of two impls can be the same type: a and b unify, with the names in ga / gb (the impls' parameters)
 /// as variables (bound in `sub`, keyed by side)
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
+    fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
+        match t {
+            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            _ => None,
+        }
+    }
+    fn unsized_type(t: &TySyn) -> bool {
+        matches!(t, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_))
+            || matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
+    }
     fn go(a: &TySyn, sa: bool, b: &TySyn, sb: bool, g: [&[String]; 2], sub: &mut Vec<((bool, String), (bool, TySyn))>, d: u32) -> bool {
         if d > 32 {
             return true;
         }
-        let var = |t: &TySyn, s: bool| match t {
-            TySyn::Named(n) if g[s as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n.clone()),
-            _ => None,
-        };
+        let var = |t: &TySyn, s: bool| param(t, g[s as usize]).map(str::to_owned);
         if let Some(n) = var(a, sa) {
             let sized = !g[sa as usize].iter().any(|x| x.strip_prefix('?') == Some(n.as_str()));
             // (and std's unsized types, `impl<T> AsMut<T>` beside `impl AsMut<::std::path::Path>`: `Path`, `OsStr`,
             // `CStr`, by their last segment)
-            let std_unsized = |t: &TySyn| {
-                matches!(t, TySyn::Named(m) if matches!(m.rsplit("::").next().unwrap_or(m), "Path" | "OsStr" | "CStr"))
-            };
             // (not the other impl's own parameter of the name, `impl<Path> Pick<Path> for S`)
-            if sized && (matches!(b, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)) || (var(b, sb).is_none() && std_unsized(b))) {
+            if sized && unsized_type(b) && param(b, g[sb as usize]).is_none() {
                 return false;
             }
             if let Some((_, (s2, t2))) = sub.iter().find(|x| x.0 == (sa, n.clone())).cloned() {
@@ -11445,7 +11721,22 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             _ => false,
         }
     }
-    go(a, false, b, true, [ga, gb], sub, 0)
+    let gs = [ga, gb];
+    go(a, false, b, true, gs, sub, 0)
+        && sub.iter().all(|((side, name), (target_side, target))| {
+            if !gs[*side as usize].contains(name) {
+                return true;
+            }
+            // A Sized parameter can have been linked to a ?Sized one before the latter was bound to a concrete type.
+            let (mut side, mut ty) = (*target_side, target);
+            for _ in 0..=sub.len() {
+                let Some(n) = param(ty, gs[side as usize]) else { return !unsized_type(ty) };
+                let Some((_, (next_side, next_ty))) = sub.iter().find(|((s, v), _)| *s == side && v == n) else { return true };
+                side = *next_side;
+                ty = next_ty;
+            }
+            true
+        })
 }
 
 /// The prefix of a type parameter's mark in a `dyn` type's text (`__zp{i}_{name}`), and of a struct's (`__zs{id}`):
@@ -11624,11 +11915,431 @@ fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], o
     ((r.outer as usize..r.lts.len()).map(|i| idx.contains(&i)).collect(), rel)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Var {
+    Co,
+    Contra,
+    Inv,
+    Bi,
+}
+
+impl Var {
+    /// The variance of a position inside a position of variance self
+    pub fn then(self, inner: Var) -> Var {
+        match (self, inner) {
+            (Var::Bi, _) | (_, Var::Bi) => Var::Bi,
+            (Var::Inv, _) | (_, Var::Inv) => Var::Inv,
+            (Var::Contra, Var::Contra) => Var::Co,
+            (Var::Contra, _) | (_, Var::Contra) => Var::Contra,
+            _ => Var::Co,
+        }
+    }
+    /// Two uses of one parameter
+    pub fn join(self, o: Var) -> Var {
+        match (self, o) {
+            (Var::Bi, x) | (x, Var::Bi) => x,
+            (a, b) if a == b => a,
+            _ => Var::Inv,
+        }
+    }
+}
+
+/// Reads region codes along a type (see the type and signature summaries)
+pub struct RegionCodes<'a> {
+    pub codes: Option<&'a [u8]>,
+    pub pos: usize,
+    pub ok: bool,
+    /// The region of the reference directly around the type being read (a trait object's default lifetime)
+    pub parent: Option<u32>,
+}
+
+impl RegionCodes<'_> {
+    pub fn next(&mut self) -> u8 {
+        match self.codes {
+            None => R_ELIDED,
+            Some(c) => match c.get(self.pos) {
+                Some(&x) => {
+                    self.pos += 1;
+                    x
+                }
+                None => {
+                    self.ok = false;
+                    R_UNKNOWN
+                }
+            },
+        }
+    }
+    /// After a trait object's lifetime: the lifetimes its trait's arguments name
+    pub fn dyn_args(&mut self) -> &[u8] {
+        let Some(c) = self.codes else { return &[] };
+        if c.get(self.pos) != Some(&R_DYN_ARGS) {
+            return &[];
+        }
+        let n = c.get(self.pos + 1).copied().unwrap_or(0) as usize;
+        let from = (self.pos + 2).min(c.len());
+        let to = (from + n).min(c.len());
+        self.pos = to;
+        &c[from..to]
+    }
+    /// A path type's marker for lifetimes not written (`Vec<T>`)
+    pub fn elided_adt(&mut self) -> bool {
+        match self.codes {
+            None => true,
+            Some(c) if c.get(self.pos) == Some(&R_ELIDED_ADT) => {
+                self.pos += 1;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+pub fn adt_region_count(prog: &Program, base: u32) -> usize {
+    match prog.adt_regions.get(&base) {
+        Some(r) => r.lts.len(),
+        // (a type parameter's placeholder: one region, the parameter's (what its values may borrow))
+        None => prog.is_placeholder(base) as usize,
+    }
+}
+
+/// A struct's definition, its base (an instance's generic one) and whether it is a tuple, with one lock of the
+/// table (an instance of a tuple is named `(A, B)`, the generic one `#tupleN`)
+#[inline]
+pub fn adt_shape(prog: &Program, sid: u32) -> (&StructDef, u32, bool) {
+    let sd = &prog.structs[sid as usize];
+    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
+    (sd, sd.base.unwrap_or(sid), tuple)
+}
+
+/// Variance of ADTs, computed lazily from each definition's fields.
+#[derive(Default)]
+pub struct VarianceCache {
+    prelude_from: Option<u32>,
+    variance: FxMap<u32, std::sync::Arc<[Var]>>,
+    var_open: Vec<u32>,
+    var_cycle: bool,
+    var_log: Vec<u32>,
+}
+
+impl VarianceCache {
+    // During Program::build the driver has not yet recorded the prelude boundary.
+    fn before_driver_setup(prelude_from: u32) -> Self {
+        Self { prelude_from: Some(prelude_from), ..Self::default() }
+    }
+
+    /// The variance of the lifetime and type parameters of a definition (computed once)
+    pub fn variance(&mut self, prog: &Program, base: u32, placeholders: &[(u32, u32)]) -> std::sync::Arc<[Var]> {
+        if let Some(v) = self.variance.get(&base) {
+            // (a type whose variance is being computed: what is known of it so far)
+            if self.var_open.contains(&base) {
+                self.var_cycle = true;
+            }
+            return v.clone();
+        }
+        let sd = &prog.structs[base as usize];
+        let nl = adt_region_count(prog, base);
+        let ng = sd.generics.len();
+        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
+        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
+        // (rg_hr_proj_ann), in which a projection is invariant)
+        if sd.placeholder.is_some() {
+            let inv = !placeholders.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
+            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
+            self.variance.insert(base, v.clone());
+            return v;
+        }
+        // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
+        // invariant)
+        if let Some(covariant) = prog.prelude_adt_covariant(base, self.prelude_from.unwrap_or(prog.prelude_from)) {
+            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
+            self.variance.insert(base, v.clone());
+            return v;
+        }
+        // (a recursive type: computed again from what the last round found, until it no longer changes. The
+        // variances of the types computed meanwhile from a provisional one are computed again too. Each round can
+        // only move a variance up (bivariant, co/contra, invariant), so this ends)
+        let ar = prog.adt_regions.get(&base).cloned();
+        let fields: Vec<Ty> = sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
+        let mut cur = vec![Var::Bi; nl + ng];
+        self.var_open.push(base);
+        let outer_cycle = std::mem::take(&mut self.var_cycle);
+        for _ in 0..16 {
+            self.variance.insert(base, cur.clone().into());
+            let log0 = self.var_log.len();
+            self.var_cycle = false;
+            let mut acc = vec![Var::Bi; nl + ng];
+            for (i, &ft) in fields.iter().enumerate() {
+                let codes = ar.as_ref().map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
+                let mut c = RegionCodes { codes, pos: 0, ok: true, parent: None };
+                self.var_walk(prog, ft, &mut c, Var::Co, nl, &mut acc, 0, placeholders);
+            }
+            let again = self.var_cycle && acc != cur;
+            cur = acc;
+            if !again {
+                break;
+            }
+            for b in self.var_log.drain(log0..) {
+                self.variance.remove(&b);
+            }
+        }
+        self.var_open.pop();
+        // (a cycle through a type still open further out: that one is computed again, and this one with it)
+        self.var_cycle |= outer_cycle;
+        // (a parameter not used is an error of its own (E0392); as rustc, bivariant)
+        let cur: std::sync::Arc<[Var]> = cur.into();
+        self.variance.insert(base, cur.clone());
+        self.var_log.push(base);
+        cur
+    }
+
+    /// The variance of each of a signature's lifetimes (the codes below n) in t, one of its types whose region slots
+    /// are codes (ng: its type parameters). None when t has what the walk does not follow (a closure's type)
+    pub fn code_variances(&mut self, prog: &Program, t: Ty, codes: &[u8], n: usize, ng: usize, placeholders: &[(u32, u32)]) -> Option<Vec<Var>> {
+        let mut acc = vec![Var::Bi; n + ng];
+        let mut c = RegionCodes { codes: Some(codes), pos: 0, ok: true, parent: None };
+        self.var_walk(prog, t, &mut c, Var::Co, n, &mut acc, 0, placeholders);
+        acc.truncate(n);
+        c.ok.then_some(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn var_walk(&mut self, prog: &Program, t: Ty, c: &mut RegionCodes, v: Var, nl: usize, acc: &mut Vec<Var>, depth: u32, placeholders: &[(u32, u32)]) {
+        if depth > 24 {
+            return;
+        }
+        let lt = |acc: &mut Vec<Var>, code: u8, v: Var| {
+            if (code as usize) < nl {
+                acc[code as usize] = acc[code as usize].join(v);
+            }
+        };
+        match t {
+            Ty::Ref(m, i) => {
+                let code = c.next();
+                lt(acc, code, v);
+                self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1, placeholders);
+            }
+            Ty::Ptr(m, i) => self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1, placeholders),
+            Ty::Box(i) => {
+                c.elided_adt();
+                self.var_walk(prog, *i, c, v, nl, acc, depth + 1, placeholders)
+            }
+            Ty::Array(i, _) | Ty::Slice(i) => self.var_walk(prog, *i, c, v, nl, acc, depth + 1, placeholders),
+            Ty::Struct(sid) => {
+                let (sd, base, tuple) = adt_shape(prog, sid);
+                if prog.closure_of_struct.contains_key(&base) {
+                    c.ok = false;
+                    return;
+                }
+                let n2 = adt_region_count(prog, base);
+                let nv = self.variance(prog, base, placeholders);
+                if !tuple {
+                    // (the marker of lifetimes not written is read whether or not the type has any)
+                    let elided = c.elided_adt();
+                    if n2 == 0 || elided {
+                    } else {
+                        for k in 0..n2 {
+                            let code = c.next();
+                            lt(acc, code, v.then(nv[k]));
+                        }
+                    }
+                }
+                for (j, &a) in sd.args.iter().enumerate() {
+                    let w = if tuple { Var::Co } else { nv.get(n2 + j).copied().unwrap_or(Var::Inv) };
+                    self.var_walk(prog, a, c, v.then(w), nl, acc, depth + 1, placeholders);
+                }
+            }
+            Ty::Param(g) => {
+                let k = nl + g as usize;
+                if k < acc.len() {
+                    acc[k] = acc[k].join(v);
+                }
+            }
+            // (contravariant in its parameters' regions and types, covariant in its result's)
+            Ty::Fn(ft) => {
+                if c.next() == R_FN {
+                    for &p in &ft.params {
+                        self.var_walk(prog, p, c, v.then(Var::Contra), nl, acc, depth + 1, placeholders);
+                    }
+                    self.var_walk(prog, ft.ret, c, v, nl, acc, depth + 1, placeholders);
+                } else {
+                    // (a type alias: the regions in it are not followed (no codes: each reads as elided), its type
+                    // parameters are, after the definition's lifetimes)
+                    let mut none = RegionCodes { codes: None, pos: 0, ok: true, parent: None };
+                    for &p in &ft.params {
+                        self.var_walk(prog, p, &mut none, v.then(Var::Contra), nl, acc, depth + 1, placeholders);
+                    }
+                    self.var_walk(prog, ft.ret, &mut none, v, nl, acc, depth + 1, placeholders);
+                }
+            }
+            // (invariant in the lifetimes its trait's arguments name)
+            Ty::Dyn(_) => {
+                let code = c.next();
+                lt(acc, code, v);
+                for &code in c.dyn_args() {
+                    lt(acc, code, Var::Inv);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct MethodRegionSlots {
+    paired: Vec<(u8, u8, Var)>,
+    /// A missing slot denotes 'static in an ADT's written outlives bounds.
+    implied: Vec<(Option<usize>, Option<usize>)>,
+}
+
+impl MethodRegionSlots {
+    fn push(&mut self, declaration: u8, implementation: u8, variance: Var, outer: Option<usize>) -> usize {
+        let index = self.paired.len();
+        self.paired.push((declaration, implementation, variance));
+        if let Some(outer) = outer { self.implied.push((Some(index), Some(outer))); }
+        index
+    }
+}
+
+struct MethodRegionWalk<'p> {
+    program: &'p Program,
+    variances: VarianceCache,
+    adt_outlives: FxMap<u32, Vec<(u8, u8)>>,
+}
+
+impl MethodRegionWalk<'_> {
+    fn adt_bounds(&mut self, base: u32, depth: u32) -> &[(u8, u8)] {
+        let p = self.program;
+        let Some(adt) = p.adt_regions.get(&base) else { return &[] };
+        if !self.adt_outlives.contains_key(&base) {
+            // An ADT's fields can refer back to it. They may still expose
+            // additional bounds on a different path through the definition.
+            self.adt_outlives.insert(base, adt.outlives.clone());
+            let definition = &p.structs[base as usize];
+            let fields = definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields));
+            let mut implied = Vec::new();
+            for ((_, field, _), written) in fields.zip(&adt.fields) {
+                let mut regions = MethodRegionSlots::default();
+                let written = written.as_slice();
+                visit_method_regions(self, (*field, *field), &mut (written, written), Var::Co, depth + 1, (None, false), &mut regions);
+                let code = |slot| match slot {
+                    None => Some(R_STATIC),
+                    Some(slot) => {
+                        let (code, _, _) = *regions.paired.get(slot)?;
+                        (code == R_STATIC || (code as usize) < adt.lts.len()).then_some(code)
+                    }
+                };
+                implied.extend(regions.implied.iter().filter_map(|&(long, short)| Some((code(long)?, code(short)?))));
+            }
+            self.adt_outlives.get_mut(&base).unwrap().extend(implied);
+        }
+        &self.adt_outlives[&base]
+    }
+}
+
+// Visit corresponding reference and ADT slots in signature-summary order.
+// A type whose slot layout is unavailable ends the walk for this parameter.
+fn visit_method_regions(
+    walk: &mut MethodRegionWalk<'_>, types: (Ty, Ty), slots: &mut (&[u8], &[u8]), variance: Var, depth: u32,
+    scope: (Option<usize>, bool), regions: &mut MethodRegionSlots,
+) -> Option<()> {
+    fn next(slots: &mut &[u8]) -> Option<u8> {
+        let (&code, rest) = slots.split_first()?;
+        *slots = rest;
+        Some(code)
+    }
+    fn skip_dyn(slots: &mut &[u8]) -> Option<()> {
+        next(slots)?;
+        if let [R_DYN_ARGS, count, rest @ ..] = *slots {
+            *slots = rest.get(*count as usize..)?;
+        }
+        Some(())
+    }
+    if depth > 24 { return None; }
+    let p = walk.program;
+    let (d, m) = types;
+    let (outer, in_fn) = scope;
+    match (d, m) {
+        (Ty::Ref(dm, di), Ty::Ref(mm, mi)) => {
+            let (dc, mc) = (next(&mut slots.0)?, next(&mut slots.1)?);
+            if !(dc < R_ELIDED_ADT && mc < R_ELIDED_ADT || is_bound_code(dc) || is_bound_code(mc)) {
+                return None;
+            }
+            let index = regions.push(dc, mc, variance, outer);
+            let outer = if in_fn { outer } else { Some(index) };
+            visit_method_regions(walk, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, (outer, in_fn), regions)?;
+        }
+        (Ty::Ptr(dm, di), Ty::Ptr(mm, mi)) => {
+            visit_method_regions(walk, (*di, *mi), slots, variance.then(if dm || mm { Var::Inv } else { Var::Co }), depth + 1, scope, regions)?;
+        }
+        (Ty::Array(di, _), Ty::Array(mi, _)) | (Ty::Slice(di), Ty::Slice(mi)) => {
+            visit_method_regions(walk, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
+        }
+        (Ty::Box(di), Ty::Box(mi)) => {
+            if next(&mut slots.0)? != R_ELIDED_ADT || next(&mut slots.1)? != R_ELIDED_ADT { return None; }
+            visit_method_regions(walk, (*di, *mi), slots, variance, depth + 1, scope, regions)?;
+        }
+        (Ty::Struct(ds), Ty::Struct(ms)) if !d.is_dst_struct() && !m.is_dst_struct() && p.base_of(ds) == p.base_of(ms) => {
+            let da = &p.structs[ds as usize].args;
+            let ma = &p.structs[ms as usize].args;
+            if p.is_tuple(ds) {
+                for (&df, &mf) in da.iter().zip(ma) {
+                    visit_method_regions(walk, (df, mf), slots, variance, depth + 1, scope, regions)?;
+                }
+            } else {
+                let base = p.base_of(ds);
+                let count = adt_region_count(p, base);
+                let parameters = walk.variances.variance(p, base, &[]);
+                let take = |slots: &mut &[u8]| {
+                    if slots.first() == Some(&R_ELIDED_ADT) {
+                        next(slots)?;
+                        Some(vec![R_ELIDED; count])
+                    } else if count != 0 {
+                        let (head, rest) = slots.split_at_checked(count)?;
+                        if head.iter().any(|&code| code >= R_ELIDED_ADT) { return None; }
+                        *slots = rest;
+                        Some(head.to_vec())
+                    } else {
+                        None
+                    }
+                };
+                let first = regions.paired.len();
+                for (i, (dc, mc)) in take(&mut slots.0)?.into_iter().zip(take(&mut slots.1)?).enumerate() {
+                    regions.push(dc, mc, variance.then(parameters[i]), outer);
+                }
+                if !in_fn && count != 0 {
+                    let slot = |code| match code {
+                        R_STATIC => Some(None),
+                        code if (code as usize) < count => Some(Some(first + code as usize)),
+                        _ => None,
+                    };
+                    regions.implied.extend(walk.adt_bounds(base, depth).iter().filter_map(|&(long, short)| Some((slot(long)?, slot(short)?))));
+                }
+                for (i, (&df, &mf)) in da.iter().zip(ma).enumerate() {
+                    let variance = variance.then(parameters.get(count + i).copied().unwrap_or(Var::Inv));
+                    visit_method_regions(walk, (df, mf), slots, variance, depth + 1, scope, regions)?;
+                }
+            }
+        }
+        (Ty::Dyn(_), Ty::Dyn(_)) => { skip_dyn(&mut slots.0)?; skip_dyn(&mut slots.1)?; }
+        (Ty::Fn(df), Ty::Fn(mf)) if df.params.len() == mf.params.len() => {
+            if next(&mut slots.0)? != R_FN || next(&mut slots.1)? != R_FN { return None; }
+            for (&dp, &mp) in df.params.iter().zip(&mf.params) {
+                visit_method_regions(walk, (dp, mp), slots, variance.then(Var::Contra), depth + 1, (outer, true), regions)?;
+            }
+            visit_method_regions(walk, (df.ret, mf.ret), slots, variance, depth + 1, (outer, true), regions)?;
+        }
+        (Ty::Struct(_) | Ty::Fn(_) | Ty::Assoc(_) | Ty::Vec(_), _) => return None,
+        _ if d == m => {}
+        _ => return None,
+    }
+    Some(())
+}
+
 /// E0053 beyond the receiver: `unsafe` on one side only, or a parameter's or the result's type other than the
 /// trait's, where both are concrete (no type parameter, `Self` or projection) and neither the trait nor the methods
 /// have parameters of their own. The part rustc points at, for name_line: `f` the signature, `p{i}` the `i`th
 /// parameter's type, `r` the result's
-fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<String> {
+fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: Option<&RImplSyn>, prelude_from: u32) -> Option<String> {
     if ds.has_self != ms.has_self || ds.params.len() != ms.params.len() {
         return None;
     }
@@ -11639,15 +12350,206 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str) -> Option<Str
     if !own(&ds.generics) || !own(&ms.generics) || tr.contains('<') {
         return None;
     }
-    let concrete = |t: Ty| !p.has_param(t) && !p.tn(t).contains("Self");
-    let differ = |a: Ty, b: Ty| a != b && concrete(a) && concrete(b);
     let k0 = usize::from(ds.has_self);
-    if let Some(i) = (k0..ds.params.len()).find(|&i| differ(ds.params[i], ms.params[i])) {
+    let header = imp_header.filter(|h| !h.trait_lts.is_empty()).zip(ds.regions.as_deref()).filter(|(h, r)| {
+        h.trait_lts.len() == r.outer as usize
+    });
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MethodRegion {
+        Static,
+        Header(usize),
+        Named { declaration: bool, index: usize },
+        ElidedInput { declaration: bool, parameter: usize, slot: usize },
+    }
+    let universal = |r| !matches!(r, MethodRegion::Named { declaration: false, .. } | MethodRegion::ElidedInput { declaration: false, .. });
+    let mut requirements = Vec::new();
+    let mut assumptions = Vec::new();
+    let mut binder_layouts_agree = true;
+    if let Some((h, dr)) = header && let Some(mr) = ms.regions.as_deref()
+        && dr.slots.iter().any(|slots| slots.contains(&R_DYN_ARGS))
+    {
+        // References in the signature can share a method lifetime with a trait-object argument.
+        let outliving = |edges: &[(u8, u8)], mut fixed: [bool; 256]| {
+            loop {
+                let mut changed = false;
+                for &(long, short) in edges {
+                    if fixed[short as usize] && !fixed[long as usize] {
+                        fixed[long as usize] = true;
+                        changed = true;
+                    }
+                }
+                if !changed { return fixed; }
+            }
+        };
+        let fixed_static = |r: &crate::types::RSigSyn, trait_args: &[u8]| {
+            let mut fixed = [false; 256];
+            fixed[R_STATIC as usize] = true;
+            for (i, &code) in trait_args.iter().enumerate() {
+                if code == R_STATIC && let Some(slot) = fixed.get_mut(i) { *slot = true; }
+            }
+            outliving(&r.outlives, fixed)
+        };
+        let header_outlives = |long, short| {
+            if long == short { return true; }
+            let mut fixed = [false; 256];
+            fixed[short] = true;
+            outliving(&h.outlives, fixed)[long]
+        };
+        let decl_static = fixed_static(dr, &h.trait_lts);
+        let impl_static = fixed_static(mr, &[]);
+        let region = |sig: &FnSig, r: &crate::types::RSigSyn, code, parameter, depth, fixed: &[bool], declaration| {
+            let (code, parameter, depth) = if code == R_ELIDED && parameter == sig.params.len() {
+                // A method's elided result uses the lifetime of its borrowed receiver.
+                if !sig.has_self || !matches!(sig.params.first(), Some(Ty::Ref(..))) { return None; }
+                (*r.slots.first()?.first()?, 0, 0)
+            } else {
+                (code, parameter, depth)
+            };
+            if fixed[code as usize] {
+                Some(MethodRegion::Static)
+            } else if code < r.outer {
+                let i = if declaration {
+                    let index = h.trait_lts.get(code as usize).copied()? as usize;
+                    h.lts.get(index).map(|_| index)?
+                } else {
+                    let name = r.lts.get(code as usize)?;
+                    h.lts.iter().position(|lifetime| lifetime == name)?
+                };
+                if i >= R_STATIC as usize { return None; }
+                if header_outlives(i, R_STATIC as usize) { Some(MethodRegion::Static) } else { Some(MethodRegion::Header(i)) }
+            } else if code == R_ELIDED && parameter < sig.params.len() {
+                Some(MethodRegion::ElidedInput { declaration, parameter, slot: depth })
+            } else if code >= r.outer && (code as usize) < r.lts.len() {
+                Some(MethodRegion::Named { declaration, index: code as usize })
+            } else {
+                None
+            }
+        };
+        let header_region = |code| match code {
+            R_STATIC => Some(MethodRegion::Static),
+            code if (code as usize) < h.lts.len() => Some(MethodRegion::Header(code as usize)),
+            _ => None,
+        };
+        assumptions.extend(h.outlives.iter().filter_map(|&(long, short)| Some((header_region(long)?, header_region(short)?))));
+        let decl_region = |code| region(ds, dr, code, ds.params.len(), 0, &decl_static, true);
+        assumptions.extend(dr.outlives.iter().filter_map(|&(long, short)| Some((decl_region(long)?, decl_region(short)?))));
+        let mut walk = MethodRegionWalk {
+            program: p, variances: VarianceCache::before_driver_setup(prelude_from), adt_outlives: FxMap::default(),
+        };
+        let types = ds.params.iter().copied().chain([ds.ret]).zip(ms.params.iter().copied().chain([ms.ret]));
+        for (i, ((dt, mt), (dslots, mslots))) in types.zip(dr.slots.iter().zip(&mr.slots)).enumerate() {
+            let input = i < ds.params.len();
+            let mut slots = MethodRegionSlots::default();
+            visit_method_regions(&mut walk, (dt, mt), &mut (dslots.as_slice(), mslots.as_slice()), Var::Co, 0, (None, false), &mut slots);
+            if input {
+                let declared = |slot| match slot {
+                    Some(slot) => {
+                        let (code, _, _) = *slots.paired.get(slot)?;
+                        if is_bound_code(code) { return None; }
+                        region(ds, dr, code, i, slot, &decl_static, true)
+                    }
+                    None => Some(MethodRegion::Static),
+                };
+                assumptions.extend(slots.implied.iter().filter_map(|&(long, short)| Some((declared(long)?, declared(short)?))));
+            }
+            for (depth, (d, m, variance)) in slots.paired.into_iter().enumerate() {
+                if is_bound_code(d) || is_bound_code(m) {
+                    // A function pointer's local lifetimes cannot be related by
+                    // the method's outlives constraints. Keep the ordinary type
+                    // comparison where the binder layouts differ.
+                    binder_layouts_agree &= d == m;
+                    continue;
+                }
+                if let (Some(d), Some(m)) = (region(ds, dr, d, i, depth, &decl_static, true), region(ms, mr, m, i, depth, &impl_static, false)) {
+                    let variance = if input { variance } else { variance.then(Var::Contra) };
+                    if matches!(variance, Var::Co | Var::Inv) { requirements.push((d, m, i)); }
+                    if matches!(variance, Var::Contra | Var::Inv) { requirements.push((m, d, i)); }
+                }
+            }
+        }
+    }
+    let mut differ = |parameter| {
+        let a = ds.params.get(parameter).copied().unwrap_or(ds.ret);
+        let b = ms.params.get(parameter).copied().unwrap_or(ms.ret);
+        if a == b && header.is_none() || a != b && (p.has_param(a) || p.has_param(b)) { return false; }
+        let (an, bn) = (p.tn(a), p.tn(b));
+        // Trait-object arguments retain their region spelling. The region
+        // checker compares method lifetimes. Header lifetimes correspond to
+        // the arguments of the implemented trait, in the header's order.
+        if [&an, &bn].into_iter().all(|name| name.contains("dyn ") && name.contains('\'')) {
+            let comparable = ds.comparable_method_regions() && ms.comparable_method_regions();
+            if binder_layouts_agree && (comparable || header.is_some())
+                && let (Ok(at), Ok(bt)) = (crate::parse::tokenize(&an), crate::parse::tokenize(&bn))
+                && at.len() == bt.len()
+                // The method region graph cannot represent lifetimes bound
+                // inside a trait argument's function pointer.
+                && !at.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
+                && !bt.iter().any(|t| matches!(t.text.as_str(), "for" | "fn"))
+            {
+                let before = requirements.len();
+                let same = at.iter().zip(&bt).all(|(a, b)| {
+                    if a.kind != crate::parse::TokKind::Lifetime || b.kind != crate::parse::TokKind::Lifetime {
+                        return a.text == b.text;
+                    }
+                    let Some((h, r)) = header else { return comparable; };
+                    let Some(i) = r.lts.iter().position(|name| *name == a.text) else {
+                        return comparable || a.text == b.text;
+                    };
+                    if let Some(&code) = h.trait_lts.get(i) {
+                        return if code == R_STATIC { b.text == "'static" }
+                            else { h.lts.get(code as usize).is_some_and(|name| *name == b.text) };
+                    }
+                    if comparable { return true; }
+                    let Some(j) = ms.regions.as_deref().and_then(|r| {
+                        r.lts.iter().enumerate().skip(r.outer as usize).find_map(|(j, name)| (*name == b.text).then_some(j))
+                    }) else { return false; };
+                    let d = MethodRegion::Named { declaration: true, index: i };
+                    let m = MethodRegion::Named { declaration: false, index: j };
+                    requirements.extend([(d, m, parameter), (m, d, parameter)]);
+                    true
+                });
+                let concrete = !an.contains("Self") && !bn.contains("Self");
+                if !same || !concrete { requirements.truncate(before); }
+                return !same && concrete;
+            }
+        }
+        a != b && !an.contains("Self") && !bn.contains("Self")
+    };
+    if let Some(i) = (k0..ds.params.len()).find(|&i| differ(i)) {
         return Some(format!("p{i}"));
     }
     // (the result: not when the declaration's is `-> impl Trait` (kept as `()`, a placeholder) or the declaration is an
     // `async fn` (kept as its output): the impl may return any type of those bounds, a future for an `async fn`)
-    (ds.ret != Ty::Unit && differ(ds.ret, ms.ret) && !p.implements(ms.ret, "Future")).then(|| "r".into())
+    if ds.ret != Ty::Unit && differ(ds.params.len()) && !p.implements(ms.ret, "Future") { return Some("r".into()); }
+
+    // An impl can choose each method lifetime independently. Every lower bound
+    // on that choice must fit beneath every upper bound from the declaration.
+    let outlives = |long, short| {
+        if long == MethodRegion::Static || long == short { return true; }
+        let mut reachable = vec![long];
+        let mut i = 0;
+        while let Some(&current) = reachable.get(i) {
+            for &(a, b) in &assumptions {
+                if a != current { continue; }
+                if b == short { return true; }
+                if !reachable.contains(&b) { reachable.push(b); }
+            }
+            i += 1;
+        }
+        false
+    };
+    for &(long, short, position) in &requirements {
+        if !universal(short) { continue; }
+        let compatible = if universal(long) {
+            outlives(long, short)
+        } else {
+            requirements.iter().all(|&(bound, inferred, _)| inferred != long || !universal(bound) || outlives(bound, short))
+        };
+        if !compatible {
+            return Some(if position < ds.params.len() { format!("p{position}") } else { "r".into() });
+        }
+    }
+    None
 }
 
 /// An impl's method against the trait's declaration: E0195 when they have a different number of early-bound
@@ -12192,13 +13094,21 @@ impl Program {
                 return Some(i);
             }
         }
+        let qualified_path = || n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"));
+        let std_path_alias = || qualified_path()
+            || !self.struct_index.contains_key(name(n - 2))
+                && self.aliases.get(name(n - 2)).is_none_or(|(_, ty)| matches!(ty, TySyn::Str));
         // `std::collections::HashMap::new` and the like are `HashMap::new`
         if n >= 3 && matches!(name(0), "core" | "std" | "alloc") {
             let ty = name(n - 2);
             // (`std::cell::Ref::map`: below, as `Ref::map`; `std::vec::Vec::from_raw_parts` as well, when the prelude's
             // helper stands for it)
             let helper = matches!((ty, name(n - 1)), ("Vec", "from_raw_parts") | ("String", "from_utf8_unchecked"));
-            if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut") && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1)))) {
+            if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut")
+                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("OsStr", "from_encoded_bytes_unchecked"))
+                    && qualified_path())
+                && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1))))
+            {
                 return self.index.get(&format!("{ty}::{}", name(n - 1))).copied();
             }
         }
@@ -12210,6 +13120,7 @@ impl Program {
                 ("fs", "read_link") => Some("__exr_fs_read_link"),
                 ("fs", "read") => Some("__exr_fs_read"),
                 ("fs", "write") => Some("__exr_fs_write"),
+                ("fs", "copy") if (n == 3 && name(0) == "std") || !self.index.contains_key("fs::copy") => Some("__exr_fs_copy"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
@@ -12219,7 +13130,13 @@ impl Program {
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
-                ("Path", "new") => Some("__exr_path_new"),
+                ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
+                // (an OsStr is a str: its encoded bytes are the text's own)
+                ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias() => Some("__exr_os_from_bytes"),
+                ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
+                // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
+                ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
+                ("env", "args_os") => Some("__exr_env_args"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
@@ -12234,6 +13151,9 @@ impl Program {
                     Some("__core_spin_loop")
                 }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
+                ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
+                ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
+                ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),

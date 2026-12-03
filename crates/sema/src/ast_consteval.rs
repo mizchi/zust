@@ -251,7 +251,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 Expr::Paren(x) => write(prog, x, ty, v, off, depth + 1),
                 // (a block that fills an array of integers by `let`s, `while`s and assignments, then names it:
                 // miniz_oxide's `static REVERSED_BITS_LOOKUP: [u16; 512] = { let mut table = [0; 512]; .. table }`)
-                Expr::Block(None, _, b) if et.is_int() => {
+                // (and an inline `const { .. }` block of that form, utf_types' `table: const { let mut table = [0u8;
+                // 384]; .. table }`)
+                Expr::Block(None, _, b) | Expr::Const(b) if et.is_int() => {
                     let xs = array_block(prog, b, *et, n)?;
                     for (i, x) in xs.into_iter().enumerate() {
                         put_int(v, off + i as u32 * es, es, x);
@@ -595,6 +597,28 @@ enum CVal {
 /// The integers of an array of n elements of type et a block computes: `let`s of integers and of arrays (`[0; N]`,
 /// `[a, b]`), `while` loops, assignments to a local or an element (`t[i] = x`, `i += 1`), and a tail that names an
 /// array local. Each integer is the constant evaluator's, with the locals put in as literals of their types
+/// Whether an integer pattern (a literal, a range, `_`, alternatives of them) takes v
+fn pat_has(prog: &Program, p: &crate::parse::Pat, v: i128) -> R<bool> {
+    use crate::parse::Pat;
+    Ok(match p {
+        Pat::Wild => true,
+        Pat::Lit(e) => prog.eval_const(e, 0)? == v,
+        Pat::Range(lo, hi, incl) => {
+            lo.as_deref().map_or(Ok(true), |e| prog.eval_const(e, 0).map(|x| x <= v))?
+                && hi.as_deref().map_or(Ok(true), |e| prog.eval_const(e, 0).map(|x| if *incl { v <= x } else { v < x }))?
+        }
+        Pat::Or(ps, _) => {
+            for p in ps {
+                if pat_has(prog, p, v)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        _ => return Err("unsupported array constant".to_string()),
+    })
+}
+
 fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec<i128>> {
     use crate::parse::Stmt;
     let mut env: Vec<(String, CVal)> = vec![];
@@ -656,8 +680,92 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         let t = t.or(want);
         Ok((t.map_or(v, |it| it.wrap(v)), t))
     }
+    // (the type of a local `name` that a later statement fixes: an assignment of it, alone or as an operand of an
+    // arithmetic or bitwise operator, to an element of a typed array local or to a typed integer local; in a `while`
+    // or `if` body too)
+    // (Err: an assignment of it whose destination is declared after it, so its type is not known here)
+    fn later_type(prog: &Program, stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<Result<It, ()>> {
+        // (the type a `let` gives its local without running it: the written one, or a literal's suffix (`0u8`, `[0u8; N]`,
+        // `[1u8, 2]`))
+        fn let_ty(prog: &Program, ty: &Option<crate::parse::Ty>, init: Option<&Expr>) -> Option<It> {
+            let lit = |e: &Expr| match e {
+                Expr::Lit(..) => prog.eval_t(e, 0, None).ok().and_then(|r| r.1),
+                _ => None,
+            };
+            ann(ty).or_else(|| match init? {
+                Expr::Repeat(x, _) => lit(x),
+                Expr::Array(xs) => xs.first().and_then(lit),
+                x => lit(x),
+            })
+        }
+        fn names(e: &Expr, name: &str) -> bool {
+            match e {
+                Expr::Path(None, p) => p.segs.len() == 1 && p.segs[0].name == name,
+                Expr::Paren(x) => names(x, name),
+                Expr::Binary(op, a, b, _) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") => names(a, name) || names(b, name),
+                Expr::Binary(op, a, _, _) if matches!(op.as_str(), "<<" | ">>") => names(a, name),
+                Expr::Unary(op, x, _) if op == "!" || op == "-" => names(x, name),
+                _ => false,
+            }
+        }
+        // (sh: the locals declared after name's `let`, which an assignment's destination may then be, each with the type
+        // its own `let` shows (let_ty): env has no such local yet, or an earlier one of the name)
+        fn in_block(prog: &Program, stmts: &[Stmt], name: &str, env: &[(String, CVal)], sh: &mut Vec<(String, Option<It>)>) -> Option<Result<It, ()>> {
+            for st in stmts {
+                // (a local of the same name after this one is another)
+                if let Stmt::Let(pat, ty, init, ..) = st {
+                    if let crate::parse::Pat::Ident(_, _, n, None) = pat {
+                        if n == name {
+                            return None;
+                        }
+                        sh.push((n.clone(), let_ty(prog, ty, init.as_ref())));
+                    } else {
+                        // (a pattern's names are not looked into: no destination is taken after it)
+                        sh.push((String::new(), None));
+                    }
+                }
+                let Stmt::Expr(e, _) = st else { continue };
+                let t = match e {
+                    // (a shift's count does not take the type of what it shifts: `x <<= n`)
+                    Expr::AssignOp(op, ..) if op == "<<" || op == ">>" => None,
+                    Expr::Assign(_, rhs) | Expr::AssignOp(_, _, rhs, _) if names(rhs, name) && sh.iter().any(|s| s.0.is_empty()) => Some(Err(())),
+                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
+                        let local = match &**l {
+                            Expr::Index(a, _, _) => match &**a {
+                                Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
+                                _ => None,
+                            },
+                            Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
+                            _ => None,
+                        };
+                        match local {
+                            Some(n) if sh.iter().any(|s| s.0 == n) => Some(sh.iter().rev().find(|s| s.0 == n).and_then(|s| s.1).ok_or(())),
+                            Some(n) => match env.iter().rev().find(|(k, _)| k == n) {
+                                Some((_, CVal::Arr(_, t))) if matches!(&**l, Expr::Index(..)) => t.map(Ok),
+                                Some((_, CVal::Int(_, t))) if !matches!(&**l, Expr::Index(..)) => t.map(Ok),
+                                _ => None,
+                            },
+                            None => None,
+                        }
+                    }
+                    Expr::While(None, _, b) => in_block(prog, &b.stmts, name, env, &mut sh.clone()),
+                    Expr::If(_, a, b) => in_block(prog, &a.stmts, name, env, &mut sh.clone()).or_else(|| match b.as_deref() {
+                        Some(Expr::Block(None, false, b)) => in_block(prog, &b.stmts, name, env, &mut sh.clone()),
+                        Some(x @ Expr::If(..)) => in_block(prog, &[Stmt::Expr(x.clone(), false)], name, env, &mut sh.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if t.is_some() {
+                    return t;
+                }
+            }
+            None
+        }
+        in_block(prog, stmts, name, env, &mut vec![])
+    }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
-    // are u8 for a `[u8; 1]`)
+    // are u8 for a `[u8; 1]`. None in a nested block, where a `let` of that name is another local)
     fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<&str>) -> R<Option<String>> {
         let bad = || "unsupported array constant".to_string();
         for (k, st) in stmts.iter().enumerate() {
@@ -667,7 +775,19 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
-                    let want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
+                    // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
+                    let mut want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    // (the later assignment's destination is declared after this `let` and shows no type: a value
+                    // with no type of its own, a `match`'s arm included, is not kept with a guessed one)
+                    let mut must = false;
+                    if want.is_none() {
+                        match later_type(prog, &stmts[k + 1..], name, env) {
+                            Some(Ok(t)) => want = Some(t),
+                            Some(Err(())) => must = true,
+                            None => {}
+                        }
+                    }
                     let v = match init {
                         Expr::Repeat(x, len) => {
                             let (x, t) = eval(prog, x, env, want)?;
@@ -684,6 +804,49 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             }
                             CVal::Arr(vs, t)
                         }
+                        // (a match of an integer on literals, ranges and `_`, each arm a value: utf_types' `let lane =
+                        // match first { 0xC2..=0xDF | 0xE1..=0xEC => 1 << 3, 0xE0 => { 1 << 4 } _ => 1 << 2 }`)
+                        // (the arms in order: a pattern that is none of those is unsupported, as is a guarded arm the
+                        // value reaches, whose guard is not evaluated here)
+                        Expr::Match(x, arms) => {
+                            let (v, _) = eval(prog, x, env, None)?;
+                            let mut arm = None;
+                            for a in arms {
+                                if pat_has(prog, &a.pat, v)? {
+                                    if a.guard.is_some() {
+                                        return Err(bad());
+                                    }
+                                    arm = Some(a);
+                                    break;
+                                }
+                            }
+                            let arm = arm.ok_or_else(bad)?;
+                            // (an arm's value: its expression, or a block of one)
+                            fn body_of(a: &crate::parse::Arm) -> Option<&Expr> {
+                                match &a.body {
+                                    Expr::Block(None, false, b) => match &b.stmts[..] {
+                                        [Stmt::Expr(x, false)] => Some(x),
+                                        _ => None,
+                                    },
+                                    x => Some(x),
+                                }
+                            }
+                            // (the match's type: the written one, or that of the first arm whose value has one, as
+                            // `match c { 0 => 1u8, _ => !0 >> 4 }` is a u8 (15))
+                            let want = match want {
+                                Some(t) => Some(t),
+                                None => arms.iter().find_map(|a| body_of(a).and_then(|b| eval(prog, b, env, None).ok()).and_then(|(_, t)| t)),
+                            };
+                            let body = body_of(arm).ok_or_else(bad)?;
+                            // (a bool's arms, `match c { 0 => true, _ => false }`: a bool, as the `let` of one below)
+                            let boolean = matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool");
+                            if boolean || crate::program::is_bool_expr(&put(prog, body, env)?) {
+                                CVal::Bool(prog.eval_const(&put(prog, body, env)?, 0)? != 0)
+                            } else {
+                                let (v, t) = eval(prog, body, env, want)?;
+                                CVal::Int(v, t)
+                            }
+                        }
                         // (a bool, by its written type or its form: `let b = true`, `let c = i < n && b`)
                         x if matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool")
                             || crate::program::is_bool_expr(&put(prog, x, env)?) =>
@@ -695,6 +858,9 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             CVal::Int(v, t)
                         }
                     };
+                    if must && matches!(v, CVal::Int(_, None) | CVal::Arr(_, None)) {
+                        return Err(bad());
+                    }
                     env.push((name.clone(), v));
                 }
                 Stmt::Expr(Expr::While(None, c, body), _) => loop {
@@ -706,7 +872,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         break;
                     }
                     let n0 = env.len();
-                    if run(prog, &body.stmts, env, steps, eit, tail)?.is_some() {
+                    if run(prog, &body.stmts, env, steps, eit, None)?.is_some() {
                         return Err(bad());
                     }
                     env.truncate(n0);
@@ -745,6 +911,38 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         }
                         _ => return Err(bad()),
                     }
+                }
+                // (an `if` as a statement, its blocks run as the loop's body is; `else if` too)
+                Stmt::Expr(e @ Expr::If(..), _) => {
+                    let mut e = e;
+                    loop {
+                        let Expr::If(c, then, els) = e else { return Err(bad()) };
+                        let b = if eval(prog, c, env, None)?.0 != 0 {
+                            Some(then)
+                        } else {
+                            match els.as_deref() {
+                                None => None,
+                                Some(Expr::Block(None, false, b)) => Some(b),
+                                Some(x @ Expr::If(..)) => {
+                                    e = x;
+                                    continue;
+                                }
+                                Some(_) => return Err(bad()),
+                            }
+                        };
+                        if let Some(b) = b {
+                            let n0 = env.len();
+                            if run(prog, &b.stmts, env, steps, eit, None)?.is_some() {
+                                return Err(bad());
+                            }
+                            env.truncate(n0);
+                        }
+                        break;
+                    }
+                }
+                // (a `panic!` reached: the constant does not evaluate, E0080)
+                Stmt::Expr(Expr::Macro(p, _, _), _) if p.segs.last().is_some_and(|s| s.name == "panic") => {
+                    return Err("evaluation of constant value failed: panicked (E0080)".to_string());
                 }
                 // (the tail: the array local it names)
                 Stmt::Expr(Expr::Path(None, p), false) if k + 1 == stmts.len() && p.segs.len() == 1 => return Ok(Some(p.segs[0].name.clone())),

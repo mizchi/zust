@@ -1,0 +1,1 @@
+9:5: the trait bound `Vec<NoClone>: From<& 'static [NoClone]>` is not satisfied (for `T`)
