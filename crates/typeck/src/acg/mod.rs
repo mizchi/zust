@@ -4321,7 +4321,6 @@ impl Cx<'_> {
                             };
                             return Err(self.at(at, m));
                         }
-                        // (unused_must_use: a `Result` dropped by its statement)
                         if self.prog.deny_must_use && self.user_code {
                             // (`foo();` with `#[must_use] fn foo() -> T`)
                             if let Expr::Call(f, _) = strip_paren(e) {
@@ -4331,10 +4330,17 @@ impl Cx<'_> {
                                     }
                                 }
                             }
-                            if let Ty::Struct(sid) = r.1 {
-                                if self.prog.structs[self.prog.base_of(sid) as usize].name == "Result" {
-                                    return Err(self.at(expr_start(e), "unused `Result` that must be used".into()));
-                                }
+                            if let Some((pos, what)) = self.discarded_result(e, r.1) {
+                                return Err(self.at(pos, format!("unused {what} that must be used")));
+                            }
+                            let operation = match strip_paren(e) {
+                                Expr::Ref(..) | Expr::RawRef(..) => Some("borrow"),
+                                Expr::Binary(op, ..) if op == "&&" || op == "||" => Some("logical operation"),
+                                _ => None,
+                            };
+                            if let Some(operation) = operation {
+                                let pos = blk.spos.get(i).unwrap_or_else(|| expr_start(e));
+                                return Err(self.at(pos, format!("unused {operation} that must be used")));
                             }
                         }
                         if let (Some(v), t) = r {
@@ -4389,6 +4395,38 @@ impl Cx<'_> {
             result = (None, Ty::Never);
         }
         Ok(result)
+    }
+
+    /// A discarded tuple or nonempty array also discards its must-use elements.
+    fn discarded_result(&self, expr: &Expr, ty: Ty) -> Option<(Sp, String)> {
+        let expr = strip_paren(expr);
+        let expr = match expr {
+            Expr::Block(_, _, blk) | Expr::Const(blk) => match blk.stmts.last() {
+                Some(Stmt::Expr(tail, false)) => strip_paren(tail),
+                _ => expr,
+            },
+            _ => expr,
+        };
+        match ty {
+            Ty::Struct(sid) if self.prog.is_tuple(sid) => {
+                self.prog.structs[sid as usize].args.iter().enumerate().find_map(|(i, &ty)| {
+                    let field = match expr {
+                        Expr::Tuple(elems) => elems.get(i).unwrap_or(expr),
+                        _ => expr,
+                    };
+                    self.discarded_result(field, ty).map(|(pos, what)| (pos, format!("{what} in tuple element {i}")))
+                })
+            }
+            Ty::Struct(sid) => {
+                let base = self.prog.base_of(sid) as usize;
+                (self.prog.structs[base].name == "Result"
+                    && self.prog.struct_item.get(base).is_some_and(|&it| it >= self.prog.prelude_from))
+                    .then(|| (expr_start(expr), "`Result`".into()))
+            }
+            Ty::Array(elem, n) if n != 0 => self.discarded_result(expr, *elem)
+                .map(|(_, what)| (expr_start(expr), format!("array of {what}"))),
+            _ => None,
+        }
     }
 
     /// コード生成せずに型だけ推測する (整数リテラルの型決定用)。

@@ -848,6 +848,25 @@ fn unused_import_after_attributes() {
 }
 
 #[test]
+fn must_use_discarded_values() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (statement, message) in [
+        ("(7, (Ok::<(), ()>(()),));", "unused `Result` in tuple element"),
+        ("[Ok::<(), ()>(()); 1];", "unused array of `Result`"),
+        ("&true;", "unused borrow"),
+        ("true && false;", "unused logical operation"),
+    ] {
+        let source = format!("#![deny(unused_must_use)]\nfn main() {{\n    {statement}\n}}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.starts_with(message)), "{diagnostics:?}");
+    }
+
+    let source = "#![deny(unused_must_use)]\nstruct Wrapper(Result<(), ()>);\nfn main() {\n    Wrapper(Ok(()));\n    (7, &true);\n    [Ok::<(), ()>(()); 0];\n    let _ = true && false;\n}";
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_arity_at_impls() {
     // (E0107 at an impl of the program's trait with the wrong number of generic arguments; messages, lines and
     // columns as rustc 1.100 gives them. Lifetimes and defaulted parameters are counted as rustc does)

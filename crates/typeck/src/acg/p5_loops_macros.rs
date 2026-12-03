@@ -3321,11 +3321,10 @@ impl Cx<'_> {
                 None
             };
             let base = match ty {
-                Some(Ty::Struct(sid)) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
                 // the vector names below still find the impl's const under another of its names)
                 Some(_) if crate::simd_sig::vector_name(&a).is_some() && !self.prog.struct_index.contains_key(&a) => Some(a.clone()),
-                Some(t) => Some(self.prog.tn(t)),
+                Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
             if let Some(&ci) = self.prog.const_index.get(&format!("{base}::{n}")) {
