@@ -42,14 +42,14 @@ fn is_ident_start(c: char) -> bool {
     if c.is_ascii() {
         return c == '_' || c.is_ascii_alphabetic();
     }
-    c.is_alphabetic()
+    unicode_ident::is_xid_start(c)
 }
 
 fn is_ident_cont(c: char) -> bool {
     if c.is_ascii() {
         return c == '_' || c.is_ascii_alphanumeric();
     }
-    c.is_alphanumeric()
+    unicode_ident::is_xid_continue(c)
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
@@ -1549,11 +1549,15 @@ impl Parser {
                 v.push(GArg::Const(Expr::Block(None, false, b)));
             } else {
                 let arg = self.ty()?;
-                if self.fragment && !self.punct_at(0, "::") && self.is_punct(":")
-                    && let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
+                if self.fragment && let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
                 {
-                    self.i += 1;
-                    v.push(GArg::Bind(path.segs[0].name.clone(), Ty::Impl(self.bounds()?)));
+                    if !self.punct_at(0, "::") && self.eat_punct(":") {
+                        v.push(GArg::Bind(path.segs[0].name.clone(), Ty::Impl(self.bounds()?)));
+                    } else if !self.punct_at(0, "==") && self.eat_punct("=") {
+                        v.push(GArg::Bind(path.segs[0].name.clone(), self.ty()?));
+                    } else {
+                        v.push(GArg::Ty(arg));
+                    }
                 } else {
                     v.push(GArg::Ty(arg));
                 }
@@ -2377,16 +2381,14 @@ impl Parser {
 
     fn pat_ref_rest(&mut self) -> R<Pat> {
         let m = self.eat_ident("mut");
-        Ok(Pat::Ref(m, Box::new(self.pat_atom()?)))
+        let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
+        Ok(Pat::Ref(m, Box::new(inner)))
     }
 
     // ------------------------------------------------ Expressions
 
     /// ss: whether struct literals may be taken (not in the x of `if x {`)
     pub fn expr(&mut self, ss: bool) -> R<Expr> {
-        if self.fragment && self.is_punct("#") {
-            self.attrs()?;
-        }
         self.assign_expr(ss)
     }
 
@@ -2548,6 +2550,9 @@ impl Parser {
     }
 
     fn unary_expr(&mut self, ss: bool) -> R<Expr> {
+        if self.fragment && self.is_punct("#") {
+            self.attrs()?;
+        }
         if self.is_punct("-") || self.is_punct("!") || (self.is_punct("*") && !self.punct_at(0, "*=")) {
             let p0 = self.pos();
             let op = self.toks[self.i].text.clone();
@@ -3341,7 +3346,8 @@ impl Parser {
             "unsafe" => self.peek_ident(k + 1, "fn") || self.peek_ident(k + 1, "impl") || self.peek_ident(k + 1, "trait") || self.peek_ident(k + 1, "extern"),
             "async" => self.peek_ident(k + 1, "fn"),
             "macro_rules" => self.punct_at(k + 1, "!"),
-            "macro" | "auto" => self.fragment,
+            "macro" => self.fragment,
+            "auto" => self.fragment && self.peek_ident(k + 1, "trait"),
             "default" => self.specialization_modifier(k),
             _ => false,
         }
@@ -3907,7 +3913,10 @@ impl Parser {
     }
 
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
-        if self.fragment && self.punct_at(0, "::") {
+        if self.fragment && (self.punct_at(0, "::")
+            || self.is_ident("union") && self.punct_at(1, "!")
+            || self.is_ident("macro_rules") && self.punct_at(1, "!") && self.tok(2).is_some_and(|t| t.kind == TokKind::Open))
+        {
             return self.item_macro();
         }
         let mut quals = Vec::new();
