@@ -3009,7 +3009,13 @@ impl Program {
                                 impl_trait_of(p, items, sums, k, &gn).1.filter(|a| !a.is_empty())
                             };
                             if !p.fn_targs.contains_key(&prev) && p.sigs[prev as usize].impl_trait.is_some() {
-                                if let Some(a) = p.item_of.get(prev as usize).copied().flatten().and_then(|k| targs(&p, k as usize, &p.sigs[prev as usize].generics)) {
+                                let current_edition = p.edition;
+                                if mixed_editions {
+                                    p.edition = p.edition_of_fn(prev);
+                                }
+                                let previous_args = p.item_of.get(prev as usize).copied().flatten().and_then(|k| targs(&p, k as usize, &p.sigs[prev as usize].generics));
+                                p.edition = current_edition;
+                                if let Some(a) = previous_args {
                                     p.fn_targs.insert(prev, a);
                                 }
                             }
@@ -6703,7 +6709,11 @@ impl Program {
             TySyn::Slice(inner) => Ty::Slice(intern(r(inner)?)),
             TySyn::Str => Ty::Str,
             // (its type parameters marked, the types it names as written: see dyn_canon)
-            TySyn::Dyn(s) => Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s))),
+            TySyn::Dyn(s) => {
+                let explicit = if edition < 2021 { self.explicit_legacy_dyn_bounds(s, names)? } else { None };
+                let s = explicit.as_deref().unwrap_or(s);
+                Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
+            }
             TySyn::Infer => Ty::Param(HOLE),
             // (`M::S<u8>` of a module M reads as a generic associated type `#gat:S` of `(M, u8)`: when M is no type,
             // it is the type S<u8> as before)
@@ -10375,7 +10385,7 @@ impl Program {
         };
         // (not a module's trait (`m__Bar` flattened), whose privacy is not checked here: a private one named through a
         // glob import is an error)
-        if n.contains("__") || !(self.traits.contains_key(n) || self.trait_decls.contains(n)) || self.struct_index.contains_key(n) || self.aliases.contains_key(n) || names(n).is_some() {
+        if !self.is_bare_dyn_trait(n, names) {
             return None;
         }
         if self.deny_bare_trait {
@@ -10393,6 +10403,107 @@ impl Program {
             src.push(self.dyn_src(t, if let TySyn::Named(x) = a { x } else { "" })?);
         }
         Some(Ok(Ty::Dyn(intern_str(&crate::parse::norm_tokens(&format!("{n}<{}>", src.join(", ")))?))))
+    }
+
+    fn is_bare_dyn_trait(&self, name: &str, names: &dyn Fn(&str) -> Option<Ty>) -> bool {
+        !name.contains("__") && (self.traits.contains_key(name) || self.trait_decls.contains(name))
+            && !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) && names(name).is_none()
+    }
+
+    /// Make legacy bare trait objects explicit before storing the bound's text
+    /// for callers. Insert keywords at parsed type paths to keep their lifetimes.
+    fn explicit_legacy_dyn_bounds(&self, bound: &str, names: &dyn Fn(&str) -> Option<Ty>) -> R<Option<String>> {
+        use crate::parse::{Bound, GArg, ItemKind, Path, Pos, Ty as PTy, parse_file, tokenize};
+
+        struct BareTraits<'a> {
+            program: &'a Program,
+            names: &'a dyn Fn(&str) -> Option<Ty>,
+            paths: Vec<Pos>,
+        }
+        impl BareTraits<'_> {
+            fn ty(&mut self, ty: &PTy, behind_pointer: bool) -> R<()> {
+                match ty {
+                    PTy::Path(q, path) => {
+                        if let Some(q) = q {
+                            self.ty(q, false)?;
+                        } else if behind_pointer
+                            && let Ok(TySyn::Named(name) | TySyn::App(name, _)) = crate::ast_types::tysyn(ty, None)
+                            && self.program.is_bare_dyn_trait(&name, self.names)
+                        {
+                            if self.program.deny_bare_trait {
+                                return Err(format!("trait objects without an explicit `dyn` are deprecated: `dyn {name}` (bare_trait_objects)"));
+                            }
+                            self.paths.push(path.pos);
+                        }
+                        let boxed = q.is_none() && !self.program.struct_index.contains_key("Box")
+                            && path.segs.last().is_some_and(|seg| seg.name == "Box" && seg.args.len() == 1);
+                        self.path(path, boxed)?;
+                    }
+                    PTy::Ref(_, _, ty) | PTy::Ptr(_, ty) => self.ty(ty, true)?,
+                    PTy::Slice(ty) | PTy::Array(ty, _) => self.ty(ty, false)?,
+                    PTy::Tuple(types) => self.types(types)?,
+                    PTy::Fn(params, ret) => {
+                        self.types(params)?;
+                        self.ty(ret, false)?;
+                    }
+                    PTy::Dyn(bounds) | PTy::Impl(bounds) => {
+                        for bound in bounds {
+                            if let Bound::Trait(_, path) = bound {
+                                self.path(path, false)?;
+                            }
+                        }
+                    }
+                    PTy::Never | PTy::Infer | PTy::Macro(_) => {}
+                }
+                Ok(())
+            }
+
+            fn path(&mut self, path: &Path, boxed: bool) -> R<()> {
+                for (i, seg) in path.segs.iter().enumerate() {
+                    for (j, arg) in seg.args.iter().enumerate() {
+                        match arg {
+                            GArg::Ty(ty) => self.ty(ty, boxed && i + 1 == path.segs.len() && j == 0)?,
+                            GArg::Bind(_, ty) => self.ty(ty, false)?,
+                            GArg::Lifetime(_) | GArg::Const(_) => {}
+                        }
+                    }
+                    if let Some((params, ret)) = &seg.fn_args {
+                        self.types(params)?;
+                        if let Some(ret) = ret {
+                            self.ty(ret, false)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn types(&mut self, types: &[PTy]) -> R<()> {
+                for ty in types {
+                    self.ty(ty, false)?;
+                }
+                Ok(())
+            }
+        }
+
+        if !bound.contains(['&', '*']) && !bound.contains("Box") {
+            return Ok(None);
+        }
+        const PREFIX: &str = "type __Bound = dyn ";
+        let input = format!("{PREFIX}{bound};");
+        let Ok(file) = parse_file(&input) else { return Ok(None) };
+        let Some(ItemKind::Type(_, _, _, Some(ty))) = file.items.first().map(|item| &item.kind) else { return Ok(None) };
+        let mut legacy = BareTraits { program: self, names, paths: Vec::new() };
+        legacy.ty(ty, false)?;
+        if legacy.paths.is_empty() {
+            return Ok(None);
+        }
+        let mut text = bound.to_string();
+        for token in tokenize(&input)?.into_iter().rev() {
+            if legacy.paths.contains(&Pos { line: token.line, col: token.col }) {
+                text.insert_str(token.lo as usize - PREFIX.len(), "dyn ");
+            }
+        }
+        Ok(Some(text))
     }
 
     /// The text of a `dyn` type written with names (a type parameter's, or `Self`), each of them that names gives

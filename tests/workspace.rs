@@ -992,6 +992,33 @@ fn workspace_opaque_lifetime_capture_uses_the_defining_edition() {
 }
 
 #[test]
+fn workspace_legacy_dyn_fn_signatures_resolve_in_the_declaring_crate() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("legacy_dyn_fn_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
+    std::fs::write(dir.join("legacy.rs"), r#"
+pub fn from_argument() -> Box<dyn Fn(&std::fmt::Debug) -> u8> { Box::new(|_| 7u8) }
+pub fn with_result() -> Box<dyn Fn() -> &'static std::fmt::Debug> { Box::new(|| &8u8) }
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+fn main() {
+    let from_argument = legacy::from_argument();
+    let with_result = legacy::with_result();
+    println!("{} {:?}", from_argument(&1u8), with_result());
+}
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_| crate_.errors.is_empty() && crate_.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("7 8\n", Some(0)), "{err}");
+}
+
+#[test]
 fn workspace_uses_the_edition_of_each_crate() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed_editions");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1015,6 +1042,10 @@ macro_rules! pass_item {
     ($item:item) => { $item };
 }
 #[macro_export]
+macro_rules! hold_item {
+    ($item:item) => { macro_rules! emit_item { () => { $item }; } };
+}
+#[macro_export]
 macro_rules! generate_patterns {
     () => {
         $crate::pass_item! {
@@ -1035,6 +1066,13 @@ legacy::pass_item! {
         ($($rest:tt)*) => { 99u8 };
     }
 }
+legacy::hold_item! {
+    macro_rules! emitted_patterns {
+        ($a:pat) => { 99u8 };
+        ($a:tt | $b:tt) => { 7u8 };
+    }
+}
+emit_item!();
 
 fn with_defaults(_: legacy::ObjectWithDefault, _: legacy::WrapperWithDefault) -> u8 { 4 }
 
@@ -1043,6 +1081,7 @@ fn main() {
     println!("{} {} {}", legacy::one(debug), legacy::two(debug), legacy::count_patterns!(Some(_) | None));
     println!("{} {} {}", with_defaults((debug,), legacy::WrapperWithDefault(debug)),
         generated_patterns!(Some(_) | None), forwarded_patterns!(Some(_) | None));
+    println!("{}", emitted_patterns!(A | B));
 }
 "#).unwrap();
     let mut crates = zustc::session::read_workspace(&ws).unwrap();
@@ -1052,7 +1091,7 @@ fn main() {
     assert!(check.iter().all(|c| c.errors.is_empty()), "{check:?}");
     s.build_workspace(&crates, &target).unwrap();
     let (out, err, code) = run(&target.join("app"), &dir, 0);
-    assert_eq!((out.as_str(), code), ("1 2 3\n4 5 6\n", Some(0)), "{err}");
+    assert_eq!((out.as_str(), code), ("1 2 3\n4 5 6\n7\n", Some(0)), "{err}");
 
     crates[0].edition = Some(2024);
     let err = s.build_workspace(&crates, &target).unwrap_err();
