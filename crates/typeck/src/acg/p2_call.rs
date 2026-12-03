@@ -327,11 +327,15 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn fn_like(&self, r: &Expr) -> bool {
+        let fn_trait = |b: &String| matches!(b.split(['<', '(']).next().map(str::trim), Some("Fn" | "FnMut" | "FnOnce"));
+        // A generic body's method comes from its declared bounds. Its concrete
+        // receiver may implement Fn in addition to the trait used by this call.
+        if let Some(bounds) = self.parameter_bounds(r) {
+            return bounds.iter().any(|b| fn_trait(b) || self.prog.bound_implies(b, &["Fn", "FnMut", "FnOnce"], false, 0));
+        }
         match self.peek(r).map(|t| self.strip_refs(t)) {
             Some(Ty::Struct(sid)) => {
                 let sd = &self.prog.structs[sid as usize];
-                // (std's `Fn` traits by name, not one of the program's that starts so (`FnLike`))
-                let fn_trait = |b: &String| matches!(b.split(['<', '(']).next().map(str::trim), Some("Fn" | "FnMut" | "FnOnce"));
                 sd.name.contains("{closure") || sd.placeholder.as_ref().is_some_and(|bs| bs.iter().any(fn_trait))
             }
             Some(Ty::Fn(..)) => true,

@@ -738,7 +738,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
     cx.generic_args = {
-        let mut g = generic_args_of(prog, &f.sig.params, root);
+        let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
         if root != body_id {
             g.extend(capture_generic_args(prog, root, body_id));
         }
@@ -5078,20 +5078,36 @@ impl Cx<'_> {
     }
 }
 
-/// The parameters of a fn declared as one of its type parameters (`x: T` / `x: &T`), root being the fn whose generics
-/// they name: (name, type parameter)
-pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crate::parse::Ty)], root: u32) -> Vec<(String, String)> {
+/// Parameters declared as type parameters, including argument-position `impl Trait`.
+/// A closure may name its parent's type parameters, but its parameters have their own signature.
+pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crate::parse::Ty)], root: u32, own: bool) -> Vec<(String, String)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     params
         .iter()
-        .filter_map(|(p, t)| {
+        .enumerate()
+        .filter_map(|(i, (p, t))| {
             let crate::parse::Pat::Ident(_, _, n, None) = p else { return None };
             let t = match t {
                 crate::parse::Ty::Ref(_, _, i) => &**i,
                 t => t,
             };
-            let crate::parse::Ty::Path(None, tp) = t else { return None };
-            (tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name)).then(|| (n.clone(), tp.segs[0].name.clone()))
+            match t {
+                crate::parse::Ty::Impl(_) if own => {
+                    let t = *rs.params.get(i + usize::from(rs.has_self))?;
+                    let t = match t {
+                        Ty::Ref(_, inner) => *inner,
+                        t => t,
+                    };
+                    let Ty::Param(g) = t else { return None };
+                    Some((n.clone(), rs.generics.get(g as usize)?.0.clone()))
+                }
+                crate::parse::Ty::Path(None, tp)
+                    if tp.segs.len() == 1 && tp.segs[0].args.is_empty() && rs.generics.iter().any(|g| g.0 == tp.segs[0].name) =>
+                {
+                    Some((n.clone(), tp.segs[0].name.clone()))
+                }
+                _ => None,
+            }
         })
         .collect()
 }
