@@ -20201,19 +20201,19 @@ impl Error for CharTryFromError {
 
 // (each source its own error, as std's impls: a u8's is Infallible, a u32's CharTryFromError)
 pub trait __CharCode {
-    type Err;
-    fn __char(self) -> Result<char, Self::Err>;
+    type CodeError;
+    fn __char(self) -> Result<char, Self::CodeError>;
 }
 
 impl __CharCode for u8 {
-    type Err = Infallible;
+    type CodeError = Infallible;
     fn __char(self) -> Result<char, Infallible> {
         Ok(self as char)
     }
 }
 
 impl __CharCode for u32 {
-    type Err = CharTryFromError;
+    type CodeError = CharTryFromError;
     fn __char(self) -> Result<char, CharTryFromError> {
         match __exr_char_from_u32_checked::<()>(self) {
             Some(c) => Ok(c),
@@ -20222,7 +20222,7 @@ impl __CharCode for u32 {
     }
 }
 
-fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::Err> {
+fn __exr_char_try_from<T: __CharCode>(x: T) -> Result<char, T::CodeError> {
     x.__char()
 }
 
