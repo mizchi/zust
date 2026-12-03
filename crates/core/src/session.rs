@@ -5904,6 +5904,55 @@ fn link_name_msg(list: &str) -> Option<String> {
     }
 }
 
+/// Validate the literal values of crate-root name and type attributes.
+fn crate_attr_value_error(head: &str, attrs: &[(usize, &str, &str)]) -> Option<String> {
+    if !attrs.iter().any(|&(_, name, _)| matches!(name, "crate_name" | "crate_type")) {
+        return None;
+    }
+    let lint_level = |lint: &str| {
+        let mut level = None;
+        for &(_, name, input) in attrs {
+            if !matches!(name, "deny" | "forbid" | "warn" | "allow" | "expect") {
+                continue;
+            }
+            let input = crate::cfg::blank_comments(input);
+            let Some(list) = input.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')) else { continue };
+            if attr_entries(list).iter().any(|e| e.trim() == lint) {
+                level = Some(name);
+                if name == "forbid" {
+                    break;
+                }
+            }
+        }
+        level
+    };
+    let unknown_crate_types_denied = match lint_level("unknown_crate_types") {
+        Some("allow" | "expect") => false,
+        Some("warn") => matches!(lint_level("warnings"), Some("deny" | "forbid")),
+        _ => true,
+    };
+    for &(_, name, input) in attrs {
+        if name != "crate_name" && !(name == "crate_type" && unknown_crate_types_denied) {
+            continue;
+        }
+        let clean = crate::cfg::blank_comments(input);
+        let Some(rhs) = clean.trim_start().strip_prefix('=') else { continue };
+        let rhs = rhs.trim_start();
+        let Some(value) = str_value(rhs) else { continue };
+        let msg = match name {
+            "crate_name" if value.is_empty() => "crate name must not be empty",
+            "crate_type" if !matches!(value.as_str(), "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro") => {
+                "invalid `crate_type` value"
+            }
+            _ => continue,
+        };
+        let offset = input.as_ptr() as usize - head.as_ptr() as usize + clean.len() - rhs.len();
+        let pos = crate::parse::pos_at(head, offset, crate::parse::Pos { line: 1, col: 0 });
+        return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+    }
+    None
+}
+
 fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, edition: u16) -> Option<String> {
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
@@ -6134,6 +6183,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             let n = head[..at].matches('\n').count() + 1;
             return Some(format!("{n}:1: cannot find attribute `{name}` in this scope"));
         }
+    }
+    if let Some(err) = crate_attr_value_error(head, &inner_at) {
+        return Some(err);
     }
     // (the unsafe attributes, which `#[unsafe(..)]` may wrap; `naked` needs it in every edition, the others in 2024, or
     // where `unsafe_attr_outside_unsafe` is denied)
