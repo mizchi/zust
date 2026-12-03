@@ -2283,7 +2283,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "__exr_fs_remove_file", "__exr_fs_rename", "__exr_fs_read_link", "__exr_has_nul", "from_utf8", "as_mut_ptr", "vec", "__exr_env_var_os", "__exr_env_split_paths", "IntoIter", "into_iter", "Deref", "deref",
             "Command", "__ExitStatus", "__ProcOutput", "IoError", "Result", "Option", "String", "Vec", "Display", "Debug", "push", "split",
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
-            "IntoIterator", "extend_from_slice", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
+            "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)

@@ -838,7 +838,9 @@ impl Solver<'_> {
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
-            Some(Shape::Ref(..)) => {
+            // (and of an impl for arrays, slices, pointers or Boxes, once the type is known: `A::Item` with `A = [u32;
+            // 4]` and `impl<T, const N: usize> Array for [T; N]` (smallvec))
+            Some(Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(..) | Shape::Ptr(..) | Shape::Bx(..)) => {
                 let t = self.resolve(v)?;
                 let a = self.prog.assoc_of(t, name)?;
                 Some(self.known(a))

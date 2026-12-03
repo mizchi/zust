@@ -1007,7 +1007,7 @@ pub struct Program {
     pub ref_slice_traits: HashSet<String>,
     /// The program's trait impls for slices and arrays (`impl<T> Tr for [T] {}`): the self type with the impl's
     /// parameters, the trait and how many parameters, for the trait's default methods (prim_method)
-    pub slice_impls: Vec<(Ty, String, usize)>,
+    pub slice_impls: Vec<(Ty, String, usize, Vec<Vec<String>>)>,
     /// Closure fn id → definition
     pub closures: FxMap<u32, ClosureDef>,
     /// (parent fn id, preorder index) → closure fn id
@@ -3398,7 +3398,7 @@ impl Program {
                 if (sn == "__array" || sn == "__slice") && !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) && p.traits.contains_key(tr) {
                     let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                     if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
-                        p.slice_impls.push((t, tr.clone(), gn.len()));
+                        p.slice_impls.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
                     }
                 }
                 // (`impl<'a, T> Tr for &'a [T; 3]` of a trait of the program's: the self type with the impl's
@@ -4376,13 +4376,22 @@ impl Program {
         self.tdb.holds(self, t, tr) != crate::traits::Ans::No
     }
 
-    /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
     /// An impl of the program's trait tr for arrays or slices is for t: `impl<T, const N: usize> Array for [T; N]` is
     /// `[u8; 2]`'s (smallvec), `impl Tr for [u8; 4]` is not
     fn slice_impl_fits(&self, t: Ty, tr: &str) -> bool {
-        self.slice_impls.iter().any(|(pt, ptr, n)| ptr == tr && self.match_ty(*pt, t, &mut vec![None; (*n).max(1)]))
+        self.slice_impls.iter().any(|(pt, ptr, n, bs)| {
+            let mut sol = vec![None; (*n).max(1)];
+            // (its parameters' bounds holding of what they matched: `impl<T: Marker> Fm for [T; 2]` is not `[i32; 2]`'s)
+            ptr == tr
+                && self.match_ty(*pt, t, &mut sol)
+                && bs.iter().zip(&sol).all(|(bs, a)| match a {
+                    Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
+                    _ => true,
+                })
+        })
     }
 
+    /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
     fn prim_has(&self, t: Ty, tr: &str) -> bool {
         let k = (t, tr.to_string());
         self.prim_impls.contains(&k) && !self.prim_ref_only.contains(&k)
@@ -6530,7 +6539,7 @@ impl Program {
         // (a default method of a trait implemented for slices or arrays, `impl<T> Tr for [T] {}`: when the impl's
         // self type fits t)
         if found.is_none() && matches!(t, Ty::Slice(_) | Ty::Array(..)) {
-            for (pt, tr, n) in &self.slice_impls {
+            for (pt, tr, n, _) in &self.slice_impls {
                 if !self.match_ty(*pt, t, &mut vec![None; *n]) {
                     continue;
                 }
