@@ -1296,7 +1296,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], &self.ctx.map, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2340,7 +2340,7 @@ impl Session {
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             let offset = src0.len() - own_src0.len();
-            if let Some(around) = parens::levels_around(own0, offset) {
+            if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
@@ -5904,7 +5904,7 @@ fn link_name_msg(list: &str) -> Option<String> {
     }
 }
 
-fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, edition: u16) -> Option<String> {
+fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, standalone: bool, edition: u16) -> Option<String> {
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
     let unknown = |name: &str| {
@@ -6170,14 +6170,25 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         })
     };
     let outside_unsafe_denied = edition >= 2024 || matches!(crate_level(&["unsafe_attr_outside_unsafe", "rust_2024_compatibility"]), Some("deny" | "forbid")) && !lowered();
-    // (`unused_attributes` denied at the crate, by itself or a group)
-    let unused_lints = ["unused_attributes", "unused"];
-    let unused_levels = [crate_level(&unused_lints), crate_level(&["warnings"])];
-    // The warnings group only changes lints at warn level, including the default.
-    let unused_denied = |[specific, warnings]: [Option<&str>; 2]| {
-        matches!(specific.filter(|&level| level != "warn").or(warnings), Some("deny" | "forbid"))
+    let apply_unused = |levels: &mut parens::Levels, name, input: &str| {
+        if matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid")
+            && (input.contains("unused") || input.contains("warnings"))
+        {
+            let input = crate::cfg::blank_comments(input);
+            let attr: String = name.chars().chain(input.chars().filter(|c| !c.is_whitespace())).collect();
+            if let Some((level, names)) = lint_attr(&attr, "unused_attributes") {
+                parens::apply(levels, level, names);
+            }
+        }
     };
-    let unused_attributes_denied = unused_denied(unused_levels);
+    let mut unused_levels = (1, false);
+    for &(name, input) in &inner {
+        apply_unused(&mut unused_levels, name, input);
+    }
+    let unused_attributes_denied = parens::denied(unused_levels);
+    let around = std::cell::OnceCell::new();
+    let written_lines = std::cell::OnceCell::new();
+    let hoisted = std::cell::OnceCell::new();
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
@@ -6251,24 +6262,40 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             continue;
         }
         let attrs = leading(text);
-        let item_unused_attributes_denied = || {
-            let mut levels = unused_levels;
-            for &(_, n, inp) in &attrs {
-                for (level, names) in levels.iter_mut().zip([&unused_lints[..], &["warnings"]]) {
-                    if *level != Some("forbid") {
-                        *level = lint_level(n, inp, names).or(*level);
-                    }
-                }
-            }
-            unused_denied(levels)
-        };
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
-            // (an outer spelling of a crate-only attribute is an unused_attributes lint)
-            if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins")
-                && item_unused_attributes_denied()
-            {
-                return Some(format!("{}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`", line()));
+            // An outer spelling of a crate-only attribute is an unused_attributes lint.
+            if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins") {
+                let mut levels = unused_levels;
+                let scopes = around.get_or_init(|| parens::levels_around(src0, 0, "unused_attributes", false).unwrap_or_default());
+                if !scopes.is_empty() {
+                    let lines: &Vec<_> = written_lines.get_or_init(|| {
+                        std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                    });
+                    let row = line();
+                    let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
+                    if let Some(&start) = lines.get(moved.unwrap_or(row) - 1) {
+                        let original = src0[start..].split('\n').next().unwrap_or("");
+                        let lowered = split[..it.start + at].rsplit('\n').next().unwrap_or("");
+                        let column = map.fix_col(row as u32, lowered.chars().count() as u32) as usize;
+                        let same_col = || original.char_indices().nth(column).map(|(col, _)| col);
+                        let col = if moved.is_some() {
+                            let attr = text[at..].split(['\n', ']']).next().unwrap_or("").trim_end();
+                            original.find(attr).filter(|_| !attr.is_empty())
+                        } else {
+                            same_col()
+                        };
+                        if let Some(col) = col {
+                            parens::apply_surrounding(&mut levels, scopes, start + col);
+                        }
+                    }
+                }
+                for &(_, lint, input) in &attrs {
+                    apply_unused(&mut levels, lint, input);
+                }
+                if parens::denied(levels) {
+                    return Some(format!("{}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`", line()));
+                }
             }
             // (`#[test]` on what is no free fn, `--test` or not, at the attribute: rustc's test macro; a macro call's is
             // a warning)

@@ -274,7 +274,7 @@ pub(super) fn denied((lv, warnings): Levels) -> bool {
 }
 
 /// The levels after an attribute (super::lint_attr's level and names): a forbid of the lint stays
-fn apply(at: &mut Levels, level: u8, names: u8) {
+pub(super) fn apply(at: &mut Levels, level: u8, names: u8) {
     if names & 1 != 0 && at.0 != 3 {
         at.0 = match level {
             2 => 3,
@@ -296,6 +296,13 @@ pub(super) struct ScopedLevel {
     end: usize,
     level: u8,
     names: u8,
+}
+
+/// Apply outer scopes from the original text, in source order.
+pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: usize) {
+    for level in around.iter().filter(|level| level.start <= pos && pos < level.end) {
+        apply(at, level.level, level.names);
+    }
 }
 
 /// The first unnecessary parentheses in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
@@ -415,9 +422,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         levels.sort_by_key(|l| l.attr);
         let denied_at = |pos: usize| {
             let mut at = crate_levels;
-            for l in levels.iter().filter(|l| l.start <= pos && pos < l.end) {
-                apply(&mut at, l.level, l.names);
-            }
+            apply_surrounding(&mut at, &levels, pos);
             denied(at)
         };
         // (the first of the item's: an expression's or a type's, whichever comes first in its text)
@@ -500,12 +505,12 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
     at
 }
 
-/// The levels of the lint (of unused_parens, `unused` or `warnings`) that cover more than the item
+/// The levels of a lint in the `unused` group that cover more than the item
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
 /// members are items of their own), or an inner one past the crate's head. Each keeps the byte range of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
-/// mod x;`): the lint is left off then. A deny on an out-of-line module is skipped
-pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel>> {
+/// mod x;`) and an unknown scope should suppress the lint.
+pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let skip = |i: usize| skip_space(b, i);
@@ -534,8 +539,10 @@ pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel
                 let inner = b[i + 1] == b'!';
                 let close = super::attr_close(b, if inner { i + 2 } else { i + 1 })?;
                 i = close + 1;
-                let text: String = src0[if inner { at + 3 } else { at + 2 }..close].chars().filter(|c| !c.is_whitespace()).collect();
-                let lint = super::lint_attr(&text, "unused_parens");
+                let text = &src0[if inner { at + 3 } else { at + 2 }..close];
+                let text = crate::cfg::blank_comments(text);
+                let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let lint = super::lint_attr(&text, lint_name);
                 if inner {
                     match (lint, open.last()) {
                         (None, _) => {}
@@ -568,7 +575,7 @@ pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel
                 // (its block: the first `{` on, before any `;`)
                 while j < b.len() && b[j] != b'{' {
                     if b[j] == b';' {
-                        if level == 0 {
+                        if require_known_scope && level == 0 {
                             return None;
                         }
                         break;
@@ -588,6 +595,7 @@ pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel
     if !open.is_empty() {
         return None;
     }
+    out.sort_by_key(|level| level.attr);
     Some(out)
 }
 
