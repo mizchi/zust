@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796296320939,
+  "lastUpdate": 1796296326099,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -198805,6 +198805,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1c4dd386551827e960bc32a192d6de3d7e2b0a6b"
         },
         "date": 1796292226890,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 70.588,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80.952,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.681,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a4f0140421c2457bd4176470db92fbca98311fd1",
+          "message": "Run minclif self-hosting in a dedicated workflow (#708)\n\n* Add a minclif self-hosting workflow\n\n* Update the full bootstrap failure location\n\n* Bundle slice index resolution for full self-hosting",
+          "timestamp": "2026-12-03T20:03:11+09:00",
+          "tree_id": "9638bc550a0f928a9496296247ce96276fb8ed33",
+          "url": "https://github.com/mizchi/zust/commit/a4f0140421c2457bd4176470db92fbca98311fd1"
+        },
+        "date": 1796296325255,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
