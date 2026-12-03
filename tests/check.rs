@@ -1175,6 +1175,14 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check(generic_let), None);
     assert_eq!(check(&generic_let.replace("Ok(()) };", "Ok(()) }; #[crate_name = \"next\"] fn next() {} next();")), error(2));
     assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if { true } { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(r#unused_attributes)] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(r#warnings)]\n#[allow(r#unused)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(r#unused_attributes)]\n#[crate_name = \"example\"] fn main() {}"), error(2));
+    assert_eq!(check("#[deny(r#unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[r#allow(unused_attributes)] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] fn main() { #![allow(unused_attributes)] }"), None);
+    assert_eq!(check("#[crate_name = \"example\"] fn main() { #![deny(unused_attributes)] }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] #[crate_name = \"example\"] fn main() {}"), None);
 }
 
 #[test]

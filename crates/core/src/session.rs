@@ -6097,6 +6097,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             let Some(e) = end else { break };
             // (the name past whitespace and comments: `#[ inline]`)
             let body = crate::cfg::trim_trivia(&r[open..e]);
+            let body = body.strip_prefix("r#").unwrap_or(body);
             let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
             out.push((i + ws, &body[..n_end], &body[n_end..]));
             i += ws + e + 1;
@@ -6172,6 +6173,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             let Some(e) = end else { break };
             // (the name past whitespace and comments: `#![ crate_type = "proc-macro"]`)
             let body = crate::cfg::trim_trivia(&head[i + 3..e]);
+            let body = body.strip_prefix("r#").unwrap_or(body);
             let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
             out.push((i, &body[..n_end], &body[n_end..]));
             i = e + 1;
@@ -6246,7 +6248,8 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
         {
             let input = crate::cfg::blank_comments(input);
             let attr: String = name.chars().chain(input.chars().filter(|c| !c.is_whitespace())).collect();
-            if let Some((level, names)) = lint_attr(&attr, "unused_attributes") {
+            // Configuring cfg_attr can leave several attributes within the original brackets.
+            for (level, names) in attr_entries(&attr).into_iter().filter_map(|attr| lint_attr(attr, "unused_attributes")) {
                 parens::apply(levels, level, names);
             }
         }
@@ -6385,6 +6388,32 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                 }
                 for &(_, lint, input) in &attrs {
                     apply_unused(&mut levels, lint, input);
+                }
+                // A function's own inner lint attributes also govern the function's outer attributes.
+                if text.contains("#![") {
+                    let tokens = lexer::tokenize(text.as_bytes());
+                    let token = |k| { let (_, a, b) = tokens[k]; &text[a..b] };
+                    let body = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+                        tokens.last().filter(|&&(_, a, b)| &text[a..b] == "{").map(|t| t.1)
+                    } else if tokens.last().is_some_and(|&(_, a, b)| &text[a..b] == "}") {
+                        let mut depth = 0;
+                        (0..tokens.len()).rev().find(|&k| match token(k) {
+                            "}" => { depth += 1; false }
+                            "{" => { depth -= 1; depth == 0 }
+                            _ => false,
+                        }).filter(|&body| {
+                            let attrs = leading_attrs(text).len();
+                            (0..body).any(|k| tokens[k].1 >= attrs && token(k) == "fn" && tokens.get(k + 1).is_some_and(|t| t.0 == 0))
+                        }).map(|k| tokens[k].1)
+                    } else {
+                        None
+                    };
+                    if let Some(body) = body {
+                        let items = &text[body + 1..];
+                        for (_, lint, input) in leading(items).into_iter().take_while(|&(pos, _, _)| items[pos..].starts_with("#![")) {
+                            apply_unused(&mut levels, lint, input);
+                        }
+                    }
                 }
                 if parens::denied(levels) {
                     return Some(format!("{written_row}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"));
@@ -6684,6 +6713,7 @@ fn unknown_attr_anywhere(src: &str, unknown: &dyn Fn(&str) -> bool) -> Option<St
         .filter(|&(i, _)| {
             let Some(r) = crate::cfg::trim_trivia(&src[i + 1..]).strip_prefix('[') else { return false };
             let r = crate::cfg::trim_trivia(r);
+            let r = r.strip_prefix("r#").unwrap_or(r);
             let n = &r[..r.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(r.len())];
             unknown(n)
         })
@@ -11700,7 +11730,11 @@ fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
 /// `warnings`, 4 (a level 0 that is `warn`)
 fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
-    let lints: Vec<&str> = rest.trim_end_matches(')').split(',').filter(|l| *l == n || matches!(*l, "unused" | "warnings")).collect();
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    let lints: Vec<&str> = rest.trim_end_matches(')').split(',')
+        .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
+        .filter(|lint| *lint == n || matches!(*lint, "unused" | "warnings"))
+        .collect();
     let level = match name {
         _ if lints.is_empty() => return None,
         "allow" | "expect" | "warn" => 0,
