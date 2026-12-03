@@ -2669,7 +2669,22 @@ impl Inf<'_> {
                         prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(a.as_str())))
                     })
             };
-            match self.elem_of(bv).filter(|_| !adapters.iter().any(user_adapter)) {
+            // (its Item where the chain's type gives one; else the base's element, as without the adapter)
+            let own_item = if adapters.iter().any(user_adapter) && self.elem_of(bv).is_some() {
+                let fv = self.expr(it);
+                let itv = self.assoc_var(fv, "Item").or_else(|| self.resolve(fv).and_then(|t| self.prog.assoc_of(t, "Item")).map(|t| self.known(t)));
+                itv.filter(|&v| {
+                    let r = self.find(v);
+                    self.shape[r as usize].is_some()
+                })
+            } else {
+                None
+            };
+            match self.elem_of(bv) {
+                _ if own_item.is_some() => {
+                    iter_item = own_item;
+                    self.var()
+                }
                 Some(el) => match mode {
                     Some(m) => self.with(Shape::Ref(m, el)),
                     None => el,
