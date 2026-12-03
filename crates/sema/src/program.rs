@@ -6303,6 +6303,11 @@ impl Program {
     /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
     /// module of the same file). None unless the modules are lowercase names, as a type's path is not
     pub fn module_const(&self, p: &crate::parse::Path) -> Option<String> {
+        if let [root, item] = p.segs.as_slice()
+            && !p.global && root.name == "crate" && root.args.is_empty() && item.args.is_empty()
+        {
+            return self.const_index.contains_key(&item.name).then(|| item.name.clone());
+        }
         let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
         if segs.len() < 2 || !segs[..segs.len() - 1].iter().all(|s| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) {
             return None;

@@ -5605,7 +5605,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    if renamed.is_empty() && !variant_aliases && !src.contains(" as ") && !(std_renames || renames_std(src)) {
+    let module_consts: LSet<(usize, &[u8])> = defs.iter()
+        .filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
+        .map(|d| (d.1, d.0.as_slice()))
+        .collect();
+    if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
+    {
         return None;
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
@@ -7113,6 +7119,16 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     if let Some(nn) = names.lookup_from(sc, m, &segs[cut], w) {
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
+                        done = true;
+                    } else if cut + 1 == segs.len() && w & NS_VALUE != 0 && !module_consts.is_empty()
+                        && let GlobHit::Own(owner) = names.item_at(m, m, &segs[cut], NS_VALUE)
+                        && module_consts.contains(&(owner, segs[cut].as_slice()))
+                    {
+                        // Keep this a path in a pattern, where a bare lowercase name
+                        // could introduce a binding instead of testing the constant.
+                        let mut nn = b"crate::".to_vec();
+                        nn.extend_from_slice(&segs[cut]);
+                        repl.push((start, j, nn));
                         done = true;
                     }
                     break;

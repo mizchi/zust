@@ -1679,6 +1679,15 @@ fn unresolved_imports() {
 }
 
 #[test]
+fn qualified_const_patterns_require_resolved_paths() {
+    let src = "mod known { pub mod nested { pub const KEY: i32 = 7; } }\n\
+               fn main() { let _ = match 7 { crate::missing::nested::KEY => true, _ => false }; }";
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    assert_eq!(errors.first().map(|error| error.line), Some(2), "{errors:?}");
+}
+
+#[test]
 fn field_privacy() {
     // (E0451 / E0616: a field a module may not see, in a struct literal or pattern, a `..base`, an access; each
     // expected line, column and message is rustc 1.100's on the same source, in both editions; None where rustc
