@@ -156,6 +156,21 @@ fn diverges(e: &Expr) -> bool {
 }
 
 /// 1 つの識別子だけのパス
+/// Whether the only type parameters in t are written holes (`_`): `[_; 8]`, `Vec<_>`, or a type with none
+fn params_are_holes(prog: &Program, t: Ty) -> bool {
+    match t {
+        Ty::Param(i) => i == crate::program::HOLE,
+        Ty::Array(_, n) if n >= crate::types::CONST_LEN_BASE => false,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => params_are_holes(prog, *i),
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            !sd.symbolic || (sd.placeholder.is_none() && !sd.args.is_empty() && sd.args.iter().all(|&a| params_are_holes(prog, a)))
+        }
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&a| params_are_holes(prog, a)),
+        _ => !prog.has_param(t),
+    }
+}
+
 fn ident(p: &Path) -> Option<&str> {
     if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() {
         Some(&p.segs[0].name)
@@ -269,6 +284,9 @@ struct Inf<'p> {
     box_try_into: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
+    /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
+    /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
+    ptr_casts: Vec<(u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -435,6 +453,7 @@ fn infer_block(
         into_of: vec![],
         box_try_into: vec![],
         char_try_into: vec![],
+        ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
         clo_depth: 0,
@@ -517,6 +536,23 @@ fn infer_block(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    for (pv, xv) in std::mem::take(&mut s.ptr_casts) {
+        let p = s.find(pv);
+        if s.shape[p as usize].is_some() || s.int_lit[p as usize] || s.float_lit[p as usize] {
+            continue;
+        }
+        let x = s.find(xv);
+        match s.shape[x as usize] {
+            Some(Shape::Ref(_, i) | Shape::Ptr(_, i)) => s.unify(pv, i),
+            Some(Shape::Known(Ty::Ref(_, i) | Ty::Ptr(_, i))) => {
+                let k = s.known(*i);
+                s.unify(pv, k);
+            }
+            // (casts are checked in the order they are written: one whose pointee nothing gives, `0 as *const _`,
+            // is E0641 there, whatever a later cast would say (inference/order-dependent-cast-inference))
+            _ => break,
+        }
+    }
     s.finish_gen_fns();
     for (dst, error) in std::mem::take(&mut s.char_try_into) {
         if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
@@ -709,13 +745,14 @@ impl Inf<'_> {
         let sig = &prog.sigs[id as usize];
         if !sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
             && let Some(pattern) = sig.self_ty
-            && let Some(written) = prog.path_self(path, self.env).filter(|&t| !prog.has_param(t))
+            && let Some(written) = prog.path_self(path, self.env).filter(|&t| params_are_holes(prog, t))
         {
             let mut solved = vec![None; sig.generics.len()];
             if prog.match_ty_exact(pattern, written, &mut solved) {
                 for (index, ty) in solved.into_iter().enumerate() {
                     if let Some(ty) = ty {
-                        let v = self.known(ty);
+                        // (a written `_`, `SmallVec::<[_; 8]>::new()`: a variable, which later uses decide)
+                        let v = if prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
                         self.pre_pv.push((index, v));
                     }
                 }
@@ -942,18 +979,18 @@ impl Inf<'_> {
         }
         // (a fn pointer type with holes, `fn(u32) -> _`: its parameters and result variables, which later uses decide
         // (`let y: u8 = x(22)`))
+        fn infers(t: &PTy, depth: u32) -> bool {
+            depth < 12
+                && match t {
+                    PTy::Infer => true,
+                    PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => infers(i, depth + 1),
+                    PTy::Tuple(v) => v.iter().any(|x| infers(x, depth + 1)),
+                    PTy::Fn(ps, r) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
+                    PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if infers(x, depth + 1))),
+                    _ => false,
+                }
+        }
         if let PTy::Fn(ps, r) = t {
-            fn infers(t: &PTy, depth: u32) -> bool {
-                depth < 12
-                    && match t {
-                        PTy::Infer => true,
-                        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => infers(i, depth + 1),
-                        PTy::Tuple(v) => v.iter().any(|x| infers(x, depth + 1)),
-                        PTy::Fn(ps, r) => ps.iter().any(|x| infers(x, depth + 1)) || infers(r, depth + 1),
-                        PTy::Path(None, p) => p.segs.iter().flat_map(|s| s.args.iter()).any(|a| matches!(a, GArg::Ty(x) if infers(x, depth + 1))),
-                        _ => false,
-                    }
-            }
             if ps.iter().chain(std::iter::once(&**r)).any(|x| infers(x, 0)) {
                 let vs: Vec<u32> = ps.iter().chain(std::iter::once(&**r)).map(|x| self.ty_var(x)).collect();
                 let st = self.adt_args.len() as u32;
@@ -2394,6 +2431,13 @@ impl Inf<'_> {
                 let xv = self.expr(x);
                 match self.parse_ty(t) {
                     Some(t) => {
+                        // (`r as *const _` (parking_lot_core's `ts.as_ref().map(|ts_ref| ts_ref as *const _)`, passed
+                        // only to a variadic `syscall`): a pointer to what the uses say, or to the operand's pointee)
+                        if let Ty::Ptr(m, Ty::Param(crate::program::HOLE)) = t {
+                            let pv = self.var();
+                            self.ptr_casts.push((pv, xv));
+                            return self.with(Shape::Ptr(m, pv));
+                        }
                         // (`&data as *const *const ()` with `let data = ptr::null();`: the reference coerces to the
                         // pointer, so what it refers to is the pointer's pointee, when not known yet; not for a
                         // `*const dyn Trait`, which a reference to any type implementing it unsizes to)
@@ -4155,6 +4199,14 @@ impl Inf<'_> {
                 break;
             }
             hops += 1;
+        }
+        // (`w.iter()` of a struct that derefs to a slice or an array, `impl<T> Deref for W<T> { type Target = [T]; }`
+        // (smallvec): the slice's, its `Iter<T>`, as a slice receiver's above)
+        if callee.is_none() && hops > 0 && matches!(n, "iter" | "iter_mut") && args.is_empty() {
+            let root = self.find(rv);
+            if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
+                return self.seq_method(rv, el, n, args);
+            }
         }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
         // W<u8> ..`, either's `Either<&L, &R>` / `Either<&mut L, &mut R>`): the one whose self type the receiver is.

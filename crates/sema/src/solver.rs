@@ -840,10 +840,36 @@ impl Solver<'_> {
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
             // (and of an impl for arrays, slices, pointers or Boxes, once the type is known: `A::Item` with `A = [u32;
             // 4]` and `impl<T, const N: usize> Array for [T; N]` (smallvec))
-            Some(Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(..) | Shape::Ptr(..) | Shape::Bx(..)) => {
-                let t = self.resolve(v)?;
-                let a = self.prog.assoc_of(t, name)?;
-                Some(self.known(a))
+            Some(sh @ (Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(..) | Shape::Ptr(..) | Shape::Bx(..))) => {
+                // (not of a type a literal's default would complete, `[1, 2]` as `[i32; 2]`: its element is still
+                // the bound's to say (`A: Array<Item = u64>`))
+                if self.known_in_full(v, 0) {
+                    let t = self.resolve(v)?;
+                    let a = self.prog.assoc_of(t, name)?;
+                    return Some(self.known(a));
+                }
+                // (an array whose element is not known yet, `[1, 2, 3]` or `SmallVec::<[_; 8]>::new()`: the one impl
+                // for arrays of that length over any element, `impl<T, const N: usize> Array for [T; N]` or
+                // `impl<T> Array for [T; 8]`, gives the associated type over the element's variable, which a bound
+                // or a later `push(x)` settles)
+                let Shape::Arr(el, n) = sh else { return None };
+                let prog = self.prog;
+                let (name, tr) = crate::ast_types::split_trait_assoc(name);
+                let mut defs = prog.assocs.iter().filter(|a| {
+                    a.name == name
+                        && a.ngat == 0
+                        && tr.is_none_or(|tr| a.trait_name.is_empty() || a.trait_name == tr)
+                        && matches!(a.self_ty, Ty::Array(Ty::Param(_), m) if m == n || m >= crate::types::CONST_LEN_BASE)
+                });
+                let def = defs.next()?;
+                if defs.next().is_some() {
+                    return None;
+                }
+                let Ty::Array(Ty::Param(i), _) = def.self_ty else { return None };
+                let mut pv: Vec<Option<u32>> = vec![None; def.ngen];
+                *pv.get_mut(*i as usize)? = Some(el);
+                let value = def.value;
+                Some(self.known_g(value, &mut pv))
             }
             _ => None,
         }

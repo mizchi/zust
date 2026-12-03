@@ -1274,6 +1274,7 @@ run-pass	box/unit/unique-kinds.rs
 run-pass	box/unit/unique-object-move.rs
 run-pass	box/unit/unique-pat-3.rs
 run-pass	box/unit/unique-send-2.rs
+run-pass	box/unit/unique-send.rs
 run-pass	box/unit/unique-swap.rs
 run-pass	builtin-superkinds/builtin-superkinds-capabilities-transitive.rs
 run-pass	builtin-superkinds/builtin-superkinds-capabilities.rs

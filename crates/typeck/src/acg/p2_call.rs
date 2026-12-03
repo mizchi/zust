@@ -5103,6 +5103,20 @@ impl Cx<'_> {
                 sol = s2;
             }
         }
+        // (a written argument with a hole, `SmallVec::<[_; 8]>::new()` (parking_lot_core): the hole is what the
+        // result's type gives it, where that fits the written part)
+        if let Some(rt) = ret_hint.filter(|&rt| !has_hole(self.prog, rt) && sol.iter().any(|s| s.is_some_and(|t| has_hole(self.prog, t)))) {
+            let mut s2: Vec<Option<Ty>> = sol.iter().map(|&x| x.filter(|&t| !has_hole(self.prog, t))).collect();
+            if self.prog.match_ty(sig.ret, rt, &mut s2) {
+                for (x, y) in sol.iter_mut().zip(s2) {
+                    if let (Some(w), Some(y)) = (*x, y) {
+                        if has_hole(self.prog, w) && crate::acg::hole_fits(self.prog, w, y) {
+                            *x = Some(y);
+                        }
+                    }
+                }
+            }
+        }
         self.solve_assoc_bounds(&sig, &mut sol);
         self.trait_args_from_impl(&sig, &mut sol);
         // (a default method of a generic trait: `trait Getter<T> { fn do_get2(&self) -> (T, T) { .. } }` on a type
