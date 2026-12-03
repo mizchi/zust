@@ -483,7 +483,7 @@ fn skip_space(b: &[u8], mut i: usize) -> usize {
 /// Where a source's text starts: past a byte order mark and a `#!` line (not `#![`)
 fn head_start(b: &[u8]) -> usize {
     let i = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    if b[i..].starts_with(b"#!") && !b[i..].starts_with(b"#![") {
+    if b[i..].starts_with(b"#!") && super::attribute_open(b, i).is_none() {
         return i + b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
     }
     i
@@ -494,9 +494,9 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
     let b = src0.as_bytes();
     let mut at = (1, false);
     let mut i = skip_space(b, head_start(b));
-    while b[i..].starts_with(b"#![") {
-        let Some(close) = super::attr_close(b, i + 2) else { break };
-        let text: String = src0[i + 3..close].chars().filter(|c| !c.is_whitespace()).collect();
+    while let Some((open, true)) = super::attribute_open(b, i) {
+        let Some(close) = super::attr_close(b, open) else { break };
+        let text: String = src0[open + 1..close].chars().filter(|c| !c.is_whitespace()).collect();
         if let Some((level, names)) = super::lint_attr(&text, "unused_parens") {
             apply(&mut at, level, names);
         }
@@ -537,12 +537,16 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                     attr: offset + w.0, start: offset + o, end: offset + i, level: w.2, names: w.3,
                 }));
             }
-            b'#' if b.get(i + 1) == Some(&b'[') || (b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[')) => {
+            b'#' => {
                 let at = i;
-                let inner = b[i + 1] == b'!';
-                let close = super::attr_close(b, if inner { i + 2 } else { i + 1 })?;
+                let Some((bracket, inner)) = super::attribute_open(b, at) else {
+                    head = false;
+                    i += 1;
+                    continue;
+                };
+                let close = super::attr_close(b, bracket)?;
                 i = close + 1;
-                let text = &src0[if inner { at + 3 } else { at + 2 }..close];
+                let text = &src0[bracket + 1..close];
                 let text = crate::cfg::blank_comments(text);
                 let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
                 // cfg_attr preserves its expanded attribute entries in the same bracket pair.
@@ -570,14 +574,21 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                 }
                 // (what it is on: past the attributes after it, the visibility and `unsafe`)
                 let mut j = skip(i);
-                while b[j..].starts_with(b"#[") {
-                    j = skip(super::attr_close(b, j + 1)? + 1);
+                while let Some((bracket, false)) = super::attribute_open(b, j) {
+                    j = skip(super::attr_close(b, bracket)? + 1);
                 }
                 let statement = j;
                 if word(j, "pub") {
                     j = skip(j + 3);
                     if b.get(j) == Some(&b'(') {
-                        j = skip(j + b[j..].iter().position(|&c| c == b')')? + 1);
+                        j = skip(j + 1);
+                        while b.get(j).is_some_and(|&c| c != b')') {
+                            j = skip(j + 1);
+                        }
+                        if b.get(j) != Some(&b')') {
+                            return None;
+                        }
+                        j = skip(j + 1);
                     }
                 }
                 if word(j, "unsafe") {

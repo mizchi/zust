@@ -6130,46 +6130,17 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
     // (the attributes at the start of a text: `#[name input]` / `#![name input]`, with their offsets)
     fn leading(t: &str) -> Vec<(usize, &str, &str)> {
         let mut out = vec![];
+        let b = t.as_bytes();
         let mut i = 0;
         loop {
-            let rest = &t[i..];
-            let ws = rest.len() - rest.trim_start().len();
-            let r = &rest[ws..];
-            // (a comment between attributes: `#[inline]\n//~^ ERROR ..\n#[target_feature(..)]`)
-            if r.starts_with("//") {
-                i += ws + r.find('\n').map_or(r.len(), |n| n + 1);
-                continue;
-            }
-            if r.starts_with("/*") {
-                let Some(n) = r.find("*/") else { break };
-                i += ws + n + 2;
-                continue;
-            }
-            let open = if r.starts_with("#![") { 3 } else if r.starts_with("#[") { 2 } else { break };
-            // (the matching `]`, past nested brackets and string literals)
-            let mut depth = 0i32;
-            let mut in_str = false;
-            let mut end = None;
-            for (k, c) in r.char_indices().skip(open) {
-                match c {
-                    '"' => in_str = !in_str,
-                    '[' | '(' if !in_str => depth += 1,
-                    ')' if !in_str => depth -= 1,
-                    ']' if !in_str && depth == 0 => {
-                        end = Some(k);
-                        break;
-                    }
-                    ']' if !in_str => depth -= 1,
-                    _ => {}
-                }
-            }
-            let Some(e) = end else { break };
-            // (the name past whitespace and comments: `#[ inline]`)
-            let body = crate::cfg::trim_trivia(&r[open..e]);
+            let at = skip_space(b, i);
+            let Some((open, _)) = attribute_open(b, at) else { break };
+            let Some(close) = attr_close(b, open) else { break };
+            let body = crate::cfg::trim_trivia(&t[open + 1..close]);
             let body = body.strip_prefix("r#").unwrap_or(body);
             let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
-            out.push((i + ws, &body[..n_end], &body[n_end..]));
-            i += ws + e + 1;
+            out.push((at, &body[..n_end], &body[n_end..]));
+            i = close + 1;
         }
         out
     }
@@ -6204,51 +6175,15 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
     let head = &src0[..head_end];
     // (the file's inner attributes, in order, with their offsets: past whitespace, comments and a shebang, each to its
     // matching `]` across lines (`#![crate_type =\n "proc-macro"]`), up to the first item; not one in a comment)
-    let inner_at: Vec<(usize, &str, &str)> = {
-        let (hb, mut i, mut out) = (head.as_bytes(), 0, vec![]);
-        if head.starts_with("#!") && !head.starts_with("#![") {
-            i = head.find('\n').unwrap_or(head.len());
-        }
-        loop {
-            while i < hb.len() && hb[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if hb[i..].starts_with(b"//") || hb[i..].starts_with(b"/*") {
-                i = lit_end(hb, i).unwrap_or(hb.len());
-                continue;
-            }
-            if !hb[i..].starts_with(b"#![") {
-                break;
-            }
-            let (mut d, mut k, mut end) = (0i32, i + 2, None);
-            while k < hb.len() {
-                if let Some(e) = lit_end(hb, k) {
-                    k = e;
-                    continue;
-                }
-                match hb[k] {
-                    b'[' | b'(' | b'{' => d += 1,
-                    b']' | b')' | b'}' => {
-                        d -= 1;
-                        if d == 0 {
-                            end = Some(k);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                k += 1;
-            }
-            let Some(e) = end else { break };
-            // (the name past whitespace and comments: `#![ crate_type = "proc-macro"]`)
-            let body = crate::cfg::trim_trivia(&head[i + 3..e]);
-            let body = body.strip_prefix("r#").unwrap_or(body);
-            let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
-            out.push((i, &body[..n_end], &body[n_end..]));
-            i = e + 1;
-        }
-        out
+    let shebang_end = if head.starts_with("#!") && attribute_open(head.as_bytes(), 0).is_none() {
+        head.find('\n').unwrap_or(head.len())
+    } else {
+        0
     };
+    let inner_at: Vec<_> = leading(&head[shebang_end..]).into_iter()
+        .map(|(at, name, input)| (at + shebang_end, name, input))
+        .take_while(|&(at, _, _)| attribute_open(head.as_bytes(), at).is_some_and(|(_, inner)| inner))
+        .collect();
     for &(at, name, input) in &inner_at {
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -6376,7 +6311,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
         let nested = any_attr.then(|| {
             let word = |k: usize| it.idents.get(k).map_or("", |&(a, e)| split.get(a as usize..e as usize).unwrap_or(""));
             // (an extern block's items' attributes, `extern "C" { #[link_ordinal(1)] fn f(); }`: those at each item's start)
-            if (0..6).any(|k| word(k) == "extern") && text.contains("#[") {
+            if (0..6).any(|k| word(k) == "extern") && text.contains('#') {
                 if let Some(b) = text.find('{') {
                     let mut k = b + 1;
                     loop {
@@ -6395,7 +6330,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                 }
             }
             if (0..3).any(|k| word(k) == "enum") {
-                return text.contains("#[").then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
+                return text.contains('#').then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
             }
             let (mut sig_end, mut hash) = (text.len(), false);
             for (i, &c) in text.as_bytes().iter().enumerate() {
@@ -6409,7 +6344,8 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
         });
         let nested = nested.flatten();
         let nested = nested.map(|(at, msg)| format!("{}:1: {msg}", it.line + text[..at].matches('\n').count()));
-        if !text.trim_start().starts_with("#[") {
+        let trimmed = text.trim_start();
+        if !trimmed.starts_with('#') || !attribute_open(trimmed.as_bytes(), 0).is_some_and(|(_, inner)| !inner) {
             if nested.is_some() {
                 return nested;
             }
@@ -6464,7 +6400,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                 let body = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
                     // Split headers stop at the opening brace, before their inner attributes.
                     Some(it.end)
-                } else if text.contains("#![") {
+                } else {
                     let tokens = lexer::tokenize(text.as_bytes());
                     let token = |k| { let (_, a, b) = tokens[k]; &text[a..b] };
                     if tokens.last().is_some_and(|&(_, a, b)| &text[a..b] == "}") {
@@ -6480,12 +6416,10 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                     } else {
                         None
                     }
-                } else {
-                    None
                 };
                 if let Some(body) = body {
                     let body = &split[body..];
-                    for (_, lint, input) in leading(body).into_iter().take_while(|&(pos, _, _)| body[pos..].starts_with("#![")) {
+                    for (_, lint, input) in leading(body).into_iter().take_while(|&(pos, _, _)| attribute_open(body.as_bytes(), pos).is_some_and(|(_, inner)| inner)) {
                         apply_unused(&mut levels, lint, input);
                     }
                 }
@@ -6542,8 +6476,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             if !check(name, input) {
                 return Some(report(text, it.line, at, name, input));
             }
-            // (a parse error, as a merge's diff marker, comes first in rustc)
-            if standalone && unknown(name) && !text.contains("<<<<<<<") {
+            // Check trivia-spelled unknown attributes in the written source, where macro
+            // arguments can be distinguished from the attributes they expand into.
+            if standalone && unknown(name) && text[at..].starts_with("#[") && !text.contains("<<<<<<<") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: cannot find attribute `{name}` in this scope"));
             }
@@ -11753,16 +11688,12 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
 fn leading_attrs(t: &str) -> &str {
     let b = t.as_bytes();
     let mut i = 0;
-    while b.get(i) == Some(&b'#') {
-        // Macro expansion can spell an outer attribute as `# [doc = "..."]`.
-        let open = skip_space(b, i + 1);
-        if b.get(open) != Some(&b'[') {
-            break;
-        }
+    while let Some((open, false)) = attribute_open(b, i) {
         let Some(close) = attr_close(b, open) else { return t };
         i = skip_space(b, close + 1);
     }
     &t[..i]
+
 }
 
 /// The lint attributes of an item's text that name the lint n of the `unused` group (`unused_variables`; or `unused`,
@@ -11794,6 +11725,17 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
         }
     }
     out
+}
+
+/// The opening bracket of an attribute at `#` and whether the attribute is inner.
+fn attribute_open(b: &[u8], at: usize) -> Option<(usize, bool)> {
+    if b.get(at) != Some(&b'#') {
+        return None;
+    }
+    let next = skip_space(b, at + 1);
+    let inner = b.get(next) == Some(&b'!');
+    let open = if inner { skip_space(b, next + 1) } else { next };
+    (b.get(open) == Some(&b'[')).then_some((open, inner))
 }
 
 /// The `]` of the attribute whose `[` is at b[i], past the literals inside (`#[doc = "]"]`)

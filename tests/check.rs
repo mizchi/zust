@@ -1200,6 +1200,11 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#[deny(dead_code, reason = \"policy,unused_attributes,details\")] #[crate_name = \"example\"] fn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[allow(dead_code, reason = \"policy,unused_attributes,details\")] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(2));
     assert_eq!(check("#![deny(unused_attributes)]\n#[allow(r#unused_attributes, reason = \"policy,reason,details\")] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n# /* policy */ [allow(unused_attributes)] # [doc = \"docs\"] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] pub(in crate /* ) */) mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#! /* policy */ [deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() {}"), error(2));
+    assert_eq!(check("# /* crate */ ! [deny(unused_attributes)]\nmod m { # /* module */ ! [allow(unused_attributes)] #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() { # /* local */ ! [allow(unused_attributes)] }"), None);
 }
 
 #[test]
@@ -1502,6 +1507,7 @@ fn attributes_on_variants_params_and_prototypes() {
         ("fn f(#[inline] p: u32) {}\nfn main() {}\n", 1, params),
         ("fn f(#[r#inline] p: u32) {}\nfn main() {}\n", 1, params),
         ("enum Foo {\n    #[r#repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
+        ("enum Foo {\n    # /* lint */ [r#repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
         ("fn f(#[allow(unused)] a: u8, #[doc = \"x\"] b: u8) {}\nfn main() {}\n", 1, params),
         ("struct S;\nimpl S {\n    fn g(&self, #[inline] a: u8) {}\n}\nfn main() {}\n", 3, params),
         ("#[link_ordinal(123)]\nstruct Foo {}\nfn main() {}\n", 1, "the `link_ordinal` attribute cannot be used on structs"),
