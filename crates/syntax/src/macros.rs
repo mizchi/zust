@@ -1113,7 +1113,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 #[cold]
 #[inline(never)]
 fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) -> Option<String> {
-    let args: Vec<TokenTree> = TokenStream::from_str(text.get(a..b)?).ok()?.into_iter().collect();
+    let args: Vec<TokenTree> = macro_arguments(text.get(a..b)?).ok()?.into_iter().collect();
     let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
@@ -1139,7 +1139,7 @@ pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
 }
 
 pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
-    let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
+    let args: Vec<_> = macro_arguments(arguments).ok()?.into_iter().collect();
     let rules = parse_rules(definition, edition, false).ok()?;
     FRAG_FATAL.with(|fatal| {
         let previous = fatal.take();
@@ -1153,6 +1153,57 @@ fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, 
         Some(n) => n == toks.len(),
         None => false,
     }
+}
+
+fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
+    let tokens = TokenStream::from_str(source)?;
+    Ok(raw_doc_arguments(tokens, source, source))
+}
+
+fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
+    if !(arguments.contains("///") || arguments.contains("//!") || arguments.contains("/**") || arguments.contains("/*!")) {
+        return tokens;
+    }
+    raw_doc_tokens(tokens, source)
+}
+
+/// proc_macro2 desugars doc comments to cooked literals. rustc exposes raw literals to macro matchers and stringify.
+#[cold]
+fn raw_doc_tokens(tokens: TokenStream, source: &str) -> TokenStream {
+    tokens.into_iter().map(|token| {
+        let span = token.span();
+        let Some(original) = source.get(span.byte_range()) else { return token };
+        match token {
+            TokenTree::Group(group) => {
+                let mut replacement = proc_macro2::Group::new(group.delimiter(), raw_doc_arguments(group.stream(), source, original));
+                replacement.set_span(span);
+                TokenTree::Group(replacement)
+            }
+            TokenTree::Literal(_) => {
+                let text = match original.as_bytes().get(..3) {
+                    Some(b"///" | b"//!") => &original[3..],
+                    Some(b"/**" | b"/*!") => {
+                        let Some(text) = original[3..].strip_suffix("*/") else { return token };
+                        text
+                    }
+                    _ => return token,
+                };
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                // Transcription currently keeps each expansion on one line.
+                if text.contains('\n') {
+                    return token;
+                }
+                let hashes = text.match_indices('"').map(|(at, _)| {
+                    1 + text.as_bytes()[at + 1..].iter().take_while(|&&b| b == b'#').count()
+                }).max().unwrap_or(0);
+                let hashes = "#".repeat(hashes);
+                let Ok(mut literal) = format!("r{hashes}\"{text}\"{hashes}").parse::<proc_macro2::Literal>() else { return token };
+                literal.set_span(span);
+                TokenTree::Literal(literal)
+            }
+            _ => token,
+        }
+    }).collect()
 }
 
 /// pat を toks の前から合わせ、使ったトークン数を返す。full: the caller needs all of toks matched (a rule, a group)
@@ -1636,9 +1687,18 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
             }
             Pt::Var(name, _) => match binds.get(name) {
                 Some(Bind::One(ts, wrap, ty, origin)) => {
+                    // proc_macro2 marks the comma in `,$x` as joint with `$`. After substitution it separates
+                    // the tokens, which is visible when the expansion passes them to stringify!.
+                    if !ts.is_empty() && out.ends_with(',') {
+                        out.push(' ');
+                    }
                     // (`stringify!($e)`: the text of the expression, without the parentheses that keep its precedence)
                     let wrap = &((*wrap || (*ty && punct(k + 1, '<'))) && !{
-                        let tail: String = out[out.len().saturating_sub(40)..].chars().filter(|c| !c.is_whitespace()).collect();
+                        let mut start = out.len().saturating_sub(40);
+                        while !out.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        let tail: String = out[start..].chars().filter(|c| !c.is_whitespace()).collect();
                         tail.ends_with("stringify!(")
                     });
                     if *wrap {
@@ -3227,7 +3287,7 @@ fn expand_joined(
             let body: Option<String> = match rules {
                 Some(rules) => {
                     let args_start = toks[i + 2].2;
-                    let ts = TokenStream::from_str(&text[args_start..toks[ge].1]).map_err(|e| format!("1:1: {e}"))?;
+                    let ts = macro_arguments(&text[args_start..toks[ge].1]).map_err(|e| format!("1:1: {e}"))?;
                     let args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
@@ -3777,7 +3837,8 @@ fn find_calls(
                     let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
                     let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
                     if let Some(rules) = macros.get(key).filter(|_| !std_path_tt(&toks, i)) {
-                        let args: Vec<TokenTree> = g.stream().into_iter().collect();
+                        let original = text.get(g.span().byte_range()).unwrap_or("");
+                        let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original).into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
                         for r in rules {
@@ -3999,6 +4060,10 @@ fn may_use_std_macro_alias(src: &str) -> bool {
 }
 
 fn may_import_std_macro_alias(src: &str) -> bool {
+    // Use the substring check to skip the occurrence iterator on sources without imports.
+    if !src.contains("use") {
+        return false;
+    }
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     src.match_indices("use").any(|(at, _)| {
@@ -5017,6 +5082,41 @@ fn nested() {
             assert_eq!(output.matches("\"written\"").count(), 1, "{output}");
             assert!(output.contains("unexpanded!()"), "{output}");
         }
+    }
+
+    #[test]
+    fn macro_arguments_preserve_raw_doc_literals() {
+        let src = r####"
+macro_rules! show { ((#[$outer:meta]), #![$inner:meta], #[$explicit:meta]) => {
+    (stringify!($outer), stringify!($inner), stringify!($explicit))
+} }
+fn main() {
+    let _ = show!((/// plain #
+    ), /*! quote "## */, #[doc = "explicit"]);
+}
+"####;
+        let expanded = expand(src).unwrap().unwrap();
+        assert_eq!(expanded, expand_reference(src).unwrap().unwrap());
+        for spelling in [r#"r" plain #""#, r####"r###" quote "## "###"####, r#""explicit""#] {
+            assert!(expanded.contains(spelling), "{expanded}");
+        }
+    }
+
+    #[test]
+    fn stringify_keeps_commas_before_substitutions() {
+        let src = "macro_rules! show { ($($x:ident),*) => { stringify!(a $(,$x)*) } }\nfn main() { let _ = show!(b, c); }";
+        let expanded = expand(src).unwrap().unwrap();
+        assert_eq!(expanded, expand_reference(src).unwrap().unwrap());
+        assert!(expanded.split_whitespace().collect::<Vec<_>>().windows(5).any(|tokens| tokens == ["(a", ",", "b", ",", "c"]), "{expanded}");
+    }
+
+    #[test]
+    fn stringify_expansion_handles_a_multibyte_identifier_before_a_comma() {
+        let name = format!("é{}", "a".repeat(36));
+        let src = format!("macro_rules! show {{ ($x:expr) => {{ stringify!({name},$x) }} }}\nfn main() {{ let _ = show!(1 + 2); }}");
+        let expanded = expand(&src).unwrap().unwrap();
+        assert_eq!(expanded, expand_reference(&src).unwrap().unwrap());
+        assert!(expanded.contains(&name), "{expanded}");
     }
 
     /// The depth of recursive expansion is limited as in rustc: 128 by default, or the crate's
