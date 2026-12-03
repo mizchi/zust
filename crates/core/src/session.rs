@@ -2839,6 +2839,9 @@ impl Session {
         if let Some(err) = gated_associated_type(src0, &src, &items[..user_src], &sums, &ext_items, ol) {
             return Err(err);
         }
+        if let Some(err) = gated_const_arguments(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks) {
+            return Err(err);
+        }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
         if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
@@ -20819,6 +20822,203 @@ fn gated_associated_type(
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
     None
+}
+
+/// A stable const argument can use a const parameter on its own, including inside one pair of braces.
+fn gated_const_arguments(
+    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], own_lines: usize,
+    marks: &[(usize, usize)],
+) -> Option<String> {
+    use crate::parse::ItemKind as Parsed;
+    use crate::types::CONST_GENERIC;
+
+    fn header_params(summary: &Summary) -> impl Iterator<Item = &(String, Vec<String>)> {
+        summary.impl_generics.iter().chain(&summary.trait_generics).chain(&summary.adt_bounds)
+    }
+
+    if !items.last().is_some_and(|item| src[..item.end].contains("const")) {
+        return None;
+    }
+    let extensions = std::cell::OnceCell::new();
+    let const_parameter = |bounds: &[String]| bounds.iter().any(|b| b.starts_with(CONST_GENERIC));
+    for (i, item) in items.iter().enumerate() {
+        if imported[i] {
+            continue;
+        }
+        let sm = &sums[i];
+        let owner = match item.kind {
+            ItemKind::ImplMember(owner) | ItemKind::TraitMember(owner) => Some(&sums[owner as usize]),
+            _ => None,
+        };
+        if !sm.fns.iter().any(|(_, sig)| sig.generics.iter().any(|(_, bounds)| const_parameter(bounds)))
+            && !header_params(sm).any(|(_, bounds)| const_parameter(bounds))
+            && !owner.is_some_and(|owner| header_params(owner).any(|(_, bounds)| const_parameter(bounds)))
+        {
+            continue;
+        }
+        if *extensions.get_or_init(|| {
+            let end = if own_lines > 0 {
+                original.match_indices('\n').nth(own_lines - 1).map_or(original.len(), |(end, _)| end)
+            } else {
+                original.len()
+            };
+            enabled_features(&original[..end]).iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args"))
+        }) {
+            return None;
+        }
+        let mut names: Vec<&str> = header_params(sm).chain(owner.into_iter().flat_map(header_params))
+            .chain(sm.fns.iter().flat_map(|(_, sig)| sig.generics.iter()))
+            .filter_map(|(name, bounds)| const_parameter(bounds).then_some(name.as_str())).collect();
+        names.sort_unstable();
+        names.dedup();
+        let text = &src[item.start..item.end];
+        let header;
+        let text = if matches!(item.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+            header = format!("{text}}}");
+            &header
+        } else {
+            text
+        };
+        let Ok(file) = crate::parse::parse_file(text) else { continue };
+        let Some(parsed) = file.items.first() else { continue };
+        let at = match &parsed.kind {
+            Parsed::Fn(sig, body) => sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, &names))
+                .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, &names)))
+                .or_else(|| const_argument_in_generics(&sig.generics, &names))
+                .or_else(|| body.as_ref().and_then(|b| const_argument_in_block(b, &names))),
+            Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, &names)
+                .or_else(|| const_argument_in_fields(fields, &names)),
+            Parsed::Enum(_, g, variants) => const_argument_in_generics(g, &names)
+                .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, &names))),
+            Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, &names))
+                .or_else(|| const_argument_in_type(ty, &names)).or_else(|| const_argument_in_generics(g, &names)),
+            Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, &names)
+                .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, &names))),
+            Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, &names).or_else(|| const_argument_in_type(ty, &names)),
+            Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, &names),
+            _ => None,
+        };
+        let Some(at) = at else { continue };
+        let line = item.line + at.line.saturating_sub(1) as usize;
+        let written = crate::prep::hoisted_at(marks, line).unwrap_or(line);
+        // Macro preprocessing can group an expanded expression with synthetic parentheses.
+        // Only use this syntax check where the source line has no macro invocation.
+        if original.lines().nth(written.saturating_sub(1)).filter(|line| line.contains('!')).is_some_and(|line| {
+            let bytes = line.as_bytes();
+            crate::lexer::tokenize(bytes).windows(3).any(|tokens| {
+                tokens[0].0 == 0 && bytes[tokens[1].1] == b'!' && matches!(bytes[tokens[2].1], b'(' | b'[' | b'{')
+            })
+        }) {
+            continue;
+        }
+        return Some(relocate(format!("{}:{}: generic parameters may not be used in const operations", at.line, at.col + 1), item, src));
+    }
+    None
+}
+
+fn const_argument_expression(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos> {
+    let value = match e {
+        Expr::Block(None, false, block) => match block.stmts.as_slice() {
+            [Stmt::Expr(Expr::Path(None, path), false)] => Some(path),
+            _ => None,
+        },
+        Expr::Path(None, path) => Some(path),
+        _ => None,
+    };
+    if value.is_some_and(|p| !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()) {
+        return None;
+    }
+    crate::ast_closure::used_vars_at(e).into_iter()
+        .find_map(|(name, pos)| names.contains(&name.as_str()).then_some(pos))
+}
+
+fn const_argument_in_generics(g: &crate::parse::Generics, names: &[&str]) -> Option<crate::parse::Pos> {
+    use crate::parse::GParam;
+    g.params.iter().find_map(|p| match p {
+        GParam::Ty(_, bounds, default) => bounds.iter().find_map(|b| const_argument_in_bound(b, names))
+            .or_else(|| default.as_ref().and_then(|t| const_argument_in_type(t, names))),
+        GParam::Const(_, t, default) => const_argument_in_type(t, names)
+            .or_else(|| default.as_deref().and_then(|e| const_argument_expression(e, names))),
+        GParam::Lifetime(_) => None,
+    }).or_else(|| g.preds.iter().find_map(|(t, bounds)| const_argument_in_type(t, names)
+        .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names)))))
+}
+
+fn const_argument_in_fields(fields: &crate::parse::Fields, names: &[&str]) -> Option<crate::parse::Pos> {
+    use crate::parse::Fields;
+    match fields {
+        Fields::Unit => None,
+        Fields::Tuple(types) => types.iter().find_map(|t| const_argument_in_type(t, names)),
+        Fields::Named(fields) => fields.iter().find_map(|(_, t)| const_argument_in_type(t, names)),
+    }
+}
+
+fn const_argument_in_bound(bound: &crate::parse::Bound, names: &[&str]) -> Option<crate::parse::Pos> {
+    match bound {
+        crate::parse::Bound::Trait(_, path) => const_argument_in_path(path, names),
+        crate::parse::Bound::Lifetime(_) => None,
+    }
+}
+
+fn const_argument_in_path(path: &crate::parse::Path, names: &[&str]) -> Option<crate::parse::Pos> {
+    path.segs.iter().find_map(|seg| const_argument_in_args(&seg.args, names).or_else(|| {
+        let (params, ret) = seg.fn_args.as_ref()?;
+        params.iter().find_map(|t| const_argument_in_type(t, names))
+            .or_else(|| ret.as_deref().and_then(|t| const_argument_in_type(t, names)))
+    }))
+}
+
+fn const_argument_in_args(args: &[crate::parse::GArg], names: &[&str]) -> Option<crate::parse::Pos> {
+    use crate::parse::GArg;
+    args.iter().find_map(|arg| match arg {
+        GArg::Ty(t) | GArg::Bind(_, t) => const_argument_in_type(t, names),
+        GArg::Const(e) => const_argument_expression(e, names),
+        GArg::Lifetime(_) => None,
+    })
+}
+
+fn const_argument_in_type(t: &crate::parse::Ty, names: &[&str]) -> Option<crate::parse::Pos> {
+    use crate::parse::Ty;
+    match t {
+        Ty::Path(q, path) => q.as_deref().and_then(|t| const_argument_in_type(t, names))
+            .or_else(|| const_argument_in_path(path, names)),
+        Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) => const_argument_in_type(t, names),
+        Ty::Array(t, len) => const_argument_in_type(t, names).or_else(|| const_argument_expression(len, names)),
+        Ty::Tuple(args) => args.iter().find_map(|t| const_argument_in_type(t, names)),
+        Ty::Fn(args, ret) => args.iter().find_map(|t| const_argument_in_type(t, names))
+            .or_else(|| const_argument_in_type(ret, names)),
+        Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| const_argument_in_bound(b, names)),
+        Ty::Never | Ty::Infer | Ty::Macro(_) => None,
+    }
+}
+
+fn const_argument_in_block(block: &Block, names: &[&str]) -> Option<crate::parse::Pos> {
+    block.stmts.iter().find_map(|st| match st {
+        Stmt::Let(_, ty, val, els, _) => ty.as_ref().and_then(|t| const_argument_in_type(t, names))
+            .or_else(|| val.as_ref().and_then(|e| const_argument_in_expr(e, names)))
+            .or_else(|| els.as_ref().and_then(|b| const_argument_in_block(b, names))),
+        Stmt::Expr(e, _) => const_argument_in_expr(e, names),
+        Stmt::Item(_) => None,
+    })
+}
+
+fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos> {
+    let found = match e {
+        Expr::Path(q, path) => q.as_deref().and_then(|t| const_argument_in_type(t, names))
+            .or_else(|| const_argument_in_path(path, names)),
+        Expr::Struct(path, ..) => const_argument_in_path(path, names),
+        Expr::MethodCall(_, _, args, ..) => const_argument_in_args(args, names),
+        Expr::Cast(_, t) => const_argument_in_type(t, names),
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return const_argument_in_block(b, names),
+        _ => None,
+    };
+    let mut at = found;
+    crate::ast_closure::each_child_pub(e, &mut |x| {
+        if at.is_none() {
+            at = const_argument_in_expr(x, names);
+        }
+    });
+    at
 }
 
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an

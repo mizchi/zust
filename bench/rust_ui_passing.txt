@@ -1850,6 +1850,7 @@ check-pass	const-generics/early/trivial-const-arg-macro-nested.rs
 check-pass	const-generics/early/trivial-const-arg-macro-param.rs
 compile-fail	const-generics/early/trivial-const-arg-macro-res-error.rs
 check-pass	const-generics/early/trivial-const-arg-macro.rs
+compile-fail	const-generics/early/trivial-const-arg-nested-braces.rs
 check-pass	const-generics/enum-variants.rs
 compile-fail	const-generics/exhaustive-value.rs
 compile-fail	const-generics/foreign-item-const-parameter.rs
@@ -1858,6 +1859,7 @@ check-pass	const-generics/generic_arg_infer/array-repeat-expr-lib.rs
 compile-fail	const-generics/generic_arg_infer/in-signature.rs
 compile-fail	const-generics/generic_arg_infer/infer-arg-test.rs
 check-pass	const-generics/generic_const_exprs/associated-const.rs
+compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
 compile-fail	const-generics/generic_const_exprs/const-generics-closure.rs
 compile-fail	const-generics/generic_const_exprs/feature-gate-generic_const_exprs.rs
 compile-fail	const-generics/ice-118285-fn-ptr-value.rs
@@ -1899,6 +1901,7 @@ compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
 compile-fail	const-generics/lookup-method.rs
+compile-fail	const-generics/mgca/double-wrapped-path-not-accidentally-stabilized.rs
 compile-fail	const-generics/mgca/gca-macro-feature-gate.rs
 check-pass	const-generics/min_const_generics/assoc_const.rs
 compile-fail	const-generics/min_const_generics/complex-types.rs
@@ -1916,6 +1919,7 @@ compile-fail	const-generics/min_const_generics/self-ty-in-const-1.rs
 run-pass	const-generics/min_const_generics/type_and_const_defaults.rs
 compile-fail	const-generics/mistyped_const_in_pat.rs
 compile-fail	const-generics/not_wf_param_in_rpitit.rs
+compile-fail	const-generics/paren.rs
 compile-fail	const-generics/parent_generics_of_nested_in_default.rs
 compile-fail	const-generics/parser-error-recovery/issue-89013-no-assoc.rs
 compile-fail	const-generics/parser-error-recovery/issue-89013-no-kw.rs
@@ -1923,6 +1927,7 @@ compile-fail	const-generics/parser-error-recovery/issue-89013-type.rs
 compile-fail	const-generics/parser-error-recovery/issue-89013.rs
 compile-fail	const-generics/projection-as-arg-const.rs
 run-pass	const-generics/promotion.rs
+compile-fail	const-generics/repeat_expr_hack_gives_right_generics.rs
 compile-fail	const-generics/sneaky-array-repeat-expr.rs
 check-pass	const-generics/trait-const-args.rs
 compile-fail	const-generics/try-from-with-const-genericsrs-98299.rs
