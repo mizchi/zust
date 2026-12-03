@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340461672,
+  "lastUpdate": 1796340465832,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -157708,6 +157708,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.211,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de6fa80df96a9ffcb26007fb4c40da48c48834e5",
+          "message": "Locate missing bodies and invalid foreign declarations (#758)\n\nRefs #82.\n\nLocate missing match arm bodies and nested if expressions without a surrounding body. Reject foreign const declarations, const-qualified functions in extern blocks, and foreign static initializers at their declaration. Check the static syntax before creating the marker used for a declaration without a body.\n\nRust test/ui gains five compile-fail cases with no regressions. All CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:20:16+09:00",
+          "tree_id": "f6150a3e1af05730ad4cf9d920a50dfa485e368f",
+          "url": "https://github.com/mizchi/zust/commit/de6fa80df96a9ffcb26007fb4c40da48c48834e5"
+        },
+        "date": 1796340465361,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.657,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.313,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.195,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 32.071,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.361,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.701,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.338,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 310.861,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 197.32,
             "unit": "MiB"
           }
         ]
