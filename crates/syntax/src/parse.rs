@@ -386,7 +386,7 @@ impl std::fmt::Debug for Span {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Path {
     pub global: bool,
     /// The expansion context of a call that uses this path as its callee.
@@ -394,6 +394,24 @@ pub struct Path {
     pub segs: Vec<Seg>,
     /// The source position of the start of the path (for error locations)
     pub pos: Pos,
+}
+
+impl std::fmt::Debug for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.call_origin {
+            Some(origin) => f.debug_struct("Path")
+                .field("global", &self.global)
+                .field("call_origin", &origin)
+                .field("segs", &self.segs)
+                .field("pos", &self.pos)
+                .finish(),
+            None => f.debug_struct("Path")
+                .field("global", &self.global)
+                .field("segs", &self.segs)
+                .field("pos", &self.pos)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
