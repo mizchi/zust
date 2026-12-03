@@ -5109,6 +5109,7 @@ impl Inf<'_> {
                 }
                 // (the argument may be a `*mut` of a `*const` receiver, or the other way: not unified with it)
                 "offset_from" => self.known(Ty::Isize),
+                "offset_from_unsigned" => self.known(Ty::Usize),
                 "read" | "read_volatile" | "read_unaligned" => self.known(*e),
                 _ => self.known(Ty::Unit),
             };

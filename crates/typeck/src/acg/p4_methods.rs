@@ -1077,7 +1077,7 @@ impl Cx<'_> {
             return self.option_if(value, referent, null).map(Some);
         }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
-        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
+        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
@@ -1100,22 +1100,37 @@ impl Cx<'_> {
                 }
                 (Some(self.elem_addr(p, n, elem)), pt)
             }
-            // (`p.offset_from(q)`: the distance in elements, `(p - q) / size_of::<T>()`)
-            "offset_from" => {
-                let (q, qt) = self.expr(args[0], Some(pt))?;
+            // Pointer distance in elements. The unsigned method requires the result to be non-negative.
+            "offset_from" | "offset_from_unsigned" => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [origin] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                if self.prog.maybe_unsized(elem) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(elem)));
+                }
+                let (q, qt) = self.expr(origin, Some(Ty::Ptr(false, intern(elem))))?;
                 // (`*const T` for both receivers: a `*mut T` of the same pointee too)
                 if !matches!(qt, Ty::Ptr(_, i) if *i == elem) {
                     self.same(SP, qt, pt)?;
                 }
-                let d = self.b.ins().isub(p, q.unwrap());
+                let Some(q) = q else { return Ok(Some((None, Ty::Never))) };
+                let d = self.b.ins().isub(p, q);
                 let (size, _) = self.prog.size_align(elem);
+                let unsigned = name == "offset_from_unsigned";
+                if size == 0 {
+                    let never = self.b.ins().iconst(types::I8, 0);
+                    self.panic_unless_at(never, 12, span.at, Some(format!("{name} requires a non-zero-sized pointee")));
+                }
                 let d = if size > 1 {
                     let sz = self.b.ins().iconst(PTR, size as i64);
-                    self.b.ins().sdiv(d, sz)
+                    if unsigned { self.b.ins().udiv(d, sz) } else { self.b.ins().sdiv(d, sz) }
                 } else {
                     d
                 };
-                (Some(d), Ty::Isize)
+                (Some(d), if unsigned { Ty::Usize } else { Ty::Isize })
             }
             "is_null" => (Some(self.b.ins().icmp_imm_u(IntCC::Equal, p, 0)), Ty::Bool),
             "read" | "read_volatile" | "read_unaligned" => {
