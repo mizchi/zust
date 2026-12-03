@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796300773517,
+  "lastUpdate": 1796300777229,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -200954,6 +200954,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8900b9054ffafba68a9ef3e6fb94867005ac0dc2"
         },
         "date": 1796300293589,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.548,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 91.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.701,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "effccbead9179b904090255bd516cf4afef41952",
+          "message": "Check exhaustiveness of fixed-width integer ranges (#716)\n\n* Check exhaustiveness of fixed-width integer ranges\n\n* Include byte literals in integer pattern checking",
+          "timestamp": "2026-12-03T21:18:57+09:00",
+          "tree_id": "478749b531d72613044548185ef890ae4fe8e712",
+          "url": "https://github.com/mizchi/zust/commit/effccbead9179b904090255bd516cf4afef41952"
+        },
+        "date": 1796300776791,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
