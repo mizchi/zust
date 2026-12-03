@@ -84,18 +84,22 @@ def sh(cmd, cwd=None, env=None, timeout=TIMEOUT):
         return None, out, f"timeout ({timeout} s)", time.time() - t
 
 
-def probe_id(name, features):
-    """a probe's name: the crate's, with its features when they are not the defaults (`tokio[full]`)"""
-    return f"{name}[{features}]" if features else name
+def n_top():
+    with open(LIST) as h:
+        return int(re.match(r"# The top (\d+) crates\b", h.readline())[1])
 
 
 def read_list():
     rows = []
+    top = n_top()
     for line in open(LIST):
         if line.startswith("#") or not line.strip():
             continue
         rank, name, version, downloads, kind, category, features = (line.rstrip("\n").split("\t") + [""] * 7)[:7]
-        rows.append(dict(id=probe_id(name, features), rank=int(rank), name=name, version=version, downloads=int(downloads),
+        rank = int(rank)
+        # Keep the ID of a ranked probe when its feature profile changes. Give additional profiles their own IDs.
+        probe_id = f"{name}[{features}]" if rank > top and features else name
+        rows.append(dict(id=probe_id, rank=rank, name=name, version=version, downloads=int(downloads),
                          kind=kind, category=category or "other", features=features))
     return rows
 
@@ -198,13 +202,18 @@ def cmd_list(a):
         kind = "other-platform" if OTHER_PLATFORM.match(name) else "lib"
         rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
                      kind, cat, ""])
+    top_rows = {row[1]: row for row in rows}
     for line in open(os.path.join(HERE, "extra.tsv")):
         if line.startswith("#") or not line.strip():
             continue
-        name, features, cat, _why = line.rstrip("\n").split("\t")
+        name, features, cat, _why, *mode = line.rstrip("\n").split("\t")
+        features = "" if features == "-" else features
+        if mode == ["top"] and name in top_rows:
+            top_rows[name][6] = features
+            continue
         c = api(f"crates/{name}")["crate"]
         rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
-                     "lib", cat, "" if features == "-" else features])
+                     "lib", cat, features])
     with open(LIST, "w") as h:
         h.write(f"# The top {len(top)} crates of crates.io by recent downloads (the last 90 days) on {datetime.date.today()}, "
                 "then extra.tsv's. Columns: rank, name, version (the latest stable), recent downloads, kind (lib, or "
@@ -531,12 +540,6 @@ def cmd_run(a):
                crates=dict(sorted(crates.items(), key=lambda kv: kv[1]["rank"])),
                packages=dict(sorted(packages.items())), tests=a.tests or bool(old and old.get("tests")))
     save(res, write_report(res, a.history))
-
-
-def n_top():
-    """how many of crates.tsv's rows are the top N (extra.tsv's come after them)"""
-    n_extra = sum(1 for l in open(os.path.join(HERE, "extra.tsv")) if l.strip() and not l.startswith("#"))
-    return len(read_list()) - n_extra
 
 
 def git_head():

@@ -266,7 +266,7 @@
 265	signature	3.0.0	171160472	lib	crypto-hash	
 266	quinn-udp	0.6.3	171019165	lib	network	
 267	crossbeam-channel	0.5.17	170880548	lib	async	
-268	derive_more	2.1.1	170197302	lib	helpers	
+268	derive_more	2.1.1	170197302	lib	helpers	from
 269	hybrid-array	0.4.15	170132374	lib	numeric	
 270	encoding_rs	0.8.44	170129731	lib	text	
 271	core-foundation	0.10.1	169918438	other-platform	system	

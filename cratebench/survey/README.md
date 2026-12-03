@@ -18,7 +18,7 @@ python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md agai
 | file | what | written by |
 |---|---|---|
 | `crates.tsv` | the crates: the top N by recent downloads, then `extra.tsv`'s; rank, name, version, downloads, kind, category, features | `survey.py list [--top N]` |
-| `extra.tsv` | crates surveyed besides the top N, or again with other features (tokio `full`, embassy, embedded crates) | by hand |
+| `extra.tsv` | extra crates and feature profiles, including profiles applied to an existing top-N row | by hand |
 | `issues.tsv` | the fixes with a tracking issue: a regex on an error's text, the issue, the fix's name | by hand, when an issue is filed |
 | `Cargo.lock` | one lock for every probe (the probes resolved as one workspace); each probe takes the versions it uses | `survey.py lock [--fresh]` |
 | `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
