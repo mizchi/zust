@@ -2042,6 +2042,7 @@ check-pass	consts/const-eval/issue-53401.rs
 run-pass	consts/const-eval/issue-64908.rs
 run-pass	consts/const-eval/issue-64970.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
+build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
 compile-fail	consts/const-eval/match-test-ptr-null.rs
 check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
 check-pass	consts/const-eval/nonnull_as_ref.rs
