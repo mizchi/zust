@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796299068197,
+  "lastUpdate": 1796299072009,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -241652,6 +241652,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6521715da5ef587c11f187fcf8c460fa43fdb323"
         },
         "date": 1796298554667,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2051,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 82.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 112,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.53,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5726,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6df43b095fd3dd225fd41e6bbb2e1789f54c7d23",
+          "message": "Build trait object vtables after inferring generic arguments (#714)\n\n* Build trait object vtables after inferring generic arguments\n\n* Infer trait object arguments before lowering branch coercions",
+          "timestamp": "2026-12-03T20:50:27+09:00",
+          "tree_id": "3ca1b41e6334c9a6789c3ca4c379046a4f1b86ab",
+          "url": "https://github.com/mizchi/zust/commit/6df43b095fd3dd225fd41e6bbb2e1789f54c7d23"
+        },
+        "date": 1796299071598,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
