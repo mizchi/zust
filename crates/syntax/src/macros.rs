@@ -3685,7 +3685,7 @@ pub fn lower_std_macro_aliases(src: &str, crate_module: Option<&str>) -> Option<
     ];
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    if !s.contains(&b'!') || !src.match_indices("use").any(|(at, _)| {
+    if !src.match_indices("use").any(|(at, _)| {
         if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
             return false;
         }
@@ -3699,7 +3699,7 @@ pub fn lower_std_macro_aliases(src: &str, crate_module: Option<&str>) -> Option<
         let rest = rest.trim_start();
         let name_end = rest.bytes().take_while(|&c| word(c)).count();
         STD.contains(&&rest[..name_end]) && rest[name_end..].trim_start().starts_with("as")
-    }) {
+    }) || !s.contains(&b'!') {
         return None;
     }
     let toks = crate::lexer::tokenize(s);
