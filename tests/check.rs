@@ -3742,6 +3742,25 @@ fn main() {}
     let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
     let errors = check(shadowed);
     assert!(errors.is_empty(), "{errors:?}");
+
+    let statements = r#"static A: u64 = { { panic!("inner"); 0 } };
+const B: u64 = {
+    { panic!("before tail"); };
+    0
+};
+const C: u64 = { if false { panic!("untaken") } else { 5 }; 6 };
+const D: u64 = { if true { 5 } else { panic!("untaken") }; 6 };
+const E: u64 = { 1 + 2; 7 };
+const extern "C" fn aborts() { panic!(); }
+const _: () = aborts();
+fn main() {}"#;
+    let errors = check(statements);
+    let diagnostics = errors.iter().map(|d| (d.line, d.col, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [
+        (1, 21, "evaluation panicked: inner (E0080)"),
+        (3, 7, "evaluation panicked: before tail (E0080)"),
+        (10, 15, "evaluation panicked: explicit panic (E0080)"),
+    ]);
 }
 
 #[test]
