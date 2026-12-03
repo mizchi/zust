@@ -2584,6 +2584,7 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     use std::collections::HashMap;
     let mut fidx: HashMap<String, u32> = HashMap::new();
     let mut data_addr: HashMap<String, u64> = HashMap::new();
+    let defined: std::collections::HashSet<&str> = funcs.iter().map(|f| f.0.as_str()).collect();
     // data layout: after the null page and the stack
     let mut addr = NULL_PAGE + STACK_SIZE;
     for d in datas {
@@ -2591,11 +2592,20 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
         data_addr.insert(d.0.clone(), addr);
         addr += d.1.len().max(1) as u64;
     }
+    // Command references libc's environment pointer. Give it a null, module-local slot on WASM,
+    // where the host has no environment. The process operations still require host imports.
+    if !data_addr.contains_key("environ") && !defined.contains("environ")
+        && (funcs.iter().any(|f| f.2.iter().any(|r| r.kind == R_ADDR && r.name == "environ"))
+            || datas.iter().any(|d| d.2.iter().any(|(_, name, _)| name == "environ")))
+    {
+        addr = addr.div_ceil(8) * 8;
+        data_addr.insert("environ".into(), addr);
+        addr += 8;
+    }
     let free_base = addr.div_ceil(16) * 16;
     let lay = Layout { free_base: free_base as i64, errno: free_base as i64 + 64 * 8, msg: free_base as i64 + 64 * 8 + 16 };
     let heap_base = (lay.msg as u64 + ERR_TEXT.len() as u64).div_ceil(16) * 16;
     // imports: called names that are neither defined nor built in, in order of first use
-    let defined: std::collections::HashSet<&str> = funcs.iter().map(|f| f.0.as_str()).collect();
     let mut imports: Vec<(String, i64)> = vec![];
     let mut builtins: Vec<&str> = vec![];
     let need_builtin = |n: &str, builtins: &mut Vec<&str>| {
