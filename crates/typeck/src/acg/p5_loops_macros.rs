@@ -2383,6 +2383,11 @@ impl Cx<'_> {
             }
             return Ok(Some((Some(fat), Ty::Ref(m, intern(Ty::Slice(e))))));
         }
+        if matches!(name.as_str(), "size_of_val_raw" | "align_of_val_raw")
+            && (n == 1 || p.segs[n - 2].name == "mem") && !own_fn()
+        {
+            return self.raw_value_layout(p, cargs).map(Some);
+        }
         // (`ptr::without_provenance(n)` / `_mut`: the address n as a pointer; `ptr::dangling()` / `_mut`: the pointee's
         // alignment, as std's. Of `ptr` (or imported); the pointee from the turbofish or the use)
         let provenance = matches!(name.as_str(), "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")
@@ -2511,6 +2516,51 @@ impl Cx<'_> {
                 (Some(v), Ty::Ptr(name.ends_with("_mut"), intern(elem)))
             }
         }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn raw_value_layout(&mut self, path: &Path, args: &[Expr]) -> R<V> {
+        let last = path.segs.last().unwrap();
+        let at = path.pos;
+        let [arg] = args else { return err(at, format!("`{}` takes one argument", last.name)) };
+        self.check_unsafe_op(&last.name, at)?;
+        let wanted = match last.args.as_slice() {
+            [] => None,
+            [GArg::Ty(ty)] => Some(self.parse_ty(ty)?),
+            _ => return err(at, format!("`{}` takes one type argument", last.name)),
+        };
+        let (ptr, ty) = self.expr(arg, wanted.map(|t| Ty::Ptr(false, intern(t))))?;
+        if ty == Ty::Never {
+            return Ok(self.dead());
+        }
+        let (Ty::Ptr(_, actual) | Ty::Ref(_, actual)) = ty else {
+            return err(at, format!("expected a raw pointer, found `{}`", self.prog.tn(ty)));
+        };
+        let pointee = wanted.unwrap_or(*actual);
+        let mut ptr = ptr.unwrap();
+        if pointee != *actual {
+            let meta = match (pointee, *actual) {
+                (Ty::Slice(w), Ty::Array(e, len)) if w == e => Some(TailMeta::Len(i64::from(len))),
+                (Ty::Dyn(tr), ty) if !ty.is_unsized() => Some(TailMeta::Dyn(ty, tr)),
+                (want, got) => self.unsize_tail(want, got),
+            };
+            if let Some(meta) = meta {
+                ptr = self.make_unsized(ptr, meta, at)?;
+            } else {
+                self.same(at, ty, Ty::Ptr(false, intern(pointee)))?;
+            }
+        }
+        let size = last.name == "size_of_val_raw";
+        let value = if pointee.is_unsized() {
+            let metadata = self.b.ins().load(types::I64, mf(), ptr, 8);
+            let (s, a) = self.unsized_size_align(metadata, pointee);
+            if size { s } else { a }
+        } else {
+            let (s, a) = self.prog.size_align(pointee);
+            self.b.ins().iconst(types::I64, i64::from(if size { s } else { a }))
+        };
+        Ok((Some(value), Ty::Usize))
     }
 
     /// Whether a one-segment path is an enum variant (`None` and so on), not a local variable
