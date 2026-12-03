@@ -74,8 +74,12 @@ const I128_MIN_OK: usize = {
     let m = i128::MIN;
     (m == i128::MIN) as usize + 1
 };
+static F32_EQUAL: bool = 16_777_216f32 == 16_777_217.0;
+static F64_DISTINCT: bool = 16_777_216f64 != 16_777_217.0;
+static F64_ORDERED: bool = 1.0f64 > (-2.0);
 
 fn main() {
+    assert!(F32_EQUAL && F64_DISTINCT && F64_ORDERED);
     println!("{}", std::mem::size_of::<[u8; M as usize]>());
     println!("{}", std::mem::size_of::<[u8; SH as usize]>());
     println!("{}", std::mem::size_of::<[u8; NOT_U8]>());
