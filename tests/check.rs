@@ -3618,6 +3618,10 @@ const FLAG: bool = false;
 const _: () = assert!(!FLAG == true);
 const _: () = assert!(!(FLAG | false));
 const _: () = assert!(!{ FLAG } == true);
+const _: () = assert!(!{ let value = false; value } == true);
+const _: () = assert!(!{ let flag: bool = { let value = FLAG; value }; flag });
+const _: () = assert!({ let mut value = false; value = !value; value });
+const _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);
 const fn flip(value: bool) -> bool {
     let mut local = value;
     local = !local;

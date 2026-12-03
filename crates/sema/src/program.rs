@@ -7448,34 +7448,61 @@ impl Program {
 
     /// The boolean type of an expression in the constant evaluator.
     fn const_expr_is_bool(&self, e: &crate::parse::Expr) -> bool {
-        use crate::parse::{Expr, Stmt};
-        let block_is_bool = |b: &crate::parse::Block| {
-            matches!(b.stmts.last(), Some(Stmt::Expr(tail, false)) if self.const_expr_is_bool(tail))
-        };
+        self.const_expr_is_bool_in(e, &mut Vec::new())
+    }
+
+    fn const_expr_is_bool_in<'a>(&self, e: &'a crate::parse::Expr, locals: &mut Vec<(&'a str, bool)>) -> bool {
+        use crate::parse::Expr;
         match strip_parens(e) {
-            Expr::Unary(op, x, _) if op == "!" => self.const_expr_is_bool(x),
+            Expr::Unary(op, x, _) if op == "!" => self.const_expr_is_bool_in(x, locals),
             Expr::Binary(op, x, y, _) if matches!(op.as_str(), "&" | "|" | "^") => {
-                self.const_expr_is_bool(x) && self.const_expr_is_bool(y)
+                self.const_expr_is_bool_in(x, locals) && self.const_expr_is_bool_in(y, locals)
             }
-            Expr::Block(_, _, b) => block_is_bool(b),
-            Expr::If(_, then, Some(other)) => block_is_bool(then) && self.const_expr_is_bool(other),
+            Expr::Block(_, _, b) => self.const_block_is_bool(b, locals),
+            Expr::If(_, then, Some(other)) => {
+                self.const_block_is_bool(then, locals) && self.const_expr_is_bool_in(other, locals)
+            }
             Expr::Call(f, _) => match &**f {
                 Expr::Path(None, p) if p.segs.len() == 1 => {
-                    self.const_fn_tys.get(&p.segs[0].name).is_some_and(|(_, result)| result == "bool")
+                    self.const_fn_tys.get(&p.segs[0].name).is_some_and(|(_, result)| self.prim_of_name(result) == "bool")
                 }
                 _ => false,
             },
             Expr::Index(base, _, _) => match strip_parens(base) {
-                Expr::Array(values) => values.first().is_some_and(|value| self.const_expr_is_bool(value)),
-                Expr::Repeat(value, _) => self.const_expr_is_bool(value),
+                Expr::Array(values) => values.first().is_some_and(|value| self.const_expr_is_bool_in(value, locals)),
+                Expr::Repeat(value, _) => self.const_expr_is_bool_in(value, locals),
                 _ => matches!(self.const_ty_of(base), Some(Ty::Array(Ty::Bool, _))),
             },
+            e @ Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                locals.iter().rev().find(|(name, _)| *name == p.segs[0].name).map_or_else(
+                    || is_bool_expr(e) || self.const_ty_of(e) == Some(Ty::Bool),
+                    |&(_, boolean)| boolean,
+                )
+            }
             Expr::Path(None, p) if p.segs.len() == 2 => {
                 let name = format!("{}::{}", p.segs[0].name, p.segs[1].name);
                 self.const_index.get(&name).is_some_and(|&i| self.consts[i as usize].ty == Ty::Bool)
             }
             e => is_bool_expr(e) || self.const_ty_of(e) == Some(Ty::Bool),
         }
+    }
+
+    fn const_block_is_bool<'a>(&self, block: &'a crate::parse::Block, locals: &mut Vec<(&'a str, bool)>) -> bool {
+        use crate::parse::{Pat, Stmt};
+        let Some((Stmt::Expr(tail, false), rest)) = block.stmts.split_last() else { return false };
+        let scope = locals.len();
+        for stmt in rest {
+            if let Stmt::Let(Pat::Ident(false, _, name, None), annotation, init, None, ..) = stmt {
+                let boolean = match annotation {
+                    Some(ty) => self.cast_prim(ty) == "bool",
+                    None => init.as_ref().is_some_and(|init| self.const_expr_is_bool_in(init, locals)),
+                };
+                locals.push((name, boolean));
+            }
+        }
+        let boolean = self.const_expr_is_bool_in(tail, locals);
+        locals.truncate(scope);
+        boolean
     }
 
     /// Evaluates the compile-time failure of a built-in panic or assertion.
