@@ -140,7 +140,7 @@ impl<'p> Cx<'p> {
         let s_caps = std::mem::replace(&mut self.caps, caps);
         let s_root = std::mem::replace(&mut self.root, root);
         // (the callee's own: its parameters declared as its type parameters, and a closure's captures that are root's)
-        let mut gargs = generic_args_of(self.prog, &f.sig.params, root);
+        let mut gargs = generic_args_of(self.prog, &f.sig.params, root, root == body_id);
         if root != body_id {
             gargs.extend(super::capture_generic_args(self.prog, root, body_id));
         }

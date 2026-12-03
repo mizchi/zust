@@ -15149,7 +15149,14 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     for c in named.chain(&a.prog.anonymous_consts) {
         if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
-        if !c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':')) { continue; }
+        let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
+        if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
+            c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
+                c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '}' | '"')
+            })
+        }) {
+            continue;
+        }
         let scalar = c.ty.is_int() || c.ty == Ty::Bool;
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {

@@ -2716,6 +2716,25 @@ fn calls_of_the_fn_traits_methods() {
     assert_ne!(first("#![feature(fn_traits)]\nfn main() {\n    let f = || ();\n    f.call(());\n}\n").map(|d| d.2), e(4, 7).map(|d| d.2), "enabled");
     assert_eq!(first("trait Call { fn call(&self, _x: ()) {} }\nimpl Call for u8 {}\nfn main() {\n    1u8.call(());\n}\n"), None, "the program's");
     assert_eq!(first("trait FnLike { fn call(&self); }\nfn c<F: FnLike>(f: F) {\n    f.call();\n}\nfn main() {}\n"), None, "a trait of the program's named Fn..");
+    let handlers = r#"
+        trait Handler { fn call(self) -> u8; }
+        impl<F: FnOnce() -> u8> Handler for F {
+            fn call(self) -> u8 { self() }
+        }
+        fn named<H: Handler>(handler: H) -> u8 { handler.call() }
+        fn opaque(handler: impl Handler) -> u8 { handler.call() }
+        fn main() {
+            assert_eq!(named(|| 6u8), 6u8);
+            assert_eq!(opaque(|| 7u8), 7u8);
+        }
+    "#;
+    assert_eq!(first(handlers), None, "a program trait used with a closure");
+    assert_eq!(
+        first("fn invoke(f: impl Fn()) { f.call(()); }\nfn main() { invoke(|| ()); }"), e(1, 29),
+        "an unstable method of an argument-position impl Fn",
+    );
+    let callable = "trait Callable where Self: Fn() {}\nimpl<F: Fn()> Callable for F {}\nfn invoke<F: Callable>(f: F) { f.call(()); }\nfn main() { invoke(|| ()); }";
+    assert_eq!(first(callable), e(3, 34), "a Fn bound inherited through where Self");
 }
 
 #[test]
@@ -3584,6 +3603,26 @@ fn extern_statics_in_a_static_value() {
 /// #176: an overflow or a division by zero in a constant is rustc's E0080, with its text, at the operation (its
 /// parentheses included): each constant's, used or not, not only the first one a fn reads; one that reads such a
 /// constant has no error of its own
+#[test]
+fn constant_index_out_of_bounds_reports_e0080() {
+    let src = r#"
+const EMPTY: [u8; 0] = [];
+const SLICE: &[u8] = &[];
+const A: u8 = EMPTY[1];
+const B: u8 = (&SLICE)[1];
+const C: u8 = [9; 0][0];
+static D: u8 = [][0];
+const E: u8 = b""[0];
+const OK: u8 = [9; 1][0];
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    let lines = errors.iter().filter(|d| d.msg.contains("the length is 0") && d.msg.contains("E0080"))
+        .map(|d| d.line).collect::<Vec<_>>();
+    assert_eq!(lines, [4, 5, 6, 7, 8], "{errors:?}");
+}
+
 #[test]
 fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let all = |src: &str| {
