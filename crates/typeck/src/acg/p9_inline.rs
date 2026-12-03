@@ -146,6 +146,8 @@ impl<'p> Cx<'p> {
         }
         let s_gargs = std::mem::replace(&mut self.generic_args, gargs);
         let s_gparams = std::mem::replace(&mut self.gen_params, gen_params_of(self.prog, f, root, body_id));
+        let s_distinguish = std::mem::replace(&mut self.distinguish_bound_receivers, self.prog.sigs.get(root as usize).is_some_and(super::has_repeated_trait_bounds));
+        let s_receiver = std::mem::take(&mut self.recv_expr);
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
         let s_cix = std::mem::take(&mut self.closure_ix);
@@ -188,6 +190,8 @@ impl<'p> Cx<'p> {
         self.root = s_root;
         self.generic_args = s_gargs;
         self.gen_params = s_gparams;
+        self.distinguish_bound_receivers = s_distinguish;
+        self.recv_expr = s_receiver;
         self.gen_lets = s_glets;
         self.gen_pending = s_gpend;
         self.closure_ix = s_cix;

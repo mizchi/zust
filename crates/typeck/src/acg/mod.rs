@@ -609,6 +609,7 @@ impl<'p> Cx<'p> {
             inlined: 0,
             try_into_hint: None,
             recv_expr: 0,
+            distinguish_bound_receivers: false,
             types_rec: false,
         }
     }
@@ -746,6 +747,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         g
     };
     cx.gen_params = gen_params;
+    cx.distinguish_bound_receivers = prog.sigs.get(root as usize).is_some_and(has_repeated_trait_bounds);
     cx.closure_ix = closure_ix;
     cx.env = env;
     cx.texts = texts;
@@ -1629,6 +1631,8 @@ pub struct Cx<'p> {
     /// The receiver of the call being lowered (a method call's, or a path call's first argument), as the address of
     /// its expression, 0 for none: read only while that call is lowered (impl_args_from_caller_bound)
     pub recv_expr: usize,
+    /// Whether the current body's generic parameters share a trait with arguments.
+    distinguish_bound_receivers: bool,
 }
 
 /// 間接呼び出しの呼び先
@@ -5132,23 +5136,29 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
         .collect()
 }
 
+/// Receiver identity distinguishes bounds such as `P: Static<Option<u8>>` and
+/// `W: Static<Option<usize>>` when the caller supplies one concrete type for both.
+fn has_repeated_trait_bounds(sig: &FnSig) -> bool {
+    fn trait_name(bound: &str) -> Option<&str> {
+        bound.split_once('<').map(|(name, _)| name.trim().rsplit("::").next().unwrap_or(name))
+    }
+    for (i, (_, bounds)) in sig.generics.iter().enumerate().skip(1) {
+        for name in bounds.iter().filter_map(|bound| trait_name(bound)) {
+            if sig.generics[..i].iter().any(|(_, earlier)| earlier.iter().any(|bound| trait_name(bound) == Some(name))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The parameters of fn root's body f (`self` first) with the types root's signature gives them, type parameters as
 /// Param, for the method lookup of #144 (Cx::gen_params): only when the program has such impls, and not of a closure's
 /// body (own: f is root's own body), whose parameters are not root's
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let bound_receiver = !prog.bound_inherent_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
-    // (two bounds of one trait with arguments, `P: Static<Option<u8>>, W: Static<Option<usize>>` (data-encoding): which
-    // of them a receiver's is, where both parameters are given one type (Cx::recv_expr))
-    let trait_twice = || {
-        let mut seen: Vec<&str> = vec![];
-        rs.generics.iter().flat_map(|(_, bs)| bs.iter()).filter_map(|b| b.split_once('<').map(|(t, _)| t.trim())).any(|t| {
-            let again = seen.contains(&t);
-            seen.push(t);
-            again
-        })
-    };
-    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !trait_twice() {
+    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !has_repeated_trait_bounds(rs) {
         return vec![];
     }
     let mut out = vec![];

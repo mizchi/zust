@@ -5915,7 +5915,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
-        if self.prog.sigs.get(self.root as usize).is_none_or(|sig| sig.generics.is_empty()) {
+        if !self.distinguish_bound_receivers {
             return self.call_in(c, expected);
         }
         // (the first argument, the receiver of a method called by its path, `Static::val(wrap)`, or of one a method

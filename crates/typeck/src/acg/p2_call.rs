@@ -127,7 +127,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        if self.prog.sigs.get(self.root as usize).is_none_or(|sig| sig.generics.is_empty()) {
+        if !self.distinguish_bound_receivers {
             return self.method_call_in(e, expected);
         }
         // (the receiver, for the call's own resolution (impl_args_from_caller_bound): `wrap` of `wrap.val()`; a call
@@ -4936,8 +4936,8 @@ impl Cx<'_> {
         // (recv_expr is the receiver of the call being resolved, set by the method_call / call this runs in, which
         // holds the expression)
         let recv = (self.recv_expr != 0).then(|| unsafe { &*(self.recv_expr as *const Expr) });
-        let self_first = sig.params.first().is_some_and(|&p| self.strip_refs(self.prog.partial_subst(p, sol)) == st);
-        let own = recv.filter(|_| self_first).and_then(|r| match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
+        let own = recv.filter(|_| sig.params.first().is_some_and(|&p| self.strip_refs(self.prog.partial_subst(p, sol)) == st))
+            .and_then(|r| match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
             Some(Ty::Param(g)) => Some(g as usize).filter(|&g| cargs.get(g) == Some(&st)),
             _ => None,
         });
