@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-03 06:52 UTC on `924985d`: 113 of 273 crates build (44.6% of their downloads); 1070 errors in 124 packages.
+Survey of 2026-12-03 07:06 UTC on `ac8dbb7`: 118 of 273 crates build (46.2% of their downloads); 1070 errors in 124 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 7.0% | 5 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.6% | 4 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.4% | 2 |
 | 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 2.8% | 7 |
 | 4 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 2.0% | 1 |
@@ -38,8 +38,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 9.2% | 31 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 7.0% | 1 | mismatched types (to sort by cause) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 8.8% | 30 | prelude: type `Weak` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.6% | 1 | mismatched types (to sort by cause) |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#254](https://github.com/mizchi/zust/issues/254) | 2.8% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T1 | [#661](https://github.com/mizchi/zust/issues/661) | 2.0% | 1 | E0277: std impls the prelude lacks, found as a bound |
@@ -54,7 +54,6 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.8% | 1 | x86_64 intrinsics zustc lacks |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
-| T2 | [#664](https://github.com/mizchi/zust/issues/664) | 0.6% | 1 | a static array built by a loop in a const block |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.4% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.4% | 1 | `**x` through a Deref impl |
