@@ -382,8 +382,8 @@ pub fn vector_names(t: Ty) -> &'static [&'static str] {
     }
 }
 
-/// An integer type in constant evaluation: its width and sign (usize / isize are 64 bits; ptr tells them from u64 /
-/// i64 only in their names, `usize::MAX`: they are one type otherwise)
+/// A scalar type in constant evaluation: its width and sign. Boolean values use one bit. The pointer-sized integers
+/// have the width of u64 or i64, with a separate name for diagnostics.
 #[derive(Clone, Copy, Debug)]
 pub struct It {
     pub bits: u32,
@@ -406,6 +406,7 @@ impl std::hash::Hash for It {
 }
 
 impl It {
+    const BOOL: It = It { bits: 1, signed: false, ptr: false };
     pub const U8: It = It { bits: 8, signed: false, ptr: false };
     pub const U32: It = It { bits: 32, signed: false, ptr: false };
     pub const I32: It = It { bits: 32, signed: true, ptr: false };
@@ -442,9 +443,10 @@ impl It {
             _ => None,
         }
     }
-    /// The type's name, as a literal's suffix
+    /// The type's name, also used as a literal's suffix for integers.
     pub fn name(self) -> &'static str {
         match (self.bits, self.signed) {
+            (1, false) => "bool",
             (8, false) => "u8",
             (16, false) => "u16",
             (32, false) => "u32",
@@ -2320,7 +2322,7 @@ impl Program {
                 .map(|(n, t, e)| (n, t, e, None))
                 .chain(sm.statics.iter().map(|(n, t, e, m)| (n, t, e, Some(*m))));
             for (n, t, e, stat) in cs {
-                // (`const _: () = { assert!(..) };` is only a compile-time check: skipped)
+                // Anonymous constants are evaluated later without entering their names in the index.
                 if anon_const(n) {
                     continue;
                 }
@@ -2763,7 +2765,7 @@ impl Program {
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
-                    if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
+                    if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains('!')) {
                         if let Ok(ty) = p.resolve(t) {
                             p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
                         }
@@ -7434,14 +7436,63 @@ impl Program {
         })
     }
 
-    /// A constant expression's value and its integer type, when it has one (a suffixed literal, a cast, a typed
+    /// Evaluates the compile-time failure of a built-in panic or assertion.
+    /// Macro expansion has already resolved user macro names in the initializer.
+    #[cold]
+    pub fn const_macro_failure(&self, e: &crate::parse::Expr, depth: u32) -> Option<String> {
+        use crate::parse::Expr;
+        let Expr::Macro(path, group, span) = e else { return None };
+        if depth > 64 || !path.segs.iter().all(|seg| seg.args.is_empty()) {
+            return None;
+        }
+        let name = match path.segs.as_slice() {
+            [name] if !path.global => name.name.as_str(),
+            [owner, name] if matches!(owner.name.as_str(), "std" | "core") => name.name.as_str(),
+            _ => return None,
+        };
+        let default = match name {
+            "panic" => "explicit panic",
+            "unreachable" => "internal error: entered unreachable code",
+            "unimplemented" => "not implemented",
+            "todo" => "not yet implemented",
+            "assert" => "",
+            _ => return None,
+        };
+        let args = crate::ast_closure::macro_args(group)?;
+        let error = |message| placed_at(message, span.start);
+        if name == "assert" {
+            let [condition] = args.as_slice() else { return None };
+            return match self.eval_t(condition, depth + 1, None) {
+                Ok((0, Some(ty))) if ty == It::BOOL => Some(error("assertion failed (E0080)".to_string())),
+                Err(e) if e.ends_with("(E0080)") && is_bool_expr(condition) => Some(error(unplaced(e))),
+                _ => None,
+            };
+        }
+        let message = match args.as_slice() {
+            [] => default.to_string(),
+            [Expr::Lit(text, _)] => {
+                let (byte, bytes) = crate::ast_consteval::str_lit(text)?;
+                let text = String::from_utf8(bytes).ok()?;
+                if byte || text.contains(['{', '}']) {
+                    return None;
+                }
+                if name == "panic" { text } else { format!("{default}: {text}") }
+            }
+            _ => return None,
+        };
+        Some(error(format!("evaluation panicked: {message} (E0080)")))
+    }
+
+    /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
     /// error, `!` and `<<` keep its bits (`!0u8` is 255, so `!0u8 as u16` is 255)
     pub(crate) fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
+        let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
+            Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
             Expr::Lit(t, _) => {
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
@@ -7457,6 +7508,7 @@ impl Program {
                     None => (v, None),
                 })
             }
+            Expr::Macro(..) => Err(self.const_macro_failure(e, depth).unwrap_or_else(|| "unsupported expression in constant".to_string())),
             Expr::Paren(x) => self.eval_t(x, depth, want),
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
@@ -7511,7 +7563,7 @@ impl Program {
                 });
                 r
             }
-            Expr::Path(None, p) if p.segs.len() == 1 && (p.segs[0].name == "true" || p.segs[0].name == "false") => un((p.segs[0].name == "true") as i128),
+            Expr::Path(None, p) if p.segs.len() == 1 && (p.segs[0].name == "true" || p.segs[0].name == "false") => boolean(p.segs[0].name == "true"),
             // (`usize::max_value()`: the type's `MAX`, getrandom's `const FD_UNINIT: usize = usize::max_value();` (#265))
             Expr::Call(f, args) if crate::parse::int_bound_call(f, args).is_some() => {
                 let (t, k) = crate::parse::int_bound_call(f, args).unwrap();
@@ -7667,20 +7719,18 @@ impl Program {
                 let raw = lit_int(t).ok_or("not an integer constant")?;
                 let (_, it) = self.eval_t(x, depth, want)?;
                 match it {
+                    Some(it) if it == It::BOOL => Err("unsupported negation of a boolean constant".into()),
                     // (`-170141183460469231731687303715884105728i128` is i128::MIN: its magnitude wrapped to MIN)
                     Some(it) if it.signed && it.bits == 128 && raw == i128::MIN => Ok((i128::MIN, Some(it))),
                     Some(it) => Ok((it.check(raw.checked_neg().filter(|_| (it.signed || raw == 0) && raw >= 0))?, Some(it))),
                     None => un(raw.wrapping_neg()),
                 }
             }
-            // (`!` of a bool is the logical not: `(!true) as u8` is 0, not the complement of 1)
-            Expr::Unary(op, x, _) if op == "!" && is_bool_expr(x) => {
-                let (v, _) = self.eval_t(x, depth, None)?;
-                un((v == 0) as i128)
-            }
             Expr::Unary(op, x, sp) => {
                 let (v, t) = self.eval_t(x, depth, want)?;
                 match (op.as_str(), t) {
+                    ("!", Some(ty)) if ty == It::BOOL => boolean(v == 0),
+                    ("-", Some(ty)) if ty == It::BOOL => Err("unsupported negation of a boolean constant".into()),
                     // (`-` of a typed value: checked (`-i8::MIN` is E0080); of an unsigned one, an error as rustc's)
                     ("-", Some(it)) if it.signed => match v.checked_neg().filter(|&n| it.fits(n)) {
                         Some(n) => Ok((n, t)),
@@ -7704,11 +7754,18 @@ impl Program {
                 let ow = if cmp { None } else { want };
                 // (`&&` / `||` short-circuit: `true || (u8::MAX + 1 == 0)` is true)
                 if matches!(op, "&&" | "||") {
-                    let lv = self.eval_t(l, depth, None)?.0;
-                    if (op == "&&") == (lv == 0) {
-                        return un((op == "||") as i128);
+                    let (lv, lt) = self.eval_t(l, depth, None)?;
+                    if lt != Some(It::BOOL) {
+                        return Err("expected a boolean constant".into());
                     }
-                    return un((self.eval_t(r, depth, None)?.0 != 0) as i128);
+                    if (op == "&&") == (lv == 0) {
+                        return boolean(op == "||");
+                    }
+                    let (rv, rt) = self.eval_t(r, depth, None)?;
+                    if rt != Some(It::BOOL) {
+                        return Err("expected a boolean constant".into());
+                    }
+                    return boolean(rv != 0);
                 }
                 // (the operands' common type, read before they are evaluated: in `(4 / ((!0 >> 7) + 1)) & 7u8` the
                 // left one is a u8 too; a shift's right operand is its own)
@@ -7730,7 +7787,10 @@ impl Program {
                 }
                 // (a shift has its left operand's type; another operator its operands' (one may be unsuffixed))
                 let t = if op == "<<" || op == ">>" { lt } else { lt.or(rt) };
-                let b = |x: bool| un(x as i128);
+                if t == Some(It::BOOL) && !cmp && !matches!(op, "&" | "|" | "^") {
+                    return Err("unsupported operator on a boolean constant".into());
+                }
+                let b = boolean;
                 match t {
                     // (u128: computed as u128, held as its bit pattern)
                     Some(it) if it.bits == 128 && !it.signed => {
@@ -13473,6 +13533,10 @@ fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
 /// A value as a literal: with its type's suffix when it has one (`255u8`), so that it keeps the type
 pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate::parse::Expr {
     use crate::parse::Expr;
+    if t == Some(It::BOOL) {
+        let text = if v == 0 { "false" } else { "true" };
+        return Expr::Lit(text.to_string(), pos);
+    }
     let sfx = t.map(|it| it.name()).unwrap_or("");
     // (a u128 past i128::MAX is held as a negative bit pattern: its literal is the unsigned value)
     if t.is_some_and(|it| it.bits == 128 && !it.signed) {

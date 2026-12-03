@@ -3604,6 +3604,60 @@ fn extern_statics_in_a_static_value() {
 /// parentheses included): each constant's, used or not, not only the first one a fn reads; one that reads such a
 /// constant has no error of its own
 #[test]
+fn evaluated_constant_panics_and_assertions_are_reported() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+const BAD: () = std::panic!("message");
+const _: () = { assert!(false); };
+const fn bad() -> u8 { core::panic!("const fn") }
+const VIA_FN: u8 = bad();
+const _: () = assert!(true);
+const SAFE: u8 = if true { 7 } else { panic!("untaken") };
+const TODO: () = todo!("detail");
+const FLAG: bool = false;
+const _: () = assert!(!FLAG == true);
+const _: () = assert!(!(FLAG | false));
+const _: () = assert!(!{ FLAG } == true);
+const _: () = assert!(!{ let value = false; value } == true);
+const _: () = assert!(!{ let flag: bool = { let value = FLAG; value }; flag });
+const _: () = assert!({ let mut value = false; value = !value; value });
+const _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);
+const _: () = assert!(!(false,).0 == true);
+const _: () = assert!(![false; 1][0]);
+const _: () = assert!(!*&FLAG);
+struct Record { flag: bool }
+const _: () = assert!(!(Record { flag: false }).flag == true);
+trait Flag { const OFF: bool; }
+impl Flag for Record { const OFF: bool = false; }
+const _: () = assert!(!<Record as Flag>::OFF);
+const fn flip(value: bool) -> bool {
+    let mut local = value;
+    local = !local;
+    local
+}
+const _: () = assert!(flip(false) == true);
+struct Flags;
+impl Flags { const OFF: bool = false; }
+const _: () = assert!(!Flags::OFF == true);
+const _: () = assert!(!(true,).0 == true);
+fn main() {}
+"#;
+    let errors = check(src);
+    let diagnostics = errors.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [
+        (2, "evaluation panicked: message (E0080)"),
+        (3, "assertion failed (E0080)"),
+        (5, "evaluation panicked: const fn (E0080)"),
+        (8, "evaluation panicked: not yet implemented: detail (E0080)"),
+        (34, "assertion failed (E0080)"),
+    ]);
+
+    let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
+    let errors = check(shadowed);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn constant_index_out_of_bounds_reports_e0080() {
     let src = r#"
 const EMPTY: [u8; 0] = [];

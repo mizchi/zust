@@ -15158,7 +15158,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {
                 a.prog.const_int(&c.name, 0).err()
-            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) {
+            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -15179,6 +15179,7 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
         [crate::parse::Stmt::Expr(x, false)] => const_value_error(prog, x, ty),
+        [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] => prog.const_macro_failure(x, 0),
         _ => None,
     };
     let fields = |p: &crate::parse::Path, sid: u32| {
@@ -15188,6 +15189,7 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
         (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
     };
     match (e, ty) {
+        (Expr::Macro(..), _) => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => const_value_error(prog, x, ty),
         (Expr::Block(None, _, b), _) => tail(b),
         (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {
