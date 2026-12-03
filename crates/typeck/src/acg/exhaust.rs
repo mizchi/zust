@@ -62,7 +62,8 @@ impl Cx<'_> {
         }
         let t = tys[0];
         if let Ty::Slice(e) = Self::strip_ref(t) {
-            if matches!(q[0], N::Slice(..)) || rs.iter().any(|r| matches!(r[0], N::Slice(..))) {
+            // An or-pattern query is checked one alternative at a time below.
+            if !matches!(q[0], N::Or(..)) && (matches!(q[0], N::Slice(..)) || rs.iter().any(|r| matches!(r[0], N::Slice(..)))) {
                 let top = slice_top(rs.iter().map(|r| &r[0]).chain(std::iter::once(&q[0])))?;
                 for k in 0..=top {
                     let Some(mut q2) = slice_fields(&q[0], k) else { continue };
