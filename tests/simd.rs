@@ -99,6 +99,9 @@ fn minclif_rejects_simd() {
 fn simd_errors() {
     let d = dir("errors");
     let cases: &[(&str, &str)] = &[
+        ("unsafe { _mm_prefetch::<8>(core::ptr::null::<i8>()) };", "out of range (0..=7)"),
+        ("unsafe { _mm_prefetch::<_MM_HINT_T0>(core::ptr::null::<u8>()) };", "takes `*const i8`"),
+        ("_mm_prefetch::<_MM_HINT_T0>(core::ptr::null::<i8>());", "E0133"),
         ("let v = _mm_set1_ps(1.0); let x = [0f32; 4]; unsafe { _mm_storeu_ps(x.as_ptr(), v) };", "takes `*mut f32`"),
         ("let v = _mm_set1_ps(1.0); let x = [0i32; 4]; unsafe { _mm_storeu_ps(x.as_mut_ptr(), v) };", "takes `*mut f32`"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4294967297>(a);", "too large"),
