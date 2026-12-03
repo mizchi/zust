@@ -2733,6 +2733,8 @@ fn calls_of_the_fn_traits_methods() {
         first("fn invoke(f: impl Fn()) { f.call(()); }\nfn main() { invoke(|| ()); }"), e(1, 29),
         "an unstable method of an argument-position impl Fn",
     );
+    let callable = "trait Callable where Self: Fn() {}\nimpl<F: Fn()> Callable for F {}\nfn invoke<F: Callable>(f: F) { f.call(()); }\nfn main() { invoke(|| ()); }";
+    assert_eq!(first(callable), e(3, 34), "a Fn bound inherited through where Self");
 }
 
 #[test]

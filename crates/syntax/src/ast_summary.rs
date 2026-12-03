@@ -4022,8 +4022,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..)))) && !sup.iter().any(|x| x == "#Eq") {
                 sup.push("#Eq".to_string());
             }
-            // (the where clause's other supertraits are left as they were)
-            if from_where {
+            // Callable bounds on Self also govern method feature gating.
+            if from_where && !p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")) {
                 continue;
             }
             if let Some(s) = p.segs.last() {
