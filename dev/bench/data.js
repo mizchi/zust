@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340465832,
+  "lastUpdate": 1796340469691,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -212313,6 +212313,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/82d4f942138f98a8dc37f0bdb6a210af8bdecd34"
         },
         "date": 1796339632921,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 77.778,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.982,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de6fa80df96a9ffcb26007fb4c40da48c48834e5",
+          "message": "Locate missing bodies and invalid foreign declarations (#758)\n\nRefs #82.\n\nLocate missing match arm bodies and nested if expressions without a surrounding body. Reject foreign const declarations, const-qualified functions in extern blocks, and foreign static initializers at their declaration. Check the static syntax before creating the marker used for a declaration without a body.\n\nRust test/ui gains five compile-fail cases with no regressions. All CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:20:16+09:00",
+          "tree_id": "f6150a3e1af05730ad4cf9d920a50dfa485e368f",
+          "url": "https://github.com/mizchi/zust/commit/de6fa80df96a9ffcb26007fb4c40da48c48834e5"
+        },
+        "date": 1796340469218,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
