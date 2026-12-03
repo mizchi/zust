@@ -841,6 +841,8 @@ fn mismatch_at_the_branch_rustc_points_at() {
     let mut line = |src: &str| s.check(src).first().map(|d| d.line);
     let if_else = "fn main() {\n    let _ = if true {\n        1i32\n    } else {\n        2u32\n    };\n}\n";
     assert_eq!(line(if_else), Some(5));
+    let empty_else = "fn f() -> impl std::fmt::Debug {\n    if true {\n        \"value\"\n    } else {\n    }\n}\nfn main() {}\n";
+    assert_eq!(line(empty_else), Some(4));
     let semi = "fn main() {\n    let _ = match 3u8 {\n        0 => {\n            1i32\n        }\n        _ => {\n            0;\n        }\n    };\n}\n";
     assert_eq!(line(semi), Some(7));
     let empty = "fn f() {\n    match Some(0u32) {\n        Some(x) => {\n            x\n        }\n        None => {}\n    };\n}\nfn main() {}\n";
