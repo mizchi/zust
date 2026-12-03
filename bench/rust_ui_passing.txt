@@ -1704,6 +1704,7 @@ check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
 compile-fail	coherence/coherence-fn-implied-bounds.rs
 check-pass	coherence/coherence-fn-inputs.rs
 compile-fail	coherence/coherence-free-vs-bound-region.rs
+run-pass	coherence/coherence-impl-in-fn.rs
 compile-fail	coherence/coherence-impl-trait-for-trait-dyn-compatible.rs
 compile-fail	coherence/coherence-impl-trait-for-trait.rs
 compile-fail	coherence/coherence-inherited-subtyping.rs

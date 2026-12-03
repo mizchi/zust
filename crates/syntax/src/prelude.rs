@@ -2183,10 +2183,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
-    // (an array's `map`: the receiver's type is not known here, so a `.map(` on a name or a `[..]` (not on a call's
-    // result, `v.iter().map(..)`) of a text that writes an array type, a repeat or an array literal, `[T; N]` /
-    // `[0; 4]` / `let a = [1, 2]`)
-    if sc.has(".map(") && map_on_value(&sc.src) && (writes_array_len(&sc.src) || sc.has("= [")) {
+    // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
+    // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
+    if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {
         need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
@@ -3731,9 +3730,18 @@ fn writes_array_len(src: &str) -> bool {
     false
 }
 
-/// Whether some `.map(` of the text is on a name, a field or a `[..]` (`a.map(f)`, `self.xs.map(f)`, `[1, 2].map(f)`),
-/// not on a call's result (`v.iter().map(f)`, `opt.ok().map(f)`), which is no array of the text
-fn map_on_value(src: &str) -> bool {
+/// Whether some `.map(` of the text is on a `[..]` (`[1, 2].map(f)`) or on a name the text binds to an array
+/// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
+fn map_on_array(src: &str) -> bool {
     let b = src.as_bytes();
-    src.match_indices(".map(").any(|(i, _)| i > 0 && matches!(b[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b']'))
+    src.match_indices(".map(").any(|(i, _)| {
+        if i == 0 {
+            return false;
+        }
+        if b[i - 1] == b']' {
+            return true;
+        }
+        let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+        st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
+    })
 }
