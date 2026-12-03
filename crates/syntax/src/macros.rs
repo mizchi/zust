@@ -2711,10 +2711,13 @@ impl<'a> MacroAliases<'a> {
         if qualifier == Some("crate") {
             return imports.iter().find(|imp| imp.start == self.root).map(|imp| imp.target);
         }
-        let module = self.modules.iter().rev().find(|&&(a, e)| a <= call && call < e).map_or(self.root, |&(a, _)| a);
+        let mut parents = self.modules.iter().rev().filter(|&&(a, e)| a <= call && call < e);
+        let module = parents.next().map_or(self.root, |&(a, _)| a);
+        let parent = parents.next().map_or(self.root, |&(a, _)| a);
         let in_scope = |imp: &&MacroImport<'_>| match qualifier {
             None => module <= imp.start && imp.start <= call && call < imp.end,
             Some("self") => imp.start == module,
+            Some("super") => module != self.root && imp.start == parent,
             _ => false,
         };
         imports.iter().filter(in_scope).max_by_key(|imp| imp.start).map(|imp| imp.target)
@@ -3676,21 +3679,20 @@ fn find_calls(
 
 /// Rewrite invocations of a standard macro imported under an alias in this file.
 pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
-    if !src.contains("use") || !src.as_bytes().contains(&b'!') {
-        return None;
-    }
     const STD: &[&str] = &[
         "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
         "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg",
     ];
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    // (the name before ` as `, after a `::`)
-    let cand = |k: usize| {
-        let a = s[..k].iter().rposition(|&c| !word(c)).map_or(0, |x| x + 1);
-        a >= 2 && &s[a - 2..a] == b"::" && STD.contains(&&src[a..k])
-    };
-    if !src.match_indices(" as ").any(|(k, _)| cand(k)) {
+    // Find the colons with a single-byte search rather than scanning for ` as `
+    // in every source file, including files with no imports.
+    if !src.contains("use") || !src.match_indices(':').any(|(at, _)| {
+        if s.get(at + 1) != Some(&b':') { return false }
+        let rest = &src[at + 2..];
+        let name_end = rest.bytes().position(|c| !word(c)).unwrap_or(rest.len());
+        rest[name_end..].starts_with(" as ") && STD.contains(&&rest[..name_end])
+    }) || !s.contains(&b'!') {
         return None;
     }
     let toks = crate::lexer::tokenize(s);
@@ -3711,7 +3713,9 @@ pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
     let mut at = 0;
     let mut opaque_end = 0;
     for i in 0..toks.len() {
-        if i < opaque_end || !id(i) || t(i + 1) != "!" || !matches!(t(i + 2), "(" | "[" | "{") {
+        if i < opaque_end || !id(i) || t(i + 1) != "!" || !matches!(t(i + 2), "(" | "[" | "{")
+            || i > 0 && t(i - 1) == "$"
+        {
             continue;
         }
         if t(i) == "stringify" && close[i + 2] != usize::MAX {
@@ -3720,7 +3724,7 @@ pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
         }
         let (start, qualifier) = if !colons(i) {
             (i, None)
-        } else if i >= 3 && !colons(i - 3) && (t(i - 3) == "self" || crate_root && t(i - 3) == "crate") {
+        } else if i >= 3 && !colons(i - 3) && (matches!(t(i - 3), "self" | "super") || crate_root && t(i - 3) == "crate") {
             (i - 3, Some(t(i - 3)))
         } else {
             continue;
@@ -4123,9 +4127,11 @@ mod env_tests {
             }
             mod second {
                 use ::std::assert_ne as check;
+                macro_rules! invoke { ($check:ident) => { $check!(1, 2); }; }
                 fn call() {
                     check!(3, 4);
                     crate::check!(4, 4);
+                    super::check!(5, 5);
                     foreign::check!(5, 6);
                 }
             }
@@ -4133,8 +4139,8 @@ mod env_tests {
         let out = std_macro_aliases(src, true).unwrap();
         for call in [
             "::std::assert_eq!(1, 1)", "::std::assert_ne!(1, 2)", "::std::assert_eq!(2, 2)",
-            "::std::assert_ne!(3, 4)", "::std::assert_eq!(4, 4)", "foreign::check!(5, 6)",
-            "stringify!(check!(3, 3))",
+            "::std::assert_ne!(3, 4)", "::std::assert_eq!(4, 4)", "::std::assert_eq!(5, 5)", "foreign::check!(5, 6)",
+            "stringify!(check!(3, 3))", "$check!(1, 2)",
         ] {
             assert!(out.contains(call), "{out}");
         }

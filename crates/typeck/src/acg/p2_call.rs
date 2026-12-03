@@ -127,6 +127,9 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        if self.prog.sigs.get(self.root as usize).is_none_or(|sig| sig.generics.is_empty()) {
+            return self.method_call_in(e, expected);
+        }
         // (the receiver, for the call's own resolution (impl_args_from_caller_bound): `wrap` of `wrap.val()`; a call
         // among its arguments has its own)
         let saved = self.recv_expr;
