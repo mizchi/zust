@@ -5571,3 +5571,29 @@ fn slice_index_parameter_in_a_generic_body() {
     let d = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+#[test]
+fn packed_fields_require_aligned_references() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let invalid = r#"#[repr(packed)]
+struct Packed { a: u8, b: u32 }
+fn main() {
+    let value = Packed { a: 0, b: 1 };
+    let _ = &value.b;
+}
+"#;
+    let diagnostics = session.check(invalid);
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("(E0793)")), "{diagnostics:?}");
+
+    let valid = r#"#[repr(packed)]
+struct Packed { b: u32, pointer: &'static u32, bytes: [u8; 2] }
+fn main() {
+    let value = Packed { b: 1, pointer: &2, bytes: [3, 4] };
+    let _ = &raw const value.b;
+    let _ = &*value.pointer;
+    let _ = &value.bytes[1];
+}
+"#;
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

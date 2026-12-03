@@ -3163,6 +3163,37 @@ impl Cx<'_> {
         }
     }
 
+    /// The alignment cap on a projected field or array element. Dereferencing a pointer starts a new place.
+    #[cold]
+    fn packed_place_alignment(&self, expr: &Expr) -> Option<(u32, bool)> {
+        let (base, field) = match strip_paren(expr) {
+            Expr::Field(base, ..) => (base, true),
+            Expr::Index(base, ..) => (base, false),
+            _ => return None,
+        };
+        let mut ty = self.peek_or_static(base)?;
+        let mut indirect = false;
+        while let Ty::Ref(_, inner) | Ty::Box(inner) = ty {
+            ty = *inner;
+            indirect = true;
+        }
+        let inherited = (!indirect).then(|| self.packed_place_alignment(base)).flatten();
+        if !field {
+            return if matches!(ty, Ty::Array(..) | Ty::Slice(_)) { inherited } else { None };
+        }
+        let own = match ty {
+            Ty::Struct(id) => {
+                let name = &self.prog.structs[self.prog.base_of(id) as usize].name;
+                self.prog.packed.get(name).map(|&align| (align, self.prog.unions.contains(name)))
+            }
+            _ => None,
+        };
+        match (own, inherited) {
+            (Some(own), Some(parent)) => Some(if own.0 <= parent.0 { own } else { parent }),
+            (own, parent) => own.or(parent),
+        }
+    }
+
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
         let m = *m;
@@ -3327,6 +3358,13 @@ impl Cx<'_> {
                 }
             }
             let pl = pl?;
+            if self.user_code && self.raw_ref == 0 && !self.prog.packed.is_empty()
+                && let Some((align, union)) = self.packed_place_alignment(rexpr)
+                && self.prog.size_align(pl.ty()).1 > align
+            {
+                let kind = if union { "union" } else { "struct" };
+                return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+            }
             // (`&a` of a reference `a: &T` (or `&&T` ..) where a `&T` is expected (a deref coercion, also as a result): the
             // pointer a holds, a reborrow of `*a` (`**a` ..), not a borrow of the local a)
             if let (Some(Ty::Ref(_, want)), Ty::Ref(..)) = (expected, pl.ty()) {
