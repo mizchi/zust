@@ -127,6 +127,16 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        if !self.distinguish_bound_receivers {
+            return self.method_call_in(e, expected);
+        }
+        let saved = std::mem::replace(&mut self.bound_call, e as *const Expr as usize);
+        let r = self.method_call_in(e, expected);
+        self.bound_call = saved;
+        r
+    }
+
+    fn method_call_in(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
@@ -4922,8 +4932,35 @@ impl Cx<'_> {
         let cn: Vec<&str> = cg.iter().map(|g| g.0.as_str()).collect();
         let Some(cargs) = cg.iter().map(|g| self.env.params.iter().find(|(n, _)| *n == g.0).map(|p| p.1)).collect::<Option<Vec<Ty>>>() else { return };
         let mut cands: Vec<Vec<Ty>> = vec![];
+        // When P and W have the same concrete type, `W::make(p)` uses W's bound. A method
+        // such as `Static::val(wrap)` can recover its bound from the receiver's declared type.
+        let call = (self.bound_call != 0).then(|| unsafe { &*(self.bound_call as *const Expr) });
+        let (owner, recv) = match call {
+            Some(Expr::Call(callee, args)) => {
+                let owner = match &**callee {
+                    Expr::Path(None, p) if !p.global && p.segs.len() == 2 => p.segs.first(),
+                    Expr::Path(Some(q), _) => match &**q {
+                        crate::parse::Ty::Path(None, p) if !p.global && p.segs.len() == 1 => p.segs.first(),
+                        _ => None,
+                    },
+                    _ => None,
+                }.filter(|s| s.args.is_empty() && s.fn_args.is_none());
+                (owner, args.first())
+            }
+            Some(Expr::MethodCall(recv, ..)) => (None, Some(&**recv)),
+            _ => (None, None),
+        };
+        let own = owner.and_then(|owner| cg.iter().position(|g| g.0 == owner.name)).or_else(|| {
+            let r = recv.filter(|_| sig.has_self && sig.params.first().is_some_and(|&p| {
+                self.strip_refs(self.prog.partial_subst(p, sol)) == st
+            }))?;
+            match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
+                Some(Ty::Param(g)) => Some(g as usize),
+                _ => None,
+            }
+        }).filter(|&g| cargs.get(g) == Some(&st));
         for (gi, (_, bs)) in cg.iter().enumerate() {
-            if cargs[gi] != st {
+            if cargs[gi] != st || own.is_some_and(|g| g != gi) {
                 continue;
             }
             for b in bs {
@@ -4938,7 +4975,6 @@ impl Cx<'_> {
         }
         cands.dedup();
         if let [a] = cands.as_slice() {
-            
             let mut s2 = sol.to_vec();
             if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
                 sol.copy_from_slice(&s2);

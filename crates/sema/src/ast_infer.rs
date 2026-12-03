@@ -2667,7 +2667,8 @@ impl Inf<'_> {
             if is_str {
                 return self.known(Ty::Str);
             }
-            return match self.elem_of(b) {
+            // (and of a `Cow<[T]>`, the slice it derefs to: `self.0[0 .. 256].try_into()` (data-encoding))
+            return match self.elem_of(b).or_else(|| self.cow_elem(b)) {
                 Some(e) => self.with(Shape::Slc(e)),
                 None => self.var(),
             };
@@ -3032,6 +3033,22 @@ impl Inf<'_> {
                 self.unify(nv, u);
                 let sl = self.with(crate::solver::Shape::Slc(e));
                 return if raw { self.with(crate::solver::Shape::Ptr(m, sl)) } else { self.with(crate::solver::Shape::Ref(m, sl)) };
+            }
+            // (`str::from_utf8_unchecked(b)` / `_mut`: the bytes as text, so what gives b its type is this call:
+            // uuid's `let b = slice::from_raw_parts_mut(p.cast(), n); str::from_utf8_unchecked_mut(b)`)
+            if matches!(last, "from_utf8_unchecked" | "from_utf8_unchecked_mut") && args.len() == 1
+                && (p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "str"))
+                && (p.segs.len() != 1 || self.lookup(last).is_none())
+                && self.fn_by(p).is_none_or(|id| {
+                    self.prog.names[id as usize] == "__core_from_utf8_unchecked_mut"
+                        && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from)
+                })
+            {
+                let m = last.ends_with("_mut");
+                let av = self.expr(&args[0]);
+                let bv = self.known(Ty::Ref(m, intern(Ty::Slice(intern(Ty::U8)))));
+                self.unify(av, bv);
+                return self.known(Ty::Ref(m, intern(Ty::Str)));
             }
             let null = matches!(last, "null" | "null_mut") && args.is_empty() && p.segs.last().is_some_and(|s| {
                 matches!(s.args.first(), Some(GArg::Ty(t)) if !matches!(t, PTy::Infer))

@@ -1665,6 +1665,12 @@ impl Parser {
                 self.i += 2;
                 continue;
             }
+            // (`crate::std::fmt::Display::fmt(..)`, with the root's `extern crate std;` (uuid's `use crate::std::fmt;`
+            // beside its own `mod fmt`): the extern crate's path, `std::fmt::Display::fmt`. A module `std` of the
+            // program's own has its items' paths resolved before the text is parsed)
+            if !global && segs.len() >= 3 && segs[0].name == "crate" && segs[0].args.is_empty() && matches!(segs[1].name.as_str(), "std" | "core" | "alloc") {
+                segs.remove(0);
+            }
             return Ok(Path { global: global, segs: segs, pos });
         }
     }

@@ -7152,6 +7152,10 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 continue;
             }
         }
+        let external_std_macro = || {
+            leading && segs.len() == 2 && matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
+                && is_std_macro(std::str::from_utf8(&segs[1]).unwrap_or(""))
+        };
         if segs.len() >= 2 {
             // 接頭辞のいちばん長いモジュールから見る
             let mut done = false;
@@ -7172,6 +7176,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     let w = if cut + 1 < segs.len() {
                         NS_TYPE
                     } else if macro_ns[j] {
+                        // A leading standard macro path names the external crate beside a source module of that name.
+                        if external_std_macro() {
+                            done = true;
+                            break;
+                        }
                         NS_MACRO
                     } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
                         NS_TYPE
@@ -7339,7 +7348,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // (`::f` / `::E::V` whose first segment names no module: an item of the crate root, as in 2015; in a crate
             //  module (a dependency's), that crate's root, where its items are renamed `dep__E`)
             let nn = if leading {
-                names.lookup(crate_root(sc), n, w)
+                names.lookup(crate_root(sc), n, w).filter(|_| !(macro_ns[j] && external_std_macro()))
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
