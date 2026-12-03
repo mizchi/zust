@@ -1053,17 +1053,21 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
-    parse_file_recording(src, None).map(|(f, _)| f)
+    parse_file_recording(src, None, false).map(|(f, _)| f)
 }
 
 pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
-    let (f, parens) = parse_file_recording(src, Some(Box::default()))?;
+    let (f, parens) = parse_file_recording(src, Some(Box::default()), false)?;
     Ok((f, *parens.unwrap()))
 }
 
-fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File, Option<Box<ParsedParens>>)> {
+pub(crate) fn validate_disabled_item(src: &str) -> R<()> {
+    parse_file_recording(src, None, true).map(|_| ())
+}
+
+fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>, fragment: bool) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens, fragment: false, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: true, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1072,7 +1076,7 @@ fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>) -> R<(File
     while p.i < p.toks.len() {
         items.push(p.item()?);
     }
-    if let Some(d) = p.deferred {
+    if !fragment && let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
     Ok((File { attrs, items }, p.parens))
@@ -1972,7 +1976,20 @@ impl Parser {
                 if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
                     self.i += 2;
                 }
-                ps.push(self.ty()?);
+                // A receiver is valid syntax here. AST validation rejects it in function pointer types.
+                let start = self.i;
+                if self.fragment {
+                    if self.eat_punct("&") {
+                        self.lifetime();
+                    }
+                    self.eat_ident("mut");
+                }
+                if self.fragment && self.eat_ident("self") {
+                    ps.push(if self.eat_punct(":") { self.ty()? } else { Ty::Infer });
+                } else {
+                    self.i = start;
+                    ps.push(self.ty()?);
+                }
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -2148,6 +2165,7 @@ impl Parser {
             let lo = match p {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
+                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
                 _ => return Ok(p),
             };
             self.i += 2;
@@ -3262,6 +3280,7 @@ impl Parser {
             "unsafe" => self.peek_ident(k + 1, "fn") || self.peek_ident(k + 1, "impl") || self.peek_ident(k + 1, "trait") || self.peek_ident(k + 1, "extern"),
             "async" => self.peek_ident(k + 1, "fn"),
             "macro_rules" => self.punct_at(k + 1, "!"),
+            "macro" | "auto" => self.fragment,
             _ => false,
         }
     }
@@ -3663,6 +3682,9 @@ impl Parser {
             if self.punct_at(0, "...") {
                 self.i += 3;
                 variadic = true;
+                if self.fragment && self.eat_punct(",") {
+                    continue;
+                }
                 break;
             }
             let save = self.i;
@@ -3825,7 +3847,7 @@ impl Parser {
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
         let mut quals = Vec::new();
         loop {
-            if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern")) {
+            if self.is_ident("const") && (["fn", "unsafe", "extern"].iter().any(|q| self.peek_ident(1, q)) || self.fragment && self.peek_ident(1, "async")) {
                 quals.push("const".to_string());
                 self.i += 1;
             } else if self.is_ident("safe") && (self.peek_ident(1, "fn") || self.peek_ident(1, "static")) {
@@ -3931,6 +3953,9 @@ impl Parser {
                             non_exhaustive |= attr == "#[ non_exhaustive ]";
                         }
                     }
+                    if self.fragment {
+                        self.vis()?;
+                    }
                     let vat = self.i;
                     let vn = self.decl_ident()?;
                     // (E0428: two variants of one name)
@@ -3991,7 +4016,18 @@ impl Parser {
                         Ty::Path(None, p) => p,
                         _ => return Err(self.err("expected a trait path")),
                     };
-                    (Some((neg, p)), if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? })
+                    let ty = if self.punct_at(0, "..") && !self.punct_at(0, "...") {
+                        if !self.fragment {
+                            return Err(self.err_plain("`impl Trait for .. {}` is an obsolete syntax"));
+                        }
+                        self.i += 2;
+                        Ty::Infer
+                    } else if self.is_ident("dyn") {
+                        self.ty()?
+                    } else {
+                        self.ty_no_bounds()?
+                    };
+                    (Some((neg, p)), ty)
                 } else {
                     (None, first)
                 };
@@ -3999,12 +4035,18 @@ impl Parser {
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
             }
-            "trait" => {
-                self.i += 1;
+            "trait" | "auto" if kw == "trait" || self.fragment && self.peek_ident(1, "trait") => {
+                self.i += if kw == "auto" { 2 } else { 1 };
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, true);
+                }
+                if self.fragment && self.eat_punct("=") {
+                    self.bounds()?;
+                    self.where_clause(&mut g)?;
+                    self.expect_punct(";")?;
+                    return Ok(ItemKind::Trait(n, g, Vec::new(), Vec::new()));
                 }
                 let sup = if self.eat_punct(":") { self.bounds()? } else { Vec::new() };
                 self.where_clause(&mut g)?;
@@ -4108,7 +4150,7 @@ impl Parser {
                     return Err(self.err_plain("the placeholder `_` is not allowed within types on item signatures for statics (E0121)"));
                 }
                 // (`static X: T;` in an extern block: a symbol of the program it links with, no initializer)
-                if self.is_punct(";") && !self.in_extern {
+                if self.is_punct(";") && !self.in_extern && !self.fragment {
                     return Err(self.err("free static item without body"));
                 }
                 if self.eat_punct(";") {
@@ -4164,6 +4206,17 @@ impl Parser {
                 let items = self.items_in_braces();
                 self.in_extern = outer;
                 Ok(ItemKind::Extern(items?))
+            }
+            "macro" if self.fragment => {
+                self.i += 1;
+                let name = self.ident()?;
+                if self.is_open("(") {
+                    self.group_text()?;
+                }
+                if !self.is_open("{") {
+                    return Err(self.err("expected `{`"));
+                }
+                Ok(ItemKind::MacroRules(name, self.group_text()?))
             }
             "macro_rules" => {
                 self.i += 1;

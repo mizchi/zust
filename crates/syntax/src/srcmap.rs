@@ -254,15 +254,18 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let directives = attrs || src.contains("!");
     let mut env = (!directives).then_some(false);
     let mut externs = vec![];
+    let mut cfg_error = None;
     let stripped = if directives {
-        crate::cfg::strip_noting(&src, cfg, &mut env, &mut externs)
+        crate::cfg::strip_validating(&src, cfg, &mut env, &mut externs, &mut cfg_error)
     } else {
         crate::cfg::strip_extern_crates(&src, cfg, &mut externs)
     };
     if map.inputs.is_empty() && map.keep_externs {
         map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| {
             if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
-        });
+        }).or(cfg_error);
+    } else if let Some(e) = cfg_error {
+        return Err(format!("{display}:{e}"));
     }
     let src = match stripped {
         Some(t) => {

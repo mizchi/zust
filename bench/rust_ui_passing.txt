@@ -2056,6 +2056,8 @@ run-pass	consts/const-expr-in-fixed-length-vec.rs
 run-pass	consts/const-expr-in-vec-repeat.rs
 compile-fail	consts/const-extern-fn/const-extern-fn-requires-unsafe.rs
 run-pass	consts/const-extern-fn/const-extern-fn.rs
+compile-fail	consts/const-extern-fn/issue-68062-const-extern-fns-dont-need-fn-specifier-2.rs
+compile-fail	consts/const-extern-fn/issue-68062-const-extern-fns-dont-need-fn-specifier.rs
 run-pass	consts/const-extern-function.rs
 run-pass	consts/const-fields-and-indexing.rs
 run-pass	consts/const-fn-const-eval.rs
@@ -2926,6 +2928,7 @@ run-pass	expr/if-panic-all.rs
 compile-fail	expr/if/assert-macro-without-else.rs
 check-pass	expr/if/attrs/builtin-if-attr.rs
 check-pass	expr/if/attrs/cfg-false-if-attr.rs
+compile-fail	expr/if/attrs/else-attrs.rs
 run-pass	expr/if/attrs/gate-whole-expr.rs
 check-pass	expr/if/attrs/let-chains-attr.rs
 compile-fail	expr/if/attrs/stmt-expr-gated.rs
@@ -3134,12 +3137,14 @@ compile-fail	feature-gates/feature-gate-type_ascription.rs
 compile-fail	feature-gates/feature-gate-unboxed-closures-method-calls.rs
 compile-fail	feature-gates/feature-gate-unboxed-closures-ufcs-calls.rs
 check-pass	feature-gates/feature-gate-unqualified-local-imports.rs
+compile-fail	feature-gates/feature-gate-unsafe-binders.rs
 compile-fail	feature-gates/feature-gate-unsized_locals.rs
 compile-fail	feature-gates/feature-gate-unsized_tuple_coercion.rs
 compile-fail	feature-gates/feature-gate-used_with_arg.rs
 compile-fail	feature-gates/feature-gate-with_negative_coherence.rs
 compile-fail	feature-gates/feature-gate-x86_amx_intrinsics.rs
 compile-fail	feature-gates/feature-gate-xop_target_feature.rs
+compile-fail	feature-gates/feature-gate-yeet_expr-in-cfg.rs
 compile-fail	feature-gates/feature-gate-yeet_expr.rs
 check-pass	feature-gates/issue-43106-gating-of-deprecated.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive-2.rs
@@ -3527,7 +3532,10 @@ compile-fail	half-open-range-patterns/feature-gate-half-open-range-patterns-in-s
 compile-fail	half-open-range-patterns/half-open-range-pats-bad-types.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-exhaustive-fail.rs
 check-pass	half-open-range-patterns/half-open-range-pats-exhaustive-pass.rs
+compile-fail	half-open-range-patterns/half-open-range-pats-inclusive-dotdotdot-bad-syntax.rs
 compile-fail	half-open-range-patterns/half-open-range-pats-inclusive-match-arrow.rs
+compile-fail	half-open-range-patterns/half-open-range-pats-inclusive-no-end.rs
+compile-fail	half-open-range-patterns/half-open-range-pats-ref-ambiguous-interp.rs
 check-pass	half-open-range-patterns/half-open-range-pats-syntactic-pass.rs
 check-pass	half-open-range-patterns/pat-tuple-4.rs
 compile-fail	half-open-range-patterns/pat-tuple-5.rs
@@ -4139,6 +4147,7 @@ check-pass	inline-const/instance-doesnt-depend-on-type.rs
 check-pass	inline-const/interpolated.rs
 compile-fail	inline-const/promotion.rs
 compile-fail	inline-const/referencing-local-variables.rs
+compile-fail	inline-const/reject-const-block-pat-pre-expansion.rs
 compile-fail	inline-const/uninit-local.rs
 compile-fail	intrinsics/incorrect-read_via_copy-defn.rs
 compile-fail	intrinsics/incorrect-transmute.rs
@@ -4503,6 +4512,7 @@ check-pass	lint/dead-code/issue-85071-2.rs
 check-pass	lint/dead-code/issue-85071.rs
 check-pass	lint/dead-code/issue-85255.rs
 run-pass	lint/dead-code/leading-underscore.rs
+compile-fail	lint/dead-code/lint-dead-code-1.rs
 compile-fail	lint/dead-code/lint-dead-code-4.rs
 compile-fail	lint/dead-code/lint-dead-code-5.rs
 compile-fail	lint/dead-code/lint-dead-code-6.rs
@@ -5818,6 +5828,7 @@ check-pass	or-patterns/or-patterns-default-binding-modes.rs
 compile-fail	or-patterns/or-patterns-syntactic-fail.rs
 run-pass	or-patterns/or-patterns-syntactic-pass-2021.rs
 check-pass	or-patterns/or-patterns-syntactic-pass.rs
+compile-fail	or-patterns/remove-leading-vert.rs
 run-pass	or-patterns/search-via-bindings.rs
 run-pass	or-patterns/simplification_subtleties.rs
 run-pass	or-patterns/slice-patterns.rs
@@ -5870,6 +5881,7 @@ run-pass	parser/as-precedence.rs
 compile-fail	parser/ascii-only-character-escape.rs
 check-pass	parser/assoc/assoc-const-underscore-syntactic-pass.rs
 run-pass	parser/assoc/assoc-oddities-3.rs
+compile-fail	parser/assoc/assoc-static-syntactic-fail.rs
 compile-fail	parser/assoc/assoc-type-in-type-arg.rs
 compile-fail	parser/assoc/associated-types-project-from-hrtb-explicit.rs
 compile-fail	parser/associated-path-shl.rs
@@ -5883,6 +5895,7 @@ compile-fail	parser/attribute/attr-bad-meta.rs
 compile-fail	parser/attribute/attr-before-eof.rs
 compile-fail	parser/attribute/attr-dangling-in-mod.rs
 compile-fail	parser/attribute/attr-incomplete.rs
+compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
 compile-fail	parser/bad-crate-name.rs
@@ -5924,6 +5937,7 @@ compile-fail	parser/column-offset-1-based.rs
 compile-fail	parser/const-param-decl-on-type-instead-of-impl.rs
 check-pass	parser/constraints-before-generic-args-syntactic-pass.rs
 compile-fail	parser/deep-unmatched-angle-brackets.rs
+compile-fail	parser/default-on-wrong-item-kind.rs
 compile-fail	parser/default-unmatched-extern.rs
 compile-fail	parser/default-unmatched.rs
 compile-fail	parser/deli-ident-issue-2.rs
@@ -5970,6 +5984,8 @@ compile-fail	parser/else-no-if.rs
 compile-fail	parser/empty-impl-semicolon.rs
 compile-fail	parser/eq-gt-to-gt-eq.rs
 compile-fail	parser/eq-less-to-less-eq.rs
+compile-fail	parser/equality-predicates-0.rs
+compile-fail	parser/equality-predicates-1.rs
 compile-fail	parser/expr-as-stmt-2.rs
 compile-fail	parser/expr-as-stmt.rs
 compile-fail	parser/expr-rarrow-call-on-a-raw-pointer.rs
@@ -6463,6 +6479,9 @@ compile-fail	parser/recover/raw-no-const-mut-nested-call-arg.rs
 compile-fail	parser/recover/raw-no-const-mut-trailing-comma.rs
 compile-fail	parser/recover/raw-no-const-mut.rs
 compile-fail	parser/recover/recover-ampersand-less-ref-ty.rs
+compile-fail	parser/recover/recover-assoc-const-constraint.rs
+compile-fail	parser/recover/recover-assoc-eq-missing-term.rs
+compile-fail	parser/recover/recover-assoc-lifetime-constraint.rs
 compile-fail	parser/recover/recover-colon-instead-of-eq-in-local.rs
 compile-fail	parser/recover/recover-const-async-fn-ptr.rs
 compile-fail	parser/recover/recover-enum-with-bad-where.rs
@@ -6486,6 +6505,7 @@ compile-fail	parser/recover/recover-pat-lets.rs
 compile-fail	parser/recover/recover-pat-ranges.rs
 compile-fail	parser/recover/recover-pat-wildcards.rs
 compile-fail	parser/recover/recover-quantified-closure.rs
+compile-fail	parser/recover/recover-range-pats.rs
 compile-fail	parser/recover/recover-ref-dyn-mut.rs
 compile-fail	parser/recover/recover-struct.rs
 compile-fail	parser/recover/recover-tuple-pat.rs
@@ -6535,6 +6555,7 @@ run-pass	parser/slowparse-bstring.rs
 run-pass	parser/slowparse-string.rs
 check-pass	parser/stripped-nested-outline-mod-pass.rs
 compile-fail	parser/struct-default-values-and-missing-field-separator.rs
+compile-fail	parser/struct-expr-pat-tuple-index-shorthand.rs
 compile-fail	parser/struct-filed-with-attr.rs
 compile-fail	parser/struct-lit-placeholder-or-empty-path.rs
 check-pass	parser/struct-literal-in-match-guard.rs
@@ -6636,6 +6657,7 @@ run-pass	pattern/bindings-after-at/or-patterns-slice-patterns.rs
 run-pass	pattern/bindings-after-at/or-patterns.rs
 compile-fail	pattern/bindings-after-at/pat-at-same-name-both.rs
 run-pass	pattern/bindings-after-at/slice-patterns.rs
+compile-fail	pattern/bindings-after-at/wild-before-at-syntactically-rejected.rs
 compile-fail	pattern/by-move-pattern-binding.rs
 check-pass	pattern/byte-string-inference.rs
 compile-fail	pattern/byte-string-mutability-mismatch.rs
@@ -7528,6 +7550,7 @@ check-pass	rfcs/rfc-2497-if-let-chains/issue-90722.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
+compile-fail	rfcs/rfc-2565-param-attrs/attr-without-param.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs

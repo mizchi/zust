@@ -189,7 +189,7 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
         i = matching(s, toks, i + 1) + 1;
     }
     while matches!(t(i), b"pub" | b"unsafe" | b"async" | b"extern")
-        || (t(i) == b"const" && matches!(t(i + 1), b"fn" | b"unsafe" | b"extern"))
+        || (t(i) == b"const" && matches!(t(i + 1), b"fn" | b"async" | b"unsafe" | b"extern"))
         || t(i).first() == Some(&b'"')
     {
         if t(i) == b"pub" && t(i + 1) == b"(" {
@@ -586,6 +586,15 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
 
 /// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
 pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, inserted, None)
+}
+
+/// Configures written items and reports the first syntax error in a removed item.
+pub fn strip_validating(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(syntax_error))
+}
+
+fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), syntax_error: Option<&mut Option<String>>) -> Option<String> {
     let has_cfg = src.contains("cfg");
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
@@ -594,21 +603,21 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
             return None;
         }
     }
-    strip_relevant(src, c, env, externs, inserted)
+    strip_relevant(src, c, env, externs, inserted, syntax_error)
 }
 
-fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
+fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), syntax_error: Option<&mut Option<String>>) -> Option<String> {
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_tokens(src, c, &mut select, &mut seen, externs);
+    let r = strip_tokens(src, c, &mut select, &mut seen, externs, syntax_error);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();
-            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more).unwrap_or(e);
+            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more, None).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -622,7 +631,7 @@ fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut V
 /// Configures items without collecting environment macro uses.
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
     if !may_strip_items(src, c, src.contains("cfg")) { return None; }
-    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, None)
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
@@ -674,7 +683,7 @@ fn may_strip_items(src: &str, c: &CfgSet, has_cfg: bool) -> bool {
 
 pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
     if !has_extern_crate(src) { return None; }
-    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, None)
 }
 
 fn has_extern_crate(src: &str) -> bool {
@@ -769,15 +778,15 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, syntax_error: Option<&mut Option<String>>) -> Option<String> {
     if !c.test_harness {
-        strip_toks::<true>(src, c, select, env, externs)
+        strip_toks::<true>(src, c, select, env, externs, syntax_error)
     } else {
-        strip_toks::<false>(src, c, select, env, externs)
+        strip_toks::<false>(src, c, select, env, externs, syntax_error)
     }
 }
 
-fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut syntax_error: Option<&mut Option<String>>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
@@ -956,6 +965,14 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
                 let e = thing_end(s, &toks, rb + 1);
+                if let Some(err) = syntax_error.as_deref_mut().filter(|err| err.is_none()) {
+                    let head = t(item_head(s, &toks, rb + 1));
+                    if matches!(head, b"fn" | b"struct" | b"union" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"const" | b"type" | b"macro" | b"auto" | b"default")
+                        || t(rb + 1) == b"extern" && head == b"{"
+                    {
+                        *err = disabled_item_error(src, toks[rb + 1].1, toks[e].2);
+                    }
+                }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
@@ -964,6 +981,18 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         i += 1;
     }
     if changed { String::from_utf8(out).ok() } else { None }
+}
+
+/// Place the parser's item-relative diagnostic at the original source position.
+fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
+    let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
+    let mut parts = error.splitn(3, ':');
+    let line: u32 = parts.next()?.parse().ok()?;
+    let col: u32 = parts.next()?.parse().ok()?;
+    let msg = parts.next()?;
+    let base = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
+    let col = if line == 1 { base.col + col } else { col };
+    Some(format!("{}:{col}:{msg}", base.line + line - 1))
 }
 
 #[cfg(test)]
@@ -975,6 +1004,22 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn disabled_item_syntax_is_validated_in_place() {
+        let src = "fn main() {}\n#[cfg(any())] fn hidden() { let _ = ; }";
+        let mut err = None;
+        let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
+        assert_eq!(configured.trim(), "fn main() {}");
+        let error = err.unwrap();
+        assert!(error.starts_with("2:37:"), "{error}");
+
+        let src = "fn main() {}\n#[cfg(any())] trait Hidden { fn unsupported(_: _); }";
+        let mut err = None;
+        let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
+        assert_eq!(configured.trim(), "fn main() {}");
+        assert!(err.is_none(), "{err:?}");
     }
 
     #[test]
