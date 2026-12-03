@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796339125600,
+  "lastUpdate": 1796339130515,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -157252,6 +157252,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 197.16,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aedd913bbdf2b1afb9b0e97d51da55015b0130e2",
+          "message": "Support eager concat arguments and string patterns (#756)\n\nRefs #83.\n\nExpand literal-producing macros inside concat!, count enclosing eager calls toward the recursion limit, and accept concat! and stringify! as string patterns. Match rustc's numeric literal text and reuse macro names and bare variant lookups on the expansion and pattern paths.\n\nRust test/ui gains two run-pass tests and one check-pass test with no regressions. CI, self-host, Playground, popular crates and KPI checks passed.",
+          "timestamp": "2026-12-04T07:56:56+09:00",
+          "tree_id": "b8ba1bd117e270d69d2c38e203d5ca2bb6b9014f",
+          "url": "https://github.com/mizchi/zust/commit/aedd913bbdf2b1afb9b0e97d51da55015b0130e2"
+        },
+        "date": 1796339129841,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.918,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.392,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.599,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.705,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.651,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.798,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 362.374,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.117,
             "unit": "MiB"
           }
         ]
