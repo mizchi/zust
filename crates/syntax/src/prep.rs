@@ -22,6 +22,7 @@ pub struct Prep {
     pub text: String,
     /// When nested items were moved to the end: (start line in the input (0-based), number of newlines) of each moved item
     pub moved: Option<Vec<(usize, usize)>>,
+    expanded_lint_source: Option<String>,
 }
 
 fn count_nl(b: &[u8]) -> usize {
@@ -170,7 +171,8 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
     } else {
         text
     }.unwrap_or_else(|| s4.to_owned());
-    Ok(Prep { text, moved })
+    let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
+    Ok(Prep { text, moved, expanded_lint_source })
 }
 
 /// The start of a source file without a byte order mark and a shebang line (`#!/usr/bin/env ..`, blanked to keep the
@@ -333,6 +335,8 @@ pub struct PrepMemo {
     inc: bool,
     /// Keep the chunks from the first call on (keep_from_first)
     keep_first: bool,
+    /// The expanded source before flattening, only for outer crate attributes lost in that step.
+    pub expanded_lint_source: Option<String>,
 }
 
 impl PrepMemo {
@@ -1611,15 +1615,21 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     memo.inc = false;
     let start = file_start(src);
     let src: &str = start.as_deref().unwrap_or(src);
-    if std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
-        return prep_full(src, crates, fix, cfg).map(marked);
+    // Once an expansion carries lint scopes, keep a complete source for those scopes
+    // across edits. A reduced source omits the unchanged expansions that define them.
+    let needs_lint_source = memo.expanded_lint_source.is_some();
+    if needs_lint_source {
+        memo.forget();
+    }
+    if needs_lint_source || std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
+        return prep_full(src, crates, fix, cfg).map(|p| remember_lint_source(p, memo));
     }
     let r = prep_inc(src, crates, cfg, memo);
     let (text, fx) = match r {
         Ok(Some(x)) => x,
         Ok(None) => {
             memo.forget();
-            return prep_full(src, crates, fix, cfg).map(marked);
+            return prep_full(src, crates, fix, cfg).map(|p| remember_lint_source(p, memo));
         }
         Err(e) => {
             memo.forget();
@@ -1639,6 +1649,11 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     }
     fix.extend(fx);
     Ok(text)
+}
+
+fn remember_lint_source(mut prepared: Prep, memo: &mut PrepMemo) -> String {
+    memo.expanded_lint_source = prepared.expanded_lint_source.take();
+    marked(prepared)
 }
 
 /// Incremental preprocessing: (body, column shifts). Err if preprocessing fails, Ok(None) if it cannot be used (the caller preprocesses the whole)
@@ -1802,6 +1817,9 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
                 Ok(p) => p,
                 Err(_) => return Ok(None),
             };
+            if p.expanded_lint_source.is_some() {
+                return Ok(None);
+            }
             let Some(got) = split_out(&p, &lines, &f, &missing) else { return Ok(None) };
             for (j, g) in got.into_iter().enumerate() {
                 if let Some(g) = g {
@@ -1812,6 +1830,10 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
     } else {
         let mut f = vec![];
         let p = prep_full(src, crates, &mut f, cfg)?;
+        if p.expanded_lint_source.is_some() {
+            memo.forget();
+            return Ok(Some((remember_lint_source(p, memo), f)));
+        }
         let all = vec![true; nchunk];
         let Some(got) = split_out(&p, &lines, &f, &all) else { return Ok(None) };
         outs = got;

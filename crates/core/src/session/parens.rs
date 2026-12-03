@@ -274,7 +274,7 @@ pub(super) fn denied((lv, warnings): Levels) -> bool {
 }
 
 /// The levels after an attribute (super::lint_attr's level and names): a forbid of the lint stays
-fn apply(at: &mut Levels, level: u8, names: u8) {
+pub(super) fn apply(at: &mut Levels, level: u8, names: u8) {
     if names & 1 != 0 && at.0 != 3 {
         at.0 = match level {
             2 => 3,
@@ -296,6 +296,13 @@ pub(super) struct ScopedLevel {
     end: usize,
     level: u8,
     names: u8,
+}
+
+/// Apply outer scopes from the original text, in source order.
+pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: usize) {
+    for level in around.iter().filter(|level| level.start <= pos && pos < level.end) {
+        apply(at, level.level, level.names);
+    }
 }
 
 /// The first unnecessary parentheses in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
@@ -415,9 +422,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         levels.sort_by_key(|l| l.attr);
         let denied_at = |pos: usize| {
             let mut at = crate_levels;
-            for l in levels.iter().filter(|l| l.start <= pos && pos < l.end) {
-                apply(&mut at, l.level, l.names);
-            }
+            apply_surrounding(&mut at, &levels, pos);
             denied(at)
         };
         // (the first of the item's: an expression's or a type's, whichever comes first in its text)
@@ -478,7 +483,7 @@ fn skip_space(b: &[u8], mut i: usize) -> usize {
 /// Where a source's text starts: past a byte order mark and a `#!` line (not `#![`)
 fn head_start(b: &[u8]) -> usize {
     let i = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    if b[i..].starts_with(b"#!") && !b[i..].starts_with(b"#![") {
+    if b[i..].starts_with(b"#!") && super::attribute_open(b, i).is_none() {
         return i + b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
     }
     i
@@ -489,9 +494,9 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
     let b = src0.as_bytes();
     let mut at = (1, false);
     let mut i = skip_space(b, head_start(b));
-    while b[i..].starts_with(b"#![") {
-        let Some(close) = super::attr_close(b, i + 2) else { break };
-        let text: String = src0[i + 3..close].chars().filter(|c| !c.is_whitespace()).collect();
+    while let Some((open, true)) = super::attribute_open(b, i) {
+        let Some(close) = super::attr_close(b, open) else { break };
+        let text: String = src0[open + 1..close].chars().filter(|c| !c.is_whitespace()).collect();
         if let Some((level, names)) = super::lint_attr(&text, "unused_parens") {
             apply(&mut at, level, names);
         }
@@ -500,18 +505,21 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
     at
 }
 
-/// The levels of the lint (of unused_parens, `unused` or `warnings`) that cover more than the item
+/// The levels of a lint in the `unused` group that cover more than the item
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
-/// members are items of their own), or an inner one past the crate's head. Each keeps the byte range of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
-/// mod x;`): the lint is left off then. A deny on an out-of-line module is skipped
-pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel>> {
+/// members are items of their own), or an inner one past the crate's head. For unused_attributes also read
+/// function and statement scopes, for nested items moved out of their enclosing blocks by hoisting. Each keeps
+/// the byte range of its scope and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
+/// mod x;`) and an unknown scope should suppress the lint.
+pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let skip = |i: usize| skip_space(b, i);
     let word = |i: usize, w: &str| b[i..].starts_with(w.as_bytes()) && !b.get(i + w.len()).is_some_and(|&c| id(c));
     // (the blocks open, and the attributes waiting for the end of theirs: where each is, its `{`, level and names)
     let (mut open, mut waiting, mut out) = (vec![], vec![], vec![]);
+    let mut statements = Vec::new();
     // (in the crate's head, before its first item: its inner attributes are the crate's levels (crate_levels))
     let mut head = true;
     let mut i = head_start(b);
@@ -529,54 +537,104 @@ pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel
                     attr: offset + w.0, start: offset + o, end: offset + i, level: w.2, names: w.3,
                 }));
             }
-            b'#' if b.get(i + 1) == Some(&b'[') || (b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[')) => {
+            b'#' => {
                 let at = i;
-                let inner = b[i + 1] == b'!';
-                let close = super::attr_close(b, if inner { i + 2 } else { i + 1 })?;
+                let Some((bracket, inner)) = super::attribute_open(b, at) else {
+                    head = false;
+                    i += 1;
+                    continue;
+                };
+                let close = super::attr_close(b, bracket)?;
                 i = close + 1;
-                let text: String = src0[if inner { at + 3 } else { at + 2 }..close].chars().filter(|c| !c.is_whitespace()).collect();
-                let lint = super::lint_attr(&text, "unused_parens");
+                let text = &src0[bracket + 1..close];
+                let text = crate::cfg::blank_comments(text);
+                let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                // cfg_attr preserves its expanded attribute entries in the same bracket pair.
+                let entries = if text.contains(',') && (text.contains("unused") || text.contains("warnings")) {
+                    crate::cfg::attr_entries(&text)
+                } else {
+                    Vec::new()
+                };
+                let one = text.as_str();
+                let entries = if entries.is_empty() { std::slice::from_ref(&one) } else { &entries };
+                let mut lints = entries.iter().filter_map(|entry| super::lint_attr(entry, lint_name)).peekable();
                 if inner {
-                    match (lint, open.last()) {
-                        (None, _) => {}
-                        // (the crate's own, in its levels)
-                        (Some(_), None) if head => {}
-                        (Some(_), None) => return None,
-                        (Some((level, names)), Some(&o)) => waiting.push((at, o, level, names)),
+                    if lints.peek().is_some() {
+                        if let Some(&body) = open.last() {
+                            waiting.extend(lints.map(|(level, names)| (at, body, level, names)));
+                        } else if !head {
+                            return None;
+                        }
                     }
                     continue;
                 }
                 head = false;
-                let Some((level, names)) = lint else { continue };
+                if lints.peek().is_none() {
+                    continue;
+                }
                 // (what it is on: past the attributes after it, the visibility and `unsafe`)
                 let mut j = skip(i);
-                while b[j..].starts_with(b"#[") {
-                    j = skip(super::attr_close(b, j + 1)? + 1);
+                while let Some((bracket, false)) = super::attribute_open(b, j) {
+                    j = skip(super::attr_close(b, bracket)? + 1);
                 }
+                let statement = j;
                 if word(j, "pub") {
                     j = skip(j + 3);
                     if b.get(j) == Some(&b'(') {
-                        j = skip(j + b[j..].iter().position(|&c| c == b')')? + 1);
+                        j = skip(j + 1);
+                        while b.get(j).is_some_and(|&c| c != b')') {
+                            j = skip(j + 1);
+                        }
+                        if b.get(j) != Some(&b')') {
+                            return None;
+                        }
+                        j = skip(j + 1);
                     }
                 }
                 if word(j, "unsafe") {
                     j = skip(j + 6);
                 }
-                if !(word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto")) {
-                    continue;
-                }
-                // (its block: the first `{` on, before any `;`)
-                while j < b.len() && b[j] != b'{' {
-                    if b[j] == b';' {
-                        if level == 0 {
-                            return None;
-                        }
-                        break;
+                let container = word(j, "mod") || word(j, "impl") || word(j, "trait") || word(j, "auto");
+                if !container {
+                    if lint_name != "unused_attributes" {
+                        continue;
                     }
-                    j = super::literal_or_comment_end(b, j).unwrap_or(j + 1).max(j + 1);
+                    // Function qualifiers, including an optional ABI after extern.
+                    while let Some(qualifier) = ["default", "const", "async", "unsafe", "extern"].into_iter().find(|q| word(j, q)) {
+                        j = skip(j + qualifier.len());
+                        if qualifier == "extern" && b.get(j) == Some(&b'"') {
+                            j = skip(super::literal_or_comment_end(b, j)?);
+                        }
+                    }
+                    if !word(j, "fn") {
+                        statements.extend(lints.map(|(level, names)| (at, statement, level, names)));
+                        continue;
+                    }
+                }
+                // Find the body past delimiters in the signature, including const generic expressions.
+                let mut stack = Vec::new();
+                while j < b.len() {
+                    if let Some(end) = super::literal_or_comment_end(b, j) {
+                        j = end.max(j + 1);
+                        continue;
+                    }
+                    let outside = stack.is_empty();
+                    match b[j] {
+                        b'{' | b';' if outside => break,
+                        b'(' => stack.push(b')'),
+                        b'[' => stack.push(b']'),
+                        b'{' => stack.push(b'}'),
+                        b'<' if outside || stack.last() == Some(&b'>') => stack.push(b'>'),
+                        b'>' if stack.last() == Some(&b'>') && j > 0 && !matches!(b[j - 1], b'-' | b'=') => { stack.pop(); }
+                        c if c != b'>' && stack.last() == Some(&c) => { stack.pop(); }
+                        _ => {}
+                    }
+                    j += 1;
                 }
                 if b.get(j) == Some(&b'{') {
-                    waiting.push((at, j, level, names));
+                    waiting.extend(lints.map(|(level, names)| (at, j, level, names)));
+                } else if b.get(j) == Some(&b';') && require_known_scope && lints.any(|(level, _)| level == 0) {
+                    return None;
                 }
                 continue;
             }
@@ -588,6 +646,16 @@ pub(super) fn levels_around(src0: &str, offset: usize) -> Option<Vec<ScopedLevel
     if !open.is_empty() {
         return None;
     }
+    if !statements.is_empty() {
+        let ends = crate::parse::statement_ends(src0, statements.iter().map(|&(_, start, _, _)| start)).unwrap_or_default();
+        for (i, (at, start, level, names)) in statements.into_iter().enumerate() {
+            let end = ends.get(i).copied().flatten().unwrap_or_else(|| super::scope_end(b, start));
+            if start < end {
+                out.push(ScopedLevel { attr: offset + at, start: offset + start, end: offset + end, level, names });
+            }
+        }
+    }
+    out.sort_by_key(|level| level.attr);
     Some(out)
 }
 

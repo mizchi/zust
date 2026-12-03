@@ -1140,6 +1140,87 @@ fn unsafe_attributes() {
 }
 
 #[test]
+fn crate_only_outer_attribute_lint() {
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let error = |line| Some((line, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![crate_name]`".to_string()));
+    assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
+    assert_eq!(check("#[deny(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"]\n#[allow(unused_attributes)]\nfn main() {}"), None);
+    assert_eq!(check("#![allow(unused_attributes)]\n#[deny(warnings)]\n#[crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(warnings)]\n#[crate_name = \"example\"]\nfn main() {}"), error(3));
+    assert_eq!(check("#![deny(warnings)]\n#[warn(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(3));
+    assert_eq!(check("#[crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#![crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg(any())]\n#[crate_name = \"example\"]\nfn disabled() {}\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#[deny(/* module policy */ unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] mod m { #[crate_name = \"inside\"] pub fn f() {} } #[crate_name = \"outside\"] fn main() { m::f(); }"), error(2));
+    assert_eq!(check("#![deny(warnings)]\nmod m { #![allow(unused_attributes)] #[warn(unused_attributes)] mod n { #[crate_name = \"example\"] pub fn f() {} } pub fn run() { n::f(); } }\nfn main() { m::run(); }"), error(2));
+    assert_eq!(check("#[forbid(unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] mod m { pub fn f() { #[crate_name = \"example\"] fn nested() {} nested(); } }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), None);
+    assert_eq!(check("#[deny(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[deny(unused_attributes)] #[crate_name = \"example\"] fn nested() {} nested(); }"), error(2));
+    let siblings = "#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn a() { #[crate_name = \"same\"] fn child_a() {} child_a(); } fn b() { #[crate_name = \"same\"] fn child_b() {} child_b(); }\nfn main() { a(); b(); }";
+    assert_eq!(check(siblings), error(2));
+    assert_eq!(check(&siblings.replace("child_b", "child_a")), error(2));
+    let block = "#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] { #[crate_name = \"example\"] fn nested() {} nested(); } }";
+    assert_eq!(check(block), None);
+    assert_eq!(check(&block.replace("allow(unused_attributes)", "deny(unused_attributes)")), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if false {} /* branch */ else { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
+    let generic_let = "#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] let _: Result<(), ()> = { #[crate_name = \"example\"] fn nested() {} nested(); Ok(()) }; }";
+    assert_eq!(check(generic_let), None);
+    assert_eq!(check(&generic_let.replace("Ok(()) };", "Ok(()) }; #[crate_name = \"next\"] fn next() {} next();")), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if { true } { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(r#unused_attributes)] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(r#warnings)]\n#[allow(r#unused)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(r#unused_attributes)]\n#[crate_name = \"example\"] fn main() {}"), error(2));
+    assert_eq!(check("#[deny(r#unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[r#allow(unused_attributes)] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] fn main() { #![allow(unused_attributes)] }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m {}\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m { #![allow(unused_attributes)] }\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] #[cfg(any())] mod m {}\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), no_std)] pub(crate) mod r#gen {}\nfn main() {}"),
+        Some((2, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![no_std]`".into())));
+    assert_eq!(check("#![deny(unused_attributes)]\nmacro_rules! unused { () => { #[crate_name = \"example\"] mod m {} }; }\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"] fn main() { #![deny(unused_attributes)] }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\nstruct S;\n#[crate_name = \"example\"] impl S { #![allow(unused_attributes)] fn f() {} }\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] trait Tr { #![allow(unused_attributes)] fn f(); }\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"] trait Tr { #![deny(unused_attributes)] fn f(); }\nfn main() {}"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] extern \"C\" { #![allow(unused_attributes)] }\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"] unsafe extern \"C\" { # /* lint */ ! [deny(unused_attributes)] }\nfn main() {}"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), doc = \"docs\", allow(unused_attributes))] #[crate_name = \"example\"] fn main() {}"), None);
+    let configured_module = "#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }";
+    assert_eq!(check(configured_module), None);
+    assert_eq!(check(&configured_module.replace("allow(unused_attributes), allow(dead_code)", "doc = \"docs\", allow(unused_attributes)")), None);
+    assert_eq!(check(&configured_module.replace("allow(dead_code)", "deny(unused_attributes)")), error(2));
+    assert_eq!(check(&configured_module.replace("allow(dead_code)", "allow(r#unused_attributes)").replace("allow(unused_attributes)", "deny(unused_attributes)")), None);
+    assert_eq!(check("#[deny(dead_code, reason = \"policy,unused_attributes,details\")] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(dead_code, reason = \"policy,unused_attributes,details\")] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(r#unused_attributes, reason = \"policy,reason,details\")] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n# /* policy */ [allow(unused_attributes)] # [doc = \"docs\"] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] pub(in crate /* ) */) mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#! /* policy */ [deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() {}"), error(2));
+    assert_eq!(check("# /* crate */ ! [deny(unused_attributes)]\nmod m { # /* module */ ! [allow(unused_attributes)] #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() { # /* local */ ! [allow(unused_attributes)] }"), None);
+    let expanded_module = "#![deny(unused_attributes)]\nmacro_rules! make { () => { #[allow(unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} } }; }\nmake!();\nfn main() { m::f(); }";
+    assert_eq!(check(expanded_module), None);
+    assert_eq!(check(&expanded_module.replace("allow(unused_attributes)", "deny(unused_attributes)")), error(3));
+    assert_eq!(check("#![deny(unused_attributes)]\nmacro_rules! make { () => { #[crate_name = \"example\"] mod m {} }; }\nmake!();\nfn main() {}"), error(3));
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    session.keep_for_edits();
+    assert!(session.check(expanded_module).is_empty());
+    assert!(session.check(&expanded_module.replace("m::f();", "m::f(); m::f();")).is_empty());
+    let denied_module = expanded_module.replace("allow(unused_attributes)", "deny(unused_attributes)");
+    assert_eq!(session.check(&denied_module).first().map(|d| (d.line, d.msg.clone())), error(3));
+}
+
+#[test]
 fn proc_macro_attributes_outside_a_proc_macro_crate() {
     // (a proc macro's attribute in a crate that is not `proc-macro`, as rustc 1.100 reports it: on a fn, the crate
     // type; on another item, the item's kind. A comment that names the crate type does not make the crate one)
@@ -1437,6 +1518,9 @@ fn attributes_on_variants_params_and_prototypes() {
         ("enum Foo {\n    #[inline]\n    Variant,\n}\nfn main() {}\n", 2, "the `inline` attribute cannot be used on enum variants"),
         ("enum Foo {\n    #[repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
         ("fn f(#[inline] p: u32) {}\nfn main() {}\n", 1, params),
+        ("fn f(#[r#inline] p: u32) {}\nfn main() {}\n", 1, params),
+        ("enum Foo {\n    #[r#repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
+        ("enum Foo {\n    # /* lint */ [r#repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
         ("fn f(#[allow(unused)] a: u8, #[doc = \"x\"] b: u8) {}\nfn main() {}\n", 1, params),
         ("struct S;\nimpl S {\n    fn g(&self, #[inline] a: u8) {}\n}\nfn main() {}\n", 3, params),
         ("#[link_ordinal(123)]\nstruct Foo {}\nfn main() {}\n", 1, "the `link_ordinal` attribute cannot be used on structs"),
