@@ -5283,6 +5283,9 @@ fn unaliased_future_type_imports_keep_their_module() {
         let renamed = rename_module_collisions(&source).unwrap();
         assert!(renamed.contains(&format!("fn f(_: {path}<u8>)")), "{renamed}");
     }
+    let source = "use std::future::{Ready as R, Future}; type Output = <R<u8> as Future>::Output;";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("<::std::future::Ready<u8> as Future>::Output"), "{renamed}");
 }
 
 #[cfg(test)]
@@ -7345,7 +7348,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 !is_standard_future_type(name)
                     || is_sym(k + 1, b':') && is_sym(k + 2, b':')
                     || is_sym(k + 1, b'<') && turbofish_end(&toks, s, k + 1).is_some_and(|end| {
-                        toks.get(end + 1).is_none_or(|next| next.0 == 1 || &s[next.1..next.2] == b"where")
+                        toks.get(end + 1).is_none_or(|next| next.0 == 1 || matches!(&s[next.1..next.2], b"where" | b"as"))
                     })
             });
             // A named-field variant supplies a record constructor or pattern. Its alias can

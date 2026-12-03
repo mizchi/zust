@@ -30,4 +30,8 @@ fn main() {
         let (Ready @ _,) = (3,);
         assert_eq!(Ready!() + Ready, 4);
     }
+    {
+        let (Ready,) = (3,);
+        assert_eq!(Ready, 3);
+    }
 }
