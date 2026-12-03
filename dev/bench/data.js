@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796342009365,
+  "lastUpdate": 1796342014786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -158392,6 +158392,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.48,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be4eaf0d607ce83999b5b0141ca0e632b7a1f2fb",
+          "message": "Lay out packed Rust structs and reject unaligned borrows (#761)\n\nRefs #5 and #87.\n\nGroup fields of Rust packed structs by capped alignment while keeping declaration indices and the unsized tail. Reject explicit unaligned references to packed fields and preserve raw address-taking.\n\nRust test/ui gains two run-pass and four compile-fail cases. The checker regression test, CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:44:04+09:00",
+          "tree_id": "8d168b24ed36887074bccea7dcf79a9544210f29",
+          "url": "https://github.com/mizchi/zust/commit/be4eaf0d607ce83999b5b0141ca0e632b7a1f2fb"
+        },
+        "date": 1796342013734,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.845,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.36,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.951,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.506,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.568,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.097,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.212,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 361.323,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.711,
             "unit": "MiB"
           }
         ]
