@@ -142,10 +142,22 @@ impl Cx<'_> {
         // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
         // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
-        // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument)
+        // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
+        // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r) {
+                    // (a place through an index is borrowed first, into a local the call then reads through)
+                    let r: Box<Expr> = if place_has_index(r) {
+                        let re: &Expr = self.keep_expr(Expr::Ref(m == "get_mut", r.clone()));
+                        let (rv, rt) = self.expr(re, None)?;
+                        let Some(rv) = rv else { return Ok((None, Ty::Never)) };
+                        let rn = format!("__bk_recv{}", self.keep.len());
+                        self.bind(rn.clone(), rt, Some(rv));
+                        Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
+                    } else {
+                        r.clone()
+                    };
                     let (av, at) = self.expr(&a[0], None)?;
                     let name = format!("__bk_arg{}", self.keep.len());
                     self.bind(name.clone(), at, av);
@@ -8982,6 +8994,15 @@ impl Cx<'_> {
             }
             _ => false,
         }
+    }
+}
+
+/// Whether a place reads through an index (`maps[i].x`): the index is read when the place is, and may panic
+fn place_has_index(e: &Expr) -> bool {
+    match e {
+        Expr::Index(..) => true,
+        Expr::Field(b, _, _) | Expr::Paren(b) | Expr::Unary(_, b, _) => place_has_index(b),
+        _ => false,
     }
 }
 
