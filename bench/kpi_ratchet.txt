@@ -11,7 +11,7 @@ check	3945.612	0.5	eb96499b
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b
 traits check	1157.03	0.5	13a8f296
-traits edit	340.376	0.5	94548d60
+traits edit	342.078	0.5	b64e4172
 crates no-op	11.247	2	61c00e5b
 crates edit	347.808	0.5	94548d60
 patterns check	760.854	0.5	94548d60

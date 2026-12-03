@@ -158,7 +158,15 @@ impl Cx<'_> {
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
-                                Some(p) => Box::new(p),
+                                // (the place's bounds checked before the argument runs, as the borrow is taken then:
+                                // an index out of bounds panics before the argument's effects)
+                                Some(p) => {
+                                    let chk: &Expr = self.keep_expr(Expr::Ref(false, Box::new(p.clone())));
+                                    if self.expr(chk, None)?.0.is_none() {
+                                        return Ok((None, Ty::Never));
+                                    }
+                                    Box::new(p)
+                                }
                                 None => return Ok((None, Ty::Never)),
                             },
                             Some(rm) if !mutable || rm => {

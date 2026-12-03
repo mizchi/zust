@@ -680,6 +680,61 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         let t = t.or(want);
         Ok((t.map_or(v, |it| it.wrap(v)), t))
     }
+    // (the type of a local `name` that a later statement fixes: an assignment of it, alone or as an operand of an
+    // arithmetic or bitwise operator, to an element of a typed array local or to a typed integer local; in a `while`
+    // or `if` body too)
+    fn later_type(stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<It> {
+        fn names(e: &Expr, name: &str) -> bool {
+            match e {
+                Expr::Path(None, p) => p.segs.len() == 1 && p.segs[0].name == name,
+                Expr::Paren(x) => names(x, name),
+                Expr::Binary(op, a, b, _) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") => names(a, name) || names(b, name),
+                Expr::Binary(op, a, _, _) if matches!(op.as_str(), "<<" | ">>") => names(a, name),
+                Expr::Unary(op, x, _) if op == "!" || op == "-" => names(x, name),
+                _ => false,
+            }
+        }
+        fn in_block(stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<It> {
+            for st in stmts {
+                // (a local of the same name after this one is another)
+                if let Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), ..) = st {
+                    if n == name {
+                        return None;
+                    }
+                }
+                let Stmt::Expr(e, _) = st else { continue };
+                let t = match e {
+                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
+                        let local = match &**l {
+                            Expr::Index(a, _, _) => match &**a {
+                                Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
+                                _ => None,
+                            },
+                            Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
+                            _ => None,
+                        };
+                        local.and_then(|n| match env.iter().rev().find(|(k, _)| k == n) {
+                            Some((_, CVal::Arr(_, t))) if matches!(&**l, Expr::Index(..)) => *t,
+                            Some((_, CVal::Int(_, t))) if !matches!(&**l, Expr::Index(..)) => *t,
+                            _ => None,
+                        })
+                    }
+                    Expr::While(None, _, b) => in_block(&b.stmts, name, env),
+                    Expr::If(_, a, b) => in_block(&a.stmts, name, env).or_else(|| match b.as_deref() {
+                        Some(Expr::Block(None, false, b)) => in_block(&b.stmts, name, env),
+                        Some(x @ Expr::If(..)) => in_block(&[Stmt::Expr(x.clone(), false)], name, env),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if t.is_some() {
+                    return t;
+                }
+            }
+            None
+        }
+        in_block(stmts, name, env)
+    }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
     // are u8 for a `[u8; 1]`)
     fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<&str>) -> R<Option<String>> {
@@ -691,7 +746,9 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
-                    let want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
+                    // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
+                    let want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None }).or_else(|| later_type(&stmts[k + 1..], name, env));
                     let v = match init {
                         Expr::Repeat(x, len) => {
                             let (x, t) = eval(prog, x, env, want)?;
