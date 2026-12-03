@@ -16,6 +16,7 @@ fn main() {
     let w = util::Wrap(util::Handle(1));
     println!("{:?} {} {}", util::handle(Some(5)).map(|h| h.0), util::handle(None).is_none(), w);
     println!("{:?} {}", util::Handle::of(Some(6)).map(|h| h.0), util::Handle::of(None).is_none());
+    println!("{:?} {}", util::opaque(), util::tagged("x"));
     // (5 arguments: an out-of-range index inside a generic fn of a dependency crate (the location is in that crate's file))
     if std::env::args().count() == 6 {
         println!("{}", util::pick(&[1u8, 2, 3], 9));

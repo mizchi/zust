@@ -1615,6 +1615,18 @@ impl Session {
                 }
             }
         }
+        // (a trait with an impl for a type of no crate, `impl Nb for u8` / `impl<T> Ext for T`, is also found by its
+        // methods' names: a kept body's `5u8.nn()` names neither the trait nor a type that would lead to the impl)
+        let open: FxSet<&str> = deps.iter().flat_map(|&j| dep_items[j].as_ref().unwrap().iter()).filter_map(|it| it.open_trait.as_deref()).collect();
+        for &j in deps {
+            for (k, it) in dep_items[j].as_ref().unwrap().iter().enumerate() {
+                if !it.methods.is_empty() && it.names.first().is_some_and(|n| open.contains(n.as_str())) {
+                    for m in &it.methods {
+                        by_name.entry(m.clone()).or_default().push((j, k));
+                    }
+                }
+            }
+        }
         let mut seen_name: FxSet<String> = FxSet::default();
         let mut work: Vec<String> = vec![];
         let b = own.as_bytes();
