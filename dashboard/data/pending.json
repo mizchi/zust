@@ -1,1 +1,1 @@
-[{"pr": 758, "title": "#82: Locate missing bodies and invalid foreign declarations", "head": "codex/ui-parse-missing-bodies", "base": "main", "draft": false, "commit": "de75ead3", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 760, "title": "#2: Support trait object upcasts along non-generic supertraits", "head": "codex/ui-dyn-upcast", "base": "main", "draft": false, "commit": "bcdefad6", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
