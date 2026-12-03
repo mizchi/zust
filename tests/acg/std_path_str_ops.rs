@@ -34,6 +34,20 @@ impl From<&Path> for PathLen {
     }
 }
 
+type PathSize = PathLen;
+
+fn path_size(path: impl Into<PathSize>) -> PathSize {
+    path.into()
+}
+
+fn os_string(arg: impl Into<OsString>) -> OsString {
+    arg.into()
+}
+
+fn qualified_os_string(arg: impl Into<std::ffi::OsString>) -> OsString {
+    arg.into()
+}
+
 struct IgnoreAssignment;
 
 impl From<()> for IgnoreAssignment {
@@ -76,6 +90,7 @@ fn main() -> std::io::Result<()> {
     literal.push("b");
     assert_eq!(literal.as_os_str(), Path::new("a").join("b").as_os_str());
     assert_eq!(<PathLen as From<&Path>>::from(&literal).0, 3);
+    assert_eq!(path_size(literal.as_path()).0, 3);
     let mut assigned: &Path = Path::new("old");
     assert_eq!(assigned.as_os_str(), "old");
     let _ = IgnoreAssignment::from(assigned = &literal);
@@ -86,6 +101,9 @@ fn main() -> std::io::Result<()> {
     fs::remove_dir_all(&dir)?;
 
     let o = OsStr::new("--flag");
+    assert_eq!(os_string(String::from("owned")), "owned");
+    assert_eq!(os_string("borrowed"), "borrowed");
+    assert_eq!(qualified_os_string(String::from("qualified")), "qualified");
     println!("{:?} {:?}", o.strip2("--"), o.strip2("x"));
     println!("{:?}", o.split2(3));
     println!("{}", Path::new("x.pc").extension() == Some(OsStr::new("pc")));

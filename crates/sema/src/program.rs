@@ -4931,9 +4931,21 @@ impl Program {
             // by std's `impl<T> From<T> for T`)
             let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
             let target = plain(x);
-            if !self.has_param(t) && target == plain(&self.tn(t)) {
+            let head = target.split('<').next().unwrap_or(&target);
+            let name = match head.split_once("::") {
+                Some(("std" | "core" | "alloc", rest)) => rest.rsplit("::").next().unwrap_or(rest),
+                _ => head,
+            };
+            // An alias used as the target (e.g. OsString in the prelude) has the conversions of the type it names.
+            let alias = self.aliases.contains_key(name).then(|| {
+                let (_, args) = crate::ast_summary::bound_args(tr)?;
+                let [arg] = args.as_slice() else { return None };
+                self.resolve(arg).ok()
+            }).flatten();
+            if !self.has_param(t) && alias.map_or_else(|| target == plain(&self.tn(t)), |ty| ty == t) {
                 return true;
             }
+            let target = alias.map_or(target, |ty| plain(&self.tn(ty)));
             // (std's `From<&str> / From<String> for Vec<u8>` and `From<&[T]> for Vec<T>` (regex-syntax's
             // `B: Into<Vec<u8>>` given a `&str`))
             if target.starts_with("Vec<") {
@@ -4964,8 +4976,8 @@ impl Program {
                     _ => {}
                 }
             }
-            if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
-                let xt = Ty::Struct(xs);
+            let xt = alias.or_else(|| self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()).copied().map(Ty::Struct));
+            if let Some(xt @ Ty::Struct(_)) = xt {
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
                 // not `W<u8>`'s without `u8: Marker`)
                 let hit = |trn: &str, st: Ty, arg: Ty| {
