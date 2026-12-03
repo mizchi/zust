@@ -1446,8 +1446,8 @@ impl<T: Clone> Vec<T> {
     pub fn extend_from_slice(&mut self, xs: &[T]) {
         let n = xs.len();
         self.reserve(n);
-        // (`Copy` elements are copied as bytes, as std's specialization does; the others are cloned one by one, the
-        // length kept up so that a panicking `clone` leaves the ones made so far to be dropped)
+        // Elements that can be cloned by copying are copied as bytes. Other elements
+        // are cloned one by one, updating the length so a panic drops the initialized elements.
         if __exr_is_copy::<T>() {
             if n > 0 {
                 unsafe {

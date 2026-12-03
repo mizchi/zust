@@ -757,7 +757,7 @@ pub fn is_copy(prog: &Program, t: Ty, depth: u32) -> bool {
     copy_kind::<false>(prog, t, depth)
 }
 
-/// Byte copying is allowed only when the concrete type is known to be Copy.
+/// Byte copying in clone operations requires both Copy and a Clone with no user code.
 pub(crate) fn is_proven_copy(prog: &Program, t: Ty) -> bool {
     copy_kind::<true>(prog, t, 0)
 }
@@ -796,9 +796,17 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
             if prog.closure_of_struct.contains_key(&prog.base_of(sid)) || prog.is_tuple(sid) {
                 return sd.fields.iter().all(|f| part(f.1));
             }
-            // (a derived `Copy` on `Option<T>` needs `T: Copy`: look at the fields of the instance)
-            prog.impls.contains(&(prog.base_of(sid), "Copy".to_string()))
-                && sd.fields.iter().all(|f| part(f.1))
+            let base = prog.base_of(sid);
+            let has_copy = if STRICT {
+                // Derived Copy constrains every type argument. An explicit Copy impl
+                // may only cover some instances, and a custom Clone can run user code.
+                prog.derived.get(&base).is_some_and(|traits| {
+                    traits.iter().any(|tr| tr == "Copy") && traits.iter().any(|tr| tr == "Clone")
+                }) && sd.args.iter().copied().all(part)
+            } else {
+                prog.impls.contains(&(base, "Copy".to_string()))
+            };
+            has_copy && sd.fields.iter().all(|f| part(f.1))
                 && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))
         }
         _ => true,

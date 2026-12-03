@@ -111,10 +111,10 @@ const PRIM_UNARY: &[&str] = &[
     "log10", "log2", "sin", "cos", "tan", "to_bits", "recip", "is_sign_negative", "is_sign_positive",
 ];
 
-pub fn rewrite_ctor_values(src: &str) -> Option<String> {
+pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
-    let quick = src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("::") || src.contains("struct");
+    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct");
     if !quick {
         return None;
     }
