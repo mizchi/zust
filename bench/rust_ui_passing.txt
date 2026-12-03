@@ -64,6 +64,8 @@ compile-fail	argument-suggestions/swapped_arguments.rs
 compile-fail	argument-suggestions/too-long.rs
 compile-fail	argument-suggestions/two-mismatch-notes.rs
 compile-fail	array-slice-vec/array-not-vector.rs
+compile-fail	array-slice-vec/array_const_index-0.rs
+compile-fail	array-slice-vec/array_const_index-1.rs
 run-pass	array-slice-vec/array_const_index-2.rs
 run-pass	array-slice-vec/byte-literals.rs
 run-pass	array-slice-vec/cast-in-array-size.rs
@@ -2024,6 +2026,7 @@ compile-fail	consts/const-eval/generic-slice.rs
 check-pass	consts/const-eval/ice-packed.rs
 compile-fail	consts/const-eval/ice-unhandled-type-122191.rs
 compile-fail	consts/const-eval/ice-unsized-struct-const-eval-123154.rs
+compile-fail	consts/const-eval/index_out_of_bounds.rs
 build-pass	consts/const-eval/issue-100878.rs
 compile-fail	consts/const-eval/issue-104390.rs
 compile-fail	consts/const-eval/issue-43197.rs
@@ -2105,6 +2108,7 @@ run-pass	consts/const-region-ptrs.rs
 compile-fail	consts/const-result-no-expect-suggestion.rs
 compile-fail	consts/const-return-outside-fn.rs
 compile-fail	consts/const-slice-array-deref.rs
+compile-fail	consts/const-slice-oob.rs
 check-pass	consts/const-static-ref-to-closure.rs
 run-pass	consts/const-struct-offsets.rs
 run-pass	consts/const-struct.rs

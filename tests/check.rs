@@ -3585,6 +3585,26 @@ fn extern_statics_in_a_static_value() {
 /// parentheses included): each constant's, used or not, not only the first one a fn reads; one that reads such a
 /// constant has no error of its own
 #[test]
+fn constant_index_out_of_bounds_reports_e0080() {
+    let src = r#"
+const EMPTY: [u8; 0] = [];
+const SLICE: &[u8] = &[];
+const A: u8 = EMPTY[1];
+const B: u8 = (&SLICE)[1];
+const C: u8 = [9; 0][0];
+static D: u8 = [][0];
+const E: u8 = b""[0];
+const OK: u8 = [9; 1][0];
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    let lines = errors.iter().filter(|d| d.msg.contains("the length is 0") && d.msg.contains("E0080"))
+        .map(|d| d.line).collect::<Vec<_>>();
+    assert_eq!(lines, [4, 5, 6, 7, 8], "{errors:?}");
+}
+
+#[test]
 fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let all = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
