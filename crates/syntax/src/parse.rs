@@ -141,9 +141,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i = skip_suffix(src, i);
             kind = TokKind::Lit;
         } else if (c == b'r' && (b.get(i + 1) == Some(&b'"') || (b.get(i + 1) == Some(&b'#') && raw_follows(b, i + 1))))
-            || (c == b'b' && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
+            || (matches!(c, b'b' | b'c') && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
         {
-            i += if c == b'b' { 2 } else { 1 };
+            i += if c == b'r' { 1 } else { 2 };
             let mut h = 0;
             while i < b.len() && b[i] == b'#' {
                 h += 1;
@@ -1791,6 +1791,9 @@ impl Parser {
         if self.eat_punct("!") {
             return Ok(Ty::Never);
         }
+        if self.fragment && self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) && self.punct_at(1, "+") {
+            return Ok(Ty::Dyn(self.bounds()?));
+        }
         // (a higher-ranked type `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a T)`: the binder is dropped)
         if self.is_ident("for") && self.punct_at(1, "<") {
             self.i += 2;
@@ -1798,6 +1801,9 @@ impl Parser {
             // (what rustc's parser takes there: `'a`, `'a:`, `'a: 'b + 'c`, a type parameter (rejected later); `,` alone
             // is a parse error)
             while !self.eat_close_angle() {
+                if self.fragment && self.is_punct("#") {
+                    self.attrs()?;
+                }
                 if let Some(l) = self.lifetime() {
                     binder.push(l);
                     if self.eat_punct(":") {
@@ -3452,6 +3458,9 @@ impl Parser {
             if self.eat_close_angle() {
                 break;
             }
+            if self.fragment && self.is_punct("#") {
+                self.attrs()?;
+            }
             if let Some(l) = self.lifetime() {
                 if self.eat_punct(":") {
                     // (`'a: 'b` as the where clause has it)
@@ -3765,9 +3774,8 @@ impl Parser {
                     self.no_double_binding(&p)?;
                     p
                 }
-                // (an anonymous parameter of a 2015 trait method, `fn f(u8, u8);`: read as a pattern first, so that
-                // `fn f(&'a str)` is still an error)
-                Err(e) => return Err(e),
+                // A fragment can contain legacy anonymous parameters that do not parse as patterns.
+                Err(e) if !self.fragment => return Err(e),
                 r => {
                     let at = self.i;
                     self.i = save;
