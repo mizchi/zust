@@ -1883,6 +1883,7 @@ check-pass	const-generics/issues/issue-68596.rs
 run-pass	const-generics/issues/issue-70125-1.rs
 run-pass	const-generics/issues/issue-70125-2.rs
 check-pass	const-generics/issues/issue-70167.rs
+build-pass	const-generics/issues/issue-70180-2-stalled_on.rs
 check-pass	const-generics/issues/issue-70225.rs
 check-pass	const-generics/issues/issue-70273-assoc-fn.rs
 check-pass	const-generics/issues/issue-71986.rs
