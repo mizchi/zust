@@ -2619,7 +2619,7 @@ struct MacroAliases<'a> {
 struct MacroImport<'a> {
     start: usize,
     end: usize,
-    target: Option<&'a str>,
+    target: &'a str,
 }
 
 impl<'a> MacroAliases<'a> {
@@ -2642,8 +2642,9 @@ impl<'a> MacroAliases<'a> {
                 scopes.pop();
             }
             let (start, end, module) = *scopes.last().expect("token in crate root");
-            if matches!(tk(k), "{" | "(" | "[") && close[k] != usize::MAX {
-                let module = if tk(k) == "{" && k >= 2 && tk(k - 2) == "mod" && ident(k - 1) {
+            let token = tk(k);
+            if matches!(token, "{" | "(" | "[") && close[k] != usize::MAX {
+                let module = if token == "{" && k >= 2 && tk(k - 2) == "mod" && ident(k - 1) {
                     aliases.modules.push((k + 1, close[k]));
                     k + 1
                 } else {
@@ -2651,19 +2652,17 @@ impl<'a> MacroAliases<'a> {
                 };
                 scopes.push((k + 1, close[k], module));
             }
-            if tk(k) == "use" && ident(k + 1) && tk(k + 2) == ":" && tk(k + 3) == ":" {
-                let local = tk(k + 1) == "crate" || tk(k + 1) == "self" && module == aliases.root;
+            if token == "use" && (tk(k + 1) == "crate" || tk(k + 1) == "self" && module == aliases.root)
+                && tk(k + 2) == ":" && tk(k + 3) == ":"
+            {
                 let mut add = |k: usize, terminators: &[&str]| {
                     let name = tk(k);
-                    let alias = if tk(k + 1) == "as" && ident(k + 2) && terminators.contains(&tk(k + 3)) {
-                        tk(k + 2)
-                    } else if ident(k) && terminators.contains(&tk(k + 1)) {
-                        name
-                    } else {
-                        return;
-                    };
-                    let target = (local && alias != name && exported.iter().any(|export| export == name)).then_some(name);
-                    aliases.names.entry(alias).or_default().push(MacroImport { start, end, target });
+                    // Types and values can share an imported name with a macro.
+                    if tk(k + 1) == "as" && ident(k + 2) && terminators.contains(&tk(k + 3))
+                        && exported.iter().any(|export| export == name)
+                    {
+                        aliases.names.entry(tk(k + 2)).or_default().push(MacroImport { start, end, target: name });
+                    }
                 };
                 let item = k + 4;
                 if tk(item) == "{" && close[item] != usize::MAX {
@@ -2683,14 +2682,13 @@ impl<'a> MacroAliases<'a> {
             }
             k += 1;
         }
-        aliases.names.retain(|_, imports| imports.iter().any(|imp| imp.target.is_some()));
         aliases
     }
 
     fn target(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&'a str> {
         let imports = self.names.get(name)?;
         if qualifier == Some("crate") {
-            return imports.iter().find(|imp| imp.start == self.root)?.target;
+            return imports.iter().find(|imp| imp.start == self.root).map(|imp| imp.target);
         }
         let module = self.modules.iter().rev().find(|&&(a, e)| a <= call && call < e).map_or(self.root, |&(a, _)| a);
         let in_scope = |imp: &&MacroImport<'_>| match qualifier {
@@ -2698,7 +2696,7 @@ impl<'a> MacroAliases<'a> {
             Some("self") => imp.start == module,
             _ => false,
         };
-        imports.iter().filter(in_scope).max_by_key(|imp| imp.start)?.target
+        imports.iter().filter(in_scope).max_by_key(|imp| imp.start).map(|imp| imp.target)
     }
 }
 
@@ -2892,6 +2890,9 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             let bare_stringify = tk(i) == b"stringify" && !colons(i);
             let key = if bare_stringify { origins.stringify_name(toks[i].1) } else { std::str::from_utf8(tk(i)).unwrap_or("") };
             let mut rules = macros.get(key).or_else(|| {
+                if aliases.names.is_empty() {
+                    return None;
+                }
                 let qualifier = if !colons(i) {
                     None
                 } else if i >= 3 && toks[i - 3].0 == 0 && !colons(i - 3) {
@@ -4046,6 +4047,16 @@ mod env_tests {
                 let _ = stringify!(use crate::define as alias;);
             }
             alias! { AFTER_BLOCK }
+            struct Other;
+            fn value() {}
+            fn different_namespaces() {
+                use crate::Other as alias;
+                alias! { WITH_TYPE }
+                {
+                    use crate::value as alias;
+                    alias! { WITH_VALUE }
+                }
+            }
             mod child {
                 crate::alias! { FROM_CHILD }
                 dep::alias! { FOREIGN }
@@ -4061,7 +4072,7 @@ mod env_tests {
         let wrapped = format!("pub mod lib {{ {src} }}{DEP_MACROS_MARKER}");
         for (source, wrapper) in [(src, None), (wrapped.as_str(), Some("lib"))] {
             let out = expand_with_crate_root(source, None, &[], wrapper).unwrap().unwrap();
-            for name in ["FORWARDED", "BARE", "FROM_SELF", "DIRECT", "FROM_CHILD", "QUALIFIED_IN_BLOCK", "SELF_IN_BLOCK", "AFTER_BLOCK"] {
+            for name in ["FORWARDED", "BARE", "FROM_SELF", "DIRECT", "FROM_CHILD", "QUALIFIED_IN_BLOCK", "SELF_IN_BLOCK", "AFTER_BLOCK", "WITH_TYPE", "WITH_VALUE"] {
                 assert!(out.contains(&format!("const {name}")), "{out}");
             }
             for name in ["BEFORE_IMPORT", "CHILD_BLOCK", "IMPORTED", "MODULE_SELF"] {
