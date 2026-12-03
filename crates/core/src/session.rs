@@ -2836,10 +2836,7 @@ impl Session {
         // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
         let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
-        if let Some(err) = gated_associated_type(src0, &src, &items[..user_src], &sums, &ext_items, ol) {
-            return Err(err);
-        }
-        if let Some(err) = gated_const_arguments(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks) {
+        if let Some(err) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks) {
             return Err(err);
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
@@ -20777,14 +20774,27 @@ const GATED: &[(&str, &str)] = &[
     ("thread_local", "thread_local"),
 ];
 
-/// The syntax of a trait default or an inherent associated type needs its own feature gate.
-fn gated_associated_type(
+/// Check feature gates on declarations while collecting the items that declare const parameters.
+fn gated_declarations(
     original: &str, src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], own_lines: usize,
+    marks: &[(usize, usize)],
 ) -> Option<String> {
     let features = std::cell::OnceCell::new();
+    let enabled = || features.get_or_init(|| {
+        let end = if own_lines > 0 {
+            original.match_indices('\n').nth(own_lines - 1).map_or(original.len(), |(end, _)| end)
+        } else {
+            original.len()
+        };
+        enabled_features(&original[..end])
+    });
+    let mut const_items = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if imported[i] {
             continue;
+        }
+        if has_const_parameters(i, item, sums) {
+            const_items.push(i);
         }
         let text = &src[item.start..item.end];
         let (feature, message) = match item.kind {
@@ -20804,15 +20814,7 @@ fn gated_associated_type(
             }
             _ => continue,
         };
-        let enabled: &Vec<String> = features.get_or_init(|| {
-            let end = if own_lines > 0 {
-                original.match_indices('\n').nth(own_lines - 1).map_or(original.len(), |(end, _)| end)
-            } else {
-                original.len()
-            };
-            enabled_features(&original[..end])
-        });
-        if enabled.iter().any(|f| f == feature) {
+        if enabled().iter().any(|f| f == feature) {
             continue;
         }
         let (declaration, skipped) = after_attrs(text);
@@ -20821,54 +20823,49 @@ fn gated_associated_type(
         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
-    None
+    if const_items.is_empty() || enabled().iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args")) {
+        return None;
+    }
+    gated_const_arguments(original, src, items, sums, &const_items, marks)
 }
 
-/// A stable const argument can use a const parameter on its own, including inside one pair of braces.
-fn gated_const_arguments(
-    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], own_lines: usize,
-    marks: &[(usize, usize)],
-) -> Option<String> {
-    use crate::parse::ItemKind as Parsed;
-    use crate::types::CONST_GENERIC;
+#[inline]
+fn has_const_parameters(i: usize, item: &SrcItem, sums: &[Summary]) -> bool {
+    let sm = &sums[i];
+    if let (ItemKind::Normal, [(_, sig)]) = (item.kind, sm.fns.as_slice()) && sm.adt_bounds.is_empty() {
+        return sig.generics.iter().any(|(_, bounds)| const_parameter_bound(bounds));
+    }
+    const_parameters(i, item, sums).next().is_some()
+}
 
+fn const_parameter_bound(bounds: &[String]) -> bool {
+    bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))
+}
+
+fn const_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl Iterator<Item = &'a str> {
     fn header_params(summary: &Summary) -> impl Iterator<Item = &(String, Vec<String>)> {
         summary.impl_generics.iter().chain(&summary.trait_generics).chain(&summary.adt_bounds)
     }
 
-    if !items.last().is_some_and(|item| src[..item.end].contains("const")) {
-        return None;
-    }
-    let extensions = std::cell::OnceCell::new();
-    let const_parameter = |bounds: &[String]| bounds.iter().any(|b| b.starts_with(CONST_GENERIC));
-    for (i, item) in items.iter().enumerate() {
-        if imported[i] {
-            continue;
-        }
-        let sm = &sums[i];
-        let owner = match item.kind {
-            ItemKind::ImplMember(owner) | ItemKind::TraitMember(owner) => Some(&sums[owner as usize]),
-            _ => None,
-        };
-        if !sm.fns.iter().any(|(_, sig)| sig.generics.iter().any(|(_, bounds)| const_parameter(bounds)))
-            && !header_params(sm).any(|(_, bounds)| const_parameter(bounds))
-            && !owner.is_some_and(|owner| header_params(owner).any(|(_, bounds)| const_parameter(bounds)))
-        {
-            continue;
-        }
-        if *extensions.get_or_init(|| {
-            let end = if own_lines > 0 {
-                original.match_indices('\n').nth(own_lines - 1).map_or(original.len(), |(end, _)| end)
-            } else {
-                original.len()
-            };
-            enabled_features(&original[..end]).iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args"))
-        }) {
-            return None;
-        }
-        let mut names: Vec<&str> = header_params(sm).chain(owner.into_iter().flat_map(header_params))
-            .chain(sm.fns.iter().flat_map(|(_, sig)| sig.generics.iter()))
-            .filter_map(|(name, bounds)| const_parameter(bounds).then_some(name.as_str())).collect();
+    let sm = &sums[i];
+    let owner = match item.kind {
+        ItemKind::ImplMember(owner) | ItemKind::TraitMember(owner) => Some(&sums[owner as usize]),
+        _ => None,
+    };
+    sm.fns.iter().flat_map(|(_, sig)| sig.generics.iter())
+        .chain(header_params(sm)).chain(owner.into_iter().flat_map(header_params))
+        .filter_map(|(name, bounds)| const_parameter_bound(bounds).then_some(name.as_str()))
+}
+
+/// A stable const argument can use a const parameter on its own, including inside one pair of braces.
+fn gated_const_arguments(
+    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[usize],
+    marks: &[(usize, usize)],
+) -> Option<String> {
+    use crate::parse::ItemKind as Parsed;
+    for &i in const_items {
+        let item = &items[i];
+        let mut names: Vec<&str> = const_parameters(i, item, sums).collect();
         names.sort_unstable();
         names.dedup();
         let text = &src[item.start..item.end];
