@@ -112,6 +112,21 @@ fn link_name(attrs: &[String]) -> Option<String> {
     None
 }
 
+fn export_name(attrs: &[String]) -> Option<String> {
+    for attr in attrs.iter().filter(|a| a.contains("export_name")) {
+        let attr = crate::cfg::blank_comments(attr);
+        let Some(inner) = attr.strip_prefix("#[").and_then(|a| a.strip_suffix(']')) else { continue };
+        let inner = inner.trim();
+        let inner = inner.strip_prefix("unsafe").and_then(|a| a.trim_start().strip_prefix('('))
+            .and_then(|a| a.strip_suffix(')')).unwrap_or(inner);
+        let Some((name, value)) = inner.split_once('=') else { continue };
+        if name.trim() == "export_name" {
+            return crate::cfg::str_value(value);
+        }
+    }
+    None
+}
+
 fn self_of(name: &str, generics: &[String]) -> TySyn {
     if generics.is_empty() {
         TySyn::Named(name.to_string())
@@ -4396,7 +4411,8 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let name = fs.name.clone();
     note_const_fn(item, sm, fs, &name, false);
-    let export = has_attr(&item.attrs, "no_mangle");
+    let exported_symbol = export_name(&item.attrs);
+    let export = exported_symbol.is_some() || has_attr(&item.attrs, "no_mangle");
     // (`zustc --test`'s entry point, crate::test_harness: a `main` too. The program keeps it as the one, and
     //  the crate's own `main` as an ordinary function: sema::program)
     let entry = has_attr(&item.attrs, "zust_test_entry");
@@ -4419,7 +4435,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     }
     if export {
         sig.export = true;
-        sig.symbol = name.clone();
+        sig.symbol = exported_symbol.unwrap_or_else(|| name.clone());
     }
     if has_attr(&item.attrs, "panic_handler") {
         sig.panic_handler = true;
