@@ -26,4 +26,17 @@ mod b {
         }
     }
 }
-fn main() { println!("{} {}", a::run(), b::B.run(&[1, 2])); }
+mod c {
+    pub trait Pick { fn pick(&self) -> u8; }
+    impl<T> Pick for T { fn pick(&self) -> u8 { 3 } }
+    pub fn run() -> impl core::fmt::Debug { ().pick() }
+}
+mod d {
+    pub trait Pick { fn pick(&self) -> u16; }
+    impl<T> Pick for T { fn pick(&self) -> u16 { 31 } }
+    pub fn run() -> impl core::fmt::Debug { ().pick() }
+}
+fn main() {
+    println!("{} {}", a::run(), b::B.run(&[1, 2]));
+    println!("{:?} {:?}", c::run(), d::run());
+}

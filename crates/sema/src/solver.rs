@@ -877,9 +877,12 @@ impl Solver<'_> {
                     let w = self.known_g(want, pv);
                     // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
                     // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
-                    let actual = match self.assoc_var(v, &an) {
+                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("IntoIterator"));
+                    let r = self.find(v);
+                    let array_item = into_iter_item && matches!(self.shape[r as usize], Some(Shape::Arr(..)));
+                    let actual = match if array_item { self.elem_of(v) } else { self.assoc_var(v, &an) } {
                         Some(a) => Some(a),
-                        None if an == "Item" && b.trim_start().starts_with("IntoIterator") => {
+                        None if into_iter_item => {
                             let r = self.find(v);
                             let by_value = match self.shape[r as usize] {
                                 Some(Shape::Arr(..)) => true,

@@ -21,9 +21,30 @@ where
     }
     n
 }
+
+struct Marker;
+trait Other { type Item; }
+impl Other for &Marker { type Item = u32; }
+trait Convert<T> { type Item; }
+impl Convert<u16> for &Marker { type Item = u8; }
+
+fn sizes<'a, Source, Arg, Elem>(_: &'a Source) -> (usize, usize)
+where
+    &'a Source: Convert<Arg, Item = Elem>,
+{
+    (core::mem::size_of::<Arg>(), core::mem::size_of::<Elem>())
+}
+
+fn sum_wide<I: IntoIterator<Item = u64>>(values: I) -> u64 {
+    let mut sum = 0;
+    for value in values { sum += value; }
+    sum
+}
+
 fn main() {
     println!("{}", common(&StringWrapper("hello"), &StringWrapper("world")));
     let v = vec![1u8, 2, 3];
     let w = [2u8, 3, 4];
     println!("{}", common(&v, &w));
+    println!("{:?} {}", sizes(&Marker), sum_wide([1, 2]));
 }

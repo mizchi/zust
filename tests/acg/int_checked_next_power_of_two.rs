@@ -1,3 +1,11 @@
+trait SignedPower {
+    fn checked_next_power_of_two(self) -> u8;
+}
+
+impl SignedPower for i32 {
+    fn checked_next_power_of_two(self) -> u8 { 7 }
+}
+
 fn main() {
     println!("{:?} {:?} {:?}", 5usize.checked_next_power_of_two(), 200u8.checked_next_power_of_two(), 0u32.checked_next_power_of_two());
     println!("{:?} {:?} {:?}", 128u8.checked_next_power_of_two(), 129u8.checked_next_power_of_two(), u64::MAX.checked_next_power_of_two());
@@ -6,4 +14,5 @@ fn main() {
     let a: Option<usize> = Some(5);
     println!("{:?}", a.and_then(usize::checked_next_power_of_two));
     println!("{:?}", Some(3u8).and_then(u8::checked_next_power_of_two).unwrap_or(0) + 1);
+    println!("{} {}", 3i32.checked_next_power_of_two(), i32::checked_next_power_of_two(3));
 }

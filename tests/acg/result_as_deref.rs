@@ -1,4 +1,4 @@
-use std::env::{self, VarError};
+use std::env::VarError;
 fn main() {
     let r: Result<String, u8> = Ok("abc".to_string());
     match r.as_deref() {
@@ -15,7 +15,8 @@ fn main() {
     println!("{:?}", v.as_deref().map(|s| s.len()));
     let b: Result<Box<u8>, ()> = Ok(Box::new(4));
     println!("{:?}", b.as_deref());
-    match env::var("ZUST_NO_SUCH_VAR").as_deref() {
+    let missing: Result<String, VarError> = Err(VarError::NotPresent);
+    match missing.as_deref() {
         Ok("1") => println!("one"),
         Ok(_) => println!("set"),
         Err(VarError::NotPresent) => println!("unset"),

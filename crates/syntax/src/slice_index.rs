@@ -2,7 +2,7 @@
 //! SliceIndex<X>>::Output` (smallvec's `impl<A: Array, I: SliceIndex<[A::Item]>> Index<I> for SmallVec<A> { type
 //! Output = I::Output; .. }`). The trait's impls for one index type differ only in its argument (`usize` indexes any
 //! `[T]`, giving T), so the shorthand's `Output` is chosen by the bound's argument, which the qualified form keeps.
-//! The rewriting is done within the same line and does not change the line numbers after it.
+//! Each replacement keeps the span's original line count.
 
 use crate::lexer::tokenize;
 
@@ -36,7 +36,7 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
             }
             close += 1;
         }
-        if close >= toks.len() || d != 0 {
+        if close >= toks.len() || d != 0 || close <= k + 2 {
             continue;
         }
         let arg = &src[toks[k + 2].1..toks[close - 1].2];
@@ -64,8 +64,14 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
         }
         // (the item the bound is of: from its `impl` / `fn` to the end of its body, or its `;`)
         let mut start = q - 2;
-        while start > 0 && !(word(start, b"impl") || word(start, b"fn")) {
+        let supported = |i| word(i, b"impl") || word(i, b"fn");
+        while start > 0 && !supported(start)
+            && ![b"struct".as_slice(), b"enum", b"trait", b"type", b"union", b"mod"].iter().any(|kind| word(start, kind))
+        {
             start -= 1;
+        }
+        if !supported(start) {
+            continue;
         }
         let (mut d, mut end) = (0i32, close);
         while end < toks.len() {
@@ -81,6 +87,7 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
             }
             end += 1;
         }
+        let arg = crate::cfg::blank_comments(arg).replace('\n', " ");
         let mut j = start;
         while j + 3 < end.min(toks.len()) {
             // (`I::Output`, not `<I as ..>::Output`, `x::I::Output`, or inside this bound)
@@ -94,7 +101,10 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
                 && !sym(j + 4, b':');
             if here && !repl.iter().any(|r| r.0 == toks[j].1) {
                 let name = String::from_utf8_lossy(param);
-                repl.push((toks[j].1, toks[j + 3].2, format!("<{name} as SliceIndex<{arg}>>::Output")));
+                let (a, b) = (toks[j].1, toks[j + 3].2);
+                let mut text = format!("<{name} as SliceIndex<{arg}>>::Output");
+                text.extend(src[a..b].chars().filter(|&c| c == '\n'));
+                repl.push((a, b, text));
                 j += 4;
                 continue;
             }
@@ -146,5 +156,17 @@ mod tests {
         assert!(qualify_outputs("fn f<I: Tr>(i: I) -> I::Output { i.go() }").is_none());
         let q = "fn f<I: SliceIndex<[u8]>>(i: I) -> &'static <I as SliceIndex<[u8]>>::Output { todo!() }";
         assert!(qualify_outputs(q).is_none());
+    }
+
+    #[test]
+    fn unrelated_items_and_multiline_spans() {
+        let unrelated = "fn other<I: Tr>(x: I) -> I::Output { x.get() }\nstruct Holder<I: SliceIndex<[u8]>>(I);";
+        assert!(qualify_outputs(unrelated).is_none());
+
+        let src = "fn f<I: SliceIndex<[ // element\n u8\n]>>(i: I) -> I\n::Output { todo!() }\nfn next() {}";
+        let out = qualify_outputs(src).unwrap();
+        assert!(out.contains(">>::Output\n { todo!() }"), "{out}");
+        assert!(out.contains("as SliceIndex<["), "{out}");
+        assert_eq!(out.lines().count(), src.lines().count());
     }
 }

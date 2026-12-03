@@ -1831,7 +1831,10 @@ impl Program {
             return all
                 .iter()
                 .copied()
-                .find(|&id| self.names[id as usize].rsplit_once("::").is_some_and(|(tr, _)| vis.iter().any(|v| v == tr)))
+                .find(|&id| {
+                    let sig = &self.sigs[id as usize];
+                    sig.impl_trait.as_deref().or(sig.trait_of.as_deref()).and_then(|tr| tr.split('<').next()).is_some_and(|tr| vis.iter().any(|v| v == tr))
+                })
                 .or(Some(first));
         }
         // (with dependency crates: the trait of the calling item's crate, as a `pub(crate)` extension trait is seen
@@ -3080,12 +3083,11 @@ impl Program {
                     let short = short.to_string();
                     p.add_to_group(short);
                 }
-                p.add_to_group(last);
                 if blanket {
-                    let m = name.rsplit("::").next().unwrap().to_string();
                     let id = p.names.len() as u32;
-                    p.add_blanket(m, id);
+                    p.add_blanket(last.clone(), id);
                 }
+                p.add_to_group(last);
                 p.index.insert(name.clone(), p.names.len() as u32);
                 p.names.push(name.clone());
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
@@ -4380,10 +4382,12 @@ impl Program {
     /// `[u8; 2]`'s (smallvec), `impl Tr for [u8; 4]` is not
     fn slice_impl_fits(&self, t: Ty, tr: &str) -> bool {
         self.slice_impls.iter().any(|(pt, ptr, n, bs)| {
-            let mut sol = vec![None; (*n).max(1)];
             // (its parameters' bounds holding of what they matched: `impl<T: Marker> Fm for [T; 2]` is not `[i32; 2]`'s)
-            ptr == tr
-                && self.match_ty(*pt, t, &mut sol)
+            if ptr != tr {
+                return false;
+            }
+            let mut sol = vec![None; (*n).max(1)];
+            self.match_ty_exact(*pt, t, &mut sol)
                 && bs.iter().zip(&sol).all(|(bs, a)| match a {
                     Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
                     _ => true,
@@ -9904,7 +9908,7 @@ impl Program {
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
-    pub(crate) fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+    pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {

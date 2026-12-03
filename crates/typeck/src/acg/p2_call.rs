@@ -5021,46 +5021,57 @@ impl Cx<'_> {
             let pargs: Vec<Ty> = sol.iter().enumerate().map(|(i, s)| s.unwrap_or(Ty::Param(i as u8))).collect();
             let Some(st) = self.prog.pred_subject(syn, q, sig, &names, &pargs) else { continue };
             for b in bounds {
-                // (`where &'a I: IntoIterator<Item = E>`: E is the subject's associated type, once the subject is known
-                // (strsim's `generic_jaro`))
-                if let Some((name, want)) = assoc_constraint(b).filter(|_| !self.prog.has_param(st)) {
-                    if let (Ok(want), Some(actual)) = (self.prog.resolve_g(&want, &names), self.prog.assoc_of(st, &name)) {
-                        if self.prog.has_param(self.prog.partial_subst(want, sol)) && !self.prog.has_param(actual) {
+                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
+                let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+                if want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
+                    let mut cands = caller(&tr, st);
+                    if cands.is_empty() {
+                        cands = self.prog.impl_targs.get(&tr).into_iter().flatten()
+                            .filter_map(|(ist, args, ng)| {
+                                let mut isol = vec![None; *ng];
+                                if !self.prog.match_ty(*ist, st, &mut isol) {
+                                    return None;
+                                }
+                                let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
+                                a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
+                            })
+                            .collect();
+                    }
+                    cands.dedup();
+                    if let [a] = cands.as_slice() {
+                        if a.len() == want.len() {
                             let mut s2 = sol.to_vec();
-                            if self.prog.match_ty(want, actual, &mut s2) {
+                            if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
                                 sol.copy_from_slice(&s2);
                             }
                         }
                     }
+                }
+                // Solve associated bindings after positional arguments, using the bound's own trait.
+                let Some((name, target)) = assoc_constraint(b) else { continue };
+                let Ok(target) = self.prog.resolve_g(&target, &names) else { continue };
+                if !self.prog.has_param(self.prog.partial_subst(target, sol)) {
                     continue;
                 }
-                let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
-                let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
-                if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
-                    continue;
-                }
-                let mut cands = caller(&tr, st);
-                if cands.is_empty() {
-                    let Some(imps) = self.prog.impl_targs.get(&tr) else { continue };
-                    cands = imps
-                        .iter()
-                        .filter_map(|(ist, args, ng)| {
-                            let mut isol = vec![None; *ng];
-                            if !self.prog.match_ty(*ist, st, &mut isol) {
-                                return None;
-                            }
-                            let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
-                            a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
-                        })
-                        .collect();
-                }
-                cands.dedup();
-                if let [a] = cands.as_slice() {
-                    if a.len() == want.len() {
-                        let mut s2 = sol.to_vec();
-                        if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
-                            sol.copy_from_slice(&s2);
+                let actual = if want.is_empty() {
+                    self.prog.normalize(st, &tr, &name).or_else(|| {
+                        if tr == "IntoIterator" && !self.prog.user_traits.contains(&tr) {
+                            self.prog.std_into_iter_assoc(st, &name)
+                        } else {
+                            None
                         }
+                    })
+                } else {
+                    let args: Vec<Ty> = want.iter().map(|&t| self.prog.partial_subst(t, sol)).collect();
+                    if args.iter().any(|&t| self.prog.has_param(t)) {
+                        continue;
+                    }
+                    self.prog.assoc_of_targs(st, &tr, &args, &name)
+                };
+                if let Some(actual) = actual.filter(|&t| !self.prog.has_param(t)) {
+                    let mut s2 = sol.to_vec();
+                    if self.prog.match_ty(target, actual, &mut s2) {
+                        sol.copy_from_slice(&s2);
                     }
                 }
             }

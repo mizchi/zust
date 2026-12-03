@@ -2532,7 +2532,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Codegen turns `x.clone()` into __exr_clone::<T> (also inside the prelude's Vec::clone / cloned / to_vec, and a
     // slice's to_owned, which is its to_vec)
     // (not needed for types without drop, or for types with their own clone (String / Vec))
-    if ["clone", "cloned", "to_vec", "to_owned", "resize"].iter().any(|n| need.contains(n)) {
+    if ["clone", "cloned", "to_vec", "to_owned", "resize", "extend_from_slice"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_clone");
     }
     if need.contains("join") || need.contains("concat") {

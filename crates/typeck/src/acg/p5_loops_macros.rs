@@ -2382,7 +2382,7 @@ impl Cx<'_> {
             return Ok(None);
         }
         // If the user defined a function of the same name, that one
-        if p.segs.len() == 1 && self.prog.index.contains_key(&name) {
+        if p.segs.len() == 1 && (self.user_code || name != "__exr_is_copy") && self.prog.index.contains_key(&name) {
             return Ok(None);
         }
         // (nor a trait's or a type's fn of the name, `<JsValue as NullableIntoWasmAbi>::null()` / `S::null()`)
@@ -2471,7 +2471,7 @@ impl Cx<'_> {
                 let Some(t) = targ else {
                     return err(SP, "`__exr_is_copy` needs a type");
                 };
-                let v = super::borrowck::is_copy(self.prog, t, 0) as i64;
+                let v = super::borrowck::is_proven_copy(self.prog, t) as i64;
                 (Some(self.b.ins().iconst(types::I8, v)), Ty::Bool)
             }
             _ => {

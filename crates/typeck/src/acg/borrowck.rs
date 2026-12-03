@@ -754,17 +754,31 @@ fn bk_debug() -> bool {
 /// type arguments to be `Copy`, and `&mut T` counts as `Copy` (it is reborrowed where it is passed, which is what
 /// almost every use does)
 pub fn is_copy(prog: &Program, t: Ty, depth: u32) -> bool {
+    copy_kind::<false>(prog, t, depth)
+}
+
+/// Byte copying is allowed only when the concrete type is known to be Copy.
+pub(crate) fn is_proven_copy(prog: &Program, t: Ty) -> bool {
+    copy_kind::<true>(prog, t, 0)
+}
+
+fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
     if depth > 16 {
-        return true;
+        return !STRICT;
     }
+    // A mutable reference inside an aggregate is moved. There is no reborrow of the field or element.
+    let part = |t| !matches!(t, Ty::Ref(true, _)) && copy_kind::<STRICT>(prog, t, depth + 1);
     match t {
-        Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_) | Ty::Never | Ty::Unit | Ty::Param(_) => true,
-        Ty::Array(e, _) => part_copy(prog, *e, depth + 1),
+        Ty::Ref(m, _) => !STRICT || !m,
+        Ty::Ptr(..) | Ty::Fn(_) | Ty::Never | Ty::Unit => true,
+        Ty::Param(_) => !STRICT,
+        Ty::Assoc(_) if STRICT => false,
+        Ty::Array(e, _) => part(*e),
         Ty::Slice(_) | Ty::Str | Ty::Dyn(_) | Ty::Box(_) => false,
         Ty::Struct(sid) => {
             let sd = &prog.structs[sid as usize];
             if sd.symbolic {
-                return true;
+                return !STRICT;
             }
             // (a type parameter's placeholder: Copy when its bounds say so)
             // (a bound with Copy among its supertraits too, `T: Num` of `trait Num: Copy`)
@@ -773,25 +787,22 @@ pub fn is_copy(prog: &Program, t: Ty, depth: u32) -> bool {
             // (unless those bounds are all it has, prog.assoc_placeholder_closed: a free fn's `T::Out` that no where
             // clause bounds by Copy is moved (moves/region-var-in-moved-ty-issue-133118))
             if let Some(bs) = &sd.placeholder {
+                if STRICT {
+                    return false;
+                }
                 let copy = bs.iter().any(|b| prog.bound_implies(b, &["Copy"], false, 0));
                 return copy || sd.name.starts_with('<') && !prog.assoc_placeholder_closed(sid);
             }
             if prog.closure_of_struct.contains_key(&prog.base_of(sid)) || prog.is_tuple(sid) {
-                return sd.fields.iter().all(|f| part_copy(prog, f.1, depth + 1));
+                return sd.fields.iter().all(|f| part(f.1));
             }
             // (a derived `Copy` on `Option<T>` needs `T: Copy`: look at the fields of the instance)
             prog.impls.contains(&(prog.base_of(sid), "Copy".to_string()))
-                && sd.fields.iter().all(|f| part_copy(prog, f.1, depth + 1))
-                && sd.variants.iter().all(|v| v.fields.iter().all(|f| part_copy(prog, f.1, depth + 1)))
+                && sd.fields.iter().all(|f| part(f.1))
+                && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))
         }
         _ => true,
     }
-}
-
-/// is_copy of a part of a value (a field, an element): a `&mut` there is not `Copy`. Nothing reborrows it where the
-/// value is passed, so the value is moved (`let t2 = t;` with `t: (&mut i32, i32)`)
-fn part_copy(prog: &Program, t: Ty, depth: u32) -> bool {
-    !matches!(t, Ty::Ref(true, _)) && is_copy(prog, t, depth)
 }
 
 /// How t holds references, for a copy of it: 0 none, 1 only in types whose `Copy` impl is for their 'static
