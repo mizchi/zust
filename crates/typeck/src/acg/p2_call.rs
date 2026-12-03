@@ -127,6 +127,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // (the receiver, for the call's own resolution (impl_args_from_caller_bound): `wrap` of `wrap.val()`; a call
+        // among its arguments has its own)
+        let saved = self.recv_expr;
+        self.recv_expr = match e {
+            Expr::MethodCall(r, ..) => &**r as *const Expr as usize,
+            _ => 0,
+        };
+        let r = self.method_call_in(e, expected);
+        self.recv_expr = saved;
+        r
+    }
+
+    fn method_call_in(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
@@ -4915,8 +4928,18 @@ impl Cx<'_> {
         let cn: Vec<&str> = cg.iter().map(|g| g.0.as_str()).collect();
         let Some(cargs) = cg.iter().map(|g| self.env.params.iter().find(|(n, _)| *n == g.0).map(|p| p.1)).collect::<Option<Vec<Ty>>>() else { return };
         let mut cands: Vec<Vec<Ty>> = vec![];
+        // (two parameters of the one type, `P: Static<Option<u8>>` and `W: Static<Option<(usize, &[u8])>>` both given
+        // `On` (data-encoding): the bound of the one the receiver is declared of, `wrap.val()` of `wrap: W`)
+        // (recv_expr is the receiver of the call being resolved, set by the method_call / call this runs in, which
+        // holds the expression)
+        let recv = (self.recv_expr != 0).then(|| unsafe { &*(self.recv_expr as *const Expr) });
+        let self_first = sig.params.first().is_some_and(|&p| self.strip_refs(self.prog.partial_subst(p, sol)) == st);
+        let own = recv.filter(|_| self_first).and_then(|r| match self.gen_ty(r, 0).map(|t| self.strip_refs(t)) {
+            Some(Ty::Param(g)) => Some(g as usize).filter(|&g| cargs.get(g) == Some(&st)),
+            _ => None,
+        });
         for (gi, (_, bs)) in cg.iter().enumerate() {
-            if cargs[gi] != st {
+            if cargs[gi] != st || own.is_some_and(|g| g != gi) {
                 continue;
             }
             for b in bs {
@@ -4931,7 +4954,6 @@ impl Cx<'_> {
         }
         cands.dedup();
         if let [a] = cands.as_slice() {
-            
             let mut s2 = sol.to_vec();
             if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
                 sol.copy_from_slice(&s2);

@@ -2339,7 +2339,7 @@ impl Cx<'_> {
             };
             return Ok(Some((Some(v), Ty::U64)));
         }
-        // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)`
+        // `core::slice::from_raw_parts(p, n)` / `_mut` and `core::str::from_utf8_unchecked(b)` / `_mut`
         // (not `Vec::from_raw_parts(ptr, len, cap)` / `String::from_raw_parts`: the prelude's)
         let owner = p.segs.len() >= 2 && matches!(p.segs[p.segs.len() - 2].name.as_str(), "Vec" | "String");
         // (and `ptr::slice_from_raw_parts(p, n)` / `_mut`, safe: the same pair as a `*const [T]` / `*mut [T]`)
@@ -2348,15 +2348,20 @@ impl Cx<'_> {
         // Looked up only for these names: the path's lookup (PPath::of, fn_by_p) is not free, and this runs for every
         // call of a path; for each one it cost the traits KPI 0.08%)
         let own_fn = || (p.segs.len() == 1 && self.prog.index.contains_key(&name)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
-        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
+        if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
             if !raw {
                 self.check_unsafe_op(&name, p.pos)?;
             }
-            if name == "from_utf8_unchecked" {
-                let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
+            // (`str::from_utf8_unchecked_mut(b)`: the same bytes as a `&mut str`)
+            if name.starts_with("from_utf8_unchecked") {
+                if cargs.len() != 1 {
+                    return err(SP, format!("`{name}` takes 1 argument"));
+                }
+                let m = name.ends_with("_mut");
+                let u8s = Ty::Ref(m, intern(Ty::Slice(intern(Ty::U8))));
                 let (v, t) = self.expr(&cargs[0], Some(u8s))?;
                 self.same(SP, t, u8s)?;
-                return Ok(Some((v, Ty::Ref(false, intern(Ty::Str)))));
+                return Ok(Some((v, Ty::Ref(m, intern(Ty::Str)))));
             }
             if cargs.len() != 2 {
                 return err(SP, format!("`{name}` takes 2 arguments"));

@@ -1394,6 +1394,22 @@ impl Solver<'_> {
         }
     }
 
+    /// The element of std's `Cow<[T]>` (the prelude's `Cow<T>`), through references: what a range of it, `c[a..b]`,
+    /// is a slice of, by its Deref
+    pub fn cow_elem(&mut self, v: u32) -> Option<u32> {
+        let v = self.deref_expr(v);
+        let r = self.find(v);
+        let cow = |s: &Self, base: u32| s.prog.struct_index.get("Cow") == Some(&base) && s.prog.struct_item.get(base as usize).is_none_or(|&i| i >= s.prog.prelude_from);
+        match self.shape[r as usize] {
+            Some(Shape::Known(Ty::Struct(sid))) if cow(self, self.prog.base_of(sid)) => {
+                let a = *self.prog.structs[sid as usize].args.first()?;
+                Some(self.known(a))
+            }
+            Some(Shape::Adt(b, st, 1)) if cow(self, b) => Some(self.adt_args[st as usize]),
+            _ => None,
+        }
+    }
+
     /// RefCell's Ref / RefMut, or MutexGuard: a guard that derefs to its one type argument
     pub fn is_guard(&self, base: u32) -> bool {
         matches!(self.prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "PeekMut")

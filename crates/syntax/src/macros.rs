@@ -3653,6 +3653,73 @@ fn find_calls(
     Ok(())
 }
 
+/// `use core::debug_assert as safety_assert;` (data-encoding): a std macro under a name the file gives it. Its calls,
+/// `safety_assert!(..)`, become the std macro's own, as every later pass knows the std macros by their names. Only the
+/// plain form of the `use`, with no list, and for the file it stands in; a file that defines a macro of the alias's
+/// name keeps its own. None: no such `use` (found in the text first, so a file without one is not tokenized)
+pub fn std_macro_aliases(src: &str) -> Option<String> {
+    const STD: &[&str] = &[
+        "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
+        "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg",
+    ];
+    let s = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (the name before ` as `, after a `::`)
+    let cand = |k: usize| {
+        let a = s[..k].iter().rposition(|&c| !word(c)).map_or(0, |x| x + 1);
+        a >= 2 && &s[a - 2..a] == b"::" && STD.contains(&&src[a..k])
+    };
+    if !src.match_indices(" as ").any(|(k, _)| cand(k)) {
+        return None;
+    }
+    let toks = crate::lexer::tokenize(s);
+    let t = |k: usize| -> &[u8] {
+        match toks.get(k) {
+            Some(&(_, a, b)) => &s[a..b],
+            None => b"",
+        }
+    };
+    let id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
+    let mut aliases: Vec<(&[u8], &[u8])> = vec![];
+    for i in 0..toks.len() {
+        if t(i) != b"use" || !id(i) {
+            continue;
+        }
+        // (punctuation is one character a token: `::` is two)
+        let colons = |k: usize| t(k) == b":" && t(k + 1) == b":";
+        let j = if colons(i + 1) { i + 3 } else { i + 1 };
+        if matches!(t(j), b"std" | b"core" | b"alloc") && colons(j + 1) && id(j + 3) && t(j + 4) == b"as" && id(j + 5) && t(j + 6) == b";" {
+            let (m, a) = (t(j + 3), t(j + 5));
+            if STD.iter().any(|x| x.as_bytes() == m) && a != b"_" && a != m {
+                aliases.push((a, m));
+            }
+        }
+    }
+    // (the file's own `macro_rules! safety_assert` is the one its calls name)
+    aliases.retain(|&(a, _)| !(0..toks.len()).any(|i| t(i) == b"macro_rules" && t(i + 1) == b"!" && t(i + 2) == a));
+    if aliases.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for i in 0..toks.len() {
+        // (`x != y` is no call)
+        if !id(i) || t(i + 1) != b"!" || !matches!(t(i + 2), b"(" | b"[" | b"{") {
+            continue;
+        }
+        if let Some(&(_, m)) = aliases.iter().find(|&&(a, _)| a == t(i)) {
+            out.push_str(&src[at..toks[i].1]);
+            out.push_str(std::str::from_utf8(m).unwrap_or(""));
+            at = toks[i].2;
+        }
+    }
+    if at == 0 {
+        return None;
+    }
+    out.push_str(&src[at..]);
+    Some(out)
+}
+
 /// Whether src may call `env!` / `option_env!` (also written `env !` or `env /* .. */ !`): the one look a file gets
 /// before expand_env
 pub fn may_use_env(src: &str) -> bool {

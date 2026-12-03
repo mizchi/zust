@@ -608,6 +608,7 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             try_into_hint: None,
+            recv_expr: 0,
             types_rec: false,
         }
     }
@@ -1625,6 +1626,9 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
+    /// The receiver of the call being lowered (a method call's, or a path call's first argument), as the address of
+    /// its expression, 0 for none: read only while that call is lowered (impl_args_from_caller_bound)
+    pub recv_expr: usize,
 }
 
 /// 間接呼び出しの呼び先
@@ -4671,6 +4675,18 @@ impl Cx<'_> {
                     Ty::Struct(sid) => match self.vec_fields(sid) {
                         Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
                         None if self.prog.structs[sid as usize].name == "String" => Some(Ty::Ref(m, intern(Ty::Str))),
+                        // (a type that derefs to a slice or a str, `&c[a..b]` of a `Cow<[u8]>` (data-encoding's
+                        // `self.0[0 .. 256].try_into()`): the range of what it points to)
+                        None if self.unsized_deref_method(b).is_some() => {
+                            let id = self.prog.method(sid, "deref")?;
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut sol = vec![None; sig.generics.len()];
+                            self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol);
+                            match self.prog.partial_subst(sig.ret, &sol) {
+                                Ty::Ref(_, t @ (Ty::Slice(_) | Ty::Str)) if !self.prog.has_param(*t) => Some(Ty::Ref(m, t)),
+                                _ => None,
+                            }
+                        }
                         None => None,
                     },
                     _ => None,
@@ -5122,7 +5138,17 @@ pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> V
 pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32) -> Vec<(String, Ty)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let bound_receiver = !prog.bound_inherent_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
-    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) {
+    // (two bounds of one trait with arguments, `P: Static<Option<u8>>, W: Static<Option<usize>>` (data-encoding): which
+    // of them a receiver's is, where both parameters are given one type (Cx::recv_expr))
+    let trait_twice = || {
+        let mut seen: Vec<&str> = vec![];
+        rs.generics.iter().flat_map(|(_, bs)| bs.iter()).filter_map(|b| b.split_once('<').map(|(t, _)| t.trim())).any(|t| {
+            let again = seen.contains(&t);
+            seen.push(t);
+            again
+        })
+    };
+    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !trait_twice() {
         return vec![];
     }
     let mut out = vec![];

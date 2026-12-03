@@ -4388,6 +4388,30 @@ impl ExactSizeIterator for Range<isize> {
     }
 }
 
+impl ExactSizeIterator for RangeInclusive<u8> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<i8> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<u16> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
+impl ExactSizeIterator for RangeInclusive<i16> {
+    fn len(&self) -> usize {
+        if self.done || self.start > self.end { 0 } else { (self.end as usize).wrapping_sub(self.start as usize) + 1 }
+    }
+}
+
 // `a..b` / `a..=b` を値として使ったとき (for で直接回すときは codegen が数える)
 pub struct Range<T> {
     pub start: T,
@@ -18512,6 +18536,18 @@ fn __exr_slice_eq_ignore_ascii_case<G>(a: &[u8], b: &[u8]) -> bool {
     let mut i = 0;
     while i < a.len() {
         if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// `[u8]::is_ascii`: every byte below 0x80
+fn __exr_slice_is_ascii<G>(a: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] >= 0x80 {
             return false;
         }
         i += 1;

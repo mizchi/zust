@@ -5915,6 +5915,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (the first argument, the receiver of a method called by its path, `Static::val(wrap)`, or of one a method
+        // call was lowered as: recv_expr)
+        let saved = self.recv_expr;
+        self.recv_expr = match c {
+            Expr::Call(_, args) => args.first().map_or(0, |a| a as *const Expr as usize),
+            _ => 0,
+        };
+        let r = self.call_in(c, expected);
+        self.recv_expr = saved;
+        r
+    }
+
+    fn call_in(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's; also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono's parse_rfc3339))
         if let Expr::Call(f, args) = c {
