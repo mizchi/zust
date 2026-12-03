@@ -1943,6 +1943,7 @@ check-pass	const-generics/using-static-as-const-arg.rs
 compile-fail	const-generics/wrong-normalization.rs
 run-pass	const-ptr/pointer-address-stability.rs
 check-pass	const_prop/const-prop-overflowing-casts.rs
+build-pass	const_prop/ice-issue-96944.rs
 compile-fail	const_prop/ice-type-mismatch-when-copying-112824.rs
 build-pass	const_prop/unreachable-bounds.rs
 build-pass	const_prop/unreachable-overflow.rs
@@ -2149,6 +2150,7 @@ run-pass	consts/deref_in_pattern.rs
 compile-fail	consts/do-not-ice-on-field-access-of-err-type.rs
 compile-fail	consts/dont-ctfe-unsized-initializer.rs
 build-pass	consts/drop-maybe_uninit.rs
+build-pass	consts/empty-array-index-in-struct-init.rs
 build-pass	consts/enclosing-scope-rule.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
 compile-fail	consts/erroneous_type_in_promoted.rs
@@ -2932,6 +2934,7 @@ compile-fail	expr/if/attrs/stmt-expr-gated.rs
 compile-fail	expr/if/bad-if-let-suggestion.rs
 run-pass	expr/if/expr-if-panic-pass.rs
 run-pass	expr/if/expr-if.rs
+build-pass	expr/if/expr-stack-overflow.rs
 compile-fail	expr/if/if-branch-types.rs
 compile-fail	expr/if/if-branch-unsized-str-mismatch.rs
 run-pass	expr/if/if-check.rs
@@ -5097,6 +5100,7 @@ compile-fail	match/match-range-fail.rs
 compile-fail	match/match-ref-mut-invariance.rs
 compile-fail	match/match-ref-mut-let-invariance.rs
 run-pass	match/match-ref-option-pattern.rs
+build-pass	match/match-stack-overflow-72933-.rs
 compile-fail	match/match-static-pattern.rs
 run-pass	match/match-string-slice.rs
 compile-fail	match/match-struct.rs
