@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796285233027,
+  "lastUpdate": 1796285237302,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -145396,6 +145396,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 141.809,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "850a492282af60bbbffd7b7409f56c4cc6b9b932",
+          "message": "Diagnose deny-level outer crate-only attributes (#671)\n\n* Diagnose deny-level outer crate-only attributes\n\n* Apply warnings levels only to warn-level attribute lints\n\n* Honor enclosing lint levels for crate-only attributes\n\n* Carry function lint levels into hoisted nested items\n\n* Track attributed blocks and repeated hoist origins\n\n* Use Rust statement boundaries for inherited lint scopes\n\n* Normalize raw lint names and retain item-local overrides\n\n* Apply every configured lint attribute in enclosing scopes\n\n* Preserve container lint levels and parse lint reasons correctly\n\n* Recognize trivia between tokens in lint attributes\n\n* Apply foreign-block inner levels to outer attributes\n\n* Keep expanded lint scopes through module flattening",
+          "timestamp": "2026-12-03T17:00:17+09:00",
+          "tree_id": "466025f9df3abaa1df82b6252adecf28d1f79000",
+          "url": "https://github.com/mizchi/zust/commit/850a492282af60bbbffd7b7409f56c4cc6b9b932"
+        },
+        "date": 1796285236741,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.405,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.197,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.346,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.842,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.883,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.297,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.998,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 278.967,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 192.965,
             "unit": "MiB"
           }
         ]
