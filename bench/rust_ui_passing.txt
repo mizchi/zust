@@ -369,6 +369,7 @@ check-pass	associated-types/issue-50301.rs
 run-pass	associated-types/issue-54467.rs
 run-pass	associated-types/issue-55846.rs
 compile-fail	associated-types/issue-62200.rs
+build-pass	associated-types/issue-64848.rs
 compile-fail	associated-types/issue-64855-2.rs
 compile-fail	associated-types/issue-64855.rs
 check-pass	associated-types/issue-69398.rs
