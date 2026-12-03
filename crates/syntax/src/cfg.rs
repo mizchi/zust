@@ -159,7 +159,8 @@ fn blank(out: &mut [u8], a: usize, b: usize) {
     }
 }
 
-fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
+/// The first token of an item past its outer attributes and qualifiers.
+pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     let t = |k: usize| -> &[u8] {
         match toks.get(k) {
             Some(&(_, a, b)) => &s[a..b],

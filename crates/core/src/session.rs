@@ -1296,7 +1296,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], &self.ctx.map, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -5971,7 +5971,76 @@ fn crate_attr_value_error(head: &str, attrs: &[(usize, &str, &str)]) -> Option<S
     None
 }
 
-fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, standalone: bool, edition: u16) -> Option<String> {
+const CRATE_ONLY_ATTRS: &[&str] = &[
+    "crate_name", "crate_type", "recursion_limit", "type_length_limit", "windows_subsystem", "no_std", "no_main", "no_builtins",
+];
+
+fn crate_only_attr_msg(line: usize, name: &str) -> String {
+    format!("{line}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`")
+}
+
+/// Outer crate attributes on inline modules disappear when those modules are flattened.
+fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels) -> Option<(usize, String)> {
+    let possible = src.match_indices('#').any(|(at, _)| {
+        let Some(body) = crate::cfg::trim_trivia(&src[at + 1..]).strip_prefix('[') else { return false };
+        let body = crate::cfg::trim_trivia(body);
+        let body = body.strip_prefix("r#").unwrap_or(body);
+        let end = body.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(body.len());
+        CRATE_ONLY_ATTRS.contains(&&body[..end]) || (&body[..end] == "cfg_attr" && CRATE_ONLY_ATTRS.iter().any(|name| body[..body.find(']').unwrap_or(body.len())].contains(name)))
+    });
+    if !possible || !src.contains("mod") {
+        return None;
+    }
+    let configured = crate::cfg::strip(src, cfg);
+    let src = configured.as_deref().unwrap_or(src);
+    let b = src.as_bytes();
+    let toks = lexer::tokenize(b);
+    let ends = delimiter_ends(b, &toks);
+    let tok = |i: usize| toks.get(i).map_or(b"".as_slice(), |&(_, a, z)| &b[a..z]);
+    let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
+    let around = std::cell::OnceCell::new();
+    let mut k = 0;
+    while k < toks.len() {
+        // Macro input can contain module headers that never become items.
+        if tok(k) == b"!" && k > 0 && ident(k - 1) {
+            let open = k + 1 + usize::from(ident(k + 1));
+            if matches!(tok(open), b"(" | b"[" | b"{") && ends[open] != usize::MAX {
+                k = ends[open] + 1;
+                continue;
+            }
+        }
+        if tok(k) == b"#" && tok(k + 1) == b"[" && ends[k + 1] != usize::MAX {
+            let close = ends[k + 1];
+            let from = toks[k + 1].2;
+            let to = toks[close].1;
+            let names = attr_entries(&src[from..to]);
+            if let Some(name) = names.into_iter().find_map(|input| {
+                let name = crate::cfg::trim_trivia(input);
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(name.len());
+                CRATE_ONLY_ATTRS.iter().copied().find(|&outer| outer == &name[..end])
+            }) {
+                let header = crate::cfg::item_head(b, &toks, close + 1);
+                let name_at = attribute_ident(b, &toks, header + 1);
+                if tok(header) == b"mod" && ident(name_at) && tok(name_at + 1) == b"{" {
+                    let scopes = around.get_or_init(|| parens::levels_around(src, 0, "unused_attributes", false).unwrap_or_default());
+                    let mut levels = root;
+                    parens::apply_surrounding(&mut levels, scopes, toks[name_at + 1].1);
+                    if parens::denied(levels) {
+                        let line = src[..toks[k].1].matches('\n').count() + 1;
+                        return Some((line, crate_only_attr_msg(line, name)));
+                    }
+                }
+            }
+            k = close + 1;
+        } else {
+            k += 1;
+        }
+    }
+    None
+}
+
+fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
     let unknown = |name: &str| {
@@ -6295,7 +6364,11 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
     // (whether the source has an attribute at all: the scans of attributes inside items and anywhere are not run
     // otherwise)
     let any_attr = has_byte(src0.as_bytes(), b'#');
+    let module_error = any_attr.then(|| crate_only_attr_on_module(src0, cfg, unused_levels)).flatten();
     for it in items {
+        if let Some((_, msg)) = module_error.as_ref().filter(|(line, _)| *line < it.line) {
+            return Some(msg.clone());
+        }
         let text = &split[it.start..it.end];
         // (an attribute inside the item: a variant's, a parameter's; reported after the item's own)
         // (read where it can be: an enum's body, by its first words, and a fn's signature with a `#` in it, not the fn's
@@ -6346,7 +6419,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
             // An outer spelling of a crate-only attribute is an unused_attributes lint.
-            if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins") {
+            if CRATE_ONLY_ATTRS.contains(&name) {
                 let mut levels = unused_levels;
                 let row = line();
                 let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
@@ -6387,13 +6460,14 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                 for &(_, lint, input) in &attrs {
                     apply_unused(&mut levels, lint, input);
                 }
-                // A function's own inner lint attributes also govern the function's outer attributes.
-                if text.contains("#![") {
+                // An item's own inner lint attributes also govern its outer attributes.
+                let body = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+                    // Split headers stop at the opening brace, before their inner attributes.
+                    Some(it.end)
+                } else if text.contains("#![") {
                     let tokens = lexer::tokenize(text.as_bytes());
                     let token = |k| { let (_, a, b) = tokens[k]; &text[a..b] };
-                    let body = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
-                        tokens.last().filter(|&&(_, a, b)| &text[a..b] == "{").map(|t| t.1)
-                    } else if tokens.last().is_some_and(|&(_, a, b)| &text[a..b] == "}") {
+                    if tokens.last().is_some_and(|&(_, a, b)| &text[a..b] == "}") {
                         let mut depth = 0;
                         (0..tokens.len()).rev().find(|&k| match token(k) {
                             "}" => { depth += 1; false }
@@ -6402,19 +6476,21 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                         }).filter(|&body| {
                             let attrs = leading_attrs(text).len();
                             (0..body).any(|k| tokens[k].1 >= attrs && token(k) == "fn" && tokens.get(k + 1).is_some_and(|t| t.0 == 0))
-                        }).map(|k| tokens[k].1)
+                        }).map(|k| it.start + tokens[k].2)
                     } else {
                         None
-                    };
-                    if let Some(body) = body {
-                        let items = &text[body + 1..];
-                        for (_, lint, input) in leading(items).into_iter().take_while(|&(pos, _, _)| items[pos..].starts_with("#![")) {
-                            apply_unused(&mut levels, lint, input);
-                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(body) = body {
+                    let body = &split[body..];
+                    for (_, lint, input) in leading(body).into_iter().take_while(|&(pos, _, _)| body[pos..].starts_with("#![")) {
+                        apply_unused(&mut levels, lint, input);
                     }
                 }
                 if parens::denied(levels) {
-                    return Some(format!("{written_row}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"));
+                    return Some(crate_only_attr_msg(written_row, name));
                 }
             }
             // (`#[test]` on what is no free fn, `--test` or not, at the attribute: rustc's test macro; a macro call's is
@@ -6576,6 +6652,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             return nested;
         }
     }
+    if let Some((_, msg)) = module_error {
+        return Some(msg);
+    }
     if standalone && any_attr { unknown_attr_anywhere(src0, &unknown) } else { None }
 }
 
@@ -6602,6 +6681,16 @@ fn has_byte(b: &[u8], x: u8) -> bool {
 /// An integer type a `repr` may name: an enum's
 fn int_repr(h: &str) -> bool {
     matches!(h, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+/// The identifier token of an attribute path, skipping a contiguous raw prefix.
+fn attribute_ident(b: &[u8], tokens: &[(u8, usize, usize)], at: usize) -> usize {
+    if let Some(&[(_, a, z), (_, h, e), (0, n, _)]) = tokens.get(at..at + 3) {
+        if &b[a..z] == b"r" && z == h && &b[h..e] == b"#" && e == n {
+            return at + 2;
+        }
+    }
+    at
 }
 
 /// An attribute inside an item that rustc rejects where it is (at its offset in the text, with rustc's message): on an
@@ -6669,13 +6758,18 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
             k = matching(k)? + 1;
             continue;
         }
-        if t(k) == b"#" && t(k + 1) == b"[" && is_id(k + 2) && t(k + 3) != b":" {
+        if t(k) == b"#" && t(k + 1) == b"[" {
             let e = matching(k + 1)?;
-            let name = String::from_utf8_lossy(t(k + 2)).into_owned();
+            let ident = attribute_ident(b, &toks, k + 2);
+            if !is_id(ident) || t(ident + 1) == b":" {
+                k = e + 1;
+                continue;
+            }
+            let name = String::from_utf8_lossy(t(ident)).into_owned();
             let at = toks[k].1;
             if kw == b"enum" {
-                let hint = (name == "repr" && t(k + 3) == b"(").then(|| matching(k + 3)).flatten();
-                let hint = hint.map(|c| (k + 4..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
+                let hint = (name == "repr" && t(ident + 1) == b"(").then(|| matching(ident + 1)).flatten();
+                let hint = hint.map(|c| (ident + 2..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
                 let shown = match &hint {
                     Some(h) => match attr_entries(h).into_iter().find(|h| int_repr(h)) {
                         Some(i) => format!("repr({i})"),
@@ -6778,9 +6872,10 @@ fn unknown_attr_anywhere(src: &str, unknown: &dyn Fn(&str) -> bool) -> Option<St
         if t(o) != b"[" || !is_id(o + 1) {
             continue;
         }
-        let name = t(o + 1);
+        let ident = attribute_ident(b, &toks, o + 1);
+        let name = t(ident);
         // (one with nothing after it, `{ #[foo] }`, is rustc's parse error first)
-        if t(o + 2) == b":" || bound.contains(name) || close[o] == usize::MAX || matches!(t(close[o] + 1), b"}" | b"") {
+        if t(ident + 1) == b":" || bound.contains(name) || close[o] == usize::MAX || matches!(t(close[o] + 1), b"}" | b"") {
             continue;
         }
         let name = String::from_utf8_lossy(name);
@@ -11729,7 +11824,8 @@ fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
 fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
-    let lints: Vec<&str> = rest.trim_end_matches(')').split(',')
+    // A reason is a separate meta item and its string can contain arbitrary commas.
+    let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
         .filter(|lint| *lint == n || matches!(*lint, "unused" | "warnings"))
         .collect();

@@ -1181,7 +1181,15 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#[deny(r#unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[r#allow(unused_attributes)] #[crate_name = \"example\"] fn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] fn main() { #![allow(unused_attributes)] }"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m {}\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] mod m { #![allow(unused_attributes)] }\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] #[cfg(any())] mod m {}\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), crate_name = \"example\")] pub(crate) mod r#gen {}\nfn main() {}"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\nmacro_rules! unused { () => { #[crate_name = \"example\"] mod m {} }; }\nfn main() {}"), None);
     assert_eq!(check("#[crate_name = \"example\"] fn main() { #![deny(unused_attributes)] }"), error(1));
+    assert_eq!(check("#![deny(unused_attributes)]\nstruct S;\n#[crate_name = \"example\"] impl S { #![allow(unused_attributes)] fn f() {} }\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"] trait Tr { #![allow(unused_attributes)] fn f(); }\nfn main() {}"), None);
+    assert_eq!(check("#[crate_name = \"example\"] trait Tr { #![deny(unused_attributes)] fn f(); }\nfn main() {}"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] #[crate_name = \"example\"] fn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg_attr(all(), doc = \"docs\", allow(unused_attributes))] #[crate_name = \"example\"] fn main() {}"), None);
     let configured_module = "#![deny(unused_attributes)]\n#[cfg_attr(all(), allow(unused_attributes), allow(dead_code))] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }";
@@ -1189,6 +1197,9 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check(&configured_module.replace("allow(unused_attributes), allow(dead_code)", "doc = \"docs\", allow(unused_attributes)")), None);
     assert_eq!(check(&configured_module.replace("allow(dead_code)", "deny(unused_attributes)")), error(2));
     assert_eq!(check(&configured_module.replace("allow(dead_code)", "allow(r#unused_attributes)").replace("allow(unused_attributes)", "deny(unused_attributes)")), None);
+    assert_eq!(check("#[deny(dead_code, reason = \"policy,unused_attributes,details\")] #[crate_name = \"example\"] fn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(dead_code, reason = \"policy,unused_attributes,details\")] mod m { #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(r#unused_attributes, reason = \"policy,reason,details\")] #[crate_name = \"example\"] fn main() {}"), None);
 }
 
 #[test]
@@ -1489,6 +1500,8 @@ fn attributes_on_variants_params_and_prototypes() {
         ("enum Foo {\n    #[inline]\n    Variant,\n}\nfn main() {}\n", 2, "the `inline` attribute cannot be used on enum variants"),
         ("enum Foo {\n    #[repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
         ("fn f(#[inline] p: u32) {}\nfn main() {}\n", 1, params),
+        ("fn f(#[r#inline] p: u32) {}\nfn main() {}\n", 1, params),
+        ("enum Foo {\n    #[r#repr(u8)]\n    Variant,\n}\nfn main() {}\n", 2, "the `repr(u8)` attribute cannot be used on enum variants"),
         ("fn f(#[allow(unused)] a: u8, #[doc = \"x\"] b: u8) {}\nfn main() {}\n", 1, params),
         ("struct S;\nimpl S {\n    fn g(&self, #[inline] a: u8) {}\n}\nfn main() {}\n", 3, params),
         ("#[link_ordinal(123)]\nstruct Foo {}\nfn main() {}\n", 1, "the `link_ordinal` attribute cannot be used on structs"),
