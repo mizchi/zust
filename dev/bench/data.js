@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289017804,
+  "lastUpdate": 1796289022908,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -238704,6 +238704,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1629,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7a329f4d648ebf59035c4bb67c47a201860b1f64",
+          "message": "Support UTF-8 SIMD probes with prefetch hints (#705)\n\nCheck the x86 prefetch pointer and its 3-bit immediate, evaluating the pointer before omitting the cache hint. Expose the unchecked mutable byte-to-string conversion through a typed prelude signature that preserves the mutable borrow.",
+          "timestamp": "2026-12-03T18:02:12+09:00",
+          "tree_id": "1a6da0290b8a42a4f93746d6e13332e13e1f1818",
+          "url": "https://github.com/mizchi/zust/commit/7a329f4d648ebf59035c4bb67c47a201860b1f64"
+        },
+        "date": 1796289022214,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2050,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1631,
             "unit": "tests"
           },
           {
