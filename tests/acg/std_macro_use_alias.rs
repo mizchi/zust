@@ -1,6 +1,7 @@
 // `use core::debug_assert as safety_assert;`: a std macro under another name (data-encoding).
 use core::debug_assert as safety_assert;
 use std::println as say;
+use std::assert_eq as assert_ne;
 macro_rules! identify {
     ($name:ident ! ($($args:tt)*)) => { stringify!($name) };
 }
@@ -16,6 +17,12 @@ fn chunk(x: &[u8], n: usize, i: usize) -> &[u8] {
     &x[i * n..(i + 1) * n]
 }
 fn main() {
+    assert_ne!(1, 1);
+    {
+        use std::{assert_ne, format as fmt};
+        assert_ne!(1, 2);
+        assert_eq!(fmt!("{}", 3), "3");
+    }
     assert_eq!(identify!(safety_assert!(false)), "safety_assert");
     assert_eq!(stringify!(safety_assert!(false)), "safety_assert!(false)");
     forward!(safety_assert!(true));

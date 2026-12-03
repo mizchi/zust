@@ -2220,18 +2220,7 @@ fn collect_defs(
         let toks = crate::lexer::tokenize(b);
         let (close, _) = brackets(b, &toks);
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
-        let mut std_aliases = if may_use_std_macro_alias(text) {
-            MacroAliases::new(text, &toks, &close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES))
-        } else {
-            MacroAliases::default()
-        };
-        if !std_aliases.names.is_empty() {
-            for i in 0..toks.len().saturating_sub(2) {
-                if tk_str(i) == "macro_rules" && tk_str(i + 1) == "!" {
-                    std_aliases.names.remove(tk_str(i + 2));
-                }
-            }
-        }
+        let std_aliases = standard_aliases_for_definitions(text, &toks, &close, crate_module);
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut cut: Vec<(usize, usize)> = vec![];
@@ -2636,6 +2625,7 @@ struct MacroImport<'a> {
     start: usize,
     end: usize,
     target: &'a str,
+    standard_root: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -2689,20 +2679,24 @@ impl<'a> MacroAliases<'a> {
                 }
                 let mut add = |name: usize, terminators: &[&str]| {
                     let macro_name = tk(name);
-                    let alias = tk(name + 2);
                     // Types and values can share an imported name with a macro.
-                    if tk(name + 1) != "as" || !ident(name + 2) || !terminators.contains(&tk(name + 3)) { return }
-                    let target = match sources {
-                        MacroSources::Exported(exported) if exported.iter().any(|export| export == macro_name) => macro_name,
-                        MacroSources::Standard(standard) if standard.contains(&macro_name) && alias != "_" && alias != macro_name => {
-                            &text[toks[root].1..toks[name].2]
-                        }
+                    let (alias, renamed) = if tk(name + 1) == "as" && ident(name + 2) && terminators.contains(&tk(name + 3)) {
+                        (tk(name + 2), true)
+                    } else if terminators.contains(&tk(name + 1)) {
+                        (macro_name, false)
+                    } else {
+                        return;
+                    };
+                    let standard_root = match sources {
+                        MacroSources::Exported(exported) if renamed && exported.iter().any(|export| export == macro_name) => None,
+                        // An import under its original name still shadows an enclosing alias.
+                        MacroSources::Standard(standard) if standard.contains(&macro_name) && alias != "_" => Some(tk(root)),
                         _ => return,
                     };
-                    aliases.names.entry(alias).or_default().push(MacroImport { start, end, target });
+                    aliases.names.entry(alias).or_default().push(MacroImport { start, end, target: macro_name, standard_root });
                 };
                 let item = root + 3;
-                if matches!(sources, MacroSources::Exported(_)) && tk(item) == "{" && close[item] != usize::MAX {
+                if tk(item) == "{" && close[item] != usize::MAX {
                     let end = close[item];
                     let mut entry = item + 1;
                     while entry < end {
@@ -2722,10 +2716,10 @@ impl<'a> MacroAliases<'a> {
         aliases
     }
 
-    fn target(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&'a str> {
+    fn binding(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&MacroImport<'a>> {
         let imports = self.names.get(name)?;
         if qualifier == Some("crate") {
-            return imports.iter().find(|imp| imp.start == self.root).map(|imp| imp.target);
+            return imports.iter().find(|imp| imp.start == self.root);
         }
         let mut parents = self.modules.iter().rev().filter(|&&(a, e)| a <= call && call < e);
         let module = parents.next().map_or(self.root, |&(a, _)| a);
@@ -2736,21 +2730,23 @@ impl<'a> MacroAliases<'a> {
             Some("super") => module != self.root && imp.start == parent,
             _ => false,
         };
-        imports.iter().filter(in_scope).max_by_key(|imp| imp.start).map(|imp| imp.target)
+        imports.iter().filter(in_scope).max_by_key(|imp| imp.start)
     }
 
-    fn standard_call(&self, at: usize, token: impl Fn(usize) -> &'a str) -> Option<(usize, &'a str)> {
+    fn standard_call(&self, at: usize, token: impl Fn(usize) -> &'a str) -> Option<(usize, &'a str, &'a str)> {
         if self.names.is_empty() {
             return None;
         }
         let colons = |k: usize| k >= 2 && token(k - 2) == ":" && token(k - 1) == ":";
-        if !colons(at) {
-            self.target(token(at), at, None).map(|target| (at, target))
+        let (start, qualifier) = if !colons(at) {
+            (at, None)
         } else if at >= 3 && !colons(at - 3) && matches!(token(at - 3), "self" | "super" | "crate") {
-            self.target(token(at), at, Some(token(at - 3))).map(|target| (at - 3, target))
+            (at - 3, Some(token(at - 3)))
         } else {
-            None
-        }
+            return None;
+        };
+        let binding = self.binding(token(at), at, qualifier)?;
+        Some((start, binding.standard_root?, binding.target))
     }
 }
 
@@ -2954,7 +2950,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                 } else {
                     return None;
                 };
-                macros.get(aliases.target(key, i, qualifier)?)
+                macros.get(aliases.binding(key, i, qualifier)?.target)
             });
             if tk(i) == b"stringify"
                 && ((bare_stringify && rules.is_none())
@@ -3362,7 +3358,22 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut cut: Vec<(usize, usize)> = vec![];
-        fn collect(ts: TokenStream, text: &str, macros: &mut HashMap<String, Vec<Rule>>, cut: &mut Vec<(usize, usize)>) {
+        let mut std_calls = Vec::new();
+        if may_use_std_macro_alias(&text) {
+            let toks = crate::lexer::tokenize(text.as_bytes());
+            let (close, _) = brackets(text.as_bytes(), &toks);
+            let aliases = standard_aliases_for_definitions(&text, &toks, &close, None);
+            let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
+            for (i, &(_, start, _)) in toks.iter().enumerate() {
+                if tk(i + 1) == "!" && aliases.standard_call(i, tk).is_some() {
+                    std_calls.push(start);
+                }
+            }
+        }
+        fn collect(
+            ts: TokenStream, text: &str, macros: &mut HashMap<String, Vec<Rule>>,
+            cut: &mut Vec<(usize, usize)>, std_calls: &[usize],
+        ) {
             let toks: Vec<TokenTree> = ts.into_iter().collect();
             let mut i = 0;
             while i < toks.len() {
@@ -3372,13 +3383,14 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                 if !is_def {
                     // (中に macro_rules の無い括弧は辿らない。`stringify!(..)` などの入力は文字: as expand_cfg's collect_defs)
                     let opaque = i >= 2
-                        && matches!(&toks[i - 2], TokenTree::Ident(x) if x == "stringify" || x == "concat_idents" || x == "log_syntax" || !crate::lexer::is_std_macro(&x.to_string()))
+                        && matches!(&toks[i - 2], TokenTree::Ident(x) if x == "stringify" || x == "concat_idents" || x == "log_syntax"
+                            || !crate::lexer::is_std_macro(&x.to_string()) && std_calls.binary_search(&x.span().byte_range().start).is_err())
                         && matches!(&toks[i - 1], TokenTree::Punct(p) if p.as_char() == '!');
                     if let (TokenTree::Group(g), false) = (&toks[i], opaque) {
                         let r = g.span().byte_range();
                         let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
                         if inner.is_empty() || inner.contains("macro_rules") {
-                            collect(g.stream(), text, macros, cut);
+                            collect(g.stream(), text, macros, cut, std_calls);
                         }
                     }
                     i += 1;
@@ -3423,7 +3435,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                 i += 4;
             }
         }
-        collect(ts, &text, &mut macros, &mut cut);
+        collect(ts, &text, &mut macros, &mut cut, &std_calls);
         let mut b = text.into_bytes();
         for (a, e) in cut {
             for x in &mut b[a..e] {
@@ -3722,17 +3734,38 @@ fn may_use_std_macro_alias(src: &str) -> bool {
         if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
             return false;
         }
-        let path = src[at + 3..].trim_start();
-        let path = path.strip_prefix("::").map_or(path, str::trim_start);
+        let path = crate::cfg::trim_trivia(&src[at + 3..]);
+        let path = path.strip_prefix("::").map_or(path, crate::cfg::trim_trivia);
         let root_end = path.bytes().take_while(|&c| word(c)).count();
         if !matches!(&path[..root_end], "std" | "core" | "alloc") {
             return false;
         }
-        let Some(rest) = path[root_end..].trim_start().strip_prefix("::") else { return false };
-        let rest = rest.trim_start();
+        let Some(rest) = crate::cfg::trim_trivia(&path[root_end..]).strip_prefix("::") else { return false };
+        let rest = crate::cfg::trim_trivia(rest);
+        if let Some(group) = rest.strip_prefix('{') {
+            return group.split_once(';').is_some_and(|(items, _)| items.contains("as"));
+        }
         let name_end = rest.bytes().take_while(|&c| word(c)).count();
-        STD_MACRO_ALIASES.contains(&&rest[..name_end]) && rest[name_end..].trim_start().starts_with("as")
+        STD_MACRO_ALIASES.contains(&&rest[..name_end]) && crate::cfg::trim_trivia(&rest[name_end..]).starts_with("as")
     }) && s.contains(&b'!')
+}
+
+fn standard_aliases_for_definitions<'a>(
+    src: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>,
+) -> MacroAliases<'a> {
+    if !may_use_std_macro_alias(src) {
+        return MacroAliases::default();
+    }
+    let mut aliases = MacroAliases::new(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES));
+    if !aliases.names.is_empty() {
+        for window in toks.windows(3) {
+            let [(kind, start, end), (_, bang, _), (_, name_start, name_end)] = *window else { unreachable!() };
+            if kind == 0 && &src[start..end] == "macro_rules" && src.as_bytes()[bang] == b'!' {
+                aliases.names.remove(&src[name_start..name_end]);
+            }
+        }
+    }
+    aliases
 }
 
 /// Lower standard macro aliases after declarative and procedural macros have consumed their input.
@@ -3764,11 +3797,13 @@ pub fn lower_std_macro_aliases(src: &str, crate_module: Option<&str>) -> Option<
         if (!standard || matches!(t(i), "stringify" | "concat_idents" | "log_syntax")) && close[i + 2] != usize::MAX {
             opaque_end = close[i + 2];
         }
-        if let Some((start, target)) = alias {
+        if let Some((start, root, target)) = alias {
             if at == 0 {
                 out.reserve(src.len());
             }
             out.push_str(&src[at..toks[start].1]);
+            out.push_str("::");
+            out.push_str(root);
             out.push_str("::");
             out.push_str(target);
             at = toks[i].2;
