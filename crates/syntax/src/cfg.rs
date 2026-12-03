@@ -1084,6 +1084,7 @@ mod tests {
             "fn main() {}\n#[cfg(any())] trait Hidden<'a> { fn f(&'a str); }",
             "fn main() {}\n#[cfg(any())] type Hidden = 'static + Send;",
             "fn main() {}\n#[cfg(any())] fn Hidden<F: for<'a, 'b: 'a> Callable(u8) -> u8>() {}",
+            "fn main() {}\n#[cfg(any())] type Hidden = for<const N: usize, T: Copy> fn(T, [u8; N]);",
             "fn main() {}\n#[cfg(any())] type Hidden = fn(mut value: u8);",
             "fn main() {}\n#[cfg(any())] type Hidden = safe fn(u8);",
             "fn main() {}\n#[cfg(any())] fn Hidden() { #![allow(unused)] match s { S { 0x1: _, .. } => () } }",

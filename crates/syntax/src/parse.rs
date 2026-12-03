@@ -1825,35 +1825,36 @@ impl Parser {
         }
         // (a higher-ranked type `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a T)`: the binder is dropped)
         if self.is_ident("for") && self.punct_at(1, "<") {
-            self.i += 2;
+            self.i += 1;
             let mut binder: Vec<String> = vec![];
-            // (what rustc's parser takes there: `'a`, `'a:`, `'a: 'b + 'c`, a type parameter (rejected later); `,` alone
-            // is a parse error)
-            while !self.eat_close_angle() {
-                if self.fragment && self.is_punct("#") {
-                    self.attrs()?;
-                }
-                if let Some(l) = self.lifetime() {
-                    binder.push(l);
-                    if self.eat_punct(":") {
-                        let at = self.i;
-                        while self.lifetime().is_some() {
-                            if !self.eat_punct("+") {
-                                break;
+            if self.fragment {
+                self.binder_args()?;
+            } else {
+                self.i += 1;
+                // A lifetime parameter may have bounds. Other kinds of parameters are checked after parsing.
+                while !self.eat_close_angle() {
+                    if let Some(l) = self.lifetime() {
+                        binder.push(l);
+                        if self.eat_punct(":") {
+                            let at = self.i;
+                            while self.lifetime().is_some() {
+                                if !self.eat_punct("+") {
+                                    break;
+                                }
+                            }
+                            if self.i > at {
+                                self.defer(at, "bounds cannot be used in this context");
                             }
                         }
-                        if self.i > at {
-                            self.defer(at, "bounds cannot be used in this context");
-                        }
+                    } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
+                        self.defer(self.i, "only lifetime parameters can be used in this context");
+                        self.i += 1;
+                    } else {
+                        return Err(self.err_plain("expected one of `#`, `>`, `const`, identifier, or lifetime"));
                     }
-                } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
-                    self.defer(self.i, "only lifetime parameters can be used in this context");
-                    self.i += 1;
-                } else {
-                    return Err(self.err_plain("expected one of `#`, `>`, `const`, identifier, or lifetime"));
-                }
-                if !self.eat_punct(",") && !self.punct_at(0, ">") {
-                    return Err(self.err("expected one of `,`, `:`, or `>`"));
+                    if !self.eat_punct(",") && !self.punct_at(0, ">") {
+                        return Err(self.err("expected one of `,`, `:`, or `>`"));
+                    }
                 }
             }
             if self.is_ident("dyn") || self.is_ident("impl") {
