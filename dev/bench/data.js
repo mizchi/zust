@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796286952482,
+  "lastUpdate": 1796286956083,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -196656,6 +196656,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/82dbab491ab1e7a03623bf48b606b8708675c696"
         },
         "date": 1796286308692,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80.952,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.479,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c039bb4a64d5d54480b48d640fc415ded2f9b295",
+          "message": "Reduce expression parser work during operator lookahead (#692)\n\nDispatch binary operators by their leading punctuation and return the spelling together with its precedence. Allocate the AST operator only after consuming it. Skip compound-assignment probes when punctuation cannot be joint.",
+          "timestamp": "2026-12-03T17:28:29+09:00",
+          "tree_id": "74456109164be70275da7abe58f0dd86b107e4b9",
+          "url": "https://github.com/mizchi/zust/commit/c039bb4a64d5d54480b48d640fc415ded2f9b295"
+        },
+        "date": 1796286955687,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
