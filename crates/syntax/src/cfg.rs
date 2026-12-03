@@ -159,6 +159,23 @@ fn blank(out: &mut [u8], a: usize, b: usize) {
     }
 }
 
+/// Attributes that must be written on the crate root using the inner syntax.
+pub const CRATE_ONLY_ATTRS: &[&str] = &[
+    "crate_name", "crate_type", "recursion_limit", "type_length_limit", "windows_subsystem", "no_std", "no_main", "no_builtins",
+];
+
+/// Whether written or expanded text may contain an outer spelling of a crate-only attribute.
+pub fn has_outer_crate_attr(src: &str) -> bool {
+    src.match_indices('#').any(|(at, _)| {
+        let Some(body) = trim_trivia(&src[at + 1..]).strip_prefix('[') else { return false };
+        let body = trim_trivia(body);
+        let body = body.strip_prefix("r#").unwrap_or(body);
+        let end = body.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(body.len());
+        CRATE_ONLY_ATTRS.contains(&&body[..end])
+            || (&body[..end] == "cfg_attr" && CRATE_ONLY_ATTRS.iter().any(|name| body[..body.find(']').unwrap_or(body.len())].contains(name)))
+    })
+}
+
 /// The first token of an item past its outer attributes and qualifiers.
 pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     let t = |k: usize| -> &[u8] {

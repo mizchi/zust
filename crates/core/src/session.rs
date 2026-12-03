@@ -6,7 +6,7 @@
 //! feature `build` の session/build.rs。外部クレートに依存しないモジュールだけで書く (zustc 自身でもコンパイルできる)。
 //! (2026-11-25 までの名前は driver2: 2 つ目のドライバだったため。それより前のレポートはその名前で書いている)
 
-use crate::cfg::{attr_entries, cfg_pred, lit_end, malformed_cfg, str_lit, str_value};
+use crate::cfg::{attr_entries, cfg_pred, lit_end, malformed_cfg, str_lit, str_value, CRATE_ONLY_ATTRS};
 use std::sync::Mutex;
 
 use crate::acg::{self, Blob, ItemFn};
@@ -1296,7 +1296,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -5971,24 +5971,13 @@ fn crate_attr_value_error(head: &str, attrs: &[(usize, &str, &str)]) -> Option<S
     None
 }
 
-const CRATE_ONLY_ATTRS: &[&str] = &[
-    "crate_name", "crate_type", "recursion_limit", "type_length_limit", "windows_subsystem", "no_std", "no_main", "no_builtins",
-];
-
 fn crate_only_attr_msg(line: usize, name: &str) -> String {
     format!("{line}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`")
 }
 
 /// Outer crate attributes on inline modules disappear when those modules are flattened.
 fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels) -> Option<(usize, String)> {
-    let possible = src.match_indices('#').any(|(at, _)| {
-        let Some(body) = crate::cfg::trim_trivia(&src[at + 1..]).strip_prefix('[') else { return false };
-        let body = crate::cfg::trim_trivia(body);
-        let body = body.strip_prefix("r#").unwrap_or(body);
-        let end = body.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(body.len());
-        CRATE_ONLY_ATTRS.contains(&&body[..end]) || (&body[..end] == "cfg_attr" && CRATE_ONLY_ATTRS.iter().any(|name| body[..body.find(']').unwrap_or(body.len())].contains(name)))
-    });
-    if !possible || !src.contains("mod") {
+    if !crate::cfg::has_outer_crate_attr(src) || !src.contains("mod") {
         return None;
     }
     let configured = crate::cfg::strip(src, cfg);
@@ -6040,7 +6029,8 @@ fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::
     None
 }
 
-fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
+    let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
     let unknown = |name: &str| {
@@ -6299,7 +6289,8 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
     // (whether the source has an attribute at all: the scans of attributes inside items and anywhere are not run
     // otherwise)
     let any_attr = has_byte(src0.as_bytes(), b'#');
-    let module_error = any_attr.then(|| crate_only_attr_on_module(src0, cfg, unused_levels)).flatten();
+    let module_error = (any_attr || expanded_lints.is_some())
+        .then(|| crate_only_attr_on_module(lint_source, cfg, unused_levels)).flatten();
     for it in items {
         if let Some((_, msg)) = module_error.as_ref().filter(|(line, _)| *line < it.line) {
             return Some(msg.clone());
@@ -6360,13 +6351,13 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                 let row = line();
                 let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
                 let written_row = moved.unwrap_or(row);
-                let scopes = around.get_or_init(|| parens::levels_around(src0, 0, "unused_attributes", false).unwrap_or_default());
+                let scopes = around.get_or_init(|| parens::levels_around(lint_source, 0, "unused_attributes", false).unwrap_or_default());
                 if !scopes.is_empty() {
                     let lines: &Vec<_> = written_lines.get_or_init(|| {
-                        std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
                     });
                     if let Some(&start) = lines.get(written_row - 1) {
-                        let original = src0[start..].split('\n').next().unwrap_or("");
+                        let original = lint_source[start..].split('\n').next().unwrap_or("");
                         let col = if moved.is_some() {
                             let attr = text[at..].split(['\n', ']']).next().unwrap_or("").trim_end();
                             let mut matches = original.match_indices(attr).map(|(col, _)| col)
@@ -6375,7 +6366,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                             if let Some(second) = matches.next() {
                                 let lowered_name = written_item_name(&text[at..]);
                                 first.into_iter().chain([second]).chain(matches).find(|&col| {
-                                    let Some(name) = written_item_name(&src0[start + col..]) else { return false };
+                                    let Some(name) = written_item_name(&lint_source[start + col..]) else { return false };
                                     lowered_name.is_some_and(|lowered| lowered == name
                                         || lowered.strip_prefix(name).is_some_and(|suffix| suffix.starts_with("__h")))
                                 }).or(first)

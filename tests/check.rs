@@ -1208,6 +1208,16 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#! /* policy */ [deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() {}"), error(2));
     assert_eq!(check("# /* crate */ ! [deny(unused_attributes)]\nmod m { # /* module */ ! [allow(unused_attributes)] #[crate_name = \"example\"] pub fn f() {} }\nfn main() { m::f(); }"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n# [crate_name = \"example\"] fn main() { # /* local */ ! [allow(unused_attributes)] }"), None);
+    let expanded_module = "#![deny(unused_attributes)]\nmacro_rules! make { () => { #[allow(unused_attributes)] mod m { #[crate_name = \"example\"] pub fn f() {} } }; }\nmake!();\nfn main() { m::f(); }";
+    assert_eq!(check(expanded_module), None);
+    assert_eq!(check(&expanded_module.replace("allow(unused_attributes)", "deny(unused_attributes)")), error(3));
+    assert_eq!(check("#![deny(unused_attributes)]\nmacro_rules! make { () => { #[crate_name = \"example\"] mod m {} }; }\nmake!();\nfn main() {}"), error(3));
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    session.keep_for_edits();
+    assert!(session.check(expanded_module).is_empty());
+    assert!(session.check(&expanded_module.replace("m::f();", "m::f(); m::f();")).is_empty());
+    let denied_module = expanded_module.replace("allow(unused_attributes)", "deny(unused_attributes)");
+    assert_eq!(session.check(&denied_module).first().map(|d| (d.line, d.msg.clone())), error(3));
 }
 
 #[test]
