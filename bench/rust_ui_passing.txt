@@ -3036,6 +3036,7 @@ compile-fail	feature-gates/feature-gate-apx-target-feature.rs
 compile-fail	feature-gates/feature-gate-asm_const_ptr.rs
 compile-fail	feature-gates/feature-gate-asm_goto_with_outputs.rs
 compile-fail	feature-gates/feature-gate-asm_unwind.rs
+compile-fail	feature-gates/feature-gate-assoc-type-defaults.rs
 compile-fail	feature-gates/feature-gate-associated_const_equality.rs
 compile-fail	feature-gates/feature-gate-async-drop.rs
 compile-fail	feature-gates/feature-gate-async-fn-in-dyn-trait.rs
@@ -3098,6 +3099,7 @@ compile-fail	feature-gates/feature-gate-impl-trait-in-bindings.rs
 compile-fail	feature-gates/feature-gate-impl_trait_in_assoc_type.rs
 compile-fail	feature-gates/feature-gate-impl_trait_in_fn_trait_return.rs
 check-pass	feature-gates/feature-gate-ineffective_unstable_reexports.rs
+compile-fail	feature-gates/feature-gate-inherent_associated_types.rs
 compile-fail	feature-gates/feature-gate-intrinsics.rs
 compile-fail	feature-gates/feature-gate-io_error_kind_in_core.rs
 compile-fail	feature-gates/feature-gate-lang-items.rs
