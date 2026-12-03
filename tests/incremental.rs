@@ -79,6 +79,28 @@ fn alias_in_a_constant_invalidates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn nested_trait_object_default_invalidates() {
+    let dir = std::env::temp_dir().join(format!("d2cache_nested_dyn_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |bound: &str| {
+        let src = format!("trait Outer<'a,'b,U: {bound} + ?Sized> {{}} trait Inner {{}} fn take<'x,'y>(_: Box<dyn Outer<'x,'y,dyn Inner>>) {{}} pub fn f<'a,'b>(x: Box<dyn Outer<'a,'b,dyn Inner+'a>>) {{ take(x) }} fn main() {{}}");
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let result = session.build(&src, &out);
+        session.save_cache(&cache).unwrap();
+        result
+    };
+    run("'a").unwrap();
+    assert!(run("'a").unwrap().fns_hit > 0);
+    let error = run("'b").unwrap_err().to_string();
+    assert!(error.contains("lifetime may not live long enough"), "{error}");
+    run("'a").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `s.fmt(f)` of a str takes the fmt trait the program imports (#256): changing `use std::fmt::{self, Debug};` to
 /// Display, the fn that calls it the same, compiles it again (its cache key holds the program's fmt imports)
 #[test]

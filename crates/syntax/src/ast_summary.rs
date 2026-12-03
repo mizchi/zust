@@ -4183,13 +4183,15 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         let last = tp.segs.last().ok_or("unsupported trait path")?;
         sm.impl_trait = Some(last.name.clone());
         // (the trait's arguments `impl From<u8> for S`: Program tells two impls of the trait apart with them)
+        // (`Self` in them is the impl's self type: `impl BitAndAssign<&Self> for S` is not `impl BitAndAssign for S`)
+        let st = tysyn(self_ty, None).ok();
         let args: Option<Vec<TySyn>> = last
             .args
             .iter()
             .filter(|a| matches!(a, crate::parse::GArg::Ty(_) | crate::parse::GArg::Const(_)))
             .map(|a| match a {
                 // (`impl Check<true> for S`: `true` / `false`, which the parser reads as a type path, is a const argument)
-                crate::parse::GArg::Ty(t) => crate::ast_types::bool_arg(t).or_else(|| tysyn(t, None).ok()),
+                crate::parse::GArg::Ty(t) => crate::ast_types::bool_arg(t).or_else(|| tysyn(t, st.as_ref()).ok()),
                 crate::parse::GArg::Const(e) => crate::ast_types::const_arg_syn(e).ok(),
                 _ => None,
             })
