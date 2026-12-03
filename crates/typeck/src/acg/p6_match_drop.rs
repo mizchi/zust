@@ -1742,6 +1742,9 @@ impl Cx<'_> {
         let Pat::Struct(path, pfields, has_rest) = ps else {
             return err(SP, "internal: struct_pat_fields on a non-struct pattern");
         };
+        if matches!(p.ty(), Ty::Box(_)) {
+            self.check_box_pattern_fields(path, pfields)?;
+        }
         let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on(path, p.ty()) {
             if let Some(fail) = fail {
                 self.test_variant(p, sid, vi, SP, fail)?;
@@ -1753,14 +1756,13 @@ impl Cx<'_> {
             return err(SP, "cannot find struct or variant");
         };
         let mut out = vec![];
-        for (fid, fpat) in pfields {
-            // (`S { 0: x }` の番号のフィールドは受け付けない)
-            if fid.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                return err(SP, "expected a field name");
-            }
+        for (index, (fid, fpat)) in pfields.iter().enumerate() {
             let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
                 return err(SP, format!("no field `{fid}`"));
             };
+            if pfields[..index].iter().any(|(previous, _)| previous == fid) {
+                return Err(self.at(path.pos, format!("field `{fid}` bound multiple times in the pattern (E0025)")));
+            }
             out.push((fpat, self.field_place(p, fty, off)?));
         }
         // (a union's pattern names exactly one field, without `..`; matching the field reads it, which needs `unsafe`
@@ -1789,6 +1791,14 @@ impl Cx<'_> {
             return err(SP, "pattern does not mention all fields (add `..`)");
         }
         Ok(out)
+    }
+
+    /// Box's tuple fields belong to the standard library and are private.
+    pub(crate) fn check_box_pattern_fields(&self, path: &Path, fields: &[(String, Pat)]) -> R<()> {
+        if path.segs.last().is_some_and(|s| s.name == "Box") && let Some((name, _)) = fields.first() {
+            return Err(self.at(path.pos, format!("field `{name}` of struct `Box` is private (E0451)")));
+        }
+        Ok(())
     }
 
     /// n names the unit struct t is (no fields, no variants)

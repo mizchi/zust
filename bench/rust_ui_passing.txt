@@ -7523,6 +7523,7 @@ compile-fail	rfcs/rfc-2008-non-exhaustive/enum_same_crate_empty_match.rs
 check-pass	rfcs/rfc-2008-non-exhaustive/improper_ctypes/same_crate_proper.rs
 compile-fail	rfcs/rfc-2008-non-exhaustive/invalid-attribute.rs
 compile-fail	rfcs/rfc-2008-non-exhaustive/shadowed-non-exhaustive.rs
+run-pass	rfcs/rfc-2008-non-exhaustive/structs_same_crate.rs
 compile-fail	rfcs/rfc-2008-non-exhaustive/uninhabited/coercions_same_crate.rs
 check-pass	rfcs/rfc-2008-non-exhaustive/uninhabited/indirect_match_same_crate.rs
 check-pass	rfcs/rfc-2008-non-exhaustive/uninhabited/indirect_match_with_exhaustive_patterns_same_crate.rs
@@ -7968,6 +7969,7 @@ run-pass	structs-enums/issue-50731.rs
 run-pass	structs-enums/ivec-tag.rs
 run-pass	structs-enums/multiple-reprs.rs
 check-pass	structs-enums/nested-enum-same-names.rs
+run-pass	structs-enums/numeric-fields.rs
 run-pass	structs-enums/rec-extend.rs
 run-pass	structs-enums/rec-tup.rs
 run-pass	structs-enums/rec.rs

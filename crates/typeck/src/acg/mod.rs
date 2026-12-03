@@ -3585,7 +3585,10 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
                         //  `offset_of!`, whose check that the field exists rustc makes and zustc does not yet)
-                        if matches!(pat, Pat::Struct(..)) && !pat_binds_any(pat) {
+                        if let Pat::Struct(path, fields, _) = pat && !pat_binds_any(pat) {
+                            if !fields.is_empty() && ann_ty.as_ref().is_some_and(|t| matches!(self.parse_ty(t), Ok(Ty::Box(_)))) {
+                                self.check_box_pattern_fields(path, fields)?;
+                            }
                             continue;
                         }
                         return err(SP, "`let` without initializer is not supported");

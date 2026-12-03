@@ -2476,7 +2476,7 @@ impl Parser<'_> {
                 let r = self.eat_ident("ref");
                 let m = self.eat_ident("mut");
                 let n = match self.tok(0) {
-                    Some(t) if self.fragment && t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
+                    Some(t) if t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
                         && t.text.as_bytes()[0].is_ascii_digit() =>
                     {
                         let name = t.text.clone();
