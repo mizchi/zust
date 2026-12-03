@@ -1831,11 +1831,47 @@ impl Inf<'_> {
                     _ => None,
                 };
                 if let Some((id, recv)) = found {
+                    let id = match lt {
+                        Some(Ty::Struct(_)) => self.pick_binop_overload(id, lt, r),
+                        _ => id,
+                    };
                     return self.apply_recv(Some(id), vec![r], recv);
                 }
                 self.unify(l, r);
                 l
             }
+        }
+    }
+
+    /// Of a struct's operator method with impls for several right operands or self types (typenum's `impl Sub<B1> for
+    /// UInt<UTerm, B1>` beside `impl<Ul, Bl, Ur: Unsigned> Sub<Ur> for UInt<Ul, Bl>`), the one impl whose self type
+    /// and right operand take the operands' types and whose parameters' bounds hold for them (#660)
+    #[cold]
+    #[inline(never)]
+    fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
+        let Some(g) = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+            return id;
+        };
+        let (Some(lt), Some(rt)) = (lt, self.resolve(r)) else { return id };
+        if self.prog.has_param(lt) || self.prog.has_param(rt) {
+            return id;
+        }
+        let prog = self.prog;
+        let pick: Vec<u32> = g
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let sig = &prog.sigs[c as usize];
+                let [p0, p1] = sig.params[..] else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                prog.match_ty(p0, lt, &mut sol)
+                    && prog.match_ty(p1, rt, &mut sol)
+                    && sig.generics.iter().zip(&sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
+            })
+            .collect();
+        match pick[..] {
+            [c] => c,
+            _ => id,
         }
     }
 
