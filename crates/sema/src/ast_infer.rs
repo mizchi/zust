@@ -3008,7 +3008,7 @@ impl Inf<'_> {
         if let Expr::Path(None, p) = f {
             let last = p.segs.last().map(|s| s.name.as_str());
             let mem_path = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "mem");
-            if mem_path && matches!(last, Some("size_of" | "align_of" | "size_of_val" | "align_of_val")) && self.fn_by_name_absent(p) {
+            if mem_path && matches!(last, Some("size_of" | "align_of" | "size_of_val" | "align_of_val" | "size_of_val_raw" | "align_of_val_raw")) && self.fn_by_name_absent(p) {
                 for a in args {
                     self.expr(a);
                 }
