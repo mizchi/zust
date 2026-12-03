@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340469691,
+  "lastUpdate": 1796340473525,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256161,6 +256161,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5813,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de6fa80df96a9ffcb26007fb4c40da48c48834e5",
+          "message": "Locate missing bodies and invalid foreign declarations (#758)\n\nRefs #82.\n\nLocate missing match arm bodies and nested if expressions without a surrounding body. Reject foreign const declarations, const-qualified functions in extern blocks, and foreign static initializers at their declaration. Check the static syntax before creating the marker used for a declaration without a body.\n\nRust test/ui gains five compile-fail cases with no regressions. All CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:20:16+09:00",
+          "tree_id": "f6150a3e1af05730ad4cf9d920a50dfa485e368f",
+          "url": "https://github.com/mizchi/zust/commit/de6fa80df96a9ffcb26007fb4c40da48c48834e5"
+        },
+        "date": 1796340473030,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.02,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2067,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5818,
             "unit": "tests"
           }
         ]
