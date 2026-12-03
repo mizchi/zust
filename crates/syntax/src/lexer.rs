@@ -1125,6 +1125,17 @@ mod tests {
         assert!(out.contains("use {crate::p::q as b, crate::p::{q as c}};"), "{out}");
     }
 
+    #[test]
+    fn an_import_named_like_its_crate_needs_a_nested_module() {
+        let src = "mod quote { pub trait ToTokens {} } mod synstructure { use quote::ToTokens; pub use quote::quote; }";
+        assert!(expand_module_aliases(src).is_none());
+
+        let src = "mod dep { mod inner { pub mod dep { pub struct Item; } } pub use inner::dep; }\
+                   mod user { use dep::dep; fn item() -> dep::Item { dep::Item } }";
+        let out = expand_module_aliases(src).unwrap();
+        assert!(out.contains("fn item() -> dep::dep::Item { dep::dep::Item }"), "{out}");
+    }
+
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
     /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
     #[test]
@@ -7325,7 +7336,6 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let is_id = |k: usize| k < toks.len() && toks[k].0 == 0;
     // (modules: the names, and the token ranges of their bodies)
-    let mut names: Vec<&[u8]> = vec![];
     let mut ranges: Vec<(usize, usize)> = vec![];
     // (each module's name and the `{` of the block it is declared in, None at the top)
     let mut declared_in: Vec<(&[u8], Option<usize>)> = vec![];
@@ -7336,7 +7346,6 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     let mut depth = 0i32;
     for k in 0..toks.len() {
         if is_id(k) && tk(k) == b"mod" && is_id(k + 1) && is_sym(k + 2, b'{') {
-            names.push(tk(k + 1));
             declared_in.push((tk(k + 1), open.last().copied()));
             stack.push((k + 2, depth + 1));
         } else if is_sym(k, b'{') {
@@ -7353,7 +7362,7 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
             depth -= 1;
         }
     }
-    if names.is_empty() {
+    if declared_in.is_empty() {
         return None;
     }
     // (the innermost block around token k: a module's body, or a function's for a `use` in it. The `{`s still open
@@ -7420,7 +7429,13 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
         let inner: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(o, c)| lo <= o && c < hi && Some((o, c)) != sc).collect();
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
-            if path.len() < 2 || alias == b"*" || alias == b"_" || !names.contains(&last.as_slice()) {
+            if path.len() < 2 || alias == b"*" || alias == b"_" {
+                continue;
+            }
+            // A crate's own wrapper is not a nested module of the same name. In `pub use quote::quote`,
+            // the outer `mod quote` does not make the macro import a module alias for `quote::ToTokens`.
+            let repeats_root = path.first() == Some(last);
+            if !declared_in.iter().any(|&(n, block)| n == last.as_slice() && (!repeats_root || block.is_some())) {
                 continue;
             }
             // (an import of a name the scope declares a module of is not that module, as a `use` of a module there would
