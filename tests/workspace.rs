@@ -967,6 +967,31 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
 }
 
 #[test]
+fn workspace_opaque_lifetime_capture_uses_the_defining_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opaque_capture_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2024\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "use std::fmt::Debug;\npub fn opaque(_: &u8) -> impl Debug { 0u8 }\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() {\n    let mut value = 1u8;\n    let hidden = dep::opaque(&value);\n    value = 2;\n    println!(\"{hidden:?} {value}\");\n}\n").unwrap();
+    let mut crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("caller2024");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (stdout, stderr, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((stdout.as_str(), code), ("0 2\n", Some(0)), "{stderr}");
+
+    crates[0].edition = Some(2024);
+    crates[1].edition = Some(2021);
+    let target = dir.join("caller2021");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[0].errors.is_empty(), "{check:?}");
+    assert!(check[1].errors.iter().any(|e| e.contains("cannot assign to `value` because it is borrowed")), "{check:?}");
+}
+
+#[test]
 fn workspace_uses_the_edition_of_each_crate() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed_editions");
     std::fs::create_dir_all(&dir).unwrap();

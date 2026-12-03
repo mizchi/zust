@@ -4076,21 +4076,19 @@ impl Cx<'_> {
         }
     }
 
-/// Whether the result of calling id may borrow from its argument i (self is 0)
-    /// init is a call of a fn whose result `impl Trait` may borrow from some argument (SigSyn::ret_from with OPAQUE_FROM, by the
-    /// edition)
+    /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
         let Expr::Call(f, _) = strip_paren(init) else { return false };
-        let Some((_, sig)) = self.callee(f) else { return false };
-        self.bk_opaque_mask(sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
+        let Some((id, sig)) = self.callee(f) else { return false };
+        self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
     }
 
-    /// A result `impl Trait`'s ret_from (SigSyn::ret_from, OPAQUE_FROM) by the edition's rules, as a known ret_from
-    fn bk_opaque_mask(&self, rf: u64) -> Option<u64> {
+    /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
+    fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
-        let m = if self.edition() >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
+        let m = if self.prog.edition_of_fn(id) >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
         Some(1 << 63 | m)
     }
 
@@ -4124,6 +4122,7 @@ impl Cx<'_> {
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
     }
 
+    /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         // (a method of a prelude view (`chunks.remainder()`): the result borrows what the view borrows, which the view's
@@ -4173,7 +4172,7 @@ impl Cx<'_> {
         }
         // (a result `impl Trait`: what it captures, by the edition's rules (`fn f(x: &Vec<T>) -> impl Display` holds
         //  the borrow of x from 2024))
-        let m = self.bk_opaque_mask(sig.ret_from).unwrap_or(sig.ret_from);
+        let m = self.bk_opaque_mask(id, sig.ret_from).unwrap_or(sig.ret_from);
         // (not known: say no, so that a borrow is never kept alive by a guess)
         m != 0 && i < 63 && m >> i & 1 == 1
     }
