@@ -800,7 +800,7 @@ impl Cx<'_> {
         Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
     }
 
-    fn validate_const_pattern(&self, ty: Ty) -> R<()> {
+    fn validate_const_pattern(&self, ty: Ty, name: &str) -> R<()> {
         if let Ty::Struct(sid) = self.strip_refs(ty) {
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
@@ -815,7 +815,30 @@ impl Cx<'_> {
         if self.has_fn_or_raw_ptr(ty, 0) {
             return err(SP, "function pointers and raw pointers not derived from integers in patterns behave unpredictably".to_string());
         }
+        if self.recursive_const_pattern(ty, &mut Vec::new()) {
+            return err(self.at_pat_pos(), format!("constant {name} cannot be used as pattern: its type references itself"));
+        }
         Ok(())
+    }
+
+    /// A cycle through required fields makes the value impossible to turn into a finite pattern.
+    /// An enum variant or a slice can omit the recursive field, so the type alone is insufficient there.
+    fn recursive_const_pattern(&self, mut ty: Ty, structs: &mut Vec<u32>) -> bool {
+        while let Ty::Ref(_, inner) | Ty::Array(inner, 1..) = ty {
+            ty = *inner;
+        }
+        let Ty::Struct(sid) = ty else { return false };
+        let sd = &self.prog.structs[sid as usize];
+        if sd.is_enum || sd.symbolic || sd.fields.is_empty() || structs.len() >= 32 {
+            return false;
+        }
+        if structs.contains(&sid) {
+            return true;
+        }
+        structs.push(sid);
+        let recursive = sd.fields.iter().any(|&(_, ty, _)| self.recursive_const_pattern(ty, structs));
+        structs.pop();
+        recursive
     }
 
     pub(crate) fn no_variant_msg(&self, p: &Path) -> String {
@@ -1408,7 +1431,7 @@ impl Cx<'_> {
                 let ce = self.keep_expr(Expr::Path(None, path.clone()));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
-                self.validate_const_pattern(ct)?;
+                self.validate_const_pattern(ct, &path.segs.last().unwrap().name)?;
                 if let (Some(v), Some(c)) = (self.read(p).0, c) {
                     let cond = self.eq_at(v, c, t, SP)?;
                     self.require(cond, fail);
@@ -1439,7 +1462,7 @@ impl Cx<'_> {
                     return err(SP, format!("match bindings cannot shadow statics (E0530): `{n}`"));
                 }
                 let ct = c.ty;
-                self.validate_const_pattern(ct)?;
+                self.validate_const_pattern(ct, n)?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
                 // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
