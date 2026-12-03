@@ -4207,6 +4207,11 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[bool]) {\n    match s {\n        [true, ..] => {}\n        [true] => {}\n        [..] => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(5));
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match *s {\n        [] => {}\n        [_, ..] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        [1, ..] => {}\n        [.., 2] => {}\n        [_, _] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), None);
+    assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[bool]) {\n    match s {\n        [] => {}\n        [true, ..] => {}\n        [.., false] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[false, true]); }\n"), None);
+    assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"\\x41B\" => {}\n        [b'A', 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(5));
+    assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
+    assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
 }
 
 #[test]
