@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289494611,
+  "lastUpdate": 1796289499667,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -147220,6 +147220,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.484,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8455de2fea192ef80d3e74683e4e056f867a73ce",
+          "message": "Evaluate boolean lookup tables from local const functions (#702)\n\n* Evaluate boolean lookup tables from local const functions\n\nKeep boolean array elements typed as booleans when read back. Evaluate matches! with the existing integer-pattern evaluator and allow the array initializer to return the result of its local const function.\n\n* Keep boolean element types in constant arrays\n\nCarry the expected array type and honor the local annotation. Preserve boolean bitwise results and named constants when substituting array initializers, so reading an element before another assignment retains logical negation.\n\n* Normalize boolean values read during array constant evaluation\n\nUse the low bit when converting an evaluated scalar to a boolean, matching how boolean values are stored. Keep casts to bool and boolean aliases recognizable before logical operations, comparisons and matches.",
+          "timestamp": "2026-12-03T18:08:18+09:00",
+          "tree_id": "59a2423f6ed058534703524a669b454a8a53c7ec",
+          "url": "https://github.com/mizchi/zust/commit/8455de2fea192ef80d3e74683e4e056f867a73ce"
+        },
+        "date": 1796289498748,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.416,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.169,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.314,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.906,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.265,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.027,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 283.297,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 193.754,
             "unit": "MiB"
           }
         ]
