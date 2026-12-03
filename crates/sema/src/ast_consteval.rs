@@ -765,7 +765,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         in_block(prog, stmts, name, env, &mut vec![])
     }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
-    // are u8 for a `[u8; 1]`)
+    // are u8 for a `[u8; 1]`. None in a nested block, where a `let` of that name is another local)
     fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<&str>) -> R<Option<String>> {
         let bad = || "unsupported array constant".to_string();
         for (k, st) in stmts.iter().enumerate() {
@@ -778,16 +778,13 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
                     let mut want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    // (the later assignment's destination is declared after this `let` and shows no type: a value
+                    // with no type of its own, a `match`'s arm included, is not kept with a guessed one)
+                    let mut must = false;
                     if want.is_none() {
                         match later_type(prog, &stmts[k + 1..], name, env) {
                             Some(Ok(t)) => want = Some(t),
-                            // (the later assignment's destination is declared after this `let`: an initializer with
-                            // no type of its own is not evaluated with a guessed one)
-                            Some(Err(())) => {
-                                if matches!(eval(prog, init, env, None), Ok((_, None))) {
-                                    return Err(bad());
-                                }
-                            }
+                            Some(Err(())) => must = true,
                             None => {}
                         }
                     }
@@ -840,8 +837,15 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                                 Some(t) => Some(t),
                                 None => arms.iter().find_map(|a| body_of(a).and_then(|b| eval(prog, b, env, None).ok()).and_then(|(_, t)| t)),
                             };
-                            let (v, t) = eval(prog, body_of(arm).ok_or_else(bad)?, env, want)?;
-                            CVal::Int(v, t)
+                            let body = body_of(arm).ok_or_else(bad)?;
+                            // (a bool's arms, `match c { 0 => true, _ => false }`: a bool, as the `let` of one below)
+                            let boolean = matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool");
+                            if boolean || crate::program::is_bool_expr(&put(prog, body, env)?) {
+                                CVal::Bool(prog.eval_const(&put(prog, body, env)?, 0)? != 0)
+                            } else {
+                                let (v, t) = eval(prog, body, env, want)?;
+                                CVal::Int(v, t)
+                            }
                         }
                         // (a bool, by its written type or its form: `let b = true`, `let c = i < n && b`)
                         x if matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool")
@@ -854,6 +858,9 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             CVal::Int(v, t)
                         }
                     };
+                    if must && matches!(v, CVal::Int(_, None) | CVal::Arr(_, None)) {
+                        return Err(bad());
+                    }
                     env.push((name.clone(), v));
                 }
                 Stmt::Expr(Expr::While(None, c, body), _) => loop {
@@ -865,7 +872,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         break;
                     }
                     let n0 = env.len();
-                    if run(prog, &body.stmts, env, steps, eit, tail)?.is_some() {
+                    if run(prog, &body.stmts, env, steps, eit, None)?.is_some() {
                         return Err(bad());
                     }
                     env.truncate(n0);
@@ -925,7 +932,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                         };
                         if let Some(b) = b {
                             let n0 = env.len();
-                            if run(prog, &b.stmts, env, steps, eit, tail)?.is_some() {
+                            if run(prog, &b.stmts, env, steps, eit, None)?.is_some() {
                                 return Err(bad());
                             }
                             env.truncate(n0);
