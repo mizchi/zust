@@ -6,7 +6,7 @@
 //! feature `build` の session/build.rs。外部クレートに依存しないモジュールだけで書く (zustc 自身でもコンパイルできる)。
 //! (2026-11-25 までの名前は driver2: 2 つ目のドライバだったため。それより前のレポートはその名前で書いている)
 
-use crate::cfg::{attr_entries, cfg_pred, lit_end, malformed_cfg, str_lit, str_value};
+use crate::cfg::{attr_entries, cfg_pred, lit_end, malformed_cfg, str_lit, str_value, CRATE_ONLY_ATTRS};
 use std::sync::Mutex;
 
 use crate::acg::{self, Blob, ItemFn};
@@ -1296,7 +1296,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, &src, &items[..user_src], self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2340,7 +2340,7 @@ impl Session {
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             let offset = src0.len() - own_src0.len();
-            if let Some(around) = parens::levels_around(own0, offset) {
+            if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], ol, parens::crate_levels(own0), &around) {
                     return Err(e);
                 }
@@ -5971,7 +5971,66 @@ fn crate_attr_value_error(head: &str, attrs: &[(usize, &str, &str)]) -> Option<S
     None
 }
 
-fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, edition: u16) -> Option<String> {
+fn crate_only_attr_msg(line: usize, name: &str) -> String {
+    format!("{line}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`")
+}
+
+/// Outer crate attributes on inline modules disappear when those modules are flattened.
+fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels) -> Option<(usize, String)> {
+    if !crate::cfg::has_outer_crate_attr(src) || !src.contains("mod") {
+        return None;
+    }
+    let configured = crate::cfg::strip(src, cfg);
+    let src = configured.as_deref().unwrap_or(src);
+    let b = src.as_bytes();
+    let toks = lexer::tokenize(b);
+    let ends = delimiter_ends(b, &toks);
+    let tok = |i: usize| toks.get(i).map_or(b"".as_slice(), |&(_, a, z)| &b[a..z]);
+    let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
+    let around = std::cell::OnceCell::new();
+    let mut k = 0;
+    while k < toks.len() {
+        // Macro input can contain module headers that never become items.
+        if tok(k) == b"!" && k > 0 && ident(k - 1) {
+            let open = k + 1 + usize::from(ident(k + 1));
+            if matches!(tok(open), b"(" | b"[" | b"{") && ends[open] != usize::MAX {
+                k = ends[open] + 1;
+                continue;
+            }
+        }
+        if tok(k) == b"#" && tok(k + 1) == b"[" && ends[k + 1] != usize::MAX {
+            let close = ends[k + 1];
+            let from = toks[k + 1].2;
+            let to = toks[close].1;
+            let names = attr_entries(&src[from..to]);
+            if let Some(name) = names.into_iter().find_map(|input| {
+                let name = crate::cfg::trim_trivia(input);
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(name.len());
+                CRATE_ONLY_ATTRS.iter().copied().find(|&outer| outer == &name[..end])
+            }) {
+                let header = crate::cfg::item_head(b, &toks, close + 1);
+                let name_at = attribute_ident(b, &toks, header + 1);
+                if tok(header) == b"mod" && ident(name_at) && tok(name_at + 1) == b"{" {
+                    let scopes = around.get_or_init(|| parens::levels_around(src, 0, "unused_attributes", false).unwrap_or_default());
+                    let mut levels = root;
+                    parens::apply_surrounding(&mut levels, scopes, toks[name_at + 1].1);
+                    if parens::denied(levels) {
+                        let line = src[..toks[k].1].matches('\n').count() + 1;
+                        return Some((line, crate_only_attr_msg(line, name)));
+                    }
+                }
+            }
+            k = close + 1;
+        } else {
+            k += 1;
+        }
+    }
+    None
+}
+
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
+    let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
     let unknown = |name: &str| {
@@ -6061,45 +6120,17 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     // (the attributes at the start of a text: `#[name input]` / `#![name input]`, with their offsets)
     fn leading(t: &str) -> Vec<(usize, &str, &str)> {
         let mut out = vec![];
+        let b = t.as_bytes();
         let mut i = 0;
         loop {
-            let rest = &t[i..];
-            let ws = rest.len() - rest.trim_start().len();
-            let r = &rest[ws..];
-            // (a comment between attributes: `#[inline]\n//~^ ERROR ..\n#[target_feature(..)]`)
-            if r.starts_with("//") {
-                i += ws + r.find('\n').map_or(r.len(), |n| n + 1);
-                continue;
-            }
-            if r.starts_with("/*") {
-                let Some(n) = r.find("*/") else { break };
-                i += ws + n + 2;
-                continue;
-            }
-            let open = if r.starts_with("#![") { 3 } else if r.starts_with("#[") { 2 } else { break };
-            // (the matching `]`, past nested brackets and string literals)
-            let mut depth = 0i32;
-            let mut in_str = false;
-            let mut end = None;
-            for (k, c) in r.char_indices().skip(open) {
-                match c {
-                    '"' => in_str = !in_str,
-                    '[' | '(' if !in_str => depth += 1,
-                    ')' if !in_str => depth -= 1,
-                    ']' if !in_str && depth == 0 => {
-                        end = Some(k);
-                        break;
-                    }
-                    ']' if !in_str => depth -= 1,
-                    _ => {}
-                }
-            }
-            let Some(e) = end else { break };
-            // (the name past whitespace and comments: `#[ inline]`)
-            let body = crate::cfg::trim_trivia(&r[open..e]);
+            let at = skip_space(b, i);
+            let Some((open, _)) = attribute_open(b, at) else { break };
+            let Some(close) = attr_close(b, open) else { break };
+            let body = crate::cfg::trim_trivia(&t[open + 1..close]);
+            let body = body.strip_prefix("r#").unwrap_or(body);
             let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
-            out.push((i + ws, &body[..n_end], &body[n_end..]));
-            i += ws + e + 1;
+            out.push((at, &body[..n_end], &body[n_end..]));
+            i = close + 1;
         }
         out
     }
@@ -6134,50 +6165,15 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     let head = &src0[..head_end];
     // (the file's inner attributes, in order, with their offsets: past whitespace, comments and a shebang, each to its
     // matching `]` across lines (`#![crate_type =\n "proc-macro"]`), up to the first item; not one in a comment)
-    let inner_at: Vec<(usize, &str, &str)> = {
-        let (hb, mut i, mut out) = (head.as_bytes(), 0, vec![]);
-        if head.starts_with("#!") && !head.starts_with("#![") {
-            i = head.find('\n').unwrap_or(head.len());
-        }
-        loop {
-            while i < hb.len() && hb[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if hb[i..].starts_with(b"//") || hb[i..].starts_with(b"/*") {
-                i = lit_end(hb, i).unwrap_or(hb.len());
-                continue;
-            }
-            if !hb[i..].starts_with(b"#![") {
-                break;
-            }
-            let (mut d, mut k, mut end) = (0i32, i + 2, None);
-            while k < hb.len() {
-                if let Some(e) = lit_end(hb, k) {
-                    k = e;
-                    continue;
-                }
-                match hb[k] {
-                    b'[' | b'(' | b'{' => d += 1,
-                    b']' | b')' | b'}' => {
-                        d -= 1;
-                        if d == 0 {
-                            end = Some(k);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                k += 1;
-            }
-            let Some(e) = end else { break };
-            // (the name past whitespace and comments: `#![ crate_type = "proc-macro"]`)
-            let body = crate::cfg::trim_trivia(&head[i + 3..e]);
-            let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
-            out.push((i, &body[..n_end], &body[n_end..]));
-            i = e + 1;
-        }
-        out
+    let shebang_end = if head.starts_with("#!") && attribute_open(head.as_bytes(), 0).is_none() {
+        head.find('\n').unwrap_or(head.len())
+    } else {
+        0
     };
+    let inner_at: Vec<_> = leading(&head[shebang_end..]).into_iter()
+        .map(|(at, name, input)| (at + shebang_end, name, input))
+        .take_while(|&(at, _, _)| attribute_open(head.as_bytes(), at).is_some_and(|(_, inner)| inner))
+        .collect();
     for &(at, name, input) in &inner_at {
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -6211,16 +6207,18 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     let inner: Vec<(&str, &str)> = inner_at.iter().map(|&(_, n, inp)| (n, inp)).collect();
     // (`#![crate_type = "proc-macro"]`)
     let proc_macro_crate = inner.iter().any(|&(n, inp)| n == "crate_type" && crate::cfg::blank_comments(inp).trim().strip_prefix('=').and_then(str_value).is_some_and(|v| v == "proc-macro"));
+    let lint_level = |n, inp: &str, names: &[&str]| {
+        if !matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
+            return None;
+        }
+        let list = inp.trim().strip_prefix('(')?.strip_suffix(')')?;
+        attr_entries(list).iter().any(|e| names.contains(&e.trim())).then_some(n)
+    };
     // (a lint's level at the crate: the last of its inner attributes that names it, or a group of it)
     let crate_level = |names: &[&str]| -> Option<&str> {
         let mut level = None;
         for &(n, inp) in &inner {
-            if matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
-                let list = inp.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or("");
-                if attr_entries(list).iter().any(|e| names.contains(&e.trim())) {
-                    level = Some(n);
-                }
-            }
+            level = lint_level(n, inp, names).or(level);
         }
         level
     };
@@ -6238,8 +6236,34 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         })
     };
     let outside_unsafe_denied = edition >= 2024 || matches!(crate_level(&["unsafe_attr_outside_unsafe", "rust_2024_compatibility"]), Some("deny" | "forbid")) && !lowered();
-    // (`unused_attributes` denied at the crate, by itself or a group)
-    let unused_attributes_denied = matches!(crate_level(&["unused_attributes", "unused", "warnings"]), Some("deny" | "forbid"));
+    let apply_unused = |levels: &mut parens::Levels, name: &str, input: &str| {
+        if input.contains("unused") || input.contains("warnings") {
+            let input = crate::cfg::blank_comments(input);
+            let attr: String = name.chars().chain(input.chars().filter(|c| !c.is_whitespace())).collect();
+            // Configuring cfg_attr can leave several attributes within the original brackets.
+            for (level, names) in attr_entries(&attr).into_iter().filter_map(|attr| lint_attr(attr, "unused_attributes")) {
+                parens::apply(levels, level, names);
+            }
+        }
+    };
+    // A hoist mark identifies the written line. A declaration name breaks ties when that
+    // line contains several copies of an identical attribute.
+    fn written_item_name(text: &str) -> Option<&str> {
+        let head = &text[leading_attrs(text).len()..];
+        let end = head.find(['{', ';']).unwrap_or(head.len());
+        let idents: Vec<_> = lexer::tokenize(head[..end].as_bytes()).into_iter()
+            .filter_map(|(kind, a, b)| (kind == 0).then_some((a as u32, b as u32))).collect();
+        lexer::prelude_item_name(head, &idents, true, None)
+    }
+    let mut unused_levels = (1, false);
+    for &(name, input) in &inner {
+        apply_unused(&mut unused_levels, name, input);
+    }
+    let unused_attributes_denied = parens::denied(unused_levels);
+    let around = std::cell::OnceCell::new();
+    let written_lines = std::cell::OnceCell::new();
+    let hoisted = std::cell::OnceCell::new();
+    let mut used_origins = FxSet::default();
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
@@ -6265,7 +6289,12 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     // (whether the source has an attribute at all: the scans of attributes inside items and anywhere are not run
     // otherwise)
     let any_attr = has_byte(src0.as_bytes(), b'#');
+    let module_error = (any_attr || expanded_lints.is_some())
+        .then(|| crate_only_attr_on_module(lint_source, cfg, unused_levels)).flatten();
     for it in items {
+        if let Some((_, msg)) = module_error.as_ref().filter(|(line, _)| *line < it.line) {
+            return Some(msg.clone());
+        }
         let text = &split[it.start..it.end];
         // (an attribute inside the item: a variant's, a parameter's; reported after the item's own)
         // (read where it can be: an enum's body, by its first words, and a fn's signature with a `#` in it, not the fn's
@@ -6273,7 +6302,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         let nested = any_attr.then(|| {
             let word = |k: usize| it.idents.get(k).map_or("", |&(a, e)| split.get(a as usize..e as usize).unwrap_or(""));
             // (an extern block's items' attributes, `extern "C" { #[link_ordinal(1)] fn f(); }`: those at each item's start)
-            if (0..6).any(|k| word(k) == "extern") && text.contains("#[") {
+            if (0..6).any(|k| word(k) == "extern") && text.contains('#') {
                 if let Some(b) = text.find('{') {
                     let mut k = b + 1;
                     loop {
@@ -6292,7 +6321,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
                 }
             }
             if (0..3).any(|k| word(k) == "enum") {
-                return text.contains("#[").then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
+                return text.contains('#').then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
             }
             let (mut sig_end, mut hash) = (text.len(), false);
             for (i, &c) in text.as_bytes().iter().enumerate() {
@@ -6306,7 +6335,8 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         });
         let nested = nested.flatten();
         let nested = nested.map(|(at, msg)| format!("{}:1: {msg}", it.line + text[..at].matches('\n').count()));
-        if !text.trim_start().starts_with("#[") {
+        let trimmed = text.trim_start();
+        if !trimmed.starts_with('#') || !attribute_open(trimmed.as_bytes(), 0).is_some_and(|(_, inner)| !inner) {
             if nested.is_some() {
                 return nested;
             }
@@ -6315,6 +6345,80 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
         let attrs = leading(text);
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
+            // An outer spelling of a crate-only attribute is an unused_attributes lint.
+            if CRATE_ONLY_ATTRS.contains(&name) {
+                let mut levels = unused_levels;
+                let row = line();
+                let moved = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row);
+                let written_row = moved.unwrap_or(row);
+                let scopes = around.get_or_init(|| parens::levels_around(lint_source, 0, "unused_attributes", false).unwrap_or_default());
+                if !scopes.is_empty() {
+                    let lines: &Vec<_> = written_lines.get_or_init(|| {
+                        std::iter::once(0).chain(lint_source.match_indices('\n').map(|(i, _)| i + 1)).collect()
+                    });
+                    if let Some(&start) = lines.get(written_row - 1) {
+                        let original = lint_source[start..].split('\n').next().unwrap_or("");
+                        let col = if moved.is_some() {
+                            let attr = text[at..].split(['\n', ']']).next().unwrap_or("").trim_end();
+                            let mut matches = original.match_indices(attr).map(|(col, _)| col)
+                                .filter(|&col| !used_origins.contains(&(written_row, col)));
+                            let first = matches.next();
+                            if let Some(second) = matches.next() {
+                                let lowered_name = written_item_name(&text[at..]);
+                                first.into_iter().chain([second]).chain(matches).find(|&col| {
+                                    let Some(name) = written_item_name(&lint_source[start + col..]) else { return false };
+                                    lowered_name.is_some_and(|lowered| lowered == name
+                                        || lowered.strip_prefix(name).is_some_and(|suffix| suffix.starts_with("__h")))
+                                }).or(first)
+                            } else {
+                                first
+                            }
+                        } else {
+                            let lowered = split[..it.start + at].rsplit('\n').next().unwrap_or("");
+                            let column = map.fix_col(row as u32, lowered.chars().count() as u32) as usize;
+                            original.char_indices().nth(column).map(|(col, _)| col)
+                        };
+                        if let Some(col) = col {
+                            used_origins.insert((written_row, col));
+                            parens::apply_surrounding(&mut levels, scopes, start + col);
+                        }
+                    }
+                }
+                for &(_, lint, input) in &attrs {
+                    apply_unused(&mut levels, lint, input);
+                }
+                // An item's own inner lint attributes also govern its outer attributes.
+                let body = if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+                    // Split headers stop at the opening brace, before their inner attributes.
+                    Some(it.end)
+                } else {
+                    let tokens = lexer::tokenize(text.as_bytes());
+                    let token = |k| { let (_, a, b) = tokens[k]; &text[a..b] };
+                    if tokens.last().is_some_and(|&(_, a, b)| &text[a..b] == "}") {
+                        let mut depth = 0;
+                        (0..tokens.len()).rev().find(|&k| match token(k) {
+                            "}" => { depth += 1; false }
+                            "{" => { depth -= 1; depth == 0 }
+                            _ => false,
+                        }).filter(|&body| {
+                            let header = leading_attrs(text).len();
+                            extern_block(text.as_bytes(), header)
+                                || (0..body).any(|k| tokens[k].1 >= header && token(k) == "fn" && tokens.get(k + 1).is_some_and(|t| t.0 == 0))
+                        }).map(|k| it.start + tokens[k].2)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(body) = body {
+                    let body = &split[body..];
+                    for (_, lint, input) in leading(body).into_iter().take_while(|&(pos, _, _)| attribute_open(body.as_bytes(), pos).is_some_and(|(_, inner)| inner)) {
+                        apply_unused(&mut levels, lint, input);
+                    }
+                }
+                if parens::denied(levels) {
+                    return Some(crate_only_attr_msg(written_row, name));
+                }
+            }
             // (`#[test]` on what is no free fn, `--test` or not, at the attribute: rustc's test macro; a macro call's is
             // a warning)
             if name == "test" && input.trim().is_empty() && !test_target(text, it.kind) {
@@ -6364,8 +6468,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             if !check(name, input) {
                 return Some(report(text, it.line, at, name, input));
             }
-            // (a parse error, as a merge's diff marker, comes first in rustc)
-            if standalone && unknown(name) && !text.contains("<<<<<<<") {
+            // Check trivia-spelled unknown attributes in the written source, where macro
+            // arguments can be distinguished from the attributes they expand into.
+            if standalone && unknown(name) && text[at..].starts_with("#[") && !text.contains("<<<<<<<") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: cannot find attribute `{name}` in this scope"));
             }
@@ -6474,6 +6579,9 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             return nested;
         }
     }
+    if let Some((_, msg)) = module_error {
+        return Some(msg);
+    }
     if standalone && any_attr { unknown_attr_anywhere(src0, &unknown) } else { None }
 }
 
@@ -6500,6 +6608,16 @@ fn has_byte(b: &[u8], x: u8) -> bool {
 /// An integer type a `repr` may name: an enum's
 fn int_repr(h: &str) -> bool {
     matches!(h, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+/// The identifier token of an attribute path, skipping a contiguous raw prefix.
+fn attribute_ident(b: &[u8], tokens: &[(u8, usize, usize)], at: usize) -> usize {
+    if let Some(&[(_, a, z), (_, h, e), (0, n, _)]) = tokens.get(at..at + 3) {
+        if &b[a..z] == b"r" && z == h && &b[h..e] == b"#" && e == n {
+            return at + 2;
+        }
+    }
+    at
 }
 
 /// An attribute inside an item that rustc rejects where it is (at its offset in the text, with rustc's message): on an
@@ -6567,13 +6685,18 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
             k = matching(k)? + 1;
             continue;
         }
-        if t(k) == b"#" && t(k + 1) == b"[" && is_id(k + 2) && t(k + 3) != b":" {
+        if t(k) == b"#" && t(k + 1) == b"[" {
             let e = matching(k + 1)?;
-            let name = String::from_utf8_lossy(t(k + 2)).into_owned();
+            let ident = attribute_ident(b, &toks, k + 2);
+            if !is_id(ident) || t(ident + 1) == b":" {
+                k = e + 1;
+                continue;
+            }
+            let name = String::from_utf8_lossy(t(ident)).into_owned();
             let at = toks[k].1;
             if kw == b"enum" {
-                let hint = (name == "repr" && t(k + 3) == b"(").then(|| matching(k + 3)).flatten();
-                let hint = hint.map(|c| (k + 4..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
+                let hint = (name == "repr" && t(ident + 1) == b"(").then(|| matching(ident + 1)).flatten();
+                let hint = hint.map(|c| (ident + 2..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
                 let shown = match &hint {
                     Some(h) => match attr_entries(h).into_iter().find(|h| int_repr(h)) {
                         Some(i) => format!("repr({i})"),
@@ -6609,6 +6732,7 @@ fn unknown_attr_anywhere(src: &str, unknown: &dyn Fn(&str) -> bool) -> Option<St
         .filter(|&(i, _)| {
             let Some(r) = crate::cfg::trim_trivia(&src[i + 1..]).strip_prefix('[') else { return false };
             let r = crate::cfg::trim_trivia(r);
+            let r = r.strip_prefix("r#").unwrap_or(r);
             let n = &r[..r.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(r.len())];
             unknown(n)
         })
@@ -6675,9 +6799,10 @@ fn unknown_attr_anywhere(src: &str, unknown: &dyn Fn(&str) -> bool) -> Option<St
         if t(o) != b"[" || !is_id(o + 1) {
             continue;
         }
-        let name = t(o + 1);
+        let ident = attribute_ident(b, &toks, o + 1);
+        let name = t(ident);
         // (one with nothing after it, `{ #[foo] }`, is rustc's parse error first)
-        if t(o + 2) == b":" || bound.contains(name) || close[o] == usize::MAX || matches!(t(close[o] + 1), b"}" | b"") {
+        if t(ident + 1) == b":" || bound.contains(name) || close[o] == usize::MAX || matches!(t(close[o] + 1), b"}" | b"") {
             continue;
         }
         let name = String::from_utf8_lossy(name);
@@ -11555,16 +11680,12 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
 fn leading_attrs(t: &str) -> &str {
     let b = t.as_bytes();
     let mut i = 0;
-    while b.get(i) == Some(&b'#') {
-        // Macro expansion can spell an outer attribute as `# [doc = "..."]`.
-        let open = skip_space(b, i + 1);
-        if b.get(open) != Some(&b'[') {
-            break;
-        }
+    while let Some((open, false)) = attribute_open(b, i) {
         let Some(close) = attr_close(b, open) else { return t };
         i = skip_space(b, close + 1);
     }
     &t[..i]
+
 }
 
 /// The lint attributes of an item's text that name the lint n of the `unused` group (`unused_variables`; or `unused`,
@@ -11598,6 +11719,17 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
     out
 }
 
+/// The opening bracket of an attribute at `#` and whether the attribute is inner.
+fn attribute_open(b: &[u8], at: usize) -> Option<(usize, bool)> {
+    if b.get(at) != Some(&b'#') {
+        return None;
+    }
+    let next = skip_space(b, at + 1);
+    let inner = b.get(next) == Some(&b'!');
+    let open = if inner { skip_space(b, next + 1) } else { next };
+    (b.get(open) == Some(&b'[')).then_some((open, inner))
+}
+
 /// The `]` of the attribute whose `[` is at b[i], past the literals inside (`#[doc = "]"]`)
 fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
     let mut d = 0i32;
@@ -11625,7 +11757,12 @@ fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
 /// `warnings`, 4 (a level 0 that is `warn`)
 fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
-    let lints: Vec<&str> = rest.trim_end_matches(')').split(',').filter(|l| *l == n || matches!(*l, "unused" | "warnings")).collect();
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    // A reason is a separate meta item and its string can contain arbitrary commas.
+    let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
+        .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
+        .filter(|lint| *lint == n || matches!(*lint, "unused" | "warnings"))
+        .collect();
     let level = match name {
         _ if lints.is_empty() => return None,
         "allow" | "expect" | "warn" => 0,
@@ -11643,19 +11780,11 @@ fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
 fn scope_end(b: &[u8], mut i: usize) -> usize {
     let mut d = 0i32;
     while i < b.len() {
+        if let Some(end) = literal_or_comment_end(b, i) {
+            i = end.max(i + 1);
+            continue;
+        }
         match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
             b'(' | b'[' | b'{' => d += 1,
             b')' | b']' | b'}' => {
                 d -= 1;
@@ -11663,7 +11792,7 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
                     return i;
                 }
                 if d == 0 && b[i] == b'}' {
-                    let j = (i + 1..b.len()).find(|&j| !b[j].is_ascii_whitespace()).unwrap_or(b.len());
+                    let j = skip_space(b, i + 1);
                     let goes_on = matches!(b.get(j), Some(b';' | b',' | b'.' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'&' | b'^'))
                         || b[j..].starts_with(b"else")
                         || b[j..].starts_with(b"as ");

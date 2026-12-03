@@ -608,6 +608,7 @@ check-pass	attributes/cfg-attr-feature-gate-and-rustc-dummy.rs
 compile-fail	attributes/check-cfg_attr-ice.rs
 compile-fail	attributes/cold-attribute-application-54044.rs
 compile-fail	attributes/crate-name-empty.rs
+compile-fail	attributes/crate-only-as-outer.rs
 compile-fail	attributes/crate-type-delimited.rs
 compile-fail	attributes/crate-type-empty.rs
 compile-fail	attributes/crate-type-macro-empty.rs
@@ -4598,6 +4599,7 @@ check-pass	lint/lint-level-macro-def.rs
 compile-fail	lint/lint-malformed.rs
 compile-fail	lint/lint-match-arms-2.rs
 compile-fail	lint/lint-match-arms.rs
+compile-fail	lint/lint-misplaced-attr.rs
 check-pass	lint/lint-missing-copy-implementations-allow.rs
 check-pass	lint/lint-missing-doc-test.rs
 compile-fail	lint/lint-non-camel-case-types.rs
