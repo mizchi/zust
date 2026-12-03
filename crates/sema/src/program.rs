@@ -7858,6 +7858,28 @@ impl Program {
                     }
                     return boolean(rv != 0);
                 }
+                if cmp && let (Some((lhs, lt)), Some((rhs, rt))) = (float_literal(l), float_literal(r)) {
+                    if let (Some(lt), Some(rt)) = (lt, rt) && lt != rt {
+                        return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(lt), self.tn(rt)));
+                    }
+                    let bad_literal = |_| "not a float constant".to_string();
+                    // Parse at the operand type's precision, including when only one literal has a suffix.
+                    let order = if lt.or(rt) == Some(Ty::F32) {
+                        lhs.parse::<f32>().map_err(bad_literal)?.partial_cmp(&rhs.parse::<f32>().map_err(bad_literal)?)
+                    } else {
+                        lhs.parse::<f64>().map_err(bad_literal)?.partial_cmp(&rhs.parse::<f64>().map_err(bad_literal)?)
+                    };
+                    use std::cmp::Ordering::{Equal, Greater, Less};
+                    return boolean(match op {
+                        "==" => order == Some(Equal),
+                        "!=" => order != Some(Equal),
+                        "<" => order == Some(Less),
+                        "<=" => matches!(order, Some(Less | Equal)),
+                        ">" => order == Some(Greater),
+                        ">=" => matches!(order, Some(Greater | Equal)),
+                        _ => unreachable!(),
+                    });
+                }
                 // (the operands' common type, read before they are evaluated: in `(4 / ((!0 >> 7) + 1)) & 7u8` the
                 // left one is a u8 too; a shift's right operand is its own)
                 let common = if shift { ow.or_else(|| self.static_ty(l)) } else { ow.or_else(|| self.static_ty(l)).or_else(|| self.static_ty(r)) };
@@ -11856,6 +11878,40 @@ impl Program {
         }
         seen
     }
+}
+
+/// A decimal float literal and its explicit suffix, through parentheses and unary negation.
+fn float_literal(mut expr: &crate::parse::Expr) -> Option<(String, Option<Ty>)> {
+    use crate::parse::Expr;
+    let mut negative = false;
+    while let Expr::Unary(op, inner, _) = strip_parens(expr) {
+        if op != "-" {
+            return None;
+        }
+        negative = !negative;
+        expr = inner;
+    }
+    let Expr::Lit(text, _) = strip_parens(expr) else { return None };
+    if !text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || text.starts_with("0x") || text.starts_with("0b") || text.starts_with("0o")
+    {
+        return None;
+    }
+    let (digits, suffix) = if let Some(s) = text.strip_suffix("f32") {
+        (s, Some(Ty::F32))
+    } else if let Some(s) = text.strip_suffix("f64") {
+        (s, Some(Ty::F64))
+    } else if text.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '_').starts_with(['.', 'e', 'E']) {
+        (text.as_str(), None)
+    } else {
+        return None;
+    };
+    let mut result = String::with_capacity(digits.len() + usize::from(negative));
+    if negative {
+        result.push('-');
+    }
+    result.extend(digits.chars().filter(|&ch| ch != '_'));
+    Some((result, suffix))
 }
 
 /// Integer, bool, char and byte literals (`0x1F_u8` / `true` / `'a'` / `b'a'`)
