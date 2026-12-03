@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796285241025,
+  "lastUpdate": 1796285244833,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -236127,6 +236127,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5713,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "850a492282af60bbbffd7b7409f56c4cc6b9b932",
+          "message": "Diagnose deny-level outer crate-only attributes (#671)\n\n* Diagnose deny-level outer crate-only attributes\n\n* Apply warnings levels only to warn-level attribute lints\n\n* Honor enclosing lint levels for crate-only attributes\n\n* Carry function lint levels into hoisted nested items\n\n* Track attributed blocks and repeated hoist origins\n\n* Use Rust statement boundaries for inherited lint scopes\n\n* Normalize raw lint names and retain item-local overrides\n\n* Apply every configured lint attribute in enclosing scopes\n\n* Preserve container lint levels and parse lint reasons correctly\n\n* Recognize trivia between tokens in lint attributes\n\n* Apply foreign-block inner levels to outer attributes\n\n* Keep expanded lint scopes through module flattening",
+          "timestamp": "2026-12-03T17:00:17+09:00",
+          "tree_id": "466025f9df3abaa1df82b6252adecf28d1f79000",
+          "url": "https://github.com/mizchi/zust/commit/850a492282af60bbbffd7b7409f56c4cc6b9b932"
+        },
+        "date": 1796285244310,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2044,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1629,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
             "unit": "tests"
           }
         ]
