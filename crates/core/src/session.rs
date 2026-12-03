@@ -6233,6 +6233,15 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
             }
         }
     };
+    // A hoist mark identifies the written line. A declaration name breaks ties when that
+    // line contains several copies of an identical attribute.
+    fn written_item_name(text: &str) -> Option<&str> {
+        let head = &text[leading_attrs(text).len()..];
+        let end = head.find(['{', ';']).unwrap_or(head.len());
+        let idents: Vec<_> = lexer::tokenize(head[..end].as_bytes()).into_iter()
+            .filter_map(|(kind, a, b)| (kind == 0).then_some((a as u32, b as u32))).collect();
+        lexer::prelude_item_name(head, &idents, true, None)
+    }
     let mut unused_levels = (1, false);
     for &(name, input) in &inner {
         apply_unused(&mut unused_levels, name, input);
@@ -6241,6 +6250,7 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
     let around = std::cell::OnceCell::new();
     let written_lines = std::cell::OnceCell::new();
     let hoisted = std::cell::OnceCell::new();
+    let mut used_origins = FxSet::default();
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
@@ -6331,13 +6341,26 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], map: &crate::srcma
                         let original = src0[start..].split('\n').next().unwrap_or("");
                         let col = if moved.is_some() {
                             let attr = text[at..].split(['\n', ']']).next().unwrap_or("").trim_end();
-                            original.find(attr).filter(|_| !attr.is_empty())
+                            let mut matches = original.match_indices(attr).map(|(col, _)| col)
+                                .filter(|&col| !used_origins.contains(&(written_row, col)));
+                            let first = matches.next();
+                            if let Some(second) = matches.next() {
+                                let lowered_name = written_item_name(&text[at..]);
+                                first.into_iter().chain([second]).chain(matches).find(|&col| {
+                                    let Some(name) = written_item_name(&src0[start + col..]) else { return false };
+                                    lowered_name.is_some_and(|lowered| lowered == name
+                                        || lowered.strip_prefix(name).is_some_and(|suffix| suffix.starts_with("__h")))
+                                }).or(first)
+                            } else {
+                                first
+                            }
                         } else {
                             let lowered = split[..it.start + at].rsplit('\n').next().unwrap_or("");
                             let column = map.fix_col(row as u32, lowered.chars().count() as u32) as usize;
                             original.char_indices().nth(column).map(|(col, _)| col)
                         };
                         if let Some(col) = col {
+                            used_origins.insert((written_row, col));
                             parens::apply_surrounding(&mut levels, scopes, start + col);
                         }
                     }
@@ -11677,19 +11700,11 @@ fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
 fn scope_end(b: &[u8], mut i: usize) -> usize {
     let mut d = 0i32;
     while i < b.len() {
+        if let Some(end) = literal_or_comment_end(b, i) {
+            i = end.max(i + 1);
+            continue;
+        }
         match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
             b'(' | b'[' | b'{' => d += 1,
             b')' | b']' | b'}' => {
                 d -= 1;
@@ -11697,7 +11712,7 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
                     return i;
                 }
                 if d == 0 && b[i] == b'}' {
-                    let j = (i + 1..b.len()).find(|&j| !b[j].is_ascii_whitespace()).unwrap_or(b.len());
+                    let j = skip_space(b, i + 1);
                     let goes_on = matches!(b.get(j), Some(b';' | b',' | b'.' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'&' | b'^'))
                         || b[j..].starts_with(b"else")
                         || b[j..].starts_with(b"as ");

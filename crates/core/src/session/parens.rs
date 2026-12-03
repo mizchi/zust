@@ -509,8 +509,8 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
 /// or statement they are written on, which the items' text does not show, read from the source as written past its
 /// literals and comments: one on a `mod` (its header is gone from the flattened text), an `impl` or a `trait` (their
 /// members are items of their own), or an inner one past the crate's head. For unused_attributes also read
-/// function scopes, for nested items moved out of their enclosing function by hoisting. Each keeps the byte range
-/// of its block and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
+/// function and statement scopes, for nested items moved out of their enclosing blocks by hoisting. Each keeps
+/// the byte range of its scope and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
 /// mod x;`) and an unknown scope should suppress the lint.
 pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
@@ -584,6 +584,12 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                         }
                     }
                     if !word(j, "fn") {
+                        let end = super::scope_end(b, j);
+                        if j < end {
+                            out.push(ScopedLevel {
+                                attr: offset + at, start: offset + j, end: offset + end, level, names,
+                            });
+                        }
                         continue;
                     }
                 }

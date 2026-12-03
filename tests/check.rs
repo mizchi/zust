@@ -1164,6 +1164,13 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), None);
     assert_eq!(check("#[deny(unused_attributes)] fn main() { #[crate_name = \"example\"] fn nested() {} nested(); }"), error(1));
     assert_eq!(check("#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn main() { #[deny(unused_attributes)] #[crate_name = \"example\"] fn nested() {} nested(); }"), error(2));
+    let siblings = "#![deny(unused_attributes)]\n#[allow(unused_attributes)] fn a() { #[crate_name = \"same\"] fn child_a() {} child_a(); } fn b() { #[crate_name = \"same\"] fn child_b() {} child_b(); }\nfn main() { a(); b(); }";
+    assert_eq!(check(siblings), error(2));
+    assert_eq!(check(&siblings.replace("child_b", "child_a")), error(2));
+    let block = "#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] { #[crate_name = \"example\"] fn nested() {} nested(); } }";
+    assert_eq!(check(block), None);
+    assert_eq!(check(&block.replace("allow(unused_attributes)", "deny(unused_attributes)")), error(2));
+    assert_eq!(check("#![deny(unused_attributes)]\nfn main() { #[allow(unused_attributes)] if false {} /* branch */ else { #[crate_name = \"example\"] fn nested() {} nested(); } }"), None);
 }
 
 #[test]
