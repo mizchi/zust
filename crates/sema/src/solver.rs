@@ -1232,6 +1232,20 @@ impl Solver<'_> {
         let d = self.prog.method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
             Some(Ty::Ref(_, t)) if !self.prog.has_param(*t) && *t != Ty::Struct(sid) => self.known(*t),
+            // (a target that names the impl's parameters, `impl<A: Array> Deref for SmallVec<A> { type Target =
+            // [A::Item]; }`, of a known instance: with the instance's arguments)
+            Some(Ty::Ref(_, t)) if !matches!(t, Ty::Param(_)) && matches!(self.shape[r as usize], Some(Shape::Known(_))) && !self.prog.has_param(Ty::Struct(sid)) => {
+                let sig = &self.prog.sigs[d.unwrap() as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                let full = sig
+                    .self_ty
+                    .filter(|&st| crate::traits::mtch(self.prog, st, Ty::Struct(sid), &mut sol, false, 0))
+                    .and_then(|_| sol.iter().copied().collect::<Option<Vec<Ty>>>());
+                match full.map(|f| self.prog.subst(*t, &f)) {
+                    Some(x) if !self.prog.has_param(x) && x != Ty::Struct(sid) => self.known(x),
+                    _ => self.var(),
+                }
+            }
             Some(Ty::Ref(_, Ty::Param(i))) => {
                 let vars = self.adt_view(v, self.prog.base_of(sid));
                 match d.and_then(|d| self.deref_arg(d, *i)).and_then(|k| vars.get(k)) {

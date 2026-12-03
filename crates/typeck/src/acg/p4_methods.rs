@@ -1851,6 +1851,21 @@ impl Cx<'_> {
                 let small = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, one);
                 (Some(self.b.ins().select(small, one, p)), t)
             }
+            // (None past the type's highest power of two, `1 << (bits - 1)`)
+            "checked_next_power_of_two" => {
+                let one = self.iconst_t(ct, 1);
+                let xm = self.b.ins().isub(a, one);
+                let lz = self.b.ins().clz(xm);
+                let bits = self.iconst_t(ct, t.bits() as i64);
+                let sh = self.b.ins().isub(bits, lz);
+                let p = self.b.ins().ishl(one, sh);
+                let small = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, one);
+                let v = self.b.ins().select(small, one, p);
+                let top_sh = self.iconst_t(ct, t.bits() as i64 - 1);
+                let top = self.b.ins().ishl(one, top_sh);
+                let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, top);
+                self.option_if(v, t, bad)?
+            }
             // (0 and negative numbers panic: a negative signed value is treated as 0 and left to ilog's panic)
             "ilog2" => {
                 let lz = self.b.ins().clz(a);
@@ -2112,7 +2127,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
-    "next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
+    "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",

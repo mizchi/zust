@@ -167,6 +167,8 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
         Some(t) => t,
         None => s4.to_string(),
     };
+    // (`I::Output` under an `I: SliceIndex<X>` bound: with the bound's argument, which chooses the impl)
+    let text = crate::slice_index::qualify_outputs(&text).unwrap_or(text);
     Ok(Prep { text, moved })
 }
 

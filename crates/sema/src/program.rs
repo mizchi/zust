@@ -4377,6 +4377,12 @@ impl Program {
     }
 
     /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
+    /// An impl of the program's trait tr for arrays or slices is for t: `impl<T, const N: usize> Array for [T; N]` is
+    /// `[u8; 2]`'s (smallvec), `impl Tr for [u8; 4]` is not
+    fn slice_impl_fits(&self, t: Ty, tr: &str) -> bool {
+        self.slice_impls.iter().any(|(pt, ptr, n)| ptr == tr && self.match_ty(*pt, t, &mut vec![None; (*n).max(1)]))
+    }
+
     fn prim_has(&self, t: Ty, tr: &str) -> bool {
         let k = (t, tr.to_string());
         self.prim_impls.contains(&k) && !self.prim_ref_only.contains(&k)
@@ -5043,12 +5049,13 @@ impl Program {
                 tr == "Sized"
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
+                    || self.slice_impl_fits(t, tr)
             }
             Ty::Str => {
                 matches!(tr, "Display" | "Debug" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord")
                     || self.prim_has(Ty::Str, tr)
             }
-            Ty::Slice(e) => matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr),
+            Ty::Slice(e) => (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr)) || self.slice_impl_fits(t, tr),
             // (`dyn Tr` implements Tr, and the other traits written in it: `dyn Tr + Send`; the bindings of
             // `dyn Tr<Y = T>` must meet the bounds of `type Y: B;`)
             Ty::Dyn(d) => d.split('+').any(|p| {
@@ -6652,6 +6659,11 @@ impl Program {
                     if let Some(t) = self.assoc_of_targs(bt, tr, &args, name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name)) {
                         return Ok(t);
                     }
+                }
+                // (a parameter bounded by std's SliceIndex, `<I as SliceIndex<[T]>>::Output`: the impls for one index type
+                // differ only in the argument (`usize` indexes any `[T]`), so the projection keeps it for subst)
+                if tr.rsplit("::").next() == Some("SliceIndex") && name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name) == "Output" && self.has_param(bt) && args.len() == 1 {
+                    return Ok(self.slice_index_output(bt, args[0]));
                 }
                 // (as before the arguments were kept: by the self type alone)
                 let by_self = r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string()));
@@ -8746,6 +8758,13 @@ impl Program {
 
     pub fn is_placeholder(&self, sid: u32) -> bool {
         self.structs.any_placeholder.load(std::sync::atomic::Ordering::Relaxed) && self.structs[sid as usize].placeholder.is_some()
+    }
+
+    /// `<i as SliceIndex<s>>::Output` of an index type not known yet (a parameter, or its placeholder in a generic
+    /// body checked as written): the projection with its trait's argument, which subst normalizes once i is known
+    pub fn slice_index_output(&self, i: Ty, s: Ty) -> Ty {
+        let tup = self.instantiate(self.tuple_base(2), vec![i, s]).map(Ty::Struct).unwrap_or(Ty::Unit);
+        Ty::Assoc(intern_assoc(AssocTy { base: tup, name: format!("{}SliceIndex#Output", crate::ast_types::TARGS_PREFIX) }))
     }
 
     pub fn tuple_base(&self, n: usize) -> u32 {

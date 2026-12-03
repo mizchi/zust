@@ -4648,7 +4648,7 @@ impl Cx<'_> {
             },
             // `&v[a..b]`: スライス (文字列なら &str)
             Expr::Ref(m, x) if matches!(strip_paren(x), Expr::Index(_, ix, _) if matches!(&**ix, Expr::Range(..))) => {
-                let Expr::Index(b, _, _) = strip_paren(x) else { unreachable!() };
+                let Expr::Index(b, ix, _) = strip_paren(x) else { unreachable!() };
                 let mut t = self.peek(b)?;
                 while let Ty::Ref(_, i) = t {
                     if t.is_fat() {
@@ -4657,6 +4657,13 @@ impl Cx<'_> {
                     t = *i;
                 }
                 let m = *m;
+                // (a struct's own `Index` for the range: what its `index` gives)
+                if let Ty::Struct(sid) = t
+                    && self.vec_fields(sid).is_none()
+                    && let Some(out) = self.own_range_index(b, ix)
+                {
+                    return Some(Ty::Ref(m, intern(out)));
+                }
                 match t {
                     // (through a Box, `b.dict[a..b]` with `dict: Box<[u8; N]>` (miniz_oxide))
                     Ty::Box(Ty::Array(e, _) | Ty::Slice(e)) => Some(Ty::Ref(m, intern(Ty::Slice(*e)))),

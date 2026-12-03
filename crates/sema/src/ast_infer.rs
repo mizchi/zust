@@ -76,6 +76,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "wrapping_add_signed"
             | "checked_add_signed"
             | "next_power_of_two"
+            | "checked_next_power_of_two"
             | "isqrt"
             | "try_into"
             | "checked_abs"
@@ -2665,6 +2666,19 @@ impl Inf<'_> {
                 }
             }
         }
+        // (a Range value indexing a base whose type is not known yet, `(**self)[index]` through a Deref impl in an
+        // instance of `impl<I: SliceIndex<[T]>> Index<I>` (smallvec): not a usize; the base's type decides later)
+        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && self.resolve(d).is_none() && self.is_range_value(i) {
+            return self.var();
+        }
+        // (an index of a type parameter bounded by std's SliceIndex, in the generic body itself: a usize or a range,
+        // by the instance; what it gives is the bound's `Output`, not known here)
+        if let Some(Ty::Param(g)) = self.resolve(i)
+            && self.gen_root.and_then(|f| self.prog.sigs[f as usize].generics.get(g as usize)).is_some_and(|(_, bs)| bs.iter().any(|b| b.trim_start().starts_with("SliceIndex<") || b.contains("::SliceIndex<")))
+        {
+            RANGE_VALUES.store(true, std::sync::atomic::Ordering::Relaxed);
+            return self.var();
+        }
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
@@ -5071,7 +5085,7 @@ impl Inf<'_> {
                 self.option_of(rv)
             }
             "leading_ones" | "trailing_ones" => self.known(Ty::U32),
-            "checked_abs" | "checked_neg" => self.option_of(rv),
+            "checked_abs" | "checked_neg" | "checked_next_power_of_two" => self.option_of(rv),
             "checked_ilog10" => {
                 let digits = self.known(Ty::U32);
                 self.option_of(digits)

@@ -1,0 +1,9 @@
+fn main() {
+    println!("{:?} {:?} {:?}", 5usize.checked_next_power_of_two(), 200u8.checked_next_power_of_two(), 0u32.checked_next_power_of_two());
+    println!("{:?} {:?} {:?}", 128u8.checked_next_power_of_two(), 129u8.checked_next_power_of_two(), u64::MAX.checked_next_power_of_two());
+    println!("{:?} {:?}", (1u128 << 127).checked_next_power_of_two(), ((1u128 << 127) + 1).checked_next_power_of_two());
+    println!("{} {}", 5usize.next_power_of_two(), 64u8.next_power_of_two());
+    let a: Option<usize> = Some(5);
+    println!("{:?}", a.and_then(usize::checked_next_power_of_two));
+    println!("{:?}", Some(3u8).and_then(u8::checked_next_power_of_two).unwrap_or(0) + 1);
+}

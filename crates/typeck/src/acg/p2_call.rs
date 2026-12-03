@@ -7020,7 +7020,9 @@ impl Cx<'_> {
         // glue drops it in place through the pair)
         if self.prog.names[id as usize] == "__core_drop_in_place" && vals.len() == 1 {
             // (`*mut` only: `drop_in_place(p)` of a `*const` is E0308)
-            if let Ty::Ptr(true, t) = vals[0].1 {
+            // (and a `&mut` given where the `*mut` is taken, `ptr::drop_in_place(&mut self[..])` (smallvec's Drop): the
+            // same pair)
+            if let Ty::Ptr(true, t) | Ty::Ref(true, t) = vals[0].1 {
                 // (and of a pointer to a trait object, a slice or a str, an Rc's or an Arc's value: the pair, too)
                 if (t.is_dst_struct() || matches!(*t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) && tf_ok(*t, self) {
                     if !self.needs_drop(*t) {

@@ -3755,9 +3755,6 @@ fn map_on_array(src: &str) -> bool {
 fn slice_index_bound_selects_the_trait_and_its_impls() {
     let src = "use std::slice::SliceIndex; struct S<T>(Vec<T>); impl<T, I: SliceIndex<[T]>> std::ops::Index<I> for S<T> { type Output = I::Output; fn index(&self, i: I) -> &I::Output { &self.0[i] } }";
     let selected = select(src, &crate::lexer::split(src).unwrap());
-    for l in selected.lines().filter(|l| l.contains("SliceIndex")) {
-        eprintln!("SEL {l}");
-    }
     assert!(selected.contains("pub trait SliceIndex<T: ?Sized> {"));
     assert!(selected.contains("impl<T> SliceIndex<[T]> for usize {"));
     assert!(selected.contains("impl<T> SliceIndex<[T]> for RangeFull {"));

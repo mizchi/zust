@@ -104,7 +104,7 @@ const PRIM_UNARY: &[&str] = &[
     "is_ascii_digit", "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
     "is_ascii_whitespace", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control", "is_ascii",
     "to_ascii_uppercase", "to_ascii_lowercase", "count_ones", "count_zeros", "leading_zeros", "trailing_zeros",
-    "leading_ones", "trailing_ones", "is_power_of_two", "next_power_of_two", "swap_bytes", "reverse_bits", "to_be", "to_le",
+    "leading_ones", "trailing_ones", "is_power_of_two", "next_power_of_two", "checked_next_power_of_two", "swap_bytes", "reverse_bits", "to_be", "to_le",
     "signum", "is_positive", "is_negative", "abs", "unsigned_abs", "wrapping_neg", "wrapping_abs", "checked_neg",
     "checked_abs", "saturating_neg", "saturating_abs", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "isqrt", "ilog2",
     "ilog10", "sqrt", "floor", "ceil", "round", "trunc", "fract", "is_nan", "is_finite", "is_infinite", "exp", "ln",
