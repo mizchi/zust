@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796329077990,
+  "lastUpdate": 1796329083170,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -154744,6 +154744,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.871,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "79fdc2d286dfc960197fe79d1a6bd95eba1a874e",
+          "message": "#86: preserve doc-comment and comma spelling in macro stringification (#744)\n\n* #86: preserve macro argument spelling in stringify\n\n* Keep the stringify lookbehind on a UTF-8 boundary\n\n* Skip alias scanning in source without imports",
+          "timestamp": "2026-12-04T05:07:20+09:00",
+          "tree_id": "debd13b6898d221280279009f4128cec2bfb9679",
+          "url": "https://github.com/mizchi/zust/commit/79fdc2d286dfc960197fe79d1a6bd95eba1a874e"
+        },
+        "date": 1796329082530,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.743,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.389,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.797,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 67.235,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.786,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.632,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.407,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 367.118,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.723,
             "unit": "MiB"
           }
         ]
