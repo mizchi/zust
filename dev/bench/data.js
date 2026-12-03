@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796314030408,
+  "lastUpdate": 1796314034379,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -204331,6 +204331,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/80f28ef35b6356b91d78add379067d8f28645e8a"
         },
         "date": 1796312122799,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 67.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.769,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.81,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5c4c94799c02463c467ed1f8e8a0351455060ad4",
+          "message": "Diagnose discarded must-use values in tuples and standalone operations (#728)",
+          "timestamp": "2026-12-04T00:59:44+09:00",
+          "tree_id": "c931f3de069cf754246bae0677fb687fbc893754",
+          "url": "https://github.com/mizchi/zust/commit/5c4c94799c02463c467ed1f8e8a0351455060ad4"
+        },
+        "date": 1796314033937,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
