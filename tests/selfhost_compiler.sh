@@ -1,31 +1,60 @@
 #!/usr/bin/env bash
-# Final self-host step: compiles the whole compiler without syn / Cranelift (combined into one file by tests/selfhost/build_compiler.py)
-# with both rustc and zustc (session), compiles tests/probe / examples / tests/acg with the 2 resulting compilers, and checks
-#   - whether the .o files the 2 compilers output are the same bytes
-#   - whether the outputs of running them are the same
-# Further, the zustc-built compiler compiles itself (compiler_main.rs) once more (stage 2),
-# and it is checked that this gives the same .o as stage 1 (fixed point).
-set -uo pipefail
+# Build zustc with itself twice, compare the emitted objects, and run a
+# program compiled by both generations. The full test also compares against
+# the rustc-built bundle and bootstraps through Cranelift.
+set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release -q || exit 1
-out=out/selfhost
-mkdir -p "$out/cc/r" "$out/cc/c"
-python3 tests/selfhost/build_compiler.py > "$out/compiler_main.rs"
-rustc --edition 2024 -O -Awarnings "$out/compiler_main.rs" -o "$out/compiler_rustc" || exit 1
-# (Stage 1 is minclif: it should match the result of the built compiler (minclif inside too) compiling itself)
-if ! target/release/zustc --backend=minclif "$out/compiler_main.rs" -o "$out/compiler_zustc" -O; then
-  echo "FAIL compiler (zustc)"; exit 1
+
+case "${1:-}" in
+  ""|--bootstrap-only) ;;
+  *) echo "usage: $0 [--bootstrap-only]" >&2; exit 2 ;;
+esac
+bootstrap_only=${1:-}
+
+cargo build --release --bin zustc -q
+seed="${CARGO_TARGET_DIR:-target}/release/zustc"
+jobs=${SELFHOST_JOBS:-2}
+mkdir -p out/selfhost
+out=$(mktemp -d out/selfhost/compiler.XXXXXX)
+trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$out"; else echo "Self-host files: $out" >&2; fi' EXIT
+src="$out/compiler_main.rs"
+python3 tests/selfhost/build_compiler.py "$out" > "$src"
+
+echo "Building stage 1 with the Cargo-built zustc (minclif)"
+"$seed" --edition=2024 --backend=minclif --no-cache -j "$jobs" -O "$src" -o "$out/stage1"
+
+echo "Building stage 2 with stage 1"
+"$out/stage1" --edition=2024 --no-cache -j "$jobs" -O "$src" -o "$out/stage2"
+if ! cmp "$out/stage1.o" "$out/stage2.o"; then
+  echo "FAIL: stage 2 did not reproduce the stage 1 object" >&2
+  exit 1
 fi
+
+printf 'fn main() { println!("self-host {}", 6 * 7); }\n' > "$out/probe.rs"
+printf 'self-host 42\n' > "$out/probe.expected"
+for stage in stage1 stage2; do
+  "$out/$stage" --edition=2024 --no-cache -j "$jobs" -O "$out/probe.rs" -o "$out/$stage-probe"
+  "$out/$stage-probe" > "$out/$stage-probe.stdout"
+  diff -u "$out/probe.expected" "$out/$stage-probe.stdout"
+done
+echo "ok: stage 1 and stage 2 reproduce the same object and compile a runnable program"
+
+if [ "$bootstrap_only" = --bootstrap-only ]; then
+  exit 0
+fi
+
+rustc --edition 2024 -O -Awarnings "$src" -o "$out/reference"
+mkdir -p "$out/cc/r" "$out/cc/c"
 same=0; diff_o=0; diff_run=0; fail=0
 for f in tests/probe/*.rs examples/*.rs tests/acg/*.rs; do
   n=$(basename "$f" .rs)
   a="$out/cc/r/$n"; b="$out/cc/c/$n"
   ra=0; rb=0
-  "$out/compiler_rustc" "$f" -o "$a" 2> "$a.err" || ra=1
-  "$out/compiler_zustc" "$f" -o "$b" 2> "$b.err" || rb=1
-  if [ $ra -ne 0 ] || [ $rb -ne 0 ]; then
-    if [ $ra -ne $rb ] || ! cmp -s "$a.err" "$b.err"; then
-      echo "DIFF $n: build status differs"; fail=1
+  "$out/reference" --no-cache "$f" -o "$a" 2> "$a.err" || ra=$?
+  "$out/stage1" --no-cache "$f" -o "$b" 2> "$b.err" || rb=$?
+  if [ "$ra" -ne 0 ] || [ "$rb" -ne 0 ]; then
+    if [ "$ra" -ne "$rb" ] || ! cmp -s "$a.err" "$b.err"; then
+      echo "DIFF $n: build status or diagnostics differ"; fail=1
     fi
     continue
   fi
@@ -33,33 +62,21 @@ for f in tests/probe/*.rs examples/*.rs tests/acg/*.rs; do
     echo "DIFF $n: .o differs"; diff_o=$((diff_o + 1)); fail=1
     continue
   fi
-  oa=$("$a" < /dev/null 2>/dev/null; echo "exit $?")
-  ob=$("$b" < /dev/null 2>/dev/null; echo "exit $?")
-  if [ "$oa" != "$ob" ]; then
+  "$a" < /dev/null > "$a.stdout" 2> /dev/null || ra=$?
+  "$b" < /dev/null > "$b.stdout" 2> /dev/null || rb=$?
+  if [ "$ra" -ne "$rb" ] || ! cmp -s "$a.stdout" "$b.stdout"; then
     echo "DIFF $n: output differs"; diff_run=$((diff_run + 1)); fail=1
     continue
   fi
   same=$((same + 1))
 done
 echo "compiled by both compilers: $same same, $diff_o .o differ, $diff_run outputs differ"
-# Stage 2: compile itself with the zustc-built compiler
-if "$out/compiler_zustc" "$out/compiler_main.rs" -o "$out/compiler_zustc2" -O; then
-  if cmp -s "$out/compiler_zustc.o" "$out/compiler_zustc2.o"; then
-    echo "ok   stage 2: the zustc-built compiler reproduces itself ($(wc -c < "$out/compiler_zustc2.o") bytes .o)"
-  else
-    echo "DIFF stage 2: .o differs from stage 1"; fail=1
-  fi
-else
-  echo "FAIL stage 2 (compiler_zustc could not compile itself)"; fail=1
+
+echo "Bootstrapping through Cranelift"
+"$seed" --edition=2024 --backend=cranelift --no-cache -j "$jobs" -O "$src" -o "$out/cranelift"
+"$out/cranelift" --edition=2024 --no-cache -j "$jobs" -O "$src" -o "$out/cranelift-stage2"
+if ! cmp "$out/stage2.o" "$out/cranelift-stage2.o"; then
+  echo "FAIL: the Cranelift-built compiler emitted a different object" >&2
+  exit 1
 fi
-# Whether the compiler built with the Cranelift backend also outputs the same .o
-if target/release/zustc "$out/compiler_main.rs" -o "$out/compiler_clif" -O && "$out/compiler_clif" "$out/compiler_main.rs" -o "$out/compiler_clif2" -O; then
-  if cmp -s "$out/compiler_zustc.o" "$out/compiler_clif2.o"; then
-    echo "ok   the Cranelift-built compiler produces the same .o"
-  else
-    echo "DIFF the Cranelift-built compiler: .o differs"; fail=1
-  fi
-else
-  echo "FAIL the Cranelift-built compiler"; fail=1
-fi
-exit $fail
+exit "$fail"
