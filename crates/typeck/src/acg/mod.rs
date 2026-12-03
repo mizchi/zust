@@ -1101,7 +1101,7 @@ pub fn err_pos(e: &Expr) -> Sp {
 
 /// Where rustc points when a branch's value does not have the type of the branches before it (`if`/`else`, `match`
 /// arms): a block's tail, the last statement of a block without one (whose `;` made the block `()`), or the
-/// expression itself. SP when that has no position (an empty block): the caller's own position then
+/// expression itself. SP falls back to the caller's position if no branch position is available.
 pub fn branch_pos(e: &Expr) -> Sp {
     match e {
         Expr::Block(_, _, b) => block_end_pos(b),
@@ -1216,6 +1216,7 @@ pub fn block_end_pos(b: &crate::parse::Block) -> Sp {
         Some(Stmt::Expr(e, false)) => branch_pos(e),
         Some(Stmt::Expr(e, true)) => expr_start(e),
         Some(Stmt::Let(.., p)) => *p,
+        None => b.spos.get(0).unwrap_or(SP),
         _ => SP,
     }
 }

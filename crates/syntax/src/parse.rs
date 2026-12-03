@@ -785,8 +785,8 @@ pub fn pat_pos(p: &Pat) -> Pos {
 #[derive(Clone, Debug)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
-    /// where each statement starts, as parsed (one per statement; empty for a block made by the compiler): for an
-    /// error with no position of its own, that of its statement
+    /// Positions of statements that have no span of their own. For an empty `else` block, index zero holds
+    /// the position of the opening brace.
     pub spos: Spos,
 }
 
@@ -2916,7 +2916,12 @@ impl Parser<'_> {
             if self.eat_ident("if") {
                 Some(Box::new(self.if_expr()?))
             } else {
-                let b = self.block()?;
+                let open = self.i;
+                let mut b = self.block()?;
+                if b.stmts.is_empty() {
+                    let token = &self.toks[open];
+                    b.spos = Spos::of(vec![(0, self.shift(token.line, token.col))]);
+                }
                 Some(Box::new(Expr::Block(None, false, b)))
             }
         } else {
