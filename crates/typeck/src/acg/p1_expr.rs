@@ -2212,7 +2212,7 @@ impl Cx<'_> {
                 }
                 r
             }
-            Expr::Repeat(..) => self.repeat_lit(e, expected),
+            Expr::Repeat(..) => self.repeat_lit(e, expected, false),
             Expr::Index(_, ix, _) if matches!(&**ix, Expr::Range(..)) => err(SP, "range indexing needs a reference: `&a[lo..hi]`"),
             Expr::Index(b, _, _) => {
                 // (a reference copied out of what an `index` call gives (`m[&1]` with `m: HashMap<u8, &str>`): it does

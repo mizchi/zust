@@ -3773,7 +3773,10 @@ impl Cx<'_> {
                             _ => full,
                         };
                         let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
-                        let r = self.expr(init, exp);
+                        let r = match strip_paren(init) {
+                            repeat @ Expr::Repeat(..) => self.repeat_lit(repeat, exp, true).map_err(|m| self.at(err_pos(init), m)),
+                            _ => self.expr(init, exp),
+                        };
                         self.ann_init = ai0;
                         let (mut v, mut t) = r?;
                         if t == Ty::Never {
