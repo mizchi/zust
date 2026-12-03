@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796286956083,
+  "lastUpdate": 1796286959633,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -237200,6 +237200,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/82dbab491ab1e7a03623bf48b606b8708675c696"
         },
         "date": 1796286312812,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2045,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1629,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c039bb4a64d5d54480b48d640fc415ded2f9b295",
+          "message": "Reduce expression parser work during operator lookahead (#692)\n\nDispatch binary operators by their leading punctuation and return the spelling together with its precedence. Allocate the AST operator only after consuming it. Skip compound-assignment probes when punctuation cannot be joint.",
+          "timestamp": "2026-12-03T17:28:29+09:00",
+          "tree_id": "74456109164be70275da7abe58f0dd86b107e4b9",
+          "url": "https://github.com/mizchi/zust/commit/c039bb4a64d5d54480b48d640fc415ded2f9b295"
+        },
+        "date": 1796286959220,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
