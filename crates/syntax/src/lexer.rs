@@ -1127,13 +1127,22 @@ mod tests {
 
     #[test]
     fn an_import_named_like_its_crate_needs_a_nested_module() {
-        let src = "mod quote { pub trait ToTokens {} } mod synstructure { use quote::ToTokens; pub use quote::quote; }";
+        let src = "mod quote { pub trait ToTokens {} } mod unrelated { pub mod quote {} }\
+                   mod synstructure { use quote::ToTokens; pub use quote::quote; }";
         assert!(expand_module_aliases(src).is_none());
 
         let src = "mod dep { mod inner { pub mod dep { pub struct Item; } } pub use inner::dep; }\
                    mod user { use dep::dep; fn item() -> dep::Item { dep::Item } }";
-        let out = expand_module_aliases(src).unwrap();
-        assert!(out.contains("fn item() -> dep::dep::Item { dep::dep::Item }"), "{out}");
+        let out = flatten_modules_in(src, &["dep".into(), "user".into()]).unwrap();
+        assert!(out.contains("fn user__item() -> dep__inner__dep__Item { dep__inner__dep__Item }"), "{out}");
+    }
+
+    #[test]
+    fn a_module_reexport_named_like_its_crate_can_be_imported_under_an_alias() {
+        let src = "pub mod other { pub struct Item; } mod dep { pub use other as dep; }\
+                   mod user { use dep::dep as d; pub fn item() -> d::Item { d::Item } }";
+        let out = flatten_modules_in(src, &["other".into(), "dep".into(), "user".into()]).unwrap();
+        assert!(out.contains("fn user__item() -> other__Item { other__Item }"), "{out}");
     }
 
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
@@ -5708,6 +5717,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
+    let mut repeated_module_imports = Vec::new();
     // A single-byte search skips most of the source before comparing either name.
     let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
         at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
@@ -5763,10 +5773,44 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                             mod_alias.insert((sc, local), m);
                         }
                     }
+                } else if path.len() > 1 && path.first() == path.last() {
+                    repeated_module_imports.push((k, path, local));
                 }
             }
         }
         k = e + 1;
+    }
+    // `use dep::dep as d` can name a module forwarded by `pub use other as dep`.
+    // Follow real modules and module aliases after collecting the direct imports.
+    while !repeated_module_imports.is_empty() {
+        let before = repeated_module_imports.len();
+        repeated_module_imports.retain(|(at, path, local)| {
+            let sc = scope_of(*at);
+            let lead = use_lead(*at);
+            let target = (1..path.len()).rev().find_map(|cut| {
+                let mut module = if lead { resolve_lead(sc, &path[..cut]) } else { resolve_mod(sc, &path[..cut]) }?;
+                for name in &path[cut..] {
+                    let mut child = mods.get(module).map(|m| m.0.clone()).unwrap_or_default();
+                    child.push(name.clone());
+                    module = mod_of_path.get(&child).or_else(|| mod_alias.get(&(module, name.clone()))).copied()?;
+                }
+                Some(module)
+            });
+            let Some(target) = target else { return true };
+            let block = block_of[*at];
+            let own = mods.get(sc).map_or(usize::MAX, |m| m.1);
+            match close_at.get(&block) {
+                Some(&close) if block != own => block_alias.push((block, close, local.clone(), target, sc)),
+                _ => {
+                    if pub_before(&toks, s, *at) {
+                        alias_pub.push((sc, local.clone()));
+                    }
+                    mod_alias.insert((sc, local.clone()), target);
+                }
+            }
+            false
+        });
+        if repeated_module_imports.len() == before { break; }
     }
     // (a path at token `at` in scope `from`: its first segment through the aliases, the innermost block's first)
     // (a `mod x { .. }` declared in a block (a fn body): (the block's `{`, its `}`, the name, the module, the scope it is
@@ -7432,10 +7476,9 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
             if path.len() < 2 || alias == b"*" || alias == b"_" {
                 continue;
             }
-            // A crate's own wrapper is not a nested module of the same name. In `pub use quote::quote`,
-            // the outer `mod quote` does not make the macro import a module alias for `quote::ToTokens`.
-            let repeats_root = path.first() == Some(last);
-            if !declared_in.iter().any(|&(n, block)| n == last.as_slice() && (!repeats_root || block.is_some())) {
+            // Leave repeated crate names to module resolution. The last name in `pub use quote::quote`
+            // can be a macro, even when an unrelated module also has that name.
+            if path.first() == Some(last) || !declared_in.iter().any(|&(n, _)| n == last.as_slice()) {
                 continue;
             }
             // (an import of a name the scope declares a module of is not that module, as a `use` of a module there would
