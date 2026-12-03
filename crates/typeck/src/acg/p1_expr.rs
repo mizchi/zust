@@ -1342,13 +1342,15 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
-            let drops = match (want, t) {
-                (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) => w != g && self.dyn_coerces(g, w),
-                (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g))) | (Ty::Ptr(m2, Ty::Dyn(w)), Ty::Ptr(m1, Ty::Dyn(g))) => w != g && (m1 || !m2) && self.dyn_coerces(g, w),
-                _ => false,
+            let upcast = match (want, t) {
+                (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) if w != g => self.dyn_upcast(v, g, w),
+                (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)))
+                | (Ty::Ptr(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)) | Ty::Ptr(m1, Ty::Dyn(g)))
+                    if w != g && (m1 || !m2) => self.dyn_upcast(v, g, w),
+                _ => None,
             };
-            if drops {
-                return Ok((Some(v), want));
+            if let Some(fat) = upcast {
+                return Ok((Some(fat), want));
             }
         }
         // `Box<T>` → `Box<dyn Trait>`
@@ -1370,7 +1372,11 @@ impl Cx<'_> {
             if wb == gb && self.prog.is_prelude_rc(wb) {
                 let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
                 match (wa, ga) {
-                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
+                        if let Some(fat) = self.dyn_upcast(v, g, w) {
+                            return Ok((Some(fat), want));
+                        }
+                    }
                     (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
                         let p = self.b.ins().load(PTR, mf(), v, 0);
                         let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
@@ -2464,6 +2470,11 @@ impl Cx<'_> {
                     }
                 }
                 // Reference → raw pointer, raw pointer ⇔ raw pointer / usize
+                if let (Some(value), Ty::Ref(m, Ty::Dyn(g)) | Ty::Ptr(m, Ty::Dyn(g)), Ty::Ptr(pm, Ty::Dyn(w))) = (v, from, to)
+                    && (m || !pm) && let Some(fat) = self.dyn_upcast(value, g, w)
+                {
+                    return Ok((Some(fat), to));
+                }
                 match (from, to) {
                     // (`&[T; N]` / `*const [T; N]` as `*const [T]`: the fat pointer (address, N). Before the arm of
                     // pointer to pointer, which keeps the thin value; `&T` gives no `*mut`)
@@ -2525,6 +2536,13 @@ impl Cx<'_> {
                         let ((_, gs, _), (_, ws, _)) = (dyn_norm(g), dyn_norm(w));
                         let added = if ws && !gs { "Send" } else { "Sync" };
                         return err(SP, format!("cannot add auto trait `{added}` to dyn bound via pointer cast (E0804)"));
+                    }
+                    // A cast between distinct principal traits must have found the new vtable above.
+                    (Ty::Ptr(_, Ty::Dyn(g)), Ty::Ptr(_, Ty::Dyn(w)))
+                        if matches!((dyn_norm(g).0, dyn_norm(w).0),
+                            (Some(g), Some(w)) if g != w && !g.contains(['<', '(']) && !w.contains(['<', '('])) =>
+                    {
+                        return err(SP, format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     // (a thin raw pointer as a slice's or str's: no length to make it of, E0607 as rustc. `p as *const _`
                     // where a `*const [u8]` is expected takes that pointee; an array's pointer is the arm above)
@@ -4327,6 +4345,34 @@ impl Cx<'_> {
         gc == wc && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
     }
 
+    /// Change the metadata to the selected supertrait table, preserving the data pointer.
+    fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
+        if self.dyn_coerces(got, want) {
+            return Some(fat);
+        }
+        let ((Some(g), gs, gy), (Some(w), ws, wy)) = (dyn_norm(got), dyn_norm(want)) else { return None };
+        let gives = |name| self.prog.tdb.gives_auto(self.prog, g, name) == Some(true);
+        if ws && !gs && !gives("Send") || wy && !gy && !gives("Sync") {
+            return None;
+        }
+        // The callable trait objects share their single call slot and the same metadata layout.
+        if let (Some((gcall, gsig)), Some((wcall, wsig))) = (g.split_once('('), w.split_once('('))
+            && gsig == wsig
+            && matches!((gcall.trim(), wcall.trim()), ("Fn", "FnMut" | "FnOnce") | ("FnMut", "FnOnce"))
+        {
+            return Some(fat);
+        }
+        let supers = plain_vtable_supers(self.prog, g);
+        let slot = supers.iter().position(|&name| name == w)?;
+        let table = self.b.ins().load(PTR, mf(), fat, 8);
+        let offset_slot = self.prog.dyn_methods(g).len() + 3 + slot;
+        let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
+        let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
+        let upcast = self.b.ins().iadd(table, offset);
+        let data = self.b.ins().load(PTR, mf(), fat, 0);
+        Some(self.make_fat_v(data, upcast))
+    }
+
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -4528,7 +4574,44 @@ impl Cx<'_> {
         }
         fns.push(VT_LIT | size);
         fns.push(VT_LIT | align);
-        Ok(fns)
+        self.append_super_vtables(tr, fns, span)
+    }
+
+    /// Each embedded table has its own method slots and relative offsets for further upcasts.
+    fn append_super_vtables(&self, root: &str, original: Vec<u32>, span: Sp) -> R<Vec<u32>> {
+        let supers = plain_vtable_supers(self.prog, root);
+        if supers.is_empty() {
+            return Ok(original);
+        }
+        let root_methods = self.prog.dyn_methods(root);
+        let layout: Vec<_> = std::iter::once((root, root_methods.clone(), supers.clone()))
+            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_methods(tr), plain_vtable_supers(self.prog, tr))))
+            .collect();
+        let mut slots = std::collections::BTreeMap::new();
+        let mut total = 0;
+        for (tr, methods, parents) in &layout {
+            slots.insert(*tr, total);
+            total += methods.len() + 3 + parents.len();
+        }
+        if total >= (SUPER_VTABLE_BIAS as usize / 8) {
+            return err(span, "trait object vtable is too large");
+        }
+        let metadata = &original[root_methods.len()..];
+        let mut entries = Vec::with_capacity(total);
+        for (tr, methods, parents) in &layout {
+            for decl in methods {
+                let Some(slot) = root_methods.iter().position(|d| d == decl) else {
+                    return err(span, "missing supertrait method in trait object vtable");
+                };
+                entries.push(original[slot]);
+            }
+            entries.extend_from_slice(metadata);
+            for parent in parents {
+                let delta = (slots[parent] as i64 - slots[tr] as i64) * 8;
+                entries.push(VT_LIT | ((delta + SUPER_VTABLE_BIAS) as u32));
+            }
+        }
+        Ok(entries)
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
@@ -6999,6 +7082,26 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
         "Sync" => (None, send, true),
         c => (Some(c), send, sync),
     }
+}
+
+// Vtable literals are unsigned. Bias relative byte offsets so that an embedded table can refer to an earlier one.
+const SUPER_VTABLE_BIAS: i64 = 1 << 29;
+
+/// The unique supertraits reachable through edges without type arguments.
+fn plain_vtable_supers<'a>(prog: &'a Program, trait_name: &str) -> Vec<&'a str> {
+    let mut out = vec![];
+    if trait_name.contains(['<', '(']) {
+        return out;
+    }
+    let Some(direct) = prog.trait_supers.get(trait_name) else { return out };
+    let mut pending: Vec<&str> = direct.iter().map(String::as_str).collect();
+    while let Some(name) = pending.pop() {
+        if name != trait_name && !name.contains(['<', '(']) && prog.traits.contains_key(name) && !out.contains(&name) {
+            out.push(name);
+            pending.extend(prog.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+    }
+    out
 }
 
 /// A type of std whose value changes behind a shared reference (a Cell, an atomic ..), by its struct's name
