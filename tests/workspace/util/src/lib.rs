@@ -36,3 +36,12 @@ impl<E> std::fmt::Display for Wrap<E> {
 }
 impl<E: std::error::Error> std::error::Error for Wrap<E> {}
 impl std::error::Error for Wrap<Handle> {}
+// (#687: a trait implemented for a type of no crate, `u32` or every `T`, and called by its method's name alone in a
+// body the user crate analyzes too, an `impl Trait` return's and a generic fn's: the trait and the impl are part of
+// what the user is given)
+pub trait Twice { fn twice(&self) -> u32; }
+impl Twice for u32 { fn twice(&self) -> u32 { self * 2 } }
+pub trait Tag { fn tag(&self) -> u8 { 7 } }
+impl<T> Tag for T {}
+pub fn opaque() -> impl std::fmt::Debug { 21u32.twice() }
+pub fn tagged<T>(_t: T) -> u32 { 4u32.twice() + ().tag() as u32 }

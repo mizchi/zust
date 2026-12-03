@@ -182,6 +182,13 @@ pub struct StubItem {
     pub end: usize,
     /// `use` (needed for name resolution, so not removed even when unreached)
     pub is_use: bool,
+    /// A trait's methods: a call `x.m()` names none of the trait, the impl or (for a number, a `Vec`, a type
+    /// parameter) the type, so the method's name is what reaches them (open_trait)
+    pub methods: Vec<String>,
+    /// An impl whose target is no type of a crate (`impl Tr for u8`, `impl<T> Tr for T`, `impl Tr for Vec<u8>`): the
+    /// trait's name. A user reaches such an impl only through the trait, and the trait, where it is not named, through
+    /// its methods' names
+    pub open_trait: Option<String>,
 }
 
 /// The first outer doc comment between two code tokens, if present. A comment's
@@ -293,6 +300,8 @@ pub fn items(src: &str) -> Vec<StubItem> {
             q += 1;
         }
         let mut names: Vec<String> = vec![];
+        let mut methods: Vec<String> = vec![];
+        let mut open_trait: Option<String> = None;
         // (an `extern` block declares many: each fn's and static's name names the block, `libc::getpid()` reaches it)
         let open = (j..e).find(|&q| sym(q, b'{'));
         if let Some(o) = open.filter(|&o| (j..o).any(|q| id(q, b"extern")) && !(j..o).any(|q| id(q, b"fn") || id(q, b"impl") || id(q, b"mod"))) {
@@ -308,6 +317,13 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let mut q = if names.is_empty() { j } else { e };
         while q < e {
             let w = t(q);
+            if toks[q].0 == 0 && w == b"trait" && toks.get(q + 1).is_some_and(|x| x.0 == 0) {
+                for r in q + 2..e {
+                    if id(r, b"fn") && toks[r + 1].0 == 0 {
+                        methods.push(String::from_utf8_lossy(t(r + 1)).into_owned());
+                    }
+                }
+            }
             if toks[q].0 == 0 && matches!(w, b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"const" | b"static") && toks.get(q + 1).is_some_and(|x| x.0 == 0) {
                 let nm = if w == b"static" && id(q + 1, b"mut") { q + 2 } else { q + 1 };
                 if !(w == b"const" && const_fn(q)) {
@@ -330,9 +346,16 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 // (an impl: the names of the trait and type in its header. Inside `impl<..>`, from `where` on, primitive types and keywords are
                 //  not counted: so that `impl FromHex for [u8; 4]` is not reached from every crate that writes `u8`)
                 let mut r = q + 1;
+                // (the impl's own type parameters: a target that is one is no type of a crate)
+                let mut params: Vec<&[u8]> = vec![];
                 if sym(r, b'<') {
                     let mut d = 0i32;
                     while r <= e {
+                        // (`T`, and the `N` of `const N: usize`)
+                        let first = |x: usize| x > 0 && (sym(x - 1, b'<') || sym(x - 1, b','));
+                        if d == 1 && toks[r].0 == 0 && t(r) != b"const" && (first(r) || (id(r - 1, b"const") && first(r - 1))) {
+                            params.push(t(r));
+                        }
                         if sym(r, b'<') {
                             d += 1;
                         } else if sym(r, b'>') && !(r > 0 && sym(r - 1, b'-')) {
@@ -373,6 +396,9 @@ pub fn items(src: &str) -> Vec<StubItem> {
                     }
                     r += 1;
                 }
+                if has_for && ty_names.iter().all(|n| params.contains(&n.as_bytes())) {
+                    open_trait = tr_names.last().cloned();
+                }
                 names.extend(tr_names);
                 names.extend(ty_names);
                 if names.is_empty() {
@@ -389,7 +415,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
         h.add(&src[start..toks[e].2]);
         let is_use = (j..e.min(j + 3)).any(|q| id(q, b"use"));
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait });
         k = e + 1;
     }
     out
@@ -436,6 +462,18 @@ mod tests {
         assert!(!out.contains("///"), "{out}");
         assert!(out.contains("pub fn a() {}"), "{out}");
         assert_eq!(out.lines().count(), src.lines().count());
+    }
+
+    /// #687: a trait's methods name it, and an impl for a type of no crate says which trait it is of. An impl for a
+    /// type of a crate does not: the type's name reaches it
+    #[test]
+    fn a_trait_lists_its_methods_and_an_open_impl_its_trait() {
+        let src = "pub trait Nb { fn nn(&self) -> u8 { 4 } fn mm(&self); }\nimpl Nb for u8 { fn mm(&self) {} }\nimpl<T: Copy, const N: usize> ext::Tb for [T; N] {}\nimpl<T> Nb for Vec<T> {}\nstruct S;\nimpl Nb for S {}\nimpl<T> Nb for W<T> {}\nimpl S { fn own(&self) {} }\n";
+        let its = items(src);
+        assert_eq!(its[0].methods, ["nn", "mm"]);
+        let open: Vec<Option<&str>> = its.iter().map(|it| it.open_trait.as_deref()).collect();
+        assert_eq!(open, [None, Some("Nb"), Some("Tb"), Some("Nb"), None, None, None, None]);
+        assert!(its[1..].iter().all(|it| it.methods.is_empty()));
     }
 
     #[test]
