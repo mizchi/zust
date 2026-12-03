@@ -53,6 +53,10 @@ fn is_ident_cont(c: char) -> bool {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+    tokenize_source(src, false)
+}
+
+fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
     let mut out: Vec<Tok> = Vec::new();
     let mut raws: Vec<usize> = Vec::new();
@@ -141,7 +145,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i = skip_suffix(src, i);
             kind = TokKind::Lit;
         } else if (c == b'r' && (b.get(i + 1) == Some(&b'"') || (b.get(i + 1) == Some(&b'#') && raw_follows(b, i + 1))))
-            || (matches!(c, b'b' | b'c') && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
+            || ((c == b'b' || fragment && c == b'c') && b.get(i + 1) == Some(&b'r') && matches!(b.get(i + 2), Some(&b'"') | Some(&b'#')))
         {
             i += if c == b'r' { 1 } else { 2 };
             let mut h = 0;
@@ -1066,7 +1070,7 @@ pub(crate) fn validate_disabled_item(src: &str) -> R<()> {
 }
 
 fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>, fragment: bool) -> R<(File, Option<Box<ParsedParens>>)> {
-    let toks = tokenize(src)?;
+    let toks = tokenize_source(src, fragment)?;
     let mut p = Parser { parens, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
@@ -1629,7 +1633,8 @@ impl Parser {
             } else if self.punct_at(0, "::") && self.punct_at(2, "<") {
                 self.i += 3;
                 seg.args = self.generic_args()?;
-            } else if in_ty && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+            } else if (in_ty && (self.fragment || matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))
+                || self.fragment && self.punct_at(0, "::"))
                 && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
             {
                 if self.punct_at(0, "::") { self.i += 2; }
@@ -1732,6 +1737,19 @@ impl Parser {
             return Err(self.err_plain("nested quantification of lifetimes (E0316)"));
         }
         self.i += 1;
+        self.binder_args()
+    }
+
+    fn binder_args(&mut self) -> R<Vec<GArg>> {
+        if self.fragment && self.is_punct("<") {
+            let defaults = std::mem::take(&mut self.gdefaults);
+            let binders = self.generics();
+            self.gdefaults = defaults;
+            return Ok(binders?.params.into_iter().filter_map(|param| match param {
+                GParam::Lifetime(name) => Some(GArg::Lifetime(name)),
+                _ => None,
+            }).collect());
+        }
         self.expect_punct("<")?;
         self.generic_args()
     }
@@ -1782,6 +1800,11 @@ impl Parser {
         self.eat_ident("mut");
         if self.eat_ident("self") {
             return if self.eat_punct(":") { self.ty() } else { Ok(Ty::Infer) };
+        }
+        self.i = start;
+        if self.pat().is_ok() && self.is_punct(":") && !self.punct_at(0, "::") {
+            self.i += 1;
+            return self.ty();
         }
         self.i = start;
         self.ty()
@@ -1966,7 +1989,7 @@ impl Parser {
             self.outer_bounds = saved.0;
             self.pred_binder = saved.1;
             let bs = bs?;
-            if bs.is_empty() || !self.fragment && !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
+            if !self.fragment && !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
             if !self.fragment {
@@ -1991,7 +2014,9 @@ impl Parser {
             }
             return Ok(Ty::Dyn(bs));
         }
-        if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") {
+        let safe_fn = self.fragment && self.is_ident("safe") && self.peek_ident(1, "fn");
+        if self.is_ident("fn") || self.is_ident("unsafe") || self.is_ident("extern") || safe_fn {
+            self.i += usize::from(safe_fn);
             while self.eat_ident("unsafe") || self.eat_ident("extern") {
                 if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
                     self.i += 1;
@@ -2339,7 +2364,7 @@ impl Parser {
                 let m = self.eat_ident("mut");
                 let n = match self.tok(0) {
                     Some(t) if self.fragment && t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
-                        && t.text.bytes().all(|c| c.is_ascii_digit()) =>
+                        && t.text.as_bytes()[0].is_ascii_digit() =>
                     {
                         let name = t.text.clone();
                         self.i += 1;
@@ -3255,6 +3280,11 @@ impl Parser {
 
     pub fn block(&mut self) -> R<Block> {
         self.expect_open("{")?;
+        if self.fragment {
+            while self.is_punct("#") && self.peek_is(1, "!") {
+                self.attr()?;
+            }
+        }
         let mut stmts = Vec::new();
         // (the statements' starts, kept only for a block with a statement whose expression has no position of its own:
         // `loop` / `unsafe` / `const` / `async` blocks, a block, `return;`, `[]`, `()`, `match () {}`. Most blocks have
@@ -3588,8 +3618,7 @@ impl Parser {
             } else {
                 let mut binder = vec![];
                 if self.eat_ident("for") {
-                    self.expect_punct("<")?;
-                    binder = self.generic_args()?;
+                    binder = self.binder_args()?;
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
                 let st = self.i;

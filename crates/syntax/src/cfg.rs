@@ -1083,6 +1083,10 @@ mod tests {
             concat!("fn main() {}\n", r##"#[cfg(any())] fn Hidden() { let _ = cr#"hello"#; }"##),
             "fn main() {}\n#[cfg(any())] trait Hidden<'a> { fn f(&'a str); }",
             "fn main() {}\n#[cfg(any())] type Hidden = 'static + Send;",
+            "fn main() {}\n#[cfg(any())] fn Hidden<F: for<'a, 'b: 'a> Callable(u8) -> u8>() {}",
+            "fn main() {}\n#[cfg(any())] type Hidden = fn(mut value: u8);",
+            "fn main() {}\n#[cfg(any())] type Hidden = safe fn(u8);",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { #![allow(unused)] match s { S { 0x1: _, .. } => () } }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = Re\u{301}sume\u{301}; }",
             "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {
