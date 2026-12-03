@@ -199,6 +199,19 @@ fn edits_match_fresh_check(keep: bool) {
 /// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
 /// that one)
 #[test]
+fn associated_item_constraints_are_rejected_in_value_arguments() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("fn main() {\n    0u8.clone::<\n        T = u8,\n    >();\n}\n");
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("trait S { type C<T>; }\ntrait T { type A: S<C<i32 = u32> = ()>; }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("fn f() -> std\n    <N = ()>::option::Option<()> { None }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("trait S { type C; }\nfn borrow(_: &dyn S<C = u8>) {}\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn kept_program_follows_the_lines_of_impls() {
     let one = "trait Tr {}\nimpl<T> Tr for T {} impl Tr for u8 {}\nfn main() {\n    let _a = 1;\n}\n";
     let two = one.replace("{} impl", "{}\nimpl");

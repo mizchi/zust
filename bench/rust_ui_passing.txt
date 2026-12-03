@@ -191,6 +191,7 @@ check-pass	associated-type-bounds/higher-ranked.rs
 check-pass	associated-type-bounds/implied-in-supertrait.rs
 compile-fail	associated-type-bounds/implied-region-constraints.rs
 compile-fail	associated-type-bounds/inside-adt.rs
+compile-fail	associated-type-bounds/issue-102335-ty.rs
 compile-fail	associated-type-bounds/issue-104916.rs
 check-pass	associated-type-bounds/issue-61752.rs
 check-pass	associated-type-bounds/issue-70292.rs
@@ -218,6 +219,7 @@ check-pass	associated-type-bounds/traits-assoc-type-macros.rs
 check-pass	associated-type-bounds/type-alias.rs
 run-pass	associated-type-bounds/union-bounds.rs
 compile-fail	associated-types/ambiguous-associated-type-error-78622.rs
+compile-fail	associated-types/assoc-item-constraint-in-return-type.rs
 run-pass	associated-types/assoc-type-add-output-via-operator-syntax.rs
 compile-fail	associated-types/assoc-type-element-mismatch-in-hrtb.rs
 run-pass	associated-types/assoc-type-in-extern-fn-signature.rs
@@ -3414,6 +3416,7 @@ check-pass	generic-associated-types/higher-ranked-self-impl-requirement.rs
 check-pass	generic-associated-types/ice-add-outlives-bounds-unexpected-regions-113793.rs
 compile-fail	generic-associated-types/issue-101020.rs
 check-pass	generic-associated-types/issue-102333.rs
+compile-fail	generic-associated-types/issue-102335-gat.rs
 compile-fail	generic-associated-types/issue-47206-where-clause.rs
 check-pass	generic-associated-types/issue-58694-parameter-out-of-range.rs
 check-pass	generic-associated-types/issue-62326-parameter-out-of-range.rs
@@ -5209,6 +5212,7 @@ compile-fail	methods/method-call-lifetime-args-fail.rs
 compile-fail	methods/method-call-lifetime-args-lint-fail.rs
 compile-fail	methods/method-call-lifetime-args-lint.rs
 compile-fail	methods/method-call-lifetime-args.rs
+compile-fail	methods/method-call-type-binding.rs
 run-pass	methods/method-early-bound-lifetimes-on-self.rs
 compile-fail	methods/method-macro-backtrace.rs
 run-pass	methods/method-normalize-bounds-issue-20604.rs
