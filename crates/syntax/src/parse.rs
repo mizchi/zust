@@ -1603,11 +1603,16 @@ impl Parser<'_> {
 
     /// The contents of `<..>` (from after the opening `<`; eats up to the closing `>`)
     fn generic_args(&mut self) -> R<Vec<GArg>> {
+        self.generic_args_with_bindings(true)
+    }
+
+    fn generic_args_with_bindings(&mut self, allow_bindings: bool) -> R<Vec<GArg>> {
         let mut v = Vec::new();
         loop {
             if self.eat_close_angle() {
                 return Ok(v);
             }
+            let start = self.i;
             if let Some(l) = self.lifetime() {
                 v.push(GArg::Lifetime(l));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident)
@@ -1627,7 +1632,7 @@ impl Parser<'_> {
                 // dropped)
                 let n = self.ident()?;
                 self.i += 1;
-                let _ = self.generic_args()?;
+                let _ = self.generic_args_with_bindings(false)?;
                 if self.eat_punct("=") {
                     v.push(GArg::Bind(n, self.ty()?));
                 } else {
@@ -1653,6 +1658,9 @@ impl Parser<'_> {
                 } else {
                     v.push(GArg::Ty(arg));
                 }
+            }
+            if !allow_bindings && !self.fragment && matches!(v.last(), Some(GArg::Bind(..))) {
+                self.defer(start, "associated item constraints are not allowed here (E0229)");
             }
             if !self.eat_punct(",") {
                 if self.eat_close_angle() {
@@ -1717,10 +1725,12 @@ impl Parser<'_> {
             // (a `<<` in a type is a `<` and the `<` of a qualified path: `Either<<&L as IntoIterator>::IntoIter, ..>`)
             if in_ty && self.is_punct("<") && !self.punct_at(0, "<=") {
                 self.i += 1;
-                seg.args = self.generic_args()?;
+                let bindings = !matches!(seg.name.as_str(), "Self" | "self" | "super" | "crate");
+                seg.args = self.generic_args_with_bindings(bindings)?;
             } else if self.punct_at(0, "::") && self.punct_at(2, "<") {
                 self.i += 3;
-                seg.args = self.generic_args()?;
+                let bindings = in_ty && !matches!(seg.name.as_str(), "Self" | "self" | "super" | "crate");
+                seg.args = self.generic_args_with_bindings(bindings)?;
             } else if (in_ty && (self.fragment || matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))
                 || self.fragment && self.punct_at(0, "::"))
                 && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
@@ -1766,9 +1776,17 @@ impl Parser<'_> {
     /// E0109: `std::marker<i32>::Copy`, generic arguments on a module of std (a path of lowercase names from
     /// `std` / `core` / `alloc` that goes on). st: the segment's first token
     #[cold]
-    fn module_args(&self, segs: &[Seg], st: usize) -> R<()> {
+    fn module_args(&mut self, segs: &[Seg], st: usize) -> R<()> {
         let last = &segs[segs.len() - 1];
         if matches!(segs[0].name.as_str(), "std" | "core" | "alloc") && segs.iter().all(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase())) {
+            if let Some(name) = last.args.iter().find_map(|arg| match arg {
+                GArg::Bind(name, _) => Some(name),
+                _ => None,
+            }) {
+                let at = (st + 1..self.i).find(|&i| self.toks[i].kind == TokKind::Ident && self.toks[i].text == *name).unwrap_or(st);
+                self.defer(at, "associated item constraints are not allowed here (E0229)");
+                return Ok(());
+            }
             let kind = if last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))) { "type" } else { "lifetime" };
             let t = &self.toks[st];
             return Err(format!("{}:{}: {kind} arguments are not allowed on module `{}` (E0109)", t.line, t.col + 1, last.name));
@@ -2805,7 +2823,7 @@ impl Parser<'_> {
                 let mut targs = Vec::new();
                 if self.punct_at(0, "::") && self.punct_at(2, "<") {
                     self.i += 3;
-                    targs = self.generic_args()?;
+                    targs = self.generic_args_with_bindings(false)?;
                 }
                 if self.is_open("(") {
                     let args = self.call_args()?;
