@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796282402697,
+  "lastUpdate": 1796285233027,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -101282,6 +101282,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 60.571,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "850a492282af60bbbffd7b7409f56c4cc6b9b932",
+          "message": "Diagnose deny-level outer crate-only attributes (#671)\n\n* Diagnose deny-level outer crate-only attributes\n\n* Apply warnings levels only to warn-level attribute lints\n\n* Honor enclosing lint levels for crate-only attributes\n\n* Carry function lint levels into hoisted nested items\n\n* Track attributed blocks and repeated hoist origins\n\n* Use Rust statement boundaries for inherited lint scopes\n\n* Normalize raw lint names and retain item-local overrides\n\n* Apply every configured lint attribute in enclosing scopes\n\n* Preserve container lint levels and parse lint reasons correctly\n\n* Recognize trivia between tokens in lint attributes\n\n* Apply foreign-block inner levels to outer attributes\n\n* Keep expanded lint scopes through module flattening",
+          "timestamp": "2026-12-03T17:00:17+09:00",
+          "tree_id": "466025f9df3abaa1df82b6252adecf28d1f79000",
+          "url": "https://github.com/mizchi/zust/commit/850a492282af60bbbffd7b7409f56c4cc6b9b932"
+        },
+        "date": 1796285231884,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 131.713,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.837,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.466,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 55.508,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 26.848,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 324.133,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.652,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 149.678,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 808.424,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 586.958,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.929,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 74.237,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 254.682,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 58.852,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.492,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.277,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.55,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 635.822,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3984.668,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.393,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 100.483,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.092,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 67.321,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 76.625,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 173.537,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 60.835,
             "unit": "ms"
           }
         ]
