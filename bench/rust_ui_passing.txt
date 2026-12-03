@@ -4607,6 +4607,7 @@ compile-fail	lint/lint-invalid-atomic-ordering-uint.rs
 compile-fail	lint/lint-invalid-atomic-ordering-update.rs
 check-pass	lint/lint-level-macro-def-mod.rs
 check-pass	lint/lint-level-macro-def.rs
+check-pass	lint/lint-lowercase-static-const-pattern-rename.rs
 compile-fail	lint/lint-malformed.rs
 compile-fail	lint/lint-match-arms-2.rs
 compile-fail	lint/lint-match-arms.rs
@@ -5054,6 +5055,7 @@ run-pass	match/guard-arm-and-or-arm.rs
 run-pass	match/guard-pattern-ordering-14865.rs
 check-pass	match/guards-parenthesized-and.rs
 run-pass	match/guards.rs
+check-pass	match/innocent-looking-match-crash-46964.rs
 run-pass	match/issue-113012.rs
 compile-fail	match/issue-11319.rs
 run-pass	match/issue-114691.rs
@@ -5074,6 +5076,7 @@ compile-fail	match/issue-74050-end-span.rs
 compile-fail	match/issue-82866.rs
 check-pass	match/issue-84434.rs
 compile-fail	match/issue-91058.rs
+check-pass	match/large-match-mir-gen.rs
 compile-fail	match/match-arm-resolving-to-never.rs
 run-pass	match/match-borrowed-str.rs
 run-pass	match/match-cloned-string.rs

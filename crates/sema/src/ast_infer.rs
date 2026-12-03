@@ -1294,6 +1294,10 @@ impl Inf<'_> {
                     !sd.is_enum && sd.fields.is_empty()
                 }) {
                     self.pat_fields(v, sid, None);
+                } else if let Some(ci) = self.prog.root_const(p) {
+                    let ty = self.prog.consts[ci as usize].ty;
+                    let value = self.known(ty);
+                    self.unify(v, value);
                 }
             }
             Pat::TupleStruct(p, elems) => {

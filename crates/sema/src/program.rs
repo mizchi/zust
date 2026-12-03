@@ -6299,10 +6299,22 @@ impl Program {
         trs.iter().any(|tr| self.self_consts.contains(&format!("{tr}::{n}")))
     }
 
+    /// A constant named directly from the crate root, including a flattened module constant.
+    pub fn root_const(&self, p: &crate::parse::Path) -> Option<u32> {
+        let [root, item] = p.segs.as_slice() else { return None };
+        if p.global || root.name != "crate" || !root.args.is_empty() || root.fn_args.is_some() || !item.args.is_empty() || item.fn_args.is_some() {
+            return None;
+        }
+        self.const_index.get(&item.name).copied().filter(|&i| self.consts[i as usize].stat.is_none())
+    }
+
     /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
     /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
     /// module of the same file). None unless the modules are lowercase names, as a type's path is not
     pub fn module_const(&self, p: &crate::parse::Path) -> Option<String> {
+        if let Some(ci) = self.root_const(p) {
+            return Some(self.consts[ci as usize].name.clone());
+        }
         let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).skip_while(|s| matches!(*s, "crate" | "self" | "super")).collect();
         if segs.len() < 2 || !segs[..segs.len() - 1].iter().all(|s| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) {
             return None;
