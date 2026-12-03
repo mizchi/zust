@@ -189,7 +189,7 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
         i = matching(s, toks, i + 1) + 1;
     }
     while matches!(t(i), b"pub" | b"unsafe" | b"async" | b"extern")
-        || (t(i) == b"const" && matches!(t(i + 1), b"fn" | b"unsafe" | b"extern"))
+        || (t(i) == b"const" && matches!(t(i + 1), b"fn" | b"async" | b"unsafe" | b"extern"))
         || t(i).first() == Some(&b'"')
     {
         if t(i) == b"pub" && t(i + 1) == b"(" {
@@ -201,9 +201,8 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
 }
 
 /// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
-fn thing_end(s: &[u8], toks: &[Tok], i: usize) -> usize {
+fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
-    let j = item_head(s, toks, i);
     let function = t(j) == b"fn";
     // (Things that run up to `;`: `const X: T = S { .. };`, `use a::{b, c};`, `let`, `type`, `static`)
     let semi_item = matches!(t(j), b"const" | b"static" | b"use" | b"let" | b"type");
@@ -586,6 +585,21 @@ pub fn strip_noting(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut
 
 /// Also reports inserted bytes when a cfg_select! error message exceeds the space of the call.
 pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, inserted, None)
+}
+
+/// Configures written items and reports the first syntax error in a removed item.
+pub fn strip_validating(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(&mut |start, end| {
+        record_disabled_error(src, start, end, syntax_error);
+    }))
+}
+
+pub(crate) fn strip_recording_disabled(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, spans: &mut Vec<(usize, usize)>) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(&mut |start, end| spans.push((start, end))))
+}
+
+fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     let has_cfg = src.contains("cfg");
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
@@ -594,21 +608,21 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
             return None;
         }
     }
-    strip_relevant(src, c, env, externs, inserted)
+    strip_relevant(src, c, env, externs, inserted, disabled)
 }
 
-fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
+fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_tokens(src, c, &mut select, &mut seen, externs);
+    let r = strip_tokens(src, c, &mut select, &mut seen, externs, disabled);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();
-            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more).unwrap_or(e);
+            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more, None).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -621,8 +635,19 @@ fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut V
 
 /// Configures items without collecting environment macro uses.
 pub fn strip_configured(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+    strip_configured_items(src, c, externs, None)
+}
+
+/// Configures and validates written items when the caller does not need an environment macro scan.
+pub fn strip_configured_validating(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
+    strip_configured_items(src, c, externs, Some(&mut |start, end| {
+        record_disabled_error(src, start, end, syntax_error);
+    }))
+}
+
+fn strip_configured_items(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     if !may_strip_items(src, c, src.contains("cfg")) { return None; }
-    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, disabled)
 }
 
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
@@ -674,7 +699,7 @@ fn may_strip_items(src: &str, c: &CfgSet, has_cfg: bool) -> bool {
 
 pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>) -> Option<String> {
     if !has_extern_crate(src) { return None; }
-    strip_relevant(src, c, &mut None, externs, &mut |_, _| {})
+    strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, None)
 }
 
 fn has_extern_crate(src: &str) -> bool {
@@ -769,15 +794,15 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     if !c.test_harness {
-        strip_toks::<true>(src, c, select, env, externs)
+        strip_toks::<true>(src, c, select, env, externs, disabled)
     } else {
-        strip_toks::<false>(src, c, select, env, externs)
+        strip_toks::<false>(src, c, select, env, externs, disabled)
     }
 }
 
-fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>) -> Option<String> {
+fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
@@ -910,7 +935,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             scopes_at = i;
             let head = item_head(s, &toks, rb + 1);
             if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
-                let e = thing_end(s, &toks, rb + 1);
+                let e = thing_end(s, &toks, rb + 1, head);
+                if let Some(record) = disabled.as_deref_mut() {
+                    record(toks[rb + 1].1, toks[e].2);
+                }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
                 changed = true;
                 i = e + 1;
@@ -955,7 +983,22 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             } else {
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
-                let e = thing_end(s, &toks, rb + 1);
+                let head = item_head(s, &toks, rb + 1);
+                let e = thing_end(s, &toks, rb + 1, head);
+                if let Some(record) = disabled.as_deref_mut() {
+                    let item = match t(head) {
+                        b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"macro_rules" => true,
+                        // Weak keywords can name a field or variant. An item
+                        // has a name or another declaration keyword after them.
+                        b"union" | b"auto" | b"default" => toks.get(head + 1).is_some_and(|tok| tok.0 == 0),
+                        b"const" => t(head + 1) != b"{",
+                        b"{" => t(rb + 1) == b"extern",
+                        _ => false,
+                    };
+                    if item {
+                        record(toks[rb + 1].1, toks[e].2);
+                    }
+                }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
@@ -964,6 +1007,28 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         i += 1;
     }
     if changed { String::from_utf8(out).ok() } else { None }
+}
+
+fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option<String>) {
+    if error.is_none() {
+        *error = disabled_item_error(src, start, end);
+    }
+}
+
+/// Place the parser's item-relative diagnostic at the original source position.
+pub(crate) fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
+    let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
+    if let Some(message) = error.strip_prefix("end of input: ") {
+        let pos = crate::parse::pos_at(src, end, crate::parse::Pos { line: 1, col: 0 });
+        return Some(format!("{}:{}: {message}", pos.line, pos.col + 1));
+    }
+    let mut parts = error.splitn(3, ':');
+    let line: u32 = parts.next()?.parse().ok()?;
+    let col: u32 = parts.next()?.parse().ok()?;
+    let msg = parts.next()?;
+    let base = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
+    let col = if line == 1 { base.col + col } else { col };
+    Some(format!("{}:{col}:{msg}", base.line + line - 1))
 }
 
 #[cfg(test)]
@@ -975,6 +1040,79 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn disabled_item_syntax_is_validated_in_place() {
+        let src = "fn main() {}\n#[cfg(any())] fn hidden() { let _ = ; }";
+        let mut err = None;
+        let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
+        assert_eq!(configured.trim(), "fn main() {}");
+        let error = err.unwrap();
+        assert!(error.starts_with("2:37:"), "{error}");
+
+        for src in [
+            "fn main() {}\n#[cfg(any())] trait Hidden { fn unsupported(_: _); }",
+            "fn main() {}\n#[cfg(any())] impl Hidden { default fn f() {} default type Out = u8; }",
+            "fn main() { #[cfg(any())] const { 1 }; }",
+            "fn main() {}\n#[cfg(any())] type Hidden = dyn Trait<Assoc: Copy>;",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let box x = y; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let \"a\"..=\"z\" = x; let [a @ 3.., ..] = y; }",
+            "struct S { #[cfg(any())] union: u8 } fn main() {}",
+            "enum E { #[cfg(any())] default, Other } fn main() {}",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = 1invalid; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = <T as Trait<A = u8>>::F; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { try { foo()? }; }",
+            "fn main() {}\n#[cfg(any())] type Hidden = fn(#[allow(unused)] u8);",
+            "fn main() {}\n#[cfg(any())] type Hidden = unsafe extern \"C\" fn(u8, ...,);",
+            "fn main() {}\n#[cfg(any())] type Hidden = unsafe extern \"C\" fn(u8, args: ..., u8);",
+            "fn main() {}\n#[cfg(any())] #[derive(Default)] enum Hidden { #[default = \"x\"] A }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |x| #[track_caller] { x }; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { x = #[allow(unused)] x + #[allow(unused)] -#[allow(unused)] y; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = (0..#[allow(unused)] 1, ..#[allow(unused)] 1); }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |#[allow(unused)] x: u8| x; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { match x { S { 0: x, .. } => () } }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { S { x, .. } = s; }",
+            "fn main() {}\n#[cfg(any())] mod Hidden { ::dep::example! {} }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = S { x: 1 } + ..4; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden(_: impl Trait<Assoc::<>: Clone>) {}",
+            "fn main() {}\n#[cfg(any())] fn Hidden(_: impl Trait<Assoc<{ loop {} }> = [u8]>) {}",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { auto(); match r { &1...2 => (), _ => () } }",
+            "fn main() {}\n#[cfg(any())] mod Hidden { union!(); macro_rules! {} }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let union = 1; union as u8; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden<#[allow(unused)] 'a, #[allow(unused)] T, #[allow(unused)] const N: usize>() {}",
+            concat!("fn main() {}\n", r##"#[cfg(any())] fn Hidden() { let _ = cr#"hello"#; }"##),
+            "fn main() {}\n#[cfg(any())] trait Hidden<'a> { fn f(&'a str); }",
+            "fn main() {}\n#[cfg(any())] type Hidden = 'static + Send;",
+            "fn main() {}\n#[cfg(any())] fn Hidden<F: for<'a, 'b: 'a> Callable(u8) -> u8>() {}",
+            "fn main() {}\n#[cfg(any())] type Hidden = for<const N: usize, T: Copy> fn(T, [u8; N]);",
+            "fn main() {}\n#[cfg(any())] type Hidden = fn(mut value: u8);",
+            "fn main() {}\n#[cfg(any())] type Hidden = safe fn(u8);",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { #![allow(unused)] match s { S { 0x1: _, .. } => () } }",
+            "fn main() {}\n#[cfg(any())] impl <T as Trait>::Assoc {}",
+            "fn main() {}\n#[cfg(any())] impl Trait for Hidden + Send {}",
+            "fn main() {}\n#[cfg(any())] type Hidden = Box<(Obj) + (?Sized)>;",
+            "fn main() {}\n#[cfg(any())] type Hidden = Box<?Sized + (for<'a> Trait<'a>) + (Obj)>;",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { match s { #![allow(unused)] _ => return.f() } }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let <<A>::B>::C; match s { 0..=<S as Trait>::N => (), _ => () } }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = Re\u{301}sume\u{301}; }",
+            "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
+        ] {
+            let mut err = None;
+            let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
+            assert!(!configured.contains("Hidden") && !configured.contains("const"), "{configured}");
+            assert!(err.is_none(), "{err:?}");
+        }
+        for src in [
+            "fn main() {}\n#[test] #[cfg(any())] fn hidden() { let _ = ; }",
+            "fn main() {}\n#[cfg(any())] #[test] fn hidden() { let _ = ; }",
+            "fn main() {}\n#[cfg(any())] macro_rules! 123 { () => {} }",
+            "fn main() {}\n#[cfg(any())] type Hidden =",
+        ] {
+            let mut err = None;
+            assert!(strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).is_some());
+            assert!(err.as_deref().is_some_and(|e| e.starts_with("2:")), "{src}: {err:?}");
+        }
     }
 
     #[test]

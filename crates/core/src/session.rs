@@ -1169,9 +1169,12 @@ impl Session {
         let src0 = if self.ctx.map.inputs.is_empty() {
             let cfg = self.opts.cfg_with(&self.opts.features);
             let mut ext = vec![];
-            let configured = crate::cfg::strip_configured(src0, &cfg, &mut ext);
+            let mut cfg_syntax_error = None;
+            let configured = crate::cfg::strip_configured_validating(src0, &cfg, &mut ext, &mut cfg_syntax_error);
             if cfg_err.is_none() {
-                cfg_err = crate::cfg::fn_qualifier_order(src0).or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg));
+                cfg_err = crate::cfg::fn_qualifier_order(src0)
+                    .or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg))
+                    .or(cfg_syntax_error);
             }
             match configured {
                 Some(t) => {
