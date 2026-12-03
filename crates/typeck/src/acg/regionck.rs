@@ -19,42 +19,14 @@
 use super::{Cx, Loc, Sp};
 use crate::fxhash::FxMap as HashMap;
 use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
-use crate::program::Program;
+use crate::program::{adt_region_count as lts_of, adt_shape as adt, Program, RegionCodes as Codes, VarianceCache};
+pub use crate::program::Var;
 use crate::types::{is_bound_code, RSigSyn, Ty, R_BOUND, R_BOUND_N, R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED, R_ELIDED_ADT, R_FN, R_STATIC, R_UNKNOWN};
 
 /// Region variables of a value, aligned with the region slots of its type
 pub type RT = Vec<u32>;
 /// `'static`
 pub const STATIC: u32 = 0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Var {
-    Co,
-    Contra,
-    Inv,
-    Bi,
-}
-
-impl Var {
-    /// The variance of a position inside a position of variance self
-    fn then(self, inner: Var) -> Var {
-        match (self, inner) {
-            (Var::Bi, _) | (_, Var::Bi) => Var::Bi,
-            (Var::Inv, _) | (_, Var::Inv) => Var::Inv,
-            (Var::Contra, Var::Contra) => Var::Co,
-            (Var::Contra, _) | (_, Var::Contra) => Var::Contra,
-            _ => Var::Co,
-        }
-    }
-    /// Two uses of one parameter
-    fn join(self, o: Var) -> Var {
-        match (self, o) {
-            (Var::Bi, x) | (x, Var::Bi) => x,
-            (a, b) if a == b => a,
-            _ => Var::Inv,
-        }
-    }
-}
 
 /// The region check of one function. What it tracks is in `st`, made when the check first writes it: a function the
 /// check leaves out (most of them: the gate, generic instances, the prelude) makes and drops none of it
@@ -160,6 +132,15 @@ fn empty_st() -> &'static RgSt {
 /// What the region check of a function tracks (Rg::st)
 #[derive(Default)]
 pub struct RgSt {
+    /// Inferred trait lifetimes of stable local values. Each slot names the first
+    /// slot in the same equality group of the selected impl.
+    pub dyn_inference_groups: Vec<(Loc, Vec<Option<usize>>)>,
+    /// Immutable copies of trait objects and the original place carrying their trait arguments.
+    pub dyn_origins: Vec<(Loc, Loc)>,
+    /// Trait-object origins in immutable tuples, indexed by each field's position.
+    pub(super) dyn_tuples: Vec<(Loc, Vec<Option<super::DynTupleField>>)>,
+    /// Fixed unnamed trait arguments of local values, by their position in the trait.
+    dyn_lifetimes: Vec<(Loc, usize, u32)>,
     /// A closure's body (Rg::closure is set)
     pub in_closure: bool,
     /// Region variables made (0 is `'static`)
@@ -198,13 +179,7 @@ pub struct RgSt {
     /// The function's own lifetime parameters (in `RSigSyn::lts` order)
     pub lts: Vec<u32>,
     pub lt_names: Vec<String>,
-    /// Variance of a struct / enum definition: its lifetime parameters, then its type parameters
-    pub variance: HashMap<u32, std::sync::Arc<[Var]>>,
-    /// The definitions whose variance is being computed; whether a provisional one was read; the ones computed, in
-    /// order (see variance)
-    pub var_open: Vec<u32>,
-    pub var_cycle: bool,
-    pub var_log: Vec<u32>,
+    variance: VarianceCache,
     /// Borrows of what the function owns (a local, not through a reference): (region, the place's text, where)
     pub loans: Vec<(u32, String, Sp)>,
     /// Instantiating a type written in a body (`let` annotation, cast): a trait object's default lifetime is inferred
@@ -516,25 +491,8 @@ fn dyn_tail(prog: &Program, t: Ty, depth: u32) -> bool {
     }
 }
 
-fn lts_of(prog: &Program, base: u32) -> usize {
-    match prog.adt_regions.get(&base) {
-        Some(r) => r.lts.len(),
-        // (a type parameter's placeholder: one region, the parameter's (what its values may borrow))
-        None => prog.is_placeholder(base) as usize,
-    }
-}
-
 fn is_closure(prog: &Program, sid: u32) -> bool {
     prog.closure_of_struct.contains_key(&prog.base_of(sid))
-}
-
-/// A struct's definition, its base (an instance's generic one) and whether it is a tuple, with one lock of the
-/// table (an instance of a tuple is named `(A, B)`, the generic one `#tupleN`)
-#[inline]
-fn adt(prog: &Program, sid: u32) -> (&crate::program::StructDef, u32, bool) {
-    let sd = &prog.structs[sid as usize];
-    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
-    (sd, sd.base.unwrap_or(sid), tuple)
 }
 
 /// rg_closure_ann_bound: of each parameter the closure annotates with one of the function's lifetimes or 'static,
@@ -1167,6 +1125,59 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     })
 }
 
+struct ImplRegionLayout {
+    tree: RT,
+    lifetimes: Vec<u32>,
+    arguments: Vec<Option<RT>>,
+}
+
+/// Align a selected impl's written region codes with its concrete region tree.
+fn impl_region_layout(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>]) -> Option<ImplRegionLayout> {
+    let mut layout = RgSt::default();
+    let arguments: Vec<Option<RT>> = substitutions.iter().map(|&arg| {
+        let size = count(prog, arg?, 0)?;
+        Some((0..size).map(|_| layout.var()).collect())
+    }).collect();
+    let lifetimes: Vec<u32> = head.lts.iter().map(|_| layout.var()).collect();
+    let tree = layout.instantiate(prog, self_ty, Some(&head.self_slots), &lifetimes, &arguments, &mut RgSt::var)?;
+    Some(ImplRegionLayout { tree, lifetimes, arguments })
+}
+
+/// The lifetime parameters of an impl's self type and their source regions.
+pub(super) fn impl_self_regions(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>], source: &[u32]) -> Option<Vec<(u8, u32)>> {
+    let ImplRegionLayout { tree, lifetimes, .. } = impl_region_layout(prog, self_ty, head, substitutions)?;
+    if tree.len() != source.len() { return None; }
+    Some(tree.into_iter().zip(source).filter_map(|(marker, &actual)| {
+        let code = if marker == STATIC { R_STATIC } else {
+            lifetimes.iter().position(|&id| id == marker).filter(|&i| i < R_STATIC as usize)? as u8
+        };
+        Some((code, actual))
+    }).collect())
+}
+
+/// Find the source regions of the selected impl type argument in a `T: 'a` bound.
+pub(super) fn impl_bound_type_regions(prog: &Program, self_ty: Ty, head: &crate::types::RHeadSyn, substitutions: &[Option<Ty>], parameter: u8, source: Option<&[u32]>) -> Option<RT> {
+    let parameter = parameter as usize;
+    let ty = substitutions.get(parameter).copied().flatten()?;
+    if prog.has_param(ty) { return None; }
+    if count(prog, ty, 0)? == 0 { return Some(vec![]); }
+    let source = source?;
+    // The ordinary type region tree records the object's bound. Its trait arguments
+    // can carry additional regions that are needed to prove this outlives bound.
+    if prog.tn(ty).contains("dyn ") { return None; }
+
+    let ImplRegionLayout { tree, arguments, .. } = impl_region_layout(prog, self_ty, head, substitutions)?;
+    if tree.len() != source.len() { return None; }
+
+    let mut regions = Vec::new();
+    for marker in arguments[parameter].as_ref()? {
+        let start = regions.len();
+        regions.extend(tree.iter().zip(source).filter_map(|(slot, &actual)| (slot == marker).then_some(actual)));
+        if regions.len() == start { return None; }
+    }
+    Some(regions)
+}
+
 /// A deref of a reference of region r on the way to a place: a reborrow of the place lives no longer than r. Through
 /// a shared reference, no longer than it alone (NLL's supporting prefixes stop there: `&**p` with p: &mut &'y T lives
 /// as long as 'y)
@@ -1357,56 +1368,6 @@ fn place_text(e: &Expr) -> Option<String> {
     }
 }
 
-/// Reads region codes along a type (see `instantiate`)
-struct Codes<'a> {
-    codes: Option<&'a [u8]>,
-    pos: usize,
-    ok: bool,
-    /// The region of the reference directly around the type being read (a trait object's default lifetime)
-    parent: Option<u32>,
-}
-
-impl Codes<'_> {
-    fn next(&mut self) -> u8 {
-        match self.codes {
-            None => R_ELIDED,
-            Some(c) => match c.get(self.pos) {
-                Some(&x) => {
-                    self.pos += 1;
-                    x
-                }
-                None => {
-                    self.ok = false;
-                    R_UNKNOWN
-                }
-            },
-        }
-    }
-    /// After a trait object's lifetime: the lifetimes its trait's arguments name
-    fn dyn_args(&mut self) -> &[u8] {
-        let Some(c) = self.codes else { return &[] };
-        if c.get(self.pos) != Some(&R_DYN_ARGS) {
-            return &[];
-        }
-        let n = c.get(self.pos + 1).copied().unwrap_or(0) as usize;
-        let from = (self.pos + 2).min(c.len());
-        let to = (from + n).min(c.len());
-        self.pos = to;
-        &c[from..to]
-    }
-    /// A path type's marker for lifetimes not written (`Vec<T>`)
-    fn elided_adt(&mut self) -> bool {
-        match self.codes {
-            None => true,
-            Some(c) if c.get(self.pos) == Some(&R_ELIDED_ADT) => {
-                self.pos += 1;
-                true
-            }
-            Some(_) => false,
-        }
-    }
-}
-
 impl RgSt {
     pub fn var(&mut self) -> u32 {
         self.n += 1;
@@ -1535,162 +1496,12 @@ impl RgSt {
         Some(())
     }
 
-    /// The variance of the lifetime and type parameters of a definition (computed once)
     pub fn variance(&mut self, prog: &Program, base: u32) -> std::sync::Arc<[Var]> {
-        if let Some(v) = self.variance.get(&base) {
-            // (a type whose variance is being computed: what is known of it so far)
-            if self.var_open.contains(&base) {
-                self.var_cycle = true;
-            }
-            return v.clone();
-        }
-        let sd = &prog.structs[base as usize];
-        let nl = lts_of(prog, base);
-        let ng = sd.generics.len();
-        // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
-        // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
-        // (rg_hr_proj_ann), in which a projection is invariant)
-        if sd.placeholder.is_some() {
-            let inv = !self.ph.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
-            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
-            self.variance.insert(base, v.clone());
-            return v;
-        }
-        let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
-        // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
-        // invariant)
-        if prelude {
-            let inv = matches!(sd.name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard");
-            let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
-            self.variance.insert(base, v.clone());
-            return v;
-        }
-        // (a recursive type: computed again from what the last round found, until it no longer changes. The
-        // variances of the types computed meanwhile from a provisional one are computed again too. Each round can
-        // only move a variance up (bivariant, co/contra, invariant), so this ends)
-        let ar = prog.adt_regions.get(&base).cloned();
-        let fields: Vec<Ty> = sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
-        let mut cur = vec![Var::Bi; nl + ng];
-        self.var_open.push(base);
-        let outer_cycle = std::mem::take(&mut self.var_cycle);
-        for _ in 0..16 {
-            self.variance.insert(base, cur.clone().into());
-            let log0 = self.var_log.len();
-            self.var_cycle = false;
-            let mut acc = vec![Var::Bi; nl + ng];
-            for (i, &ft) in fields.iter().enumerate() {
-                let codes = ar.as_ref().map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
-                let mut c = Codes { codes, pos: 0, ok: true, parent: None };
-                self.var_walk(prog, ft, &mut c, Var::Co, nl, &mut acc, 0);
-            }
-            let again = self.var_cycle && acc != cur;
-            cur = acc;
-            if !again {
-                break;
-            }
-            for b in self.var_log.drain(log0..) {
-                self.variance.remove(&b);
-            }
-        }
-        self.var_open.pop();
-        // (a cycle through a type still open further out: that one is computed again, and this one with it)
-        self.var_cycle |= outer_cycle;
-        // (a parameter not used is an error of its own (E0392); as rustc, bivariant)
-        let cur: std::sync::Arc<[Var]> = cur.into();
-        self.variance.insert(base, cur.clone());
-        self.var_log.push(base);
-        cur
+        self.variance.variance(prog, base, &self.ph)
     }
 
-    /// The variance of each of a signature's lifetimes (the codes below n) in t, one of its types whose region slots
-    /// are codes (ng: its type parameters). None when t has what the walk does not follow (a closure's type)
     pub(crate) fn code_variances(&mut self, prog: &Program, t: Ty, codes: &[u8], n: usize, ng: usize) -> Option<Vec<Var>> {
-        let mut acc = vec![Var::Bi; n + ng];
-        let mut c = Codes { codes: Some(codes), pos: 0, ok: true, parent: None };
-        self.var_walk(prog, t, &mut c, Var::Co, n, &mut acc, 0);
-        acc.truncate(n);
-        c.ok.then_some(acc)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn var_walk(&mut self, prog: &Program, t: Ty, c: &mut Codes, v: Var, nl: usize, acc: &mut Vec<Var>, depth: u32) {
-        if depth > 24 {
-            return;
-        }
-        let lt = |acc: &mut Vec<Var>, code: u8, v: Var| {
-            if (code as usize) < nl {
-                acc[code as usize] = acc[code as usize].join(v);
-            }
-        };
-        match t {
-            Ty::Ref(m, i) => {
-                let code = c.next();
-                lt(acc, code, v);
-                self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1);
-            }
-            Ty::Ptr(m, i) => self.var_walk(prog, *i, c, if m { v.then(Var::Inv) } else { v }, nl, acc, depth + 1),
-            Ty::Box(i) => {
-                c.elided_adt();
-                self.var_walk(prog, *i, c, v, nl, acc, depth + 1)
-            }
-            Ty::Array(i, _) | Ty::Slice(i) => self.var_walk(prog, *i, c, v, nl, acc, depth + 1),
-            Ty::Struct(sid) => {
-                let (sd, base, tuple) = adt(prog, sid);
-                if prog.closure_of_struct.contains_key(&base) {
-                    c.ok = false;
-                    return;
-                }
-                let n2 = lts_of(prog, base);
-                let nv = self.variance(prog, base);
-                if !tuple {
-                    // (the marker of lifetimes not written is read whether or not the type has any)
-                    let elided = c.elided_adt();
-                    if n2 == 0 || elided {
-                    } else {
-                        for k in 0..n2 {
-                            let code = c.next();
-                            lt(acc, code, v.then(nv[k]));
-                        }
-                    }
-                }
-                for (j, &a) in sd.args.iter().enumerate() {
-                    let w = if tuple { Var::Co } else { nv.get(n2 + j).copied().unwrap_or(Var::Inv) };
-                    self.var_walk(prog, a, c, v.then(w), nl, acc, depth + 1);
-                }
-            }
-            Ty::Param(g) => {
-                let k = nl + g as usize;
-                if k < acc.len() {
-                    acc[k] = acc[k].join(v);
-                }
-            }
-            // (contravariant in its parameters' regions and types, covariant in its result's)
-            Ty::Fn(ft) => {
-                if c.next() == R_FN {
-                    for &p in &ft.params {
-                        self.var_walk(prog, p, c, v.then(Var::Contra), nl, acc, depth + 1);
-                    }
-                    self.var_walk(prog, ft.ret, c, v, nl, acc, depth + 1);
-                } else {
-                    // (a type alias: the regions in it are not followed (no codes: each reads as elided), its type
-                    // parameters are, after the definition's lifetimes)
-                    let mut none = Codes { codes: None, pos: 0, ok: true, parent: None };
-                    for &p in &ft.params {
-                        self.var_walk(prog, p, &mut none, v.then(Var::Contra), nl, acc, depth + 1);
-                    }
-                    self.var_walk(prog, ft.ret, &mut none, v, nl, acc, depth + 1);
-                }
-            }
-            // (invariant in the lifetimes its trait's arguments name)
-            Ty::Dyn(_) => {
-                let code = c.next();
-                lt(acc, code, v);
-                for &code in c.dyn_args() {
-                    lt(acc, code, Var::Inv);
-                }
-            }
-            _ => {}
-        }
+        self.variance.code_variances(prog, t, codes, n, ng, &self.ph)
     }
 
     /// The tree of a type written with region codes: a signature's parameter (generic: its type parameters' trees are
@@ -3633,6 +3444,9 @@ impl Cx<'_> {
             return;
         }
         let Some((loc, t)) = self.lookup(name) else { return };
+        if ann.is_some() {
+            self.rg_constrain_dyn_local(init, t, epos(init));
+        }
         let prog = self.prog;
         let fn_item_init = self.fn_item(super::strip_paren(init)).is_some();
         let mut ann_codes: Option<Vec<u8>> = None;
@@ -4487,6 +4301,7 @@ impl Cx<'_> {
         let tree = self.rg_ann_tree(ann, t)?;
         self.rg_closure_fnptr(ann, init);
         let sp = Some(super::borrowck::pos(init)).filter(|s| s.line != 0).unwrap_or(self.rg.let_sp);
+        self.rg_constrain_dyn_local(init, t, sp);
         self.rg.wf(prog, t, &tree, sp);
         if let Some((it, itr)) = init_tree {
             if it != t {
@@ -5227,10 +5042,138 @@ impl Cx<'_> {
             self.rg.ret_sps.push(sp);
         }
         let e0 = self.rg.edges.len();
+        self.rg_constrain_dyn_local(e, t, sp);
         self.rg.flow(prog, et, t, &tr, &rt, sp);
         let e1 = self.rg.edges.len();
         if e1 > e0 {
             self.rg.ret_edges.push((e0, e1));
+        }
+    }
+
+    pub(super) fn rg_named_dyn_region(&self, name: &str) -> Option<u32> {
+        match name {
+            "'static" => Some(STATIC),
+            "'_" => None,
+            _ => self.rg.lt_names.iter().position(|l| l == name).and_then(|i| self.rg.lts.get(i).copied()),
+        }
+    }
+
+    fn rg_dyn_inferred_slot(&mut self, loc: Loc, slot: usize) -> u32 {
+        if let Some(&(_, _, region)) = self.rg.dyn_lifetimes.iter().find(|&&(bound, pos, _)| bound == loc && pos == slot) {
+            return region;
+        }
+        let region = self.rg.var();
+        self.rg.dyn_lifetimes.push((loc, slot, region));
+        region
+    }
+
+    pub(super) fn rg_dyn_coercion_bounds(&mut self, bounds: &[(super::DynBoundRegion, super::DynBoundRegion)], loc: Option<Loc>, desired: &[&str], sp: Sp) {
+        use super::DynBoundRegion;
+        if bounds.is_empty() || !self.rg_on() { return; }
+        let mut implicit = Vec::new();
+        let mut resolve = |cx: &mut Self, region| {
+            match region {
+                DynBoundRegion::Known(region) => return region,
+                DynBoundRegion::Slot(slot) => {
+                    if let Some(loc) = loc { return cx.rg_dyn_inferred_slot(loc, slot); }
+                    if let Some(region) = desired.get(slot).and_then(|name| cx.rg_named_dyn_region(name)) { return region; }
+                }
+                DynBoundRegion::Hidden(_) => {}
+            }
+            if let Some(&(_, r)) = implicit.iter().find(|&&(other, _)| other == region) { return r; }
+            let r = cx.rg.var();
+            implicit.push((region, r));
+            r
+        };
+        for &(long, short) in bounds {
+            let a = resolve(self, long);
+            let b = resolve(self, short);
+            self.rg.edge(a, b, sp);
+        }
+    }
+
+    /// An annotation or return type constrains the same trait argument region
+    /// that a generic call uses. The object bound's region is tracked separately.
+    fn rg_constrain_dyn_local(&mut self, e: &Expr, want: Ty, sp: Sp) {
+        if self.rg.dyn_inference_groups.is_empty() { return; }
+        if let Ty::Struct(dest) = want && !self.rg.dyn_tuples.is_empty() && self.prog.is_tuple(dest)
+            && let Some(Ty::Struct(got)) = self.peek(e)
+        {
+            self.inferred_dyn_tuple_matches(e, got, dest, sp);
+            return;
+        }
+        let Some((loc, ty)) = self.dyn_input(e) else { return };
+        self.rg_constrain_dyn_origin(loc, ty, want, sp);
+    }
+
+    pub(super) fn rg_constrain_dyn_origin(&mut self, loc: Loc, ty: Ty, want: Ty, sp: Sp) {
+        let Some(groups) = self.dyn_inference_groups(loc).map(<[_]>::to_vec) else { return };
+        let Some((expected, _)) = super::dyn_lifetime_texts(self.prog, want, ty) else { return };
+        let Some((_, args)) = super::dyn_type_arguments(expected) else { return };
+        for (position, name, _) in super::dyn_argument_regions(&args, &args) {
+            let Some(slot) = groups.get(position).copied().flatten() else { continue };
+            let Some(named) = self.rg_named_dyn_region(name) else { continue };
+            let actual = self.rg_dyn_inferred_slot(loc, slot);
+            self.rg.edge(named, actual, sp);
+            self.rg.edge(actual, named, sp);
+        }
+    }
+
+    /// Relate the lifetime arguments of a trait object to the regions used in
+    /// the callee's result. The ordinary object tree holds its bound, not its trait arguments.
+    fn dyn_result_inputs(&mut self, sig: &crate::program::FnSig, args: &[&Expr], skip: usize, trees: &[(Option<(Option<Ty>, RT)>, Sp)], lts: &[u32]) {
+        let Some(rs) = sig.regions.as_deref() else { return };
+        let Some(result) = rs.slots.last() else { return };
+        for (i, &arg) in args.iter().enumerate() {
+            let index = i + skip;
+            if !rs.slots.get(index).is_some_and(|p| p.contains(&R_DYN_ARGS)) { continue; }
+            let local = self.dyn_input(arg);
+            let tree = trees[index].0.as_ref();
+            let Some(ty) = local.map(|l| l.1).or_else(|| tree.and_then(|t| t.0)).or_else(|| self.peek(arg)) else { continue };
+            let formal = sig.params[index];
+            let ty = match (formal, ty) { (Ty::Ref(false, _), Ty::Ref(true, t)) => Ty::Ref(false, t), _ => ty };
+            let Some((pat, actual)) = super::dyn_lifetime_texts(self.prog, formal, ty) else { continue };
+            let Some((tr, pattern)) = super::dyn_type_arguments(pat) else { continue };
+            let Some((other, values)) = super::dyn_type_arguments(actual) else { continue };
+            if tr != other { continue; }
+            let arguments = super::dyn_argument_regions(&pattern, &values);
+            for &(pos, name, given) in &arguments {
+                let Some(code) = rs.lts.iter().position(|l| l == name) else { continue };
+                // A shared input lifetime constrains fresh object locals across calls, even when
+                // the call returns unit. The same region variable is cached for each origin.
+                let code_u8 = code as u8;
+                let reused = arguments.iter().filter(|&&(_, candidate, _)| candidate == name).count() > 1
+                    || rs.slots.iter().take(sig.params.len()).enumerate().any(|(other, slots)| other != index && slots.contains(&code_u8));
+                let bounded = rs.outlives.iter().any(|&(a, b)| a == code_u8 || b == code_u8);
+                let loc = local.map(|l| l.0);
+                let groups = loc.and_then(|l| self.dyn_inference_groups(l));
+                if !result.contains(&code_u8) && !reused && !bounded && groups.is_none() { continue; }
+                let inferred = groups.is_some();
+                let pos = groups.and_then(|g| g.get(pos)).copied().flatten().unwrap_or(pos);
+                let fixed = match given {
+                    "'static" => Some(STATIC),
+                    "'_" => None,
+                    name => self.rg.lt_names.iter().position(|l| l == name).and_then(|k| self.rg.lts.get(k).copied()),
+                };
+                let cached = loc.and_then(|loc| self.rg.dyn_lifetimes.iter().find(|&&(l, p, _)| l == loc && p == pos).map(|x| x.2));
+                let actual = fixed.or(cached).unwrap_or_else(|| {
+                    let v = self.rg.var();
+                    if !inferred {
+                        self.rg.univ.push((v, "'_".into()));
+                        // Only a reference origin ties the unnamed trait argument to its
+                        // outer borrow. A box's first slot is its object bound, often static.
+                        let ref_origin = loc.is_none_or(|l| self.scopes.iter().flatten().any(|&(_, bound, t)| bound == l && matches!(t, Ty::Ref(..))));
+                        let outer = loc.and_then(|l| self.rg.locals.get(&l)).and_then(|rt| rt.first()).or_else(|| tree.and_then(|t| t.1.first()));
+                        if ref_origin && matches!(ty, Ty::Ref(..)) && let Some(&outer) = outer {
+                            self.rg.known.push((v, outer));
+                        }
+                    }
+                    if let Some(l) = loc { self.rg.dyn_lifetimes.push((l, pos, v)); }
+                    v
+                });
+                self.rg.edge(lts[code], actual, trees[index].1);
+                self.rg.edge(actual, lts[code], trees[index].1);
+            }
         }
     }
 
@@ -5609,6 +5552,7 @@ impl Cx<'_> {
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
         }
+        self.dyn_result_inputs(sig0, args, has_recv as usize, &atrees, &lts);
         if defer_obligations {
             let mut targs2 = targs.clone();
             for gi in 0..sol.len() {
@@ -7107,16 +7051,28 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     // (the trait's type parameters as the impl's header gives them: `To` of `fn get_relation(&self) -> To` is the
     // header's `&ProofReader` in `impl HaveRelationship<&ProofReader> for Article`)
     let hdr = header_targs(prog, ms, mr);
-    // (nothing written on either side, nor in the header: every region is elided the same way)
-    if dr.is_none() && mr.is_none() && hdr.is_none() {
+    // Named trait arguments are marked in the region codes. Anonymous and
+    // static arguments can be present solely in the type name.
+    fn written_dyn_region(prog: &Program, ty: Ty, depth: u8) -> bool {
+        if depth > 24 { return false; }
+        match ty {
+            Ty::Dyn(name) => name.contains('\''),
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner)
+            | Ty::Slice(inner) | Ty::Array(inner, _) => written_dyn_region(prog, *inner, depth + 1),
+            Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&arg| written_dyn_region(prog, arg, depth + 1)),
+            _ => false,
+        }
+    }
+    let different_object_regions = |decl: Ty, imp: Ty| {
+        decl != imp && written_dyn_region(prog, decl, 0) && written_dyn_region(prog, imp, 0)
+    };
+    if dr.is_none() && mr.is_none() && hdr.is_none()
+        && !ds.params.iter().zip(&ms.params).any(|(&d, &m)| different_object_regions(d, m))
+        && !different_object_regions(ds.ret, ms.ret)
+    {
         return false;
     }
-    let plain = |r: Option<&RSigSyn>| {
-        r.is_none_or(|r| {
-            r.outlives.is_empty() && r.ty_outlives.is_empty() && r.slots.iter().flatten().all(|&c| c == R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT || (c >= r.outer && (c as usize) < r.lts.len()))
-        })
-    };
-    if !plain(dr) || !plain(mr) {
+    if !ds.comparable_method_regions() || !ms.comparable_method_regions() {
         return false;
     }
     fn codes(r: Option<&RSigSyn>, i: usize) -> Option<&[u8]> {
@@ -7145,6 +7101,43 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
     }).collect();
     let ml: Vec<u32> = mr.map(|r| r.lts.as_slice()).unwrap_or(&[]).iter().map(|_| rg.var()).collect();
     let sp = super::SP;
+    // The object region is in its tree. Its trait arguments remain in the type
+    // name and are invariant, so add their equalities to the same region graph.
+    let dyn_args = |rg: &mut RgSt, i, dt, mt, d_el, m_el| {
+        let named = [codes(dr, i), codes(mr, i)].into_iter().flatten().any(|c| c.contains(&R_DYN_ARGS));
+        if !named && !different_object_regions(dt, mt) {
+            return Vec::new();
+        }
+        let input = i < ds.params.len();
+        let dt = dyn_arg_tokens(&prog.tn(dt));
+        let mt = dyn_arg_tokens(&prog.tn(mt));
+        let lifetime = |rg: &mut RgSt, name: &str, r: Option<&RSigSyn>, lts: &[u32], elided, universal| {
+            match name {
+                "'static" => Some(STATIC),
+                "'_" if input => {
+                    let region = rg.var();
+                    if universal { rg.univ.push((region, "'_".to_string())); }
+                    Some(region)
+                }
+                "'_" => elided,
+                _ => r?.lts.iter().position(|l| l == name).and_then(|i| lts.get(i).copied()),
+            }
+        };
+        if dt.len() != mt.len() || !dt.iter().zip(&mt).all(|((d, di), (m, mi))| {
+            d == m || di == mi && d.starts_with('\'') && m.starts_with('\'')
+        }) {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        for ((d, di), (m, mi)) in dt.iter().zip(&mt) {
+            if !di || !mi || !d.starts_with('\'') || !m.starts_with('\'') { continue; }
+            if let (Some(d), Some(m)) = (lifetime(rg, d, dr, &dl, d_el, true), lifetime(rg, m, mr, &ml, m_el, false)) {
+                rg.constrain(d, m, Var::Inv, sp);
+                pairs.push((d, m));
+            }
+        }
+        pairs
+    };
     let (mut d_in, mut m_in): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
     let (mut d_self, mut m_self) = (None, None);
     for i in 0..ds.params.len() {
@@ -7169,6 +7162,10 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         m_in.extend(mtr.iter().copied());
         rg.implied(prog, dt, &dtr, 0);
         rg.relate(prog, mt, &dtr, &mtr, sp);
+        for (d, m) in dyn_args(&mut rg, i, dt, mt, None, None) {
+            d_in.push(d);
+            m_in.push(m);
+        }
     }
     // (the results' elided regions: of `&self`, else of the one region of the parameters)
     let one = |v: &mut Vec<u32>| {
@@ -7192,6 +7189,7 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         return false;
     }
     rg.relate(prog, ms.ret, &mret, &dret, sp);
+    dyn_args(&mut rg, n, ds.ret, ms.ret, d_el, m_el);
     rg.check().is_some()
 }
 

@@ -177,6 +177,14 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     tm.lap("split", String::new());
     cache.sel.shadow_paths = to_shadowed.is_some();
     let extra = crate::prelude::select_with(src, &items, &mut cache.sel);
+    // The wasm host's fflush does not take a native FILE pointer.
+    let stdout_flush = "__exr_fflush(__EXR_C_STDOUT)";
+    let wasm_stdout = cfg.is_some_and(|cfg| cfg.wasm) && extra.contains(stdout_flush);
+    let extra = if wasm_stdout {
+        extra.replace(stdout_flush, "__exr_fflush(core::ptr::null_mut())")
+    } else {
+        extra
+    };
     // (`vec::Drain` through std's `vec`, which the selection looks for: std_vec_drain, a text of the same length, so
     // the positions above hold; split again)
     let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain(src, orig, crates) } else { None };
@@ -185,7 +193,7 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     }
     let src: &str = drained.as_deref().unwrap_or(src);
     // (the selection's items, unless the text is renamed below: what splitting it would give)
-    let picked = cache.sel.items.take().filter(|_| defined.is_empty());
+    let picked = cache.sel.items.take().filter(|_| defined.is_empty() && !wasm_stdout);
     let extra = crate::prelude::rename_shadowed(&defined, extra);
     tm.lap("prelude", String::new());
     if extra.is_empty() {

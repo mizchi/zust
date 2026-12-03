@@ -1403,6 +1403,9 @@ const _: () = { use std::mem::size_of; const N: usize = size_of::<u64>(); impl B
         assert_eq!(body.matches("std::fmt").count(), 2, "{rewritten}");
         assert!(!rewritten.split("pub fn f()").nth(1).unwrap().split("fn main()").next().unwrap().contains("std::fmt"), "{rewritten}");
 
+        let module_only = "use std::fmt;\nfn main() { fmt /* comment */ ::write(); }";
+        assert!(rename_module_collisions(module_only).unwrap().contains("std::fmt /* comment */ ::write()"));
+
         let source = "use std::fmt::write as call;\nfn main() { call(); }";
         let formatting = rename_module_collisions(source).unwrap();
         let files = rename_module_collisions(&source.replace("std::fmt::write", "std::fs::write")).unwrap();
@@ -2646,8 +2649,12 @@ pub fn prelude_item_name<'a>(src: &'a str, idents: &[(u32, u32)], normal: bool, 
     let mut ids = idents.iter().map(|&(a, b)| &src[a as usize..b as usize]);
     ids.find(|w| matches!(*w, "fn" | "struct" | "enum" | "static" | "const") || (normal && *w == "type"))?;
     let mut n = ids.next()?;
-    // (`const fn f`: f; `static mut X`: X, not `mut`, which almost every program names)
-    if n == "fn" || n == "mut" {
+    // (`const fn f`: f; `static mut X`: X, not `mut`, which almost every program names;
+    // `const unsafe fn f`: f, not `unsafe`, which the runtime names, so the item would be in every program)
+    if matches!(n, "unsafe" | "async" | "extern") {
+        ids.find(|w| *w == "fn")?;
+        n = ids.next()?;
+    } else if n == "fn" || n == "mut" {
         n = ids.next()?;
     }
     Some(n.strip_prefix("__core_").unwrap_or(n))
@@ -3446,7 +3453,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     match tok(q) {
                         b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
                         b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
-                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
+                        b"impl" if id_after || is_sym(q + 1, b'<') || is_sym(q + 1, b':') => Some(false),
                         b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
                         b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
                         // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
@@ -3917,16 +3924,24 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
             // (its `{` is found as any anonymous const's is)
             let nested_anon = t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_";
             if nested_anon && (anon_keeps || fn_bodies.last().is_some_and(|&(_, open)| lifted_anons.contains(&open))) {
-            } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<"))) {
+            } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && (is_sym(ik + 1, b"<") || is_sym(ik + 1, b":")))) {
                 // (another item that stays, `impl Section { fn len(&self) .. }`, `impl<T> Local<T> { .. }`: past its end,
                 // whose fns are its own)
                 let semi_only = matches!(t, b"const" | b"static" | b"type" | b"use");
                 let mut j = ik + 1;
                 let mut d = 0i32;
+                // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<S, {1}> for S {`:
+                // its body is the `{` outside `<..>`, as below)
+                let angled = matches!(t, b"impl" | b"trait");
+                let mut ang = 0i32;
                 while j < toks.len() {
-                    if is_sym(j, b"(") || is_sym(j, b"[") || (semi_only && is_sym(j, b"{")) {
+                    if angled && d == 0 && is_sym(j, b"<") {
+                        ang += 1;
+                    } else if angled && d == 0 && is_sym(j, b">") && !(toks[j].1 > 0 && matches!(s[toks[j].1 - 1], b'-' | b'=')) {
+                        ang -= 1;
+                    } else if is_sym(j, b"(") || is_sym(j, b"[") || (semi_only && is_sym(j, b"{")) || (angled && ang > 0 && is_sym(j, b"{")) {
                         d += 1;
-                    } else if is_sym(j, b")") || is_sym(j, b"]") || (semi_only && is_sym(j, b"}")) {
+                    } else if is_sym(j, b")") || is_sym(j, b"]") || (semi_only && is_sym(j, b"}")) || (angled && ang > 0 && d > 0 && is_sym(j, b"}")) {
                         d -= 1;
                     } else if d == 0 && is_sym(j, b";") {
                         break;
@@ -3951,7 +3966,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
                 continue;
             }
             // (`const` の後ろに `fn` や `|` (const クロージャ) が来るものは別扱い: `const fn` は fn で見る)
-            if in_body && stmt_start && item_kw && !anon_keeps && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<")) || extern_block) {
+            // (`impl ::core::fmt::Display for E` (displaydoc's derive, #658): an impl of a path from the root too)
+            if in_body && stmt_start && item_kw && !anon_keeps && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && (is_sym(ik + 1, b"<") || is_sym(ik + 1, b":"))) || extern_block) {
                 // アイテムの終わり: `{ .. }` (fn / struct / enum) か `;`
                 let mut j = ik + 1;
                 let mut d = 0i32;
@@ -5098,6 +5114,19 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 
 /// fix: 名前を変えて桁がずれた所 (行, 新しいテキストでの桁, その行でそこから後ろのずれの合計)。
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
+/// A cheap filter before resolving or tokenizing a possible module function.
+pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) -> bool {
+    src.match_indices(module).any(|(at, name)| {
+        let rest = src[at + name.len()..].trim_ascii_start();
+        let Some(tail) = rest.strip_prefix("::") else {
+            return rest.starts_with('/') || rest.strip_prefix(':')
+                .is_some_and(|tail| tail.trim_ascii_start().starts_with([':', '/']));
+        };
+        let tail = tail.trim_ascii_start();
+        tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with(function)
+    })
+}
+
 /// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn
 /// has too (`use core::slice::from_ref;`): the name it brings in is that path
 fn renames_std(src: &str) -> bool {
@@ -5143,7 +5172,10 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
-            if words().any(|w| w == "fmt") && src.contains("write") {
+            if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
+                return true;
+            }
+            if stmt.contains("copy") && may_have_module_function(stmt, "fs", "copy") {
                 return true;
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
@@ -5156,6 +5188,16 @@ fn renames_std(src: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn unaliased_file_copy_import_keeps_its_module() {
+    for import in ["use std::fs::copy;", "use std::r#fs::copy;", "use std::fs::{r#copy};"] {
+        let source = format!("{import}\nfn f() {{ copy(\"a\", \"b\"); }}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains("fn f() { std::fs::copy("), "{renamed}");
+    }
 }
 
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
@@ -5276,7 +5318,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = variant_aliases && src.contains("r#");
+    let raw_alias_tokens = if variant_aliases {
+        src.contains("r#")
+    } else {
+        src.match_indices('#').any(|(at, _)| {
+            at > 0 && s[at - 1] == b'r' && (s[at + 1..].starts_with(b"fs") || s[at + 1..].starts_with(b"copy"))
+        })
+    };
     let mut toks = tokenize(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -5480,7 +5528,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     let mut renamed_map: LMap<(usize, Vec<u8>), Vec<u8>> = LMap::default();
     for d in &defs {
-        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone())) && (in_crate(d.1) || colliding(&d.0)) {
+        if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone()))
+            && (in_crate(d.1) || colliding(&d.0)
+                // Preserve the distinction between a program's fs::copy and the prelude helper.
+                || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
+        {
             let nn = new_name(d.1, &d.0);
             renamed_map.insert((d.1, d.0.clone()), nn.clone());
             renamed.push((d.1, d.0.clone(), nn));
@@ -6371,9 +6423,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
-            // (and one under its own name that another std fn has too, `use core::slice::from_ref;`: the name is its
-            //  path, so a bare `from_ref(r)` is slice's, not ptr's)
-            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()), (Some(b"slice"), b"from_ref" | b"from_mut"));
+            // Keep imports of shared function names tied to the module they name.
+            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
+                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy"));
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);

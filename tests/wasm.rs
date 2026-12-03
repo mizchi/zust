@@ -368,6 +368,27 @@ fn wasm_module_shape() {
 }
 
 #[test]
+fn wasm_stdout_flush() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("wasm_stdout_flush");
+    let source = dir.0.join("main.rs");
+    std::fs::write(&source, r#"use std::io::{self, Write};
+fn main() {
+    let mut out = io::stdout();
+    out.write_all(b"hello").unwrap();
+    out.flush().unwrap();
+}
+"#).unwrap();
+    let module = dir.0.join("main.wasm");
+    build_wasm(&source, &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("the module ran too long");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"hello");
+}
+
+#[test]
 fn wasm_host_denies() {
     if !ready() {
         return;

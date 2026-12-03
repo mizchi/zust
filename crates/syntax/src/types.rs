@@ -740,3 +740,22 @@ pub fn fn_quals_differ(a: &Summary, b: &Summary) -> bool {
     let (qa, qb) = (&a.impl_fn_quals, &b.impl_fn_quals);
     qa != qb && !qa.is_empty() && !qb.is_empty() && qa.matches(',').count() == qb.matches(',').count()
 }
+
+/// Two impls' self types as written are applications of one type whose arguments at some place are two different
+/// named types of neither impl's parameters nor aliases: `impl<K, V> Tr for HashMap<K, V, FixedState>` and `.. for
+/// HashMap<K, V, RandomState>` (foldhash), which the prelude's HashMap, of no hasher parameter, makes one type
+pub fn written_args_differ(a: &Summary, b: &Summary, sums: &[Summary]) -> bool {
+    let (Some(TySyn::App(n, xs)), Some(TySyn::App(m, ys))) = (&a.impl_self_ty, &b.impl_self_ty) else { return false };
+    let last = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
+    if last(n) != last(m) || xs.len() != ys.len() {
+        return false;
+    }
+    let plain = |t: &TySyn, sm: &Summary| match t {
+        TySyn::Named(x) | TySyn::App(x, _) => {
+            let l = last(x);
+            (!sm.impl_generics.iter().any(|g| g.0 == *x) && !sums.iter().any(|s| s.aliases.iter().any(|al| al.0 == l))).then_some(l)
+        }
+        _ => None,
+    };
+    xs.iter().zip(ys).any(|(x, y)| matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q))
+}

@@ -14,6 +14,20 @@ unsafe extern "C" {
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn dup2(from: i32, to: i32) -> i32;
     fn close(fd: i32) -> i32;
+    fn fopen(path: *const i8, mode: *const i8) -> *mut std::ffi::c_void;
+    fn fputc(byte: i32, stream: *mut std::ffi::c_void) -> i32;
+    fn fclose(stream: *mut std::ffi::c_void) -> i32;
+}
+
+fn flush_ignores_other_streams() {
+    unsafe {
+        let other = fopen(b"/dev/full\0".as_ptr() as *const i8, b"w\0".as_ptr() as *const i8);
+        assert!(!other.is_null());
+        assert_eq!(fputc(65, other), 65);
+        let stdout_ok = Write::flush(&mut io::stdout()).is_ok();
+        let other_failed = fclose(other) != 0;
+        assert!(stdout_ok && other_failed);
+    }
 }
 
 fn full_stdout() -> (bool, bool) {
@@ -59,6 +73,7 @@ fn main() -> io::Result<()> {
     let f = std::fs::File::open("/dev/null")?;
     println!("{} {}", f.is_terminal(), term(&f));
     io::stdout().flush()?;
+    flush_ignores_other_streams();
     let (write_error, flush_error) = full_stdout();
     eprintln!("{} {}", write_error, flush_error);
     Ok(())

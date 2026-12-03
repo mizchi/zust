@@ -679,6 +679,14 @@ impl Inf<'_> {
                 }
             }
             Some(id) => self.gen_fn_value(id, p),
+            // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
+            // compiler's, as acg takes it (path_value))
+            None if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
+                match self.prog.index.get("__exr_box_new") {
+                    Some(&id) => self.gen_fn_value(id, p),
+                    None => self.var(),
+                }
+            }
             None => self.var(),
         }
     }
@@ -741,8 +749,14 @@ impl Inf<'_> {
         let args = p.segs.iter().rev().find(|s| !s.args.is_empty())?;
         let mut ts = vec![];
         for a in &args.args {
-            if let GArg::Ty(t) = a {
-                ts.push(self.parse_ty(t)?);
+            match a {
+                GArg::Ty(t) => ts.push(self.parse_ty(t)?),
+                // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
+                GArg::Const(e) => {
+                    let syn = crate::ast_types::const_arg_syn(e).ok()?;
+                    ts.push(self.prog.resolve_env(&syn, self.env).ok()?);
+                }
+                _ => {}
             }
         }
         let base = self.prog.base_of(sid);
@@ -1440,6 +1454,11 @@ impl Inf<'_> {
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
+        } else if self.prog.names[id as usize] == "__exr_array_map" {
+            // (the free helper an array's `map` calls: its array parameter is the receiver, `[T; N]`)
+            let p0 = sig.params[0];
+            let k = self.known_g(p0, vars);
+            self.unify(k, recv);
         }
     }
 
@@ -1818,11 +1837,48 @@ impl Inf<'_> {
                     _ => None,
                 };
                 if let Some((id, recv)) = found {
+                    let id = match lt {
+                        Some(Ty::Struct(_)) => self.pick_binop_overload(id, lt, r),
+                        _ => id,
+                    };
                     return self.apply_recv(Some(id), vec![r], recv);
                 }
                 self.unify(l, r);
                 l
             }
+        }
+    }
+
+    /// Of a struct's operator method with impls for several right operands or self types (typenum's `impl Sub<B1> for
+    /// UInt<UTerm, B1>` beside `impl<Ul, Bl, Ur: Unsigned> Sub<Ur> for UInt<Ul, Bl>`), the one impl whose self type
+    /// and right operand take the operands' types and whose parameters' bounds hold for them (#660)
+    #[cold]
+    #[inline(never)]
+    fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
+        let Some(g) = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+            return id;
+        };
+        let (Some(lt), Some(rt)) = (lt, self.resolve(r)) else { return id };
+        if self.prog.has_param(lt) || self.prog.has_param(rt) {
+            return id;
+        }
+        let prog = self.prog;
+        let pick: Vec<u32> = g
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let sig = &prog.sigs[c as usize];
+                let [p0, p1] = sig.params[..] else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                // (Self exactly: a `*const T` impl is not one for `&T`)
+                prog.match_ty_exact(p0, lt, &mut sol)
+                    && prog.match_ty(p1, rt, &mut sol)
+                    && sig.generics.iter().zip(&sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
+            })
+            .collect();
+        match pick[..] {
+            [c] => c,
+            _ => id,
         }
     }
 
@@ -2175,6 +2231,17 @@ impl Inf<'_> {
                 let v = self.expr(x);
                 if op == "*" {
                     self.deref_var(v)
+                } else if op == "await" {
+                    let r = self.find(v);
+                    match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) => {
+                            self.adt_vars_of(start, len).first().copied().unwrap_or(v)
+                        }
+                        Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
+                            self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
+                        }
+                        _ => v,
+                    }
                 } else {
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
@@ -2219,7 +2286,12 @@ impl Inf<'_> {
                 let v = if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
-                    self.adt_ctor(sid, None, args)
+                    // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
+                    let v = self.adt_ctor(sid, None, args);
+                    if p.segs.last().is_some_and(|s| !s.args.is_empty()) && let Some(t) = self.variant_turbofish(p, sid) {
+                        self.unify_written(v, t);
+                    }
+                    v
                 } else if let Some(sid) = self.struct_by_turbofish(p) {
                     // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
                     let v = self.adt_ctor(sid, None, args);
@@ -2389,6 +2461,16 @@ impl Inf<'_> {
             let Some(x) = xs.into_iter().next() else { return self.var() };
             self.pos_record += 1;
             let v = self.expr_kept(x, false);
+            self.pos_record -= 1;
+            return v;
+        }
+        // (`try!(e)` (2015): `e?`, its value the Ok's (`try!(path.file_stem().ok_or_else(..)).to_string_lossy()`,
+        // `for e in try!(path.read_dir().map_err(..))`: vcpkg), recorded by position for the code generator, which
+        // lowers it as `e?`)
+        if matches!(name, "try" | "r#try") {
+            let Some(x) = ast_closure::macro_args_at(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
+            self.pos_record += 1;
+            let v = self.expr_kept(Expr::Try(Box::new(x)), false);
             self.pos_record -= 1;
             return v;
         }
@@ -2631,7 +2713,31 @@ impl Inf<'_> {
                     _ => {}
                 }
             }
+            // (a chain through a program trait's method, `v.iter().with_ids()` of an extension trait: its own
+            // Item, not the base's element)
+            let prog = self.prog;
+            let user_adapter = |a: &String| {
+                !matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned")
+                    && prog.user_traits.iter().any(|tr| {
+                        prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(a.as_str())))
+                    })
+            };
+            // (its Item where the chain's type gives one; else the base's element, as without the adapter)
+            let own_item = if adapters.iter().any(user_adapter) && self.elem_of(bv).is_some() {
+                let fv = self.expr(it);
+                let itv = self.assoc_var(fv, "Item").or_else(|| self.resolve(fv).and_then(|t| self.prog.assoc_of(t, "Item")).map(|t| self.known(t)));
+                itv.filter(|&v| {
+                    let r = self.find(v);
+                    self.shape[r as usize].is_some()
+                })
+            } else {
+                None
+            };
             match self.elem_of(bv) {
+                _ if own_item.is_some() => {
+                    iter_item = own_item;
+                    self.var()
+                }
                 Some(el) => match mode {
                     Some(m) => self.with(Shape::Ref(m, el)),
                     None => el,
@@ -2948,7 +3054,14 @@ impl Inf<'_> {
                 // (nor a constant or static of the program's: `const _mm_add_ps: fn(i32, i32) -> i32 = add;`)
                 let konst = segs.len() == 1 && self.prog.const_index.contains_key(last.as_str());
                 if crate::simd_sig::maybe_simd(last) && arch && !local && !ctor && !konst && self.fn_by(p).is_none() {
-                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last).filter(|(ps, _)| ps.len() == args.len()) {
+                    // (an x86 immediate, `_mm256_extract_epi64(v, 0)`'s lane, is the call's last argument and no
+                    // parameter of the signature: acg takes it as a constant)
+                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last)
+                        .filter(|(ps, _)| ps.len() == args.len() || (ps.len() + 1 == args.len() && crate::simd_sig::x86_split(last).is_some()))
+                    {
+                        if ps.len() < args.len() {
+                            self.expr(&args[ps.len()]);
+                        }
                         for (a, k) in args.iter().zip(ps) {
                             let av = self.expr(a);
                             match k {
@@ -3764,6 +3877,14 @@ impl Inf<'_> {
                     let el = self.known(*e);
                     return self.adt(ib, vec![el]);
                 }
+                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
+                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
+                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
+                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
+                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
+                        return self.known(it);
+                    }
+                }
                 // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
                 // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
                 let root = self.find(r);
@@ -4519,8 +4640,16 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
+            "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
+                let root = self.find(r);
+                matches!(self.shape[root as usize], Some(Shape::Arr(..)) | Some(Shape::Known(Ty::Array(..))))
+            } => {
+                let id = self.prog.index["__exr_array_map"];
+                self.apply_recv(Some(id), avs, r)
+            }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

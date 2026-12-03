@@ -348,6 +348,9 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
+                    // String by From / into, not for every `String::from("..")`)
+                    ["impl", "From", .., "for", "String"] => Some("__string_from"),
                     // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
                     ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
                     // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
@@ -687,16 +690,17 @@ fn owner(h: usize) -> Option<&'static str> {
                     .chain(before.iter().map(word))
                     .chain(after.iter().map(word).filter(|w| number(w)))
                     .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
+                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
+                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
-                        | "BufWriter" | "BufReader" | "Cursor" | "ChunksMut" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
+                        | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
                         | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
-                        | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "ControlFlow"
+                        | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
+                        | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn"
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
                         | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
@@ -721,12 +725,12 @@ const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
-    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "Context", "Future",
+    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
-    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "ControlFlow", "Repeat",
+    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
@@ -1491,18 +1495,31 @@ fn box_from_path(src: &str) -> bool {
 }
 
 fn has_fmt_write(source: &str) -> bool {
+    crate::lexer::may_have_module_function(source, "fmt", "write") && has_module_function(source, b"fmt", b"write")
+}
+
+fn has_fs_copy(source: &str) -> bool {
+    crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
+}
+
+#[inline]
+fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
+    let function_at = |i: usize| {
+        text(i) == function || (text(i) == b"r" && text(i + 1) == b"#" && text(i + 2) == function
+            && tokens[i].2 == tokens[i + 1].1 && tokens[i + 1].2 == tokens[i + 2].1)
+    };
     (0..tokens.len()).any(|i| {
-        if text(i) != b"fmt" || text(i + 1) != b":" || text(i + 2) != b":" {
+        if text(i) != module || text(i + 1) != b":" || text(i + 2) != b":" {
             return false;
         }
         if text(i + 3) == b"{" {
             return (i + 4..tokens.len()).take_while(|&j| text(j) != b"}")
-                .any(|j| text(j) == b"write" && matches!(text(j - 1), b"{" | b","));
+                .any(|j| matches!(text(j - 1), b"{" | b",") && function_at(j));
         }
-        text(i + 3) == b"write"
+        function_at(i + 3)
     })
 }
 
@@ -1883,7 +1900,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
-            "abort", "spin_loop_hint",
+            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
+            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
             "bool",
             // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
@@ -2165,6 +2183,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
+    // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
+    if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {
+        need.extend(["__exr_array_map", "MaybeUninit"]);
+    }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
     // program may never name)
     // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
@@ -2207,7 +2230,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
-    if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {
+    // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
+    if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
@@ -2238,6 +2262,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if sc.has("process::id") {
         need.insert("__exr_process_id");
+    }
+    if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
+        need.insert("__exr_os_from_bytes");
     }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
@@ -2285,6 +2312,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");
+        }
+        // (a key looked up through a program's `impl Borrow<Q> for K` (#304): acg's `__get_by_borrow` and the rest)
+        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
+            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "is_some"]);
         }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
@@ -2436,6 +2467,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("split_ascii_whitespace") {
         need.extend(["Iterator", "next"]);
     }
+    if need.contains("split_terminator") {
+        need.extend(["SplitTerminator", "Iterator", "next"]);
+    }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
         need.extend(["__exr_str_rsplit", "Iterator", "next"]);
@@ -2456,7 +2490,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
     // (whatever the spaces in the type, `Box < [u8] >`)
     if need.contains("into") && sc.has("Box") && box_of_slice_or_str(sc.src) {
-        need.extend(["into_boxed_slice", "into_boxed_str"]);
+        // (and of a borrowed slice, `s.to_vec().into_boxed_slice()`)
+        need.extend(["into_boxed_slice", "into_boxed_str", "to_vec", "__exr_slice_to_vec", "Vec"]);
     }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
     if sc.has("char::try_from") || sc.has("char :: try_from") {
@@ -2546,6 +2581,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
+        ("strip_prefix", "__exr_slice_strip_prefix"),
+        ("strip_suffix", "__exr_slice_strip_suffix"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -2661,6 +2698,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fs::") {
         need.extend(["__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "IoError", "Result", "String", "__AsBytes", "Debug", "Display"]);
     }
+    if (need.contains("fs") || need.contains("r#fs")) && (need.contains("copy") || need.contains("r#copy"))
+        && sc.any("fs_copy", &has_fs_copy)
+    {
+        need.insert("__exr_fs_copy");
+    }
     if sc.has("env::") {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
         if sc.has("set_var") || sc.has("remove_var") {
@@ -2694,6 +2736,22 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["Iterator", "next"]);
         if sc.has("iter::from_fn") {
             need.insert("__exr_iter_from_fn");
+        }
+    }
+    // (`future::ready(v)` / `future::Ready<T>`, and `pending`)
+    if need.contains("future") || need.contains("r#future") {
+        if ["ready", "Ready", "r#ready", "r#Ready"].iter().any(|name| need.contains(name)) {
+            need.extend(["__FutReady", "__exr_future_ready", "Future"]);
+            if sc.has("await") {
+                need.insert("into_inner");
+            }
+        }
+        // (`poll_fn` names no prelude item of its own (`__exr_future_poll_fn`): by the text)
+        if sc.has("poll_fn") {
+            need.extend(["__PollFn", "__exr_future_poll_fn", "Future"]);
+        }
+        if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
+            need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
@@ -3128,6 +3186,24 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             op_impls.push("From");
             changed = true;
         }
+        // (String's From impls beside its inherent `from(&str)` (gated_impl's `__string_from`): for a program that
+        // converts into a String by From / into, or from a Cow; in the loop, as String can enter `need` late)
+        if !need.contains("__string_from")
+            && need.contains("String")
+            && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From"))
+        {
+            if !include_from {
+                include_from = true;
+                op_impls.push("From");
+            }
+            // (`impl From<__CowStr> for String` brings __CowStr, whose `impl Deref` wants the trait: decided before
+            // the loop for a program that names Cow, not for this one)
+            if !op_impls.contains(&"Deref") {
+                op_impls.push("Deref");
+            }
+            need.extend(["__string_from", "from"]);
+            changed = true;
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")) {
@@ -3286,14 +3362,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
-            // program clones something; few clone an IntoIter))
+            // (vec::IntoIter's, slice::Iter's and iter::Empty's clone: only for a program that writes `Clone`, a bound
+            // of an iterator it is given (every program clones something; few clone an IntoIter))
             // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| word(w) == "IntoIter") && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
+                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }
@@ -3578,4 +3654,94 @@ mod fmt_write_tests {
             assert!(super::select(source, &items).contains("fn __fwr"), "{source}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_fs_copy_without_a_literal_call() {
+    for source in [
+        r#"fn f() { std::fs::copy ("a", "b"); }"#,
+        "fn f() { let _ = std::fs /* comment */ ::copy::<&str, &str>; }",
+        "use std::fs::{File, /* comment */ copy as copy_file};",
+        "fn f() { std::fs::r#copy(\"a\", \"b\"); }",
+        "fn f() { std::r#fs::copy(\"a\", \"b\"); }",
+        "use std::r#fs::{File, /* comment */ r#copy as copy_file};",
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_standard_helpers_for_raw_identifiers() {
+    for (source, helper) in [
+        ("fn f() { std::r#future::r#ready(1); }", "__exr_future_ready"),
+        ("fn f() { std::future::r#pending::<i32>(); }", "__exr_future_pending"),
+        ("type ReadyValue = std::future::r#Ready<i32>;", "__FutReady"),
+        ("type PendingValue = std::future::r#Pending<i32>;", "__FutPending"),
+        ("fn f() { std::ffi::OsStr::r#from_encoded_bytes_unchecked(b\"x\"); }", "__exr_os_from_bytes"),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains(helper), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_split_terminator_only_for_its_callers() {
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        (r#"fn f() { "aéb".split_terminator('é').next(); }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("impl Iterator for SplitTerminator"), expected, "{source}");
+    }
+}
+
+/// Whether the text writes `[A; B]` with no call, block or string inside (an array type or a short repeat); a
+/// parenthesized part of A, `[(i32, u8); 2]`, is part of it
+fn writes_array_len(src: &str) -> bool {
+    let mut open = false;
+    let mut semi = false;
+    let mut depth = 0u32;
+    for &c in src.as_bytes() {
+        match c {
+            b'[' => {
+                open = true;
+                semi = false;
+                depth = 0;
+            }
+            b'(' if open && !semi => depth += 1,
+            b')' if open && depth > 0 => depth -= 1,
+            b';' if open && depth == 0 => semi = true,
+            b']' => {
+                if open && semi {
+                    return true;
+                }
+                open = false;
+            }
+            // (not a newline: `let a: [\n    (i32, u8); 2\n]`)
+            b'(' | b')' | b'.' | b'{' | b'}' | b'"' => open = false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether some `.map(` of the text is on a `[..]` (`[1, 2].map(f)`) or on a name the text binds to an array
+/// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
+fn map_on_array(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices(".map(").any(|(i, _)| {
+        if i == 0 {
+            return false;
+        }
+        if b[i - 1] == b']' {
+            return true;
+        }
+        let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+        st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
+    })
 }
