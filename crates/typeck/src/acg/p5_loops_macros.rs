@@ -3288,11 +3288,18 @@ impl Cx<'_> {
                 // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
                 let ty = crate::parse::Ty::Path(None, path_of(&a));
                 self.parse_ty(&ty).ok()
+            } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
+                // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
+                // its impl's const under the name the impl wrote)
+                Some(t)
             } else {
                 None
             };
             let base = match ty {
                 Some(Ty::Struct(sid)) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
+                // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
+                // the vector names below still find the impl's const under another of its names)
+                Some(_) if crate::simd_sig::vector_name(&a).is_some() && !self.prog.struct_index.contains_key(&a) => Some(a.clone()),
                 Some(t) => Some(self.prog.tn(t)),
                 None => Some(a.clone()),
             }?;

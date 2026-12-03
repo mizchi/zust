@@ -108,6 +108,11 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         let name = mc_name.to_string();
+        // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
+        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(self.peek(mc_recv), Some(Ty::Array(..))) {
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
+            return Ok(Some(self.expr(call, None)?));
+        }
         // sort / binary_search of arrays / slices: prelude fns (`__exr_slice_sort(&mut a)`)
         let slice_fn = match name.as_str() {
             "sort" | "sort_unstable" => Some(("__exr_slice_sort", true)),

@@ -1448,6 +1448,11 @@ impl Inf<'_> {
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
+        } else if self.prog.names[id as usize] == "__exr_array_map" {
+            // (the free helper an array's `map` calls: its array parameter is the receiver, `[T; N]`)
+            let p0 = sig.params[0];
+            let k = self.known_g(p0, vars);
+            self.unify(k, recv);
         }
     }
 
@@ -2660,7 +2665,31 @@ impl Inf<'_> {
                     _ => {}
                 }
             }
+            // (a chain through a program trait's method, `v.iter().with_ids()` of an extension trait: its own
+            // Item, not the base's element)
+            let prog = self.prog;
+            let user_adapter = |a: &String| {
+                !matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned")
+                    && prog.user_traits.iter().any(|tr| {
+                        prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(a.as_str())))
+                    })
+            };
+            // (its Item where the chain's type gives one; else the base's element, as without the adapter)
+            let own_item = if adapters.iter().any(user_adapter) && self.elem_of(bv).is_some() {
+                let fv = self.expr(it);
+                let itv = self.assoc_var(fv, "Item").or_else(|| self.resolve(fv).and_then(|t| self.prog.assoc_of(t, "Item")).map(|t| self.known(t)));
+                itv.filter(|&v| {
+                    let r = self.find(v);
+                    self.shape[r as usize].is_some()
+                })
+            } else {
+                None
+            };
             match self.elem_of(bv) {
+                _ if own_item.is_some() => {
+                    iter_item = own_item;
+                    self.var()
+                }
                 Some(el) => match mode {
                     Some(m) => self.with(Shape::Ref(m, el)),
                     None => el,
@@ -2977,7 +3006,14 @@ impl Inf<'_> {
                 // (nor a constant or static of the program's: `const _mm_add_ps: fn(i32, i32) -> i32 = add;`)
                 let konst = segs.len() == 1 && self.prog.const_index.contains_key(last.as_str());
                 if crate::simd_sig::maybe_simd(last) && arch && !local && !ctor && !konst && self.fn_by(p).is_none() {
-                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last).filter(|(ps, _)| ps.len() == args.len()) {
+                    // (an x86 immediate, `_mm256_extract_epi64(v, 0)`'s lane, is the call's last argument and no
+                    // parameter of the signature: acg takes it as a constant)
+                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last)
+                        .filter(|(ps, _)| ps.len() == args.len() || (ps.len() + 1 == args.len() && crate::simd_sig::x86_split(last).is_some()))
+                    {
+                        if ps.len() < args.len() {
+                            self.expr(&args[ps.len()]);
+                        }
                         for (a, k) in args.iter().zip(ps) {
                             let av = self.expr(a);
                             match k {
@@ -3793,6 +3829,14 @@ impl Inf<'_> {
                     let el = self.known(*e);
                     return self.adt(ib, vec![el]);
                 }
+                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
+                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
+                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
+                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
+                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
+                        return self.known(it);
+                    }
+                }
                 // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
                 // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
                 let root = self.find(r);
@@ -4548,6 +4592,14 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
+            "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
+                let root = self.find(r);
+                matches!(self.shape[root as usize], Some(Shape::Arr(..)) | Some(Shape::Known(Ty::Array(..))))
+            } => {
+                let id = self.prog.index["__exr_array_map"];
+                self.apply_recv(Some(id), avs, r)
+            }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
             "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>

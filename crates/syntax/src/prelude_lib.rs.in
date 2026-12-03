@@ -109,6 +109,20 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
     }
     a
 }
+// `[T; N]::map(f)`: each element moved out once, in order, into the new array
+pub fn __exr_array_map<T, const N: usize, U, F: FnMut(T) -> U>(a: [T; N], mut f: F) -> [U; N] {
+    // (MaybeUninit, not ManuallyDrop: it never drops what it holds either, and selects far less of the prelude)
+    let a = MaybeUninit::new(a);
+    let src = a.as_ptr() as *const T;
+    let mut out: [U; N] = unsafe { core::mem::zeroed() };
+    let p = &mut out as *mut [U; N] as *mut U;
+    let mut i = 0;
+    while i < N {
+        unsafe { p.add(i).write(f(src.add(i).read())) };
+        i += 1;
+    }
+    out
+}
 pub fn __core_forget<T>(x: T) {
     let _m = ManuallyDrop::new(x);
 }
@@ -12215,7 +12229,11 @@ fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
 }
 // (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
 fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
-    unsafe { __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0) == -110 }
+    // (libc's syscall returns -1 and sets errno: ETIMEDOUT is 110)
+    unsafe {
+        let r = __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        r == -110 || (r == -1 && *__exr_errno_location() == 110)
+    }
 }
 fn __exr_futex_wake_all(p: *mut u32) {
     __exr_futex_wake(p, 2147483647);
@@ -16338,6 +16356,34 @@ impl<K, V> HashMap<K, V> {
         }
         let (_, found) = self.find(k);
         found
+    }
+    // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (regex-automata's
+    // `HashMap<State, _>` looked up by `&[u8]`, #304): acg passes the impl's `borrow` as f. The keys are compared
+    // through it one by one: the hash of a `&Q` is not known to be the key's)
+    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
+        let mut i = 0;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 && unsafe { f(&*self.ks.add(i)) == q } {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&*self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => unsafe { Some(&mut *self.vs.add(i)) },
+            None => None,
+        }
+    }
+    pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.__find_by_borrow(q, f).is_some()
     }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         if self.len == 0 {

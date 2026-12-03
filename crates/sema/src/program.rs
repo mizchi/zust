@@ -4833,6 +4833,14 @@ impl Program {
                     _ => {}
                 }
             }
+            // (std's `From<&[T]> for Box<[T]>` (T: Clone) and `From<&str> for Box<str>`)
+            if target.starts_with("Box<") {
+                match t {
+                    Ty::Ref(_, Ty::Slice(e)) if self.implements(**e, "Clone") && target == plain(&format!("Box<[{}]>", self.tn(**e))) => return true,
+                    Ty::Ref(_, Ty::Str) if target == "Box<str>" => return true,
+                    _ => {}
+                }
+            }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
@@ -4903,19 +4911,25 @@ impl Program {
             {
                 true
             }
-            // Types with eq / clone methods (the prelude's String / Vec and so on)
-            Ty::Struct(sid)
-                if (tr == "PartialEq" && self.method(sid, "eq").is_some())
-                    || (tr == "Clone" && self.method(sid, "clone").is_some()) =>
-            {
-                true
-            }
-            // Vec / String compare depending on their elements
+            // Vec / String compare depending on their elements (before the methods below: `Vec<NoClone>` has a clone method)
             Ty::Struct(sid)
                 if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
                     && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String") =>
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
+            }
+            // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
+            // the trait: an inherent `fn clone` alone is no Clone)
+            Ty::Struct(sid)
+                if ((tr == "PartialEq" && self.method(sid, "eq").is_some())
+                    || (tr == "Clone" && self.method(sid, "clone").is_some()))
+                    && {
+                        let b = self.base_of(sid);
+                        !self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from)
+                            || self.impls.contains(&(b, tr.to_string()))
+                    } =>
+            {
+                true
             }
             // (an impl for the struct, whose self type t matches and whose bounds t's arguments meet: `impl<T: Bar> Foo
             // for W<T>` is not for W<u8> without `impl Bar for u8`, `impl Foo for W<i32>` is not for W<u8> (issue #2))
@@ -9748,7 +9762,7 @@ impl Program {
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
-    fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+    pub(crate) fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {

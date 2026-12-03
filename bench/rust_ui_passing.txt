@@ -4258,6 +4258,7 @@ run-pass	lexer/unicode-pattern-white-space.rs
 compile-fail	lexer/unterminated-comment.rs
 compile-fail	lexer/unterminated-nested-comment.rs
 compile-fail	lifetimes/E0106-trailing-comma-in-lifetime-suggestion.rs
+build-pass	lifetimes/anonymize-unnamed-bound-vars-in-binders.rs
 compile-fail	lifetimes/apit-not-targeted-by-lifetime-suggestion.rs
 check-pass	lifetimes/array-pattern-matching-10396.rs
 compile-fail	lifetimes/borrowck-let-suggestion.rs

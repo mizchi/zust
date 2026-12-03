@@ -100,12 +100,68 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
+    /// The key type K of `r`, a prelude `HashMap<K, _>` (through references) whose K is a program's type with an
+    /// `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q (#304)
+    fn borrow_key_fns(&self, r: &Expr) -> Option<(Ty, Vec<(u32, Ty)>)> {
+        let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
+        let base = self.prog.base_of(ms);
+        if self.prog.structs[base as usize].name != "HashMap" || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
+            return None;
+        }
+        let kt @ Ty::Struct(ks) = *self.prog.structs[ms as usize].args.first()? else { return None };
+        if self.prog.struct_item.get(self.prog.base_of(ks) as usize).is_none_or(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        let fs: Vec<(u32, Ty)> = (self.prog.sigs.iter().enumerate())
+            .filter(|(i, s)| {
+                s.impl_trait.as_deref().is_some_and(|t| t.rsplit("::").next() == Some("Borrow"))
+                    && s.self_ty == Some(kt)
+                    && self.prog.names[*i].rsplit("::").next() == Some("borrow")
+            })
+            .filter_map(|(i, s)| match s.ret {
+                Ty::Ref(_, q) if *q != kt && !self.prog.has_param(*q) => Some((i as u32, *q)),
+                _ => None,
+            })
+            .collect();
+        (!fs.is_empty()).then_some((kt, fs))
+    }
+
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
+                    if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                        self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    return self.method_call(ne, expected);
+                }
+            }
+        }
+        // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
+        // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
+        // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
+        // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument)
+        if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+                if let Some((kt, fs)) = self.borrow_key_fns(r) {
+                    let (av, at) = self.expr(&a[0], None)?;
+                    let name = format!("__bk_arg{}", self.keep.len());
+                    self.bind(name.clone(), at, av);
+                    let arg = Expr::Path(None, path_of(&name));
+                    let f = match at {
+                        Ty::Ref(_, q) if *q != kt => fs.iter().find(|(_, x)| *x == *q).map(|(f, _)| *f),
+                        _ => None,
+                    };
+                    let ne = match f {
+                        Some(f) => {
+                            let fp = Expr::Path(None, path_of(&self.prog.names[f as usize].clone()));
+                            Expr::MethodCall(r.clone(), format!("__{m}_by_borrow"), vec![], vec![arg, fp], *sp)
+                        }
+                        None => Expr::MethodCall(r.clone(), m.clone(), g.clone(), vec![arg], *sp),
+                    };
+                    let ne: &Expr = self.keep_expr(ne);
                     if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
                         self.lets.insert(ne as *const Expr as usize, t);
                     }
@@ -1199,7 +1255,8 @@ impl Cx<'_> {
                 }
             }
             let mutating = matches!(method.as_str(), "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right" | "as_mut_ptr" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut");
-            if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter") {
+            // (nor `into`, which takes the box: `From<T> for T` and std's other impls for it)
+            if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter" | "into") {
                 let r = Expr::Ref(mutating, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default())));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
                 // (the new receiver's type, for what looks the method up by it)
@@ -1325,6 +1382,21 @@ impl Cx<'_> {
                 let dst = self.temp_fresh(target);
                 self.clone_into(src, dst, target)?;
                 return Ok((Some(dst), target));
+            }
+            // (a local's own type over the inference's, which may be another instance's: `lit.into()` of `fn
+            // literal<B: Into<Box<[u8]>>>(lit: B)` with B a `Box<[u8]>`)
+            let rt = match strip_paren(recv) {
+                Expr::Path(None, p) if p.segs.len() == 1 => self.lookup(&p.segs[0].name).map(|(_, t)| t).or(rt),
+                _ => rt,
+            };
+            // (the same box, `From<T> for T`: the value itself (`B: Into<Box<[u8]>>` with a `Box<[u8]>`))
+            if std_into && rt == Some(target) {
+                return self.expr(recv, Some(target));
+            }
+            // (a borrowed slice into a `Box<[T]>`, std's `From<&[T]> for Box<[T]>` (T: Clone): its elements cloned)
+            if std_into && matches!((target, rt), (Ty::Box(Ty::Slice(a)), Some(Ty::Ref(_, Ty::Slice(b)))) if a == b) {
+                let c = self.keep_expr(mcall(mcall((**recv).clone(), "to_vec", vec![]), "into_boxed_slice", vec![]));
+                return self.expr(c, Some(target));
             }
             let boxed = match (Some(target), rt) {
                 _ if !std_into => None,
@@ -6099,7 +6171,19 @@ impl Cx<'_> {
         }
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         if let Some((r, rt)) = recv {
-            self.prog.match_ty(sig0.params[0], rt, &mut sol);
+            if !self.prog.match_ty(sig0.params[0], rt, &mut sol) {
+                // (the receiver's own type over what the inference's expected result guessed for it: an array's
+                // `into_iter()` through `G: IntoIterator` is a `Copied<Iter<T>>`, not the `IntoIter<T>` it took
+                // (`groups.into_iter().enumerate()`, regex-automata's GroupInfo::new))
+                let mut s2 = vec![None; sol.len()];
+                if self.prog.match_ty(sig0.params[0], rt, &mut s2) {
+                    for (x, y) in sol.iter_mut().zip(s2) {
+                        if y.is_some() {
+                            *x = y;
+                        }
+                    }
+                }
+            }
             vals.push((r, rt, span));
             self.trait_args_from_impl(&sig0, &mut sol);
         }

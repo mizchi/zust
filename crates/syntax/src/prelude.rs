@@ -2183,6 +2183,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
+    // a repeat, `[T; N]` / `[0; 4]`)
+    if sc.has(".map(") && writes_array_len(&sc.src) {
+        need.extend(["__exr_array_map", "MaybeUninit"]);
+    }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
     // program may never name)
     // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
@@ -2307,6 +2312,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");
+        }
+        // (a key looked up through a program's `impl Borrow<Q> for K` (#304): acg's `__get_by_borrow` and the rest)
+        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
+            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "is_some"]);
         }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
@@ -2481,7 +2490,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`.into()` a `Box<[T]>` / `Box<str>`: a Vec's / String's own into_boxed_*)
     // (whatever the spaces in the type, `Box < [u8] >`)
     if need.contains("into") && sc.has("Box") && box_of_slice_or_str(sc.src) {
-        need.extend(["into_boxed_slice", "into_boxed_str"]);
+        // (and of a borrowed slice, `s.to_vec().into_boxed_slice()`)
+        need.extend(["into_boxed_slice", "into_boxed_str", "to_vec", "__exr_slice_to_vec", "Vec"]);
     }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
     if sc.has("char::try_from") || sc.has("char :: try_from") {
@@ -3688,4 +3698,33 @@ fn selects_split_terminator_only_for_its_callers() {
         let prelude = select(source, &items);
         assert_eq!(prelude.contains("impl Iterator for SplitTerminator"), expected, "{source}");
     }
+}
+
+/// Whether the text writes `[A; B]` with no call, block or string inside (an array type or a short repeat); a
+/// parenthesized part of A, `[(i32, u8); 2]`, is part of it
+fn writes_array_len(src: &str) -> bool {
+    let mut open = false;
+    let mut semi = false;
+    let mut depth = 0u32;
+    for &c in src.as_bytes() {
+        match c {
+            b'[' => {
+                open = true;
+                semi = false;
+                depth = 0;
+            }
+            b'(' if open && !semi => depth += 1,
+            b')' if open && depth > 0 => depth -= 1,
+            b';' if open && depth == 0 => semi = true,
+            b']' => {
+                if open && semi {
+                    return true;
+                }
+                open = false;
+            }
+            b'(' | b')' | b'.' | b'{' | b'}' | b'"' | b'\n' => open = false,
+            _ => {}
+        }
+    }
+    false
 }
