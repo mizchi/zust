@@ -2371,14 +2371,14 @@ impl Cx<'_> {
         self.prog.has_drop && self.prog.needs_drop(t)
     }
 
-    pub(crate) fn new_flag(&mut self) -> StackSlot {
+    pub(crate) fn new_flag(&mut self, initialized: bool) -> StackSlot {
         let ss = self.b.create_stack_slot(1, 1);
         // (入口のブロックは最初に作るブロック: Block(0))
         if self.b.current_block() != Some(Block(0)) {
             self.late_flags.push(ss);
         }
-        let one = self.b.ins().iconst(types::I8, 1);
-        self.b.ins().stack_store(one, ss, 0);
+        let value = self.b.ins().iconst(types::I8, i64::from(initialized));
+        self.b.ins().stack_store(value, ss, 0);
         ss
     }
 
@@ -2388,11 +2388,11 @@ impl Cx<'_> {
     }
 
     /// 今のスコープのローカル変数として所有する
-    pub(crate) fn own_local(&mut self, loc: Loc, ty: Ty) {
+    pub(crate) fn own_local(&mut self, loc: Loc, ty: Ty, initialized: bool) {
         if !self.needs_drop(ty) {
             return;
         }
-        let flag = self.new_flag();
+        let flag = self.new_flag(initialized);
         let depth = self.scopes.len() - 1;
         self.owned.push(Owned { loc, ty, flag, depth, off: 0 });
     }
@@ -2409,7 +2409,7 @@ impl Cx<'_> {
             self.b.ins().stack_store(v, ss, 0);
             Loc::Slot(ss)
         };
-        let flag = self.new_flag();
+        let flag = self.new_flag(true);
         self.temps.push(Owned { loc, ty, flag, depth: 0, off: 0 });
         Some(flag)
     }
@@ -2666,7 +2666,7 @@ impl Cx<'_> {
         if !self.needs_drop(ty) {
             return;
         }
-        let flag = self.new_flag();
+        let flag = self.new_flag(true);
         self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: 0, off: 0 });
     }
 
