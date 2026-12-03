@@ -96,12 +96,14 @@ impl<'p> Cx<'p> {
         // (the callee's body is typed and compiled with the traits in scope where it is written: Program::blanket_method)
         let _scope = self.prog.scope_guard(body_id);
         let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
+        let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
+        let gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         let cached = self.inl.inferred.lock().unwrap().get(&target).cloned();
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
                 let ((lets, _, _), margs, texts, ambiguous) =
-                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params_of(self.prog, f, root, body_id));
+                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params);
                 if ambiguous.is_some() {
                     // Compile the callee at its own source location.
                     return Ok(None);
@@ -147,8 +149,8 @@ impl<'p> Cx<'p> {
             gargs.extend(super::capture_generic_args(self.prog, root, body_id));
         }
         let s_gargs = std::mem::replace(&mut self.generic_args, gargs);
-        let s_gparams = std::mem::replace(&mut self.gen_params, gen_params_of(self.prog, f, root, body_id));
-        let s_distinguish = std::mem::replace(&mut self.distinguish_bound_receivers, self.prog.sigs.get(root as usize).is_some_and(super::has_repeated_trait_bounds));
+        let s_gparams = std::mem::replace(&mut self.gen_params, gen_params);
+        let s_distinguish = std::mem::replace(&mut self.distinguish_bound_receivers, distinguish_bound_receivers);
         let s_bound_call = std::mem::take(&mut self.bound_call);
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
