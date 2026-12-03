@@ -3453,7 +3453,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     match tok(q) {
                         b"fn" | b"struct" | b"enum" | b"trait" | b"mod" if id_after => Some(false),
                         b"union" if id_after && q + 2 < be && (is_sym(q + 2, b'{') || is_sym(q + 2, b'<')) => Some(false),
-                        b"impl" if id_after || is_sym(q + 1, b'<') => Some(false),
+                        b"impl" if id_after || is_sym(q + 1, b'<') || is_sym(q + 1, b':') => Some(false),
                         b"macro_rules" if is_sym(q + 1, b'!') => Some(false),
                         b"type" | b"use" if id_after || is_sym(q + 1, b':') || is_sym(q + 1, b'{') => Some(true),
                         // (a `const` / `static` item, not a `const { .. }` block, which sees the locals; `const fn` is a fn)
@@ -3924,7 +3924,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
             // (its `{` is found as any anonymous const's is)
             let nested_anon = t == b"const" && ik + 1 < toks.len() && tok(ik + 1) == b"_";
             if nested_anon && (anon_keeps || fn_bodies.last().is_some_and(|&(_, open)| lifted_anons.contains(&open))) {
-            } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<"))) {
+            } else if anon_keeps && item_kw && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && (is_sym(ik + 1, b"<") || is_sym(ik + 1, b":")))) {
                 // (another item that stays, `impl Section { fn len(&self) .. }`, `impl<T> Local<T> { .. }`: past its end,
                 // whose fns are its own)
                 let semi_only = matches!(t, b"const" | b"static" | b"type" | b"use");
@@ -3958,7 +3958,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
                 continue;
             }
             // (`const` の後ろに `fn` や `|` (const クロージャ) が来るものは別扱い: `const fn` は fn で見る)
-            if in_body && stmt_start && item_kw && !anon_keeps && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && is_sym(ik + 1, b"<")) || extern_block) {
+            // (`impl ::core::fmt::Display for E` (displaydoc's derive, #658): an impl of a path from the root too)
+            if in_body && stmt_start && item_kw && !anon_keeps && ik + 1 < toks.len() && (toks[ik + 1].0 == 0 || (impl_like && (is_sym(ik + 1, b"<") || is_sym(ik + 1, b":"))) || extern_block) {
                 // アイテムの終わり: `{ .. }` (fn / struct / enum) か `;`
                 let mut j = ik + 1;
                 let mut d = 0i32;
