@@ -1694,7 +1694,11 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                     }
                     // (`stringify!($e)`: the text of the expression, without the parentheses that keep its precedence)
                     let wrap = &((*wrap || (*ty && punct(k + 1, '<'))) && !{
-                        let tail: String = out[out.len().saturating_sub(40)..].chars().filter(|c| !c.is_whitespace()).collect();
+                        let mut start = out.len().saturating_sub(40);
+                        while !out.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        let tail: String = out[start..].chars().filter(|c| !c.is_whitespace()).collect();
                         tail.ends_with("stringify!(")
                     });
                     if *wrap {
@@ -5100,6 +5104,15 @@ fn main() {
         let expanded = expand(src).unwrap().unwrap();
         assert_eq!(expanded, expand_reference(src).unwrap().unwrap());
         assert!(expanded.split_whitespace().collect::<Vec<_>>().windows(5).any(|tokens| tokens == ["(a", ",", "b", ",", "c"]), "{expanded}");
+    }
+
+    #[test]
+    fn stringify_expansion_handles_a_multibyte_identifier_before_a_comma() {
+        let name = format!("é{}", "a".repeat(36));
+        let src = format!("macro_rules! show {{ ($x:expr) => {{ stringify!({name},$x) }} }}\nfn main() {{ let _ = show!(1 + 2); }}");
+        let expanded = expand(&src).unwrap().unwrap();
+        assert_eq!(expanded, expand_reference(&src).unwrap().unwrap());
+        assert!(expanded.contains(&name), "{expanded}");
     }
 
     /// The depth of recursive expansion is limited as in rustc: 128 by default, or the crate's
