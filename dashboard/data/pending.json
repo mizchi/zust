@@ -1,1 +1,1 @@
-[{"pr": 754, "title": "#80: Diagnose invalid const methods and function-pointer calls", "head": "codex/ui-const-call-validity", "base": "main", "draft": false, "commit": "6d15bb05", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 755, "title": "#80: Evaluate constant comparisons between float literals", "head": "codex/ui-const-float-comparison", "base": "main", "draft": false, "commit": "245fc7b7", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
