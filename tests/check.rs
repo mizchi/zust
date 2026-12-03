@@ -3244,6 +3244,9 @@ fn projections_are_goals() {
     bad("fn f<I: Iterator<Item = u8>>(_: I) {}\nfn main() { let v = vec![1u8]; f(v.iter()); }", "E0271");
     ok("fn f<I: Iterator<Item = u8>>(_: I) {}\nfn main() { let v = vec![1u8]; f(v.iter().copied()); f(v.into_iter()); }");
     ok("fn main() { let v = vec![1i32, 2]; let a: i32 = v.iter().sum(); let b = v.iter().product::<i32>(); println!(\"{a} {b}\"); }");
+    // The standard slice-to-array conversion requires a matching, Copy element.
+    bad("fn f<A: TryFrom<&'static [u8]>>() {}\nfn main() { f::<[u16; 2]>(); }", "the trait bound `[u16; 2]: TryFrom");
+    bad("struct S; fn f<A: TryFrom<&'static [S]>>() {}\nfn main() { f::<[S; 2]>(); }", "the trait bound `[S; 2]: TryFrom");
     // (where clauses on a projection, and on another type)
     let wb = format!("{tr}trait Bar {{}}\nimpl Bar for i16 {{}}\n");
     bad(&format!("{wb}fn f<X: Tr>(_: X) where X::A: Bar {{}}\nfn main() {{ f(1u8); }}"), "the trait bound `u16: Bar` is not satisfied");

@@ -3135,16 +3135,16 @@ impl Inf<'_> {
                                     let kv = self.known(Ty::Ref(false, intern(t)));
                                     self.unify(av, kv);
                                 }
-                                // (a raw pointer: acg checks it, with rustc's coercions. A `p.cast()` gets its type from it:
-                                // `v128_load(data.cast())`)
-                                crate::simd_sig::SArg::P(t, m) => {
-                                    let mut inner: &Expr = a;
-                                    while let Expr::Paren(x) = inner {
-                                        inner = x;
-                                    }
-                                    if matches!(inner, Expr::MethodCall(_, n, tf, xs, _) if n == "cast" && tf.is_empty() && xs.is_empty()) {
-                                        let kv = self.known(Ty::Ptr(m, intern(t)));
-                                        self.unify(av, kv);
+                                // Infer the pointee of `p.cast()` or `p as *const _` from its use, including
+                                // through a local. Keep the argument's mutability for coercion checking in acg.
+                                crate::simd_sig::SArg::P(t, _) => {
+                                    let root = self.find(av);
+                                    if let Some(Shape::Ptr(_, pointee)) = self.shape[root as usize] {
+                                        let i = self.find(pointee);
+                                        if self.shape[i as usize].is_none() {
+                                            let kv = self.known(t);
+                                            self.unify(i, kv);
+                                        }
                                     }
                                 }
                             }
