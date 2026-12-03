@@ -1087,6 +1087,12 @@ mod tests {
             "fn main() {}\n#[cfg(any())] type Hidden = fn(mut value: u8);",
             "fn main() {}\n#[cfg(any())] type Hidden = safe fn(u8);",
             "fn main() {}\n#[cfg(any())] fn Hidden() { #![allow(unused)] match s { S { 0x1: _, .. } => () } }",
+            "fn main() {}\n#[cfg(any())] impl <T as Trait>::Assoc {}",
+            "fn main() {}\n#[cfg(any())] impl Trait for Hidden + Send {}",
+            "fn main() {}\n#[cfg(any())] type Hidden = Box<(Obj) + (?Sized)>;",
+            "fn main() {}\n#[cfg(any())] type Hidden = Box<?Sized + (for<'a> Trait<'a>) + (Obj)>;",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { match s { #![allow(unused)] _ => return.f() } }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let <<A>::B>::C; match s { 0..=<S as Trait>::N => (), _ => () } }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = Re\u{301}sume\u{301}; }",
             "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {

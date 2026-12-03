@@ -1814,8 +1814,14 @@ impl Parser {
         if self.eat_punct("!") {
             return Ok(Ty::Never);
         }
-        if self.fragment && self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) && self.punct_at(1, "+") {
-            return Ok(Ty::Dyn(self.bounds()?));
+        if self.fragment && (self.is_punct("?")
+            || self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) && self.punct_at(1, "+"))
+        {
+            let bounds = self.bounds()?;
+            if bounds.is_empty() {
+                return Err(self.err("expected a type bound"));
+            }
+            return Ok(Ty::Dyn(bounds));
         }
         // (a higher-ranked type `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a T)`: the binder is dropped)
         if self.is_ident("for") && self.punct_at(1, "<") {
@@ -1922,7 +1928,16 @@ impl Parser {
             }
             self.expect_close(")")?;
             if v.len() == 1 && !comma {
-                return Ok(v.pop().unwrap());
+                let ty = v.pop().unwrap();
+                if self.fragment && plus && self.eat_punct("+") {
+                    let mut bounds = Vec::new();
+                    if let Ty::Path(None, path) = ty {
+                        bounds.push(Bound::Trait(false, path));
+                    }
+                    bounds.extend(self.bounds()?);
+                    return Ok(Ty::Dyn(bounds));
+                }
+                return Ok(ty);
             }
             return Ok(Ty::Tuple(v));
         }
@@ -2180,6 +2195,9 @@ impl Parser {
 
     fn pat_lit_expr(&mut self) -> R<Expr> {
         let p0 = self.pos();
+        if self.fragment && self.is_punct("<") {
+            return self.primary_expr(false);
+        }
         if self.eat_punct("-") {
             let lp = self.pos();
             let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.clone();
@@ -2321,7 +2339,7 @@ impl Parser {
             return Ok(Pat::Lit(Box::new(self.pat_lit_expr()?)));
         }
         // (a qualified path to a constant, `<T as Tr>::C`)
-        if self.is_punct("<") && !self.punct_at(0, "<<") {
+        if self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<")) {
             return Ok(Pat::Lit(Box::new(self.primary_expr(false)?)));
         }
         // (`true` / `false` are literal patterns)
@@ -2924,10 +2942,10 @@ impl Parser {
                     if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
                         return Err(self.err(&format!("invalid digit for a base {base} literal")));
                     }
-                    if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
-                        return Err(self.err("invalid base prefix for number literal"));
-                    }
                     if !self.fragment {
+                        if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
+                            return Err(self.err("invalid base prefix for number literal"));
+                        }
                         return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
                     }
                 }
@@ -3092,6 +3110,7 @@ impl Parser {
                 self.i += 1;
                 let e = self.expr(false)?;
                 self.expect_open("{")?;
+                self.fragment_inner_attrs()?;
                 let mut arms = Vec::new();
                 while !self.is_close() {
                     self.attrs()?;
@@ -3186,6 +3205,9 @@ impl Parser {
     }
 
     fn expr_follows(&self) -> bool {
+        if self.fragment && self.is_punct(".") && !self.punct_at(0, "..") {
+            return false;
+        }
         match self.tok(0) {
             None => false,
             Some(t) => match t.kind {
@@ -3280,11 +3302,7 @@ impl Parser {
 
     pub fn block(&mut self) -> R<Block> {
         self.expect_open("{")?;
-        if self.fragment {
-            while self.is_punct("#") && self.peek_is(1, "!") {
-                self.attr()?;
-            }
-        }
+        self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
         // (the statements' starts, kept only for a block with a statement whose expression has no position of its own:
         // `loop` / `unsafe` / `const` / `async` blocks, a block, `return;`, `[]`, `()`, `match () {}`. Most blocks have
@@ -3360,6 +3378,13 @@ impl Parser {
     fn specialization_modifier(&self, at: usize) -> bool {
         self.fragment && self.peek_ident(at, "default")
             && ["fn", "type", "const", "impl", "async", "unsafe", "extern"].iter().any(|q| self.peek_ident(at + 1, q))
+    }
+
+    fn fragment_inner_attrs(&mut self) -> R<()> {
+        while self.fragment && self.is_punct("#") && self.peek_is(1, "!") {
+            self.attr()?;
+        }
+        Ok(())
     }
 
     fn item_follows(&self) -> bool {
@@ -4116,7 +4141,20 @@ impl Parser {
             }
             "impl" => {
                 self.i += 1;
-                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") { self.generics()? } else { Generics::default() };
+                let mut g = if self.is_punct("<") && !self.punct_at(1, ">") {
+                    let start = self.i;
+                    match self.generics() {
+                        Err(_) if self.fragment => {
+                            // An opening angle can belong to a qualified self type.
+                            self.i = start;
+                            self.gdefaults.clear();
+                            Generics::default()
+                        }
+                        parsed => parsed?,
+                    }
+                } else {
+                    Generics::default()
+                };
                 if !self.gdefaults.is_empty() {
                     self.misplaced_default(&g, false);
                 }
@@ -4138,7 +4176,7 @@ impl Parser {
                         }
                         self.i += 2;
                         Ty::Infer
-                    } else if self.is_ident("dyn") {
+                    } else if self.fragment || self.is_ident("dyn") {
                         self.ty()?
                     } else {
                         self.ty_no_bounds()?
