@@ -100,6 +100,9 @@ pub fn simd_sig(name: &str) -> Option<(Vec<SArg>, Ty)> {
     if !maybe_simd(name) {
         return None;
     }
+    if name == "_mm_prefetch" {
+        return Some((vec![pc(Ty::I8)], Ty::Unit));
+    }
     if let Some(x) = x86_split(name) {
         return x86_sig(x);
     }
@@ -163,6 +166,9 @@ pub struct X86<'a> {
 }
 
 pub fn x86_split(name: &str) -> Option<X86<'_>> {
+    if name == "_mm_prefetch" {
+        return Some(X86 { bits: 128, op: "prefetch", suffix: "" });
+    }
     let (bits, rest) = if let Some(r) = name.strip_prefix("_mm256_") {
         (256, r)
     } else {

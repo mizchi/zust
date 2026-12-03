@@ -50,11 +50,12 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES / SHA / CLMUL, F16C, streaming stores and prefetches. AVX-512 is left out for now: few
+and CRC instructions, AES / SHA / CLMUL, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and evaluates its pointer argument. The backends ignore the cache hint. AVX-512 is left out for now: few
 machines have it, and implementations of it differ in problems (the ISA leaves it out too, above). The gathers and
 `sllv` / `srav` are lane by lane, a few instructions per lane rather than one `vpgatherdd` / `vpsllvd`. `#[target_feature]` is accepted and changes
-nothing (the intrinsics are always available), and an intrinsic needs `unsafe` only when it reads or writes through a
-raw pointer. A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,
+nothing (the intrinsics are always available). Intrinsics that read, write, or prefetch through a raw pointer need `unsafe`.
+A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,
 `*mut T` for `*const T`); `broadcast_ss` takes `&f32`. A call is an intrinsic only when nothing of the program has the
 name: a local (a closure, a fn pointer), the program's function, a qualified path of its own (`Ops::_mm_add_ps`); and
 `__m128` / `v128` are vector types only when the program has no type of the name. Another `_mm` name is an error that
