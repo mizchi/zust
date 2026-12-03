@@ -2804,6 +2804,9 @@ impl Cx<'_> {
         if p.global && p.segs.first().is_some_and(|s| s.name == "crate") {
             return err(SP, "global paths cannot start with `crate` (E0433)");
         }
+        if q.is_none() && let Some(ci) = self.prog.root_const(p) {
+            return self.const_value(e, ci, _expected);
+        }
         // (`<fn(&u8) as Foo>::ASSOC`: the type must implement the trait, with its regions)
         if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
             self.rg_qpath_obligation(e);
@@ -3193,6 +3196,9 @@ impl Cx<'_> {
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
         if qself.is_none() && p.segs.len() >= 2 {
+            if let Some(ci) = self.prog.root_const(p) {
+                return Some(ci);
+            }
             if let Some(q) = self.strip_mods_path(p) {
                 let qe = Expr::Path(None, q);
                 if let Some(ci) = self.const_of_inner(&qe) {

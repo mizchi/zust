@@ -1294,13 +1294,7 @@ impl Inf<'_> {
                     !sd.is_enum && sd.fields.is_empty()
                 }) {
                     self.pat_fields(v, sid, None);
-                } else if let [root, seg] = p.segs.as_slice()
-                    && root.name == "crate"
-                    && root.args.is_empty() && root.fn_args.is_none()
-                    && seg.args.is_empty() && seg.fn_args.is_none()
-                    && let Some(&ci) = self.prog.const_index.get(&seg.name)
-                    && self.prog.consts[ci as usize].stat.is_none()
-                {
+                } else if let Some(ci) = self.prog.root_const(p) {
                     let ty = self.prog.consts[ci as usize].ty;
                     let value = self.known(ty);
                     self.unify(v, value);
