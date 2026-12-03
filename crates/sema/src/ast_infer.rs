@@ -4156,6 +4156,14 @@ impl Inf<'_> {
             }
             hops += 1;
         }
+        // (`w.iter()` of a struct that derefs to a slice or an array, `impl<T> Deref for W<T> { type Target = [T]; }`
+        // (smallvec): the slice's, its `Iter<T>`, as a slice receiver's above)
+        if callee.is_none() && hops > 0 && matches!(n, "iter" | "iter_mut") && args.is_empty() {
+            let root = self.find(rv);
+            if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
+                return self.seq_method(rv, el, n, args);
+            }
+        }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
         // W<u8> ..`, either's `Either<&L, &R>` / `Either<&mut L, &mut R>`): the one whose self type the receiver is.
         // While the receiver is not known that far, none: its type is not taken from a candidate's)
