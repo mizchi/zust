@@ -1050,6 +1050,14 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// An independently typed expression can coerce even inside a trait method's argument.
+    fn expr_with_fixed_type(&mut self, e: &Expr, ty: Ty) -> R<V> {
+        let trait_pick = std::mem::take(&mut self.trait_pick);
+        let result = self.expr(e, Some(ty));
+        self.trait_pick = trait_pick;
+        result
+    }
+
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
@@ -1184,6 +1192,28 @@ impl Cx<'_> {
             };
             self.at(err_pos(e), m)
         })?;
+        if self.prog.tdb.has_trait_arg_regions && let Some(want) = expected {
+            let dyn_mismatch = match (t, want) {
+                (Ty::Struct(got), Ty::Struct(dest)) if got != dest => {
+                    if !self.rg.dyn_tuples.is_empty()
+                        && self.inferred_dyn_tuple_matches(e, got, dest, value_pos(e))
+                    {
+                        return Ok((v, want));
+                    }
+                    super::dyn_owner_object(self.prog, t).is_some()
+                        && super::dyn_owner_object(self.prog, want).is_some()
+                }
+                (Ty::Ref(_, Ty::Dyn(_)), Ty::Ref(_, Ty::Dyn(_)))
+                | (Ty::Ptr(_, Ty::Dyn(_)), Ty::Ptr(_, Ty::Dyn(_))) => t != want,
+                (Ty::Box(got), Ty::Box(dest)) => {
+                    super::boxes_to_dyn(*got) && super::boxes_to_dyn(*dest) && got != dest
+                }
+                _ => false,
+            };
+            if dyn_mismatch && self.inferred_dyn_coercion_matches(e, t, want) {
+                return Ok((v, want));
+            }
+        }
         // `&Box<T>` → `&T` (deref coercion: `e = x;` with x: &Box<Expr>)
         if let (Some(want @ Ty::Ref(m2, we)), Some(val), Ty::Ref(m1, Ty::Box(bi))) = (expected, v, t) {
             if *we == **bi && !bi.is_unsized() && (m1 || !m2) {
@@ -1403,7 +1433,10 @@ impl Cx<'_> {
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
-                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
+                || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+                // (and a PathBuf's to a `&Path` (the prelude's `str`) where that is the one type wanted: `let p: &Path =
+                // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
+                || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
                     return Ok((Some(r), want));
@@ -1748,6 +1781,22 @@ impl Cx<'_> {
                 }
                 Ok(self.read(p))
             }
+            Expr::Unary(op, future, span) if op == "await" => {
+                let want = match (self.peek(future), expected) {
+                    (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {
+                        self.prog.instantiate(self.prog.base_of(sid), vec![output]).ok().map(Ty::Struct)
+                    }
+                    _ => expected,
+                };
+                let (value, ty) = self.expr(future, want)?;
+                if let (Some(value), Ty::Struct(sid)) = (value, ty) {
+                    if self.prog.is_std_ready(sid) {
+                        let method = self.prog.method(sid, "into_inner").ok_or_else(|| "Ready::into_inner was not selected".to_string())?;
+                        return self.call_fn_vals(method, &[(value, ty)], span.at);
+                    }
+                }
+                Ok((value, ty))
+            }
             Expr::Unary(..) => self.unary(e, expected),
             // (`&*s` / `&**r` with s: String or Vec<T> (through Deref): `s.as_str()` / `&s[..]`)
             // (also `&**s` with s: `Rc<String>`, whose `*s` has no type of its own recorded: the Rc's content)
@@ -1843,7 +1892,7 @@ impl Cx<'_> {
                 // old x. The value goes to a temporary first, an aggregate copied out of where it is)
                 if place_has_block(left) {
                     if let Some(t) = self.peek(left) {
-                        let (v, rt) = self.expr(right, Some(t))?;
+                        let (v, rt) = self.expr_with_fixed_type(right, t)?;
                         if rt == Ty::Never {
                             return Ok((None, Ty::Never));
                         }
@@ -1877,7 +1926,7 @@ impl Cx<'_> {
                 let lhs_evs = if self.b.live_block() == blk0 && blk0.is_some() { self.bk.evs.split_off(ev0) } else { vec![] };
                 let t = p.ty();
                 self.bk_frame();
-                let r = self.expr(right, Some(t));
+                let r = self.expr_with_fixed_type(right, t);
                 // (a place of a `&mut` assigned where a reference is: reborrowed, as at a `let` (`x = y;` is `x = &mut
                 // *y`; `*y = 1` while x lives is E0506))
                 if let (true, Ty::Ref(..)) = (r.is_ok(), t) {
@@ -4619,6 +4668,61 @@ impl Cx<'_> {
         out
     }
 
+    /// The bindings of a trait object, its own (`dyn Tr<Out = u32>`) and those its trait's supertraits write with the
+    /// object's arguments (`trait IterTrait<'a, T>: Iterator<Item = &'a T>` gives `dyn IterTrait<'a, u8>` `Item = &'a u8`)
+    pub(crate) fn dyn_all_bindings(&mut self, tr_full: &str) -> Vec<(String, Ty)> {
+        let mut binds = self.dyn_bindings(tr_full);
+        let obj = crate::types::dyn_autos(tr_full).0;
+        let head = obj.split('<').next().unwrap_or(&obj).trim().to_string();
+        let trn = head.rsplit("::").next().unwrap_or(&head).to_string();
+        let Some((tps, sups)) = self.prog.trait_super_binds.get(&head).or_else(|| self.prog.trait_super_binds.get(&trn)).cloned() else { return binds };
+        let inner = obj.split_once('<').map(|x| x.1.trim_end().strip_suffix('>').unwrap_or(x.1)).unwrap_or("");
+        let oargs: Vec<&str> = crate::program::written_type_args(inner).into_iter().filter(|a| !a.trim_start().starts_with('\'')).collect();
+        for s in &sups {
+            let text: Option<Vec<&str>> = s.split(' ').map(|tok| match tps.iter().position(|p| p == tok) {
+                Some(i) => oargs.get(i).copied(),
+                None => Some(tok),
+            }).collect();
+            if let Some(text) = text {
+                for b in self.dyn_bindings(&text.join(" ")) {
+                    if !binds.iter().any(|x| x.0 == b.0) {
+                        binds.push(b);
+                    }
+                }
+            }
+        }
+        binds
+    }
+
+    /// A generic callee's type parameters its result `ret` fixes once it is coerced to the object `dyn d`: by an impl
+    /// for ret's type whose associated type is what the object binds (`Empty<T>` as a `dyn Iterator<Item = u8>`)
+    pub(crate) fn sol_from_dyn_bindings(&mut self, d: &str, ret: Ty, sol: &mut Vec<Option<Ty>>) {
+        let binds = self.dyn_all_bindings(d);
+        for (name, x) in binds {
+            if self.prog.has_param(x) || has_hole(self.prog, x) {
+                continue;
+            }
+            let found = self.prog.assocs.iter().filter(|a| a.name == name && a.ngat == 0 && !matches!(a.self_ty, Ty::Param(_))).find_map(|a| {
+                let mut isol = vec![None; a.ngen];
+                if !self.prog.match_ty(a.value, x, &mut isol) {
+                    return None;
+                }
+                let st = self.prog.partial_subst(a.self_ty, &isol);
+                if self.prog.has_param(st) {
+                    return None;
+                }
+                let mut s2 = sol.clone();
+                self.prog.match_ty(ret, st, &mut s2).then_some(s2)
+            });
+            if let Some(s2) = found {
+                *sol = s2;
+                if sol.iter().all(|s| s.is_some()) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// A call of `&dyn Fn(A) -> B` (vtable entry 0 is the closure body)
     pub(crate) fn dyn_fn_call(&mut self, fat: Value, s: &str, args: &[&Expr], span: Sp) -> R<V> {
         let (ps, r) = self.dyn_fn_sig(s).or_else(|e| err(span, e))?;
@@ -5536,7 +5640,7 @@ impl Cx<'_> {
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
                 let owns_env = owner.is_some() && matches!(raw_callee.1, Ty::Struct(_));
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env { self.clear_flag(o.flag); } else { self.emit_owned_drop(o); }
                 }
@@ -5865,10 +5969,27 @@ impl Cx<'_> {
         // `From` names no argument, so its own signature would take it from x)
         if let (Expr::Path(None, p), [arg], Some(want @ Ty::Struct(sid))) = (strip_paren(func), cargs.as_slice(), expected) {
             let from = p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty());
-            if from && !self.prog.tdb.user.contains("From") {
+            // (a type parameter's placeholder, `R: From<Cow<'a, str>>` (serde's borrow_cow_str): its bound's `from`,
+            // `R::from(x)`, not one of an impl the argument's type picks)
+            if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_some() {
+                if let Some(g) = self.env.params.iter().find(|(_, t)| *t == want).map(|(g, _)| g.clone()) {
+                    let mut gp = path_of(&g);
+                    gp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
+                    let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, gp)), vec![arg.clone()]));
+                    return self.expr(ne, expected);
+                }
+            }
+            if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_none() {
                 if let Some(id) = self.prog.method(sid, "from") {
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
+                }
+                // (into a Vec: std's impls by the argument's type, as `Vec::from(x)`; `From::from(cow)` as a
+                // `Vec<u8>`)
+                if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" && !self.prog.index.contains_key("Vec::from") {
+                    if let Some(ne) = self.vec_from(p.pos, arg, Some(want))? {
+                        return self.expr(ne, expected);
+                    }
                 }
             }
         }
@@ -6170,7 +6291,9 @@ impl Cx<'_> {
             let user = self.prog.traits.contains_key(&p.segs[0].name) && (direct.is_none() || !p.segs[0].args.is_empty());
             // (`Foo::<i32>::get(&x)`: the trait's arguments pick its impl; with one impl of the trait, it is that one)
             let targs_ok = p.segs[0].args.is_empty() || (user && self.prog.impl_targs.get(&p.segs[0].name).map_or(0, |v| v.len()) <= 1);
-            if !p.global && p.segs.len() == 2 && targs_ok && (known || user)
+            // (nor under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)
+            let by_args = user && p.segs.len() == 2 && self.path_call_by_self_bound(&p.segs[0].name, &p.segs[1].name);
+            if !p.global && p.segs.len() == 2 && targs_ok && (known || user) && !by_args
                 && !self.prog.struct_index.contains_key(&p.segs[0].name)
                 && direct.is_none_or(|id| self.prog.sigs[id as usize].has_self)
             {
@@ -6305,6 +6428,7 @@ impl Cx<'_> {
             _ => None,
         };
         let mut explicit_impl = None;
+        let mut fixed_trait_args = false;
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
@@ -6320,6 +6444,7 @@ impl Cx<'_> {
                 if !tys.is_empty() {
                     let wa: Vec<Ty> = tys.iter().filter_map(|t| self.parse_ty(t).ok()).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)).collect();
                     if wa.len() == tys.len() {
+                        fixed_trait_args = true;
                         if let Some(st) = self.seg_self {
                             let name = format!("{}::{}", self.ty_key(st), p.segs[1].name);
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
@@ -6507,7 +6632,7 @@ impl Cx<'_> {
             kept = true;
         }
         let id = chosen;
-        let r = self.call_fn(id, None, &args, tf, expected, SP);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args);
         if kept {
             self.keep_overload.set(None);
         }

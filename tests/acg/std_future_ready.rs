@@ -1,0 +1,18 @@
+use std::future::{self, Future};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+type RF<T> = future::Ready<std::io::Result<T>>;
+fn mk() -> RF<u8> { future::ready(Ok(3)) }
+async fn awaited_ready() -> u8 {
+    let future = std::future::ready(3u8);
+    let value: u8 = future.await;
+    value + std::future::ready(5u8).await
+}
+fn main() {
+    let mut f = mk();
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::new(&mut f).poll(&mut cx) { Poll::Ready(v) => println!("{:?}", v.unwrap()), Poll::Pending => println!("pending") }
+    let mut p = std::future::pending::<u8>();
+    println!("{}", Pin::new(&mut p).poll(&mut cx).is_pending());
+    println!("{}", std::future::ready(5u8).into_inner());
+}

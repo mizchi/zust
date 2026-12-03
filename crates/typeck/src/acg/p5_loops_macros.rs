@@ -2284,7 +2284,15 @@ impl Cx<'_> {
                 Some(GArg::Ty(t)) if p.segs[n - 2].args.len() == 1 => Some(self.parse_ty(t)?),
                 _ => inner,
             };
-            let (v, t) = self.expr(&cargs[0], inner)?;
+            // (a call whose value is coerced to an unsized type: what it is coerced to solves its type parameters)
+            if let (None, Some(Ty::Box(u)), Expr::Call(..)) = (inner, expected, crate::acg::strip_paren(&cargs[0])) {
+                if u.is_unsized() {
+                    self.unsize_to = Some(*u);
+                }
+            }
+            let r = self.expr(&cargs[0], inner);
+            self.unsize_to = None;
+            let (v, t) = r?;
             if t == Ty::Never {
                 return Ok(Some((None, Ty::Never)));
             }
@@ -2650,6 +2658,8 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Str) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![m(x, "as_bytes")]),
             t if named(t, "String") => m(x, "into_bytes"),
             t if named(t, "Vec") => x,
+            // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
+            t if named(t, "Cow") => m(x, "into_owned"),
             _ => return Ok(None),
         };
         Ok(Some(self.keep_expr(ne)))
@@ -2657,7 +2667,7 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
-        let Expr::Path(_, p) = e else { unreachable!() };
+        let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
         let id = match self.fn_value_bound.take() {
             Some(bp) => self.overload_fitting(id, &bp),
@@ -2681,6 +2691,14 @@ impl Cx<'_> {
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
             if let Some(t) = self.path_self_ty(p).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
+            }
+        }
+        // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
+        // the impl's parameters from it)
+        if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none)) {
+            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
+            if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
+                self.prog.match_ty(st, qt, &mut sol);
             }
         }
         if let Some(Ty::Fn(f)) = expected {
@@ -2884,6 +2902,17 @@ impl Cx<'_> {
             let found = self.prog.fn_by_p(&PPath::of(p), self.self_sid).map(|id| self.prog.fn_of_path_self(id, p, &self.env));
             if let Some(dt) = found.and_then(|id| self.bound_fn_path(p, id)) {
                 if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {dt}>::{}", p.segs[0].name, p.segs[1].name)) {
+                    let ne: &Expr = self.keep_expr(ne);
+                    return self.expr(ne, _expected);
+                }
+            }
+        }
+        // (`T::m` of a type parameter `T: Tr` as a value, `Parser::parse_str(T::parse, s)` (syn): `<T as Tr>::m`, of
+        // the trait of the fn a call `T::m(..)` takes)
+        if q.is_none() && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
+            let tr = self.callee(e).and_then(|(_, sg)| sg.trait_of.clone().or(sg.impl_trait.clone()));
+            if let Some(tr) = tr.filter(|tr| !tr.contains('<') && self.prog.trait_ngen.get(tr).is_none_or(|&n| n <= 1)) {
+                if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", p.segs[0].name, p.segs[1].name)) {
                     let ne: &Expr = self.keep_expr(ne);
                     return self.expr(ne, _expected);
                 }
@@ -3259,11 +3288,18 @@ impl Cx<'_> {
                 // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
                 let ty = crate::parse::Ty::Path(None, path_of(&a));
                 self.parse_ty(&ty).ok()
+            } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
+                // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
+                // its impl's const under the name the impl wrote)
+                Some(t)
             } else {
                 None
             };
             let base = match ty {
                 Some(Ty::Struct(sid)) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
+                // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
+                // the vector names below still find the impl's const under another of its names)
+                Some(_) if crate::simd_sig::vector_name(&a).is_some() && !self.prog.struct_index.contains_key(&a) => Some(a.clone()),
                 Some(t) => Some(self.prog.tn(t)),
                 None => Some(a.clone()),
             }?;

@@ -4924,3 +4924,13 @@ fn process_exit_status_and_output_without_a_command() {
         assert!(d.is_empty(), "{d:?}");
     }
 }
+
+/// A path call to a generic trait's method in a generic body, `Contains::contains(self, x)` under
+/// `where Self: Contains<T>`, with impls for one type that differ in the trait's arguments: the call is the bound's,
+/// not one impl's (ipnet's `IpNet::contains`). The body is checked with no caller
+#[test]
+fn trait_path_call_under_a_self_bound() {
+    let src = "pub trait Contains<T> {\n    fn contains(&self, other: T) -> bool;\n}\npub struct Net(u32, u32);\nimpl Net {\n    pub fn contains<T>(&self, other: T) -> bool where Self: Contains<T> {\n        Contains::contains(self, other)\n    }\n}\nimpl<'a> Contains<&'a Net> for Net {\n    fn contains(&self, other: &Net) -> bool { self.0 <= other.0 && other.1 <= self.1 }\n}\nimpl<'a> Contains<&'a u32> for Net {\n    fn contains(&self, other: &u32) -> bool { self.0 <= *other && *other <= self.1 }\n}\nfn main() {}\n";
+    let d = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
