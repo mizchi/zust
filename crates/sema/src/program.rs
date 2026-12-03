@@ -5956,6 +5956,16 @@ impl Program {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
     }
 
+    /// Whether a generic trait tr that declares a method m has impls for one type that differ in the trait's arguments,
+    /// `impl Contains<&'a Net> for Net` beside `impl Contains<&'a Addr> for Net`. A path call `Contains::contains(self, x)`
+    /// in `fn contains<T>(&self, x: T) where Self: Contains<T>` takes the trait's arguments from the bound, where the
+    /// method call `self.contains(x)` would take one of the impls (ipnet).
+    pub fn trait_impls_differ_by_args(&self, tr: &str, m: &str) -> bool {
+        let Some(imps) = self.impl_targs.get(tr) else { return false };
+        let declares = self.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.names[d as usize].rsplit("::").next() == Some(m)));
+        declares && imps.iter().enumerate().any(|(i, (st, args, _))| imps[..i].iter().any(|(t, a, _)| t == st && a != args))
+    }
+
     /// A dot call could select a builtin with this name before the trait named by the path.
     pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
         self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)

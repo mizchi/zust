@@ -8431,7 +8431,8 @@ impl Cx<'_> {
                         t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))
                     })
                 };
-                if keep_path {
+                // (and under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)
+                if keep_path || self.path_call_by_self_bound(&tr, &ms) {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
