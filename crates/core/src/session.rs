@@ -20227,10 +20227,11 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 if named_proj(t, &gn) {
                     continue;
                 }
-                let Ok(t) = prog.resolve_g(t, &gn) else { continue };
-                // (a value of the type itself: an argument, or the result)
-                let by_value = may(t) && !(k == sig.params.len() && matches!(t, Ty::Dyn(_)));
-                if let Some(b) = if by_value { Some(t) } else { prog.sized_wf_with(t, &may, 0) } {
+                let Ok(resolved) = prog.resolve_g(t, &gn) else { continue };
+                // A written `dyn` return type has its own E0746 diagnostic. A type alias that resolves to a trait
+                // object still needs a sized return type, which is checked here.
+                let by_value = may(resolved) && !(k == sig.params.len() && matches!(t, crate::types::TySyn::Dyn(_)));
+                if let Some(b) = if by_value { Some(resolved) } else { prog.sized_wf_with(resolved, &may, 0) } {
                     // (at the argument's type or the result's, as rustc: a signature may span lines)
                     let part = if k == sig.params.len() { "r".to_string() } else { format!("p{k}") };
                     let it = &items[ii];

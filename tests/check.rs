@@ -251,6 +251,15 @@ fn associated_type_of_an_unbounded_parameter_is_rejected() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn trait_object_alias_needs_indirection_in_a_return_type() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot be known at compilation time (E0277)")), "{errors:?}");
+    let errors = check("type Output = dyn std::fmt::Debug;\nfn f() -> Box<Output> { loop {} }\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// A kept program is built again when an impl moves to the line of another: the build reports an unbounded blanket
 /// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
 /// that one)
