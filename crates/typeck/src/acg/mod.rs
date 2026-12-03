@@ -532,6 +532,7 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            self_where_traits: vec![],
             ret_call: None,
             dst_hint: None,
             unsize_to: None,
@@ -716,6 +717,18 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
     cx.self_sid = env.self_sid;
     cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    cx.self_where_traits = f
+        .sig
+        .generics
+        .preds
+        .iter()
+        .filter(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self"))
+        .flat_map(|(_, bs)| bs.iter())
+        .filter_map(|b| match b {
+            crate::parse::Bound::Trait(_, p) => p.segs.last().map(|s| s.name.clone()),
+            _ => None,
+        })
+        .collect();
     cx.lets = lets;
     cx.addr_taken = taken;
     cx.caps = caps;
@@ -1458,6 +1471,8 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// The traits a where clause of the fn bounds `Self` by (`where Self: Contains<T>`), by their last segment
+    pub self_where_traits: Vec<String>,
     /// 戻り値になる呼び出しの式 (関数の末尾・return の式): その呼び出しには sret の場所に直接書かせる
     pub ret_call: Option<usize>,
     /// call_fn の入口で取る: この呼び出しの戻り値を書く先
@@ -1883,6 +1898,15 @@ fn param_name(k: usize, p: &Pat) -> R<String> {
 }
 
 impl Cx<'_> {
+    /// Whether a path call `Tr::m(x, ..)` stays a path call, not the method call `x.m(..)`: tr is a generic trait with
+    /// impls for one type that differ in its arguments (Program::trait_impls_differ_by_args), and a where clause of
+    /// this fn bounds `Self` by it, `where Self: Contains<T>` (ipnet). The method call would take one of the impls in
+    /// the generic body, where the path call's overloads are chosen by the arguments
+    pub(crate) fn path_call_by_self_bound(&self, tr: &str, m: &str) -> bool {
+        self.self_where_traits.iter().any(|t| tr == t || tr.strip_suffix(t.as_str()).is_some_and(|q| q.ends_with("__")))
+            && self.prog.trait_impls_differ_by_args(tr, m)
+    }
+
     pub fn same(&self, span: Sp, got: Ty, want: Ty) -> R<()> {
         if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want) {
             Ok(())

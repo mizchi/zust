@@ -2680,16 +2680,35 @@ impl Program {
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
+                // (the impl's const parameter in the type, `[MaybeUninit<T>; N]` (arrayvec): a hole too)
+                let impl_const = |e: &str| match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => e
+                        .strip_prefix("cannot find constant `")
+                        .and_then(|r| r.strip_suffix('`'))
+                        .is_some_and(|c| sums[h as usize].impl_generics.iter().any(|g| g.0 == c)),
+                    _ => false,
+                };
+                // (and one whose type names an impl parameter that a const or type of the program also names,
+                // `impl<const N: usize> S<N> { const A: [u8; N] = [0; N]; }` beside `const N: usize = 2;`: the
+                // parameter, not that const)
+                let names_param = || match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => {
+                        let ts = format!("{t:?}");
+                        sums[h as usize].impl_generics.iter().any(|g| names_word(&ts, &g.0))
+                    }
+                    _ => false,
+                };
+                let hole_ok = n.contains("::") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(");
                 p.consts[k].ty = match p.resolve(t) {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
-                    Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
+                    Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
+                    Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
-                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
-                    if !gn.is_empty() && only_tys {
+                    if !gn.is_empty() {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
                         let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
                         if (value_ty.is_some() || init_uses_params)
@@ -5947,6 +5966,16 @@ impl Program {
     /// Rewriting it as a method call would let autoderef change the inferred `Self` (#370).
     pub fn has_user_blanket_impl(&self, tr: &str) -> bool {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
+    }
+
+    /// Whether a generic trait tr that declares a method m has impls for one type that differ in the trait's arguments,
+    /// `impl Contains<&'a Net> for Net` beside `impl Contains<&'a Addr> for Net`. A path call `Contains::contains(self, x)`
+    /// in `fn contains<T>(&self, x: T) where Self: Contains<T>` takes the trait's arguments from the bound, where the
+    /// method call `self.contains(x)` would take one of the impls (ipnet).
+    pub fn trait_impls_differ_by_args(&self, tr: &str, m: &str) -> bool {
+        let Some(imps) = self.impl_targs.get(tr) else { return false };
+        let declares = self.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.names[d as usize].rsplit("::").next() == Some(m)));
+        declares && imps.iter().enumerate().any(|(i, (st, args, _))| imps[..i].iter().any(|(t, a, _)| t == st && a != args))
     }
 
     /// A dot call could select a builtin with this name before the trait named by the path.

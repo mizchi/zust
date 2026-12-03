@@ -6291,7 +6291,9 @@ impl Cx<'_> {
             let user = self.prog.traits.contains_key(&p.segs[0].name) && (direct.is_none() || !p.segs[0].args.is_empty());
             // (`Foo::<i32>::get(&x)`: the trait's arguments pick its impl; with one impl of the trait, it is that one)
             let targs_ok = p.segs[0].args.is_empty() || (user && self.prog.impl_targs.get(&p.segs[0].name).map_or(0, |v| v.len()) <= 1);
-            if !p.global && p.segs.len() == 2 && targs_ok && (known || user)
+            // (nor under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)
+            let by_args = user && p.segs.len() == 2 && self.path_call_by_self_bound(&p.segs[0].name, &p.segs[1].name);
+            if !p.global && p.segs.len() == 2 && targs_ok && (known || user) && !by_args
                 && !self.prog.struct_index.contains_key(&p.segs[0].name)
                 && direct.is_none_or(|id| self.prog.sigs[id as usize].has_self)
             {

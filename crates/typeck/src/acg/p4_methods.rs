@@ -2052,6 +2052,30 @@ impl Cx<'_> {
                 }
                 ins_bool(self, acc)
             }
+            // (`b.eq_ignore_ascii_case(&c)` of a u8 / char, zerotrie's reader.rs: the argument by reference)
+            "eq_ignore_ascii_case" => {
+                let Some(e) = args.first() else {
+                    return err(SP, format!("`{name}` needs an argument"));
+                };
+                let (v, mut vt) = self.expr(e, None)?;
+                let Some(mut b) = v else {
+                    return Ok(Some((None, Ty::Never)));
+                };
+                while let Ty::Ref(_, i) = vt {
+                    b = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), b, 0);
+                    vt = *i;
+                }
+                self.same(SP, vt, t)?;
+                let lower = |this: &mut Self, x: Value| -> Value {
+                    let d = this.b.ins().iadd_imm_s(x, -(b'A' as i64));
+                    let c = this.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, d, 25);
+                    let f = this.b.ins().bxor_imm_u(x, 0x20);
+                    this.b.ins().select(c, f, x)
+                };
+                let (la, lb) = (lower(self, a), lower(self, b));
+                let c = self.b.ins().icmp(IntCC::Equal, la, lb);
+                ins_bool(self, c)
+            }
             "to_ascii_uppercase" | "to_ascii_lowercase" => {
                 let up = name == "to_ascii_uppercase";
                 let c = if up {
@@ -2081,7 +2105,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "to_le", "signum", "is_positive", "is_negative", "abs_diff", "is_ascii_digit", "is_ascii_alphabetic",
     "is_ascii_uppercase", "is_ascii_lowercase", "to_ascii_uppercase", "to_ascii_lowercase", "is_ascii_whitespace",
     "is_ascii_alphanumeric", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control",
-    "is_ascii", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "wrapping_shl", "wrapping_shr", "checked_shl",
+    "is_ascii", "eq_ignore_ascii_case", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "wrapping_shl", "wrapping_shr", "checked_shl",
     "checked_shr", "overflowing_shl", "overflowing_shr", "reverse_bits", "checked_div_euclid", "checked_rem_euclid",
     "saturating_mul", "wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid",
     "overflowing_rem_euclid",

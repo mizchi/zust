@@ -2184,8 +2184,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_array_from_fn");
     }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
-    // a repeat, `[T; N]` / `[0; 4]`)
-    if sc.has(".map(") && writes_array_len(&sc.src) {
+    // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
+    if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {
         need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
@@ -3722,9 +3722,26 @@ fn writes_array_len(src: &str) -> bool {
                 }
                 open = false;
             }
-            b'(' | b')' | b'.' | b'{' | b'}' | b'"' | b'\n' => open = false,
+            // (not a newline: `let a: [\n    (i32, u8); 2\n]`)
+            b'(' | b')' | b'.' | b'{' | b'}' | b'"' => open = false,
             _ => {}
         }
     }
     false
+}
+
+/// Whether some `.map(` of the text is on a `[..]` (`[1, 2].map(f)`) or on a name the text binds to an array
+/// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
+fn map_on_array(src: &str) -> bool {
+    let b = src.as_bytes();
+    src.match_indices(".map(").any(|(i, _)| {
+        if i == 0 {
+            return false;
+        }
+        if b[i - 1] == b']' {
+            return true;
+        }
+        let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+        st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
+    })
 }

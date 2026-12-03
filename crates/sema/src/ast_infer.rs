@@ -749,8 +749,14 @@ impl Inf<'_> {
         let args = p.segs.iter().rev().find(|s| !s.args.is_empty())?;
         let mut ts = vec![];
         for a in &args.args {
-            if let GArg::Ty(t) = a {
-                ts.push(self.parse_ty(t)?);
+            match a {
+                GArg::Ty(t) => ts.push(self.parse_ty(t)?),
+                // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
+                GArg::Const(e) => {
+                    let syn = crate::ast_types::const_arg_syn(e).ok()?;
+                    ts.push(self.prog.resolve_env(&syn, self.env).ok()?);
+                }
+                _ => {}
             }
         }
         let base = self.prog.base_of(sid);
@@ -1831,11 +1837,48 @@ impl Inf<'_> {
                     _ => None,
                 };
                 if let Some((id, recv)) = found {
+                    let id = match lt {
+                        Some(Ty::Struct(_)) => self.pick_binop_overload(id, lt, r),
+                        _ => id,
+                    };
                     return self.apply_recv(Some(id), vec![r], recv);
                 }
                 self.unify(l, r);
                 l
             }
+        }
+    }
+
+    /// Of a struct's operator method with impls for several right operands or self types (typenum's `impl Sub<B1> for
+    /// UInt<UTerm, B1>` beside `impl<Ul, Bl, Ur: Unsigned> Sub<Ur> for UInt<Ul, Bl>`), the one impl whose self type
+    /// and right operand take the operands' types and whose parameters' bounds hold for them (#660)
+    #[cold]
+    #[inline(never)]
+    fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
+        let Some(g) = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+            return id;
+        };
+        let (Some(lt), Some(rt)) = (lt, self.resolve(r)) else { return id };
+        if self.prog.has_param(lt) || self.prog.has_param(rt) {
+            return id;
+        }
+        let prog = self.prog;
+        let pick: Vec<u32> = g
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let sig = &prog.sigs[c as usize];
+                let [p0, p1] = sig.params[..] else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                // (Self exactly: a `*const T` impl is not one for `&T`)
+                prog.match_ty_exact(p0, lt, &mut sol)
+                    && prog.match_ty(p1, rt, &mut sol)
+                    && sig.generics.iter().zip(&sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
+            })
+            .collect();
+        match pick[..] {
+            [c] => c,
+            _ => id,
         }
     }
 
@@ -2243,7 +2286,12 @@ impl Inf<'_> {
                 let v = if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
-                    self.adt_ctor(sid, None, args)
+                    // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
+                    let v = self.adt_ctor(sid, None, args);
+                    if p.segs.last().is_some_and(|s| !s.args.is_empty()) && let Some(t) = self.variant_turbofish(p, sid) {
+                        self.unify_written(v, t);
+                    }
+                    v
                 } else if let Some(sid) = self.struct_by_turbofish(p) {
                     // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
                     let v = self.adt_ctor(sid, None, args);
