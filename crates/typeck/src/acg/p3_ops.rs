@@ -2429,7 +2429,7 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
         // (`[0; _]`: the length the expected array type has)
         let infer = matches!(strip_paren(len), Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_");
@@ -2483,18 +2483,26 @@ impl Cx<'_> {
             self.rg_repeat_copy(x);
         }
         let t = Ty::Array(intern(elem), n);
+        // The operand has been evaluated and type checked. A discarded repeat with no drop glue needs no storage.
+        if discard && !self.needs_drop(elem) {
+            return Ok((None, t));
+        }
         let base = self.temp(t);
         let (size, _) = self.prog.size_align(elem);
+        if size == 0 {
+            return Ok((Some(base), t));
+        }
+        let bytes = u64::from(size) * u64::from(n);
         // (an array of a constant integer (`[0u8; 24]`): written 8 bytes at a time, the values side by side)
         // (small arrays per element: accessed at the element width, so the slot's elements can become variables (SROA))
         // (large ones (over 256 bytes) loop: `[0u8; 4_000_000_000]` does not become a sequence of writes)
-        if let (Some(c), true) = (v.and_then(|v| self.iconst_of(v)), elem.is_int() && size <= 4 && size * n >= 8 && n > 16 && (size as u64) * (n as u64) <= 256) {
+        if let (Some(c), true) = (v.and_then(|v| self.iconst_of(v)), elem.is_int() && size <= 4 && n > 16 && bytes <= 256) {
             let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
             let mut pat = 0u64;
             for k in 0..(8 / size) {
                 pat |= ((c as u64) & mask) << (k * size * 8);
             }
-            let total = size * n;
+            let total = bytes as u32;
             let mut fl = MemFlagsData::new();
             fl.set_notrap();
             let mut off = 0;
