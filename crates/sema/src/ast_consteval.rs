@@ -778,16 +778,13 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
                     let mut want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    // (the later assignment's destination is declared after this `let` and shows no type: a value
+                    // with no type of its own, a `match`'s arm included, is not kept with a guessed one)
+                    let mut must = false;
                     if want.is_none() {
                         match later_type(prog, &stmts[k + 1..], name, env) {
                             Some(Ok(t)) => want = Some(t),
-                            // (the later assignment's destination is declared after this `let`: an initializer with
-                            // no type of its own is not evaluated with a guessed one)
-                            Some(Err(())) => {
-                                if matches!(eval(prog, init, env, None), Ok((_, None))) {
-                                    return Err(bad());
-                                }
-                            }
+                            Some(Err(())) => must = true,
                             None => {}
                         }
                     }
@@ -854,6 +851,9 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             CVal::Int(v, t)
                         }
                     };
+                    if must && matches!(v, CVal::Int(_, None) | CVal::Arr(_, None)) {
+                        return Err(bad());
+                    }
                     env.push((name.clone(), v));
                 }
                 Stmt::Expr(Expr::While(None, c, body), _) => loop {
