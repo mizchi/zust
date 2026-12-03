@@ -2615,6 +2615,25 @@ fn duplicate_items_in_an_impl() {
 }
 
 #[test]
+fn into_alias_preserves_nested_reference_mutability() {
+    let src = r#"
+struct W<T>(T);
+type Target = W<&'static mut u8>;
+impl From<()> for W<&'static u8> {
+    fn from(_: ()) -> Self { W(&3) }
+}
+fn take(_: impl Into<Target>) {}
+fn main() { take(()); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(src);
+    assert!(errors.iter().any(|d| d.msg.contains("Into<Target>")), "{errors:?}");
+    let legal = src.replace("W<&'static mut u8>", "W<&'static u8>");
+    let errors = session.check(&legal);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_bounds_that_name_no_trait_in_scope() {
     // (E0405 / E0404 at a fn's bound; each expected line and column is rustc 1.100's on the same source)
     let first = |src: &str| {
