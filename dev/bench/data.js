@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796288030480,
+  "lastUpdate": 1796288035120,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -146536,6 +146536,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.531,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a368f412f5b96844f5f410a5ca0e4ebf38f3026",
+          "message": "Support unaligned x86 vector loads and scalar inserts (#699)\n\n* Support unaligned x86 vector loads and scalar inserts\n\nLower LDDQU through the existing unaligned loads and zero-fill the high lanes of CVTSI32/64. Infer a SIMD pointer argument through a local, and recognize slice-to-array TryFrom bounds for the scalar parser fallback.\n\n* Record slice conversion corpus expectations",
+          "timestamp": "2026-12-03T17:44:51+09:00",
+          "tree_id": "191deaf5219b655d31933079d4736c5ec8b50906",
+          "url": "https://github.com/mizchi/zust/commit/5a368f412f5b96844f5f410a5ca0e4ebf38f3026"
+        },
+        "date": 1796288034493,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.832,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.206,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.407,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.231,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.529,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.899,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 351.523,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 192.895,
             "unit": "MiB"
           }
         ]
