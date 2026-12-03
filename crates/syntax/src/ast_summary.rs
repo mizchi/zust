@@ -4549,9 +4549,6 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
         if let ItemKind::Static(m, n, t, _) = &fi.kind {
             let sym = link_name(&fi.attrs).unwrap_or_else(|| n.clone());
             let at = |m: &str| format!("{}:1: {m}", fi.line);
-            if fi.init_text != crate::parse::EXTERN_STATIC {
-                return Err(at("incorrect `static` inside `extern` block"));
-            }
             if sym.starts_with("__enzyme_") {
                 return Err(at("linking to Enzyme intrinsics is experimental"));
             }

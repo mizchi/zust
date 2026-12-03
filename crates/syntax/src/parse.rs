@@ -4463,6 +4463,7 @@ impl Parser<'_> {
                 Ok(ItemKind::Const(n, t, e))
             }
             "static" => {
+                let start = self.i;
                 self.i += 1;
                 let m = self.eat_ident("mut");
                 let n = self.decl_ident()?;
@@ -4485,6 +4486,10 @@ impl Parser<'_> {
                     self.init_text = EXTERN_STATIC.to_string();
                     let seg = Seg { name: EXTERN_STATIC.to_string(), args: vec![], fn_args: None, text: EXTERN_STATIC.to_string() };
                     return Ok(ItemKind::Static(m, n, t, Expr::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() })));
+                }
+                if self.in_extern && !self.fragment && self.is_punct("=") {
+                    let keyword = &self.toks[start];
+                    return Err(format!("{}:{}: incorrect `static` inside `extern` block", keyword.line, keyword.col + 1));
                 }
                 self.expect_punct("=")?;
                 let st = self.i;
