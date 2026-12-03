@@ -2011,7 +2011,9 @@ impl Parser {
             if self.eat_ident("as") {
                 let st = self.i;
                 path = self.path(true)?;
-                constraint_check(&self.toks, &path, st)?;
+                if !self.fragment {
+                    constraint_check(&self.toks, &path, st)?;
+                }
             }
             if !self.eat_close_angle() {
                 return Err(self.err("expected `>`"));
@@ -2812,6 +2814,10 @@ impl Parser {
     fn primary_expr(&mut self, ss: bool) -> R<Expr> {
         let Some(t) = self.tok(0) else { return Err(self.err("expected an expression")) };
         let t = t.clone();
+        if self.fragment && t.kind == TokKind::Ident && t.text == "try" && self.peek_is(1, "{") {
+            self.i += 1;
+            return Ok(Expr::Block(None, false, self.block()?));
+        }
         // `async { .. }` / `async move { .. }`: run at once (no executor: `.await` is the value itself), as a
         // closure called on the spot so that `return` / `?` leave the block
         if t.kind == TokKind::Ident && t.text == "async" && (self.peek_is(1, "{") || (self.peek_ident(1, "move") && self.peek_is(2, "{"))) {
@@ -2844,14 +2850,15 @@ impl Parser {
                         "0B" => Some(2),
                         _ => None,
                     });
-                    let msg = if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
-                        format!("invalid digit for a base {base} literal")
-                    } else if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
-                        "invalid base prefix for number literal".to_string()
-                    } else {
-                        format!("invalid suffix `{sfx}` for number literal")
-                    };
-                    return Err(self.err(&msg));
+                    if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
+                        return Err(self.err(&format!("invalid digit for a base {base} literal")));
+                    }
+                    if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
+                        return Err(self.err("invalid base prefix for number literal"));
+                    }
+                    if !self.fragment {
+                        return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
+                    }
                 }
                 self.i += 1;
                 return Ok(Expr::Lit(t.text, lp));
@@ -2946,7 +2953,9 @@ impl Parser {
                     if self.eat_ident("as") {
                         let st = self.i;
                         path = self.path(true)?;
-                        constraint_check(&self.toks, &path, st)?;
+                        if !self.fragment {
+                            constraint_check(&self.toks, &path, st)?;
+                        }
                         had_as = Some(());
                     }
                     if !self.eat_close_angle() {
@@ -3305,7 +3314,7 @@ impl Parser {
         self.is_open("{")
             || self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime)
             || ["if", "match", "loop", "while", "for"].iter().any(|k| self.is_ident(k))
-            || (self.tok(1).is_some_and(|t| t.kind == TokKind::Open && t.text == "{") && (self.is_ident("unsafe") || self.is_ident("const")))
+            || (self.tok(1).is_some_and(|t| t.kind == TokKind::Open && t.text == "{") && (self.is_ident("unsafe") || self.is_ident("const") || self.fragment && self.is_ident("try")))
     }
 
     fn stmt(&mut self) -> R<Stmt> {
@@ -3531,7 +3540,7 @@ impl Parser {
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
                 let st = self.i;
                 let t = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
-                if let Ty::Path(None, p) = &t {
+                if !self.fragment && let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
                 }
                 if self.i > st + 1 {

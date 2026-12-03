@@ -1053,6 +1053,9 @@ mod tests {
             "fn main() {}\n#[cfg(any())] fn Hidden() { let \"a\"..=\"z\" = x; let [a @ 3.., ..] = y; }",
             "struct S { #[cfg(any())] union: u8 } fn main() {}",
             "enum E { #[cfg(any())] default, Other } fn main() {}",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = 1invalid; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = <T as Trait<A = u8>>::F; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { try { foo()? }; }",
         ] {
             let mut err = None;
             let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
