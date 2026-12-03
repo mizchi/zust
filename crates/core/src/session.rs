@@ -15288,7 +15288,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let error = a.prog.const_error_origin(|| {
             if scalar && a.prog.const_index.contains_key(&c.name) {
                 a.prog.const_int(&c.name, 0).err()
-            } else if scalar || matches!(c.ty, Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
+            } else if scalar || matches!(c.ty, Ty::Unit | Ty::Array(..) | Ty::Struct(_)) || c.expr.contains('!') {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
         });
@@ -15321,6 +15321,7 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
     match (e, ty) {
         (Expr::Macro(..), _) => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => const_value_error(prog, x, ty),
+        (Expr::Call(..), Ty::Unit) => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
         (Expr::Block(None, _, b), _) => tail(b),
         (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {
             Ok(0) => const_value_error(prog, other, ty),

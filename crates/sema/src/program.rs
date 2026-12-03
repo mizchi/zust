@@ -2791,7 +2791,7 @@ impl Program {
             }
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
-                    if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains('!')) {
+                    if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains(['!', '('])) {
                         if let Ok(ty) = p.resolve(t) {
                             p.anonymous_consts.push(ConstDef { item: ii as u32, name: n.clone(), expr: e.clone(), ty, stat: None });
                         }
@@ -7361,6 +7361,11 @@ impl Program {
                     env[slot].2 = st.or(t);
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                 }
+                Stmt::Expr(x, _) => {
+                    let x = subst_consts(x, env);
+                    self.note_refs(&x);
+                    self.eval_t(&x, depth + 1, None)?;
+                }
                 _ => return Err("unsupported statement in a const fn".into()),
             }
         }
@@ -7600,12 +7605,10 @@ impl Program {
                 })
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
-            Expr::Block(None, _, b) if b.stmts.len() == 1 => match &b.stmts[0] {
-                crate::parse::Stmt::Expr(x, false) => self.eval_t(x, depth, want),
-                _ => Err("unsupported expression in constant".into()),
+            Expr::Block(None, _, b) => match b.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => self.eval_t(x, depth, want),
+                _ => self.eval_block_env(b, &mut vec![], depth + 1, want),
             },
-            // (`{ let x = 2; 5 }`)
-            Expr::Block(None, _, b) if b.stmts.len() > 1 => self.eval_block_env(b, &mut vec![], depth + 1, want),
             Expr::Ref(false, x) => self.eval_t(x, depth, want),
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {

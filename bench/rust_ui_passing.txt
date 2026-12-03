@@ -2063,6 +2063,7 @@ compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
 check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
+compile-fail	consts/const-eval/unwind-abort.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
 run-pass	consts/const-eval/write-to-uninhabited-enum-variant.rs
 check-pass	consts/const-eval/zst_operand_eval.rs
@@ -2207,6 +2208,7 @@ run-pass	consts/issue-29914.rs
 run-pass	consts/issue-29927-1.rs
 run-pass	consts/issue-29927.rs
 compile-fail	consts/issue-32829-2.rs
+compile-fail	consts/issue-32829.rs
 run-pass	consts/issue-33537.rs
 check-pass	consts/issue-33903.rs
 compile-fail	consts/issue-3521.rs
