@@ -3853,6 +3853,45 @@ fn no_rules_expected_at_the_furthest_token_a_rule_reaches() {
 }
 
 #[test]
+fn integer_ranges_in_exhaustiveness_and_usefulness() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let exhaustive = r#"
+        const CUT: i8 = -4 - 1;
+        fn main() {
+            match (-9i8, true) {
+                (i8::MIN..CUT, _) => {}
+                (CUT..=i8::MAX, true) => {}
+                (CUT..=i8::MAX, false) => {}
+            }
+            match u128::MAX {
+                0..u128::MAX => {}
+                u128::MAX => {}
+            }
+        }
+    "#;
+    let errors = check(exhaustive);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
+    let errors = check(guarded);
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+
+    let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
+    let errors = check(unreachable);
+    assert!(errors.iter().any(|d| d.msg.contains("unreachable pattern")), "{errors:?}");
+}
+
+#[test]
+fn byte_literals_participate_in_integer_pattern_checks() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check("fn main() { match 0u8 { b'a' => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns")), "{errors:?}");
+
+    let errors = check("#![deny(unreachable_patterns)]\nfn main() { match b'a' { b'a' => {}, 97 => {}, _ => {} } }");
+    assert!(errors.iter().any(|d| d.msg.contains("unreachable pattern")), "{errors:?}");
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
