@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340925933,
+  "lastUpdate": 1796340930021,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -157936,6 +157936,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 197.32,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "962d1a8f246badb20d49ec91bbb1a608ab759353",
+          "message": "Evaluate indexed values and pointer constants in static initializers (#759)\n\nRefs #80.\n\nUse the constant index evaluator in the static data writer, follow named function pointer constants to emit relocations, and evaluate needs_drop on concrete types in data initializers.\n\nRust test/ui gains three run-pass cases without regressions. CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:28:01+09:00",
+          "tree_id": "39833a5430f859661e525cc63588ba6dca35c0ec",
+          "url": "https://github.com/mizchi/zust/commit/962d1a8f246badb20d49ec91bbb1a608ab759353"
+        },
+        "date": 1796340929540,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.593,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.3,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.383,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 30.971,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.453,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.634,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.329,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 302.823,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 197.879,
             "unit": "MiB"
           }
         ]
