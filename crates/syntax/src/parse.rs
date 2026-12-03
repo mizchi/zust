@@ -2555,16 +2555,17 @@ impl Parser {
                 e = Expr::Try(Box::new(e));
             } else if self.is_punct(".") && !self.punct_at(0, "..") {
                 self.i += 1;
+                let fpos = self.pos();
                 if self.eat_ident("await") {
                     if self.async_on && !self.in_async {
                         // (at the `await`, as rustc: not the token after it)
                         let t = &self.toks[self.i - 1];
                         return Err(format!("{}:{}: `await` is only allowed inside `async` functions and blocks (E0728)", t.line, t.col + 1));
                     }
+                    e = Expr::Unary("await".into(), Box::new(e), Span { start, at: fpos });
                     continue;
                 }
                 let t = self.tok(0).ok_or_else(|| self.err("expected a field"))?.clone();
-                let fpos = self.pos();
                 if t.kind == TokKind::Lit {
                     // `x.0` / `x.0.1` (the lexer makes 0.1 a single number)
                     self.i += 1;

@@ -8485,17 +8485,497 @@ fn part104_trait_objects_with_the_callees_lifetimes_and_impls_for_unit() {
 
 #[test]
 fn part105_trait_objects_eliding_the_callees_lifetimes() {
+    let bare = "trait T<'a> {} trait Api { fn visit<'a>(&self, x: &T<'a>); } struct S; impl Api for S { fn visit<'b>(&self, x: &T<'b>) {} } fn main() {}";
+    assert!(check_ed(bare, 2018).is_empty());
+    assert!(!check_ed(&bare.replace("x: &T<'b>", "x: &T<'static>"), 2018).is_empty());
+    let auto = "trait T<'a> {}\nfn take<'a>(_: &(dyn T<'a> + Send)) {}\n";
+    errors_at(&format!("{auto}fn f(x: &(dyn T + Send)) {{ take(x); }}\nfn main() {{}}"), &[], "elided argument before an auto trait");
+    errors_at(&format!("{auto}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "the required auto trait is absent");
+    let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn get<'a>(_: &dyn T<'a>) -> Option<&'a u8> { None }\n";
+    errors_at(&format!("{fresh}fn f(s: &S) -> Option<&'static u8> {{ let x: &dyn T = s; let y = x; get(y) }}\nfn main() {{}}"), &[], "concrete unsizing introduces a selectable lifetime");
+    let boxed = "trait T<'a> {}\nfn id<'a>(x: Box<dyn T<'a>>) -> Box<dyn T<'a>> { x }\n";
+    errors_at(&format!("{boxed}fn f(x: Box<dyn T<'_>>) {{ let _ = id(x); }}\nfn main() {{}}"), &[], "trait object returned and discarded");
+    errors_at(&format!("{boxed}fn f<'b>(x: Box<dyn T<'b>>) -> Box<dyn T<'b>> {{ id(x) }}\nfn main() {{}}"), &[], "return carries the caller's named trait argument");
+    errors_at(&format!("{boxed}fn f<'a>(x: Box<dyn T<'_>>) -> Box<dyn T<'a>> {{ id(x) }}\nfn main() {{}}"), &[(3, "mismatched types")], "caller and callee binders with the same spelling");
+
     // (`&dyn Bar` for `fn g<'a>(x: &dyn Bar<'a>)`, and `dyn Bar<()>` for `dyn Bar<'a, ()>`: an elided lifetime there is
     // the call's too; another type argument is still E0308; each checked against rustc 1.97)
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a, ()> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar<()>> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetimes for the callee's");
     errors_at("trait Bar<'a, T> { fn cb(&self) -> u8; }\nfn g<'a>(x: &dyn Bar<'a, ()>) -> u8 { x.cb() }\npub fn m5(b: &dyn Bar<'_, u8>) -> u8 { g(b) }\nfn main() {}\n", &[(3, "mismatched types")], "elided dyn lifetimes, other type argument");
     errors_at("trait Bar<'a> { fn cb(&self) -> u8; }\nstruct S;\nimpl<'a> Bar<'a> for S { fn cb(&self) -> u8 { 1 } }\nfn g<'a>(x: &dyn Bar<'a>) -> u8 { x.cb() }\npub fn m4() -> u8 { let b: Box<dyn Bar> = Box::new(S); g(&*b) }\nfn main() {}\n", &[], "elided dyn lifetime argument list");
+    let borrows = "trait T<'a> {}\nfn get<'a>(_: &dyn T<'a>) -> Option<&'a u8> { None }\n";
+    errors_at(&format!("{borrows}fn f<'o>(x: &'o dyn T) -> Option<&'o u8> {{ get(x) }}\nfn main() {{}}"), &[], "unnamed argument reaches the result");
+    errors_at(&format!("{borrows}fn f<'o>(x: &'o dyn T) -> Option<&'o u8> {{ let y = x; let z = y; get(z) }}\nfn main() {{}}"), &[], "a copied input keeps its outer lifetime");
+    errors_at(&format!("{borrows}fn f(x: &dyn T<'_>) {{ let _ = get(x); }}\nfn main() {{}}"), &[], "discarding a result with a fixed unnamed lifetime");
+    errors_at(&format!("{borrows}fn f(x: &dyn T) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "unnamed result cannot escape");
+    errors_at(&format!("{borrows}fn f<'b>(x: &dyn T<'b>) -> Option<&'static u8> {{ get(x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "named result cannot escape");
+    errors_at(&format!("{borrows}fn f(x: Box<dyn T<'_>>) -> Option<&'static u8> {{ get(&*x) }}\nfn main() {{}}"), &[(3, "may not live long enough")], "reborrowing a boxed object keeps its argument lifetime");
+    let shared = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{shared}fn f(x: Box<dyn T<'_>>) {{ take(&*x, &*x); }}\nfn main() {{}}"), &[], "two shared reborrows of the same box");
+    errors_at(&format!("{shared}fn f(x: Box<dyn T<'_>>, y: Box<dyn T<'_>>) {{ take(&*x, &*y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "different boxed objects retain their own origins");
+    let concrete = format!("{shared}struct S; impl<'a> T<'a> for S {{}}\n");
+    errors_at(&format!("{concrete}fn f(s: &S) {{ let x: &dyn T = s; let y: &dyn T = s; take(x, y); }}\nfn main() {{}}"), &[], "two independent concrete unsizings can share a lifetime");
+    errors_at(&format!("{concrete}fn f(s: &S, y: &dyn T) {{ let x: &dyn T = s; take(x, y); }}\nfn main() {{}}"), &[], "fresh and fixed lifetimes can unify");
+    errors_at(&format!("{concrete}fn f(s: &S, x: &dyn T, y: &dyn T) {{ let a: &dyn T = s; take(a, x); take(a, y); }}\nfn main() {{}}"), &[(4, "may not live long enough")], "a fresh lifetime stays bound across calls");
+    errors_at(&format!("{shared}pub fn f(a: &dyn T, b: &dyn T) {{ take(a, b) }}\nfn main() {{}}\n"), &[(3, "mismatched types")], "distinct unnamed input lifetimes");
+    errors_at(&format!("{shared}pub fn f(a: &dyn T) {{ take(a, a) }}\nfn main() {{}}\n"), &[], "repeated use of one unnamed input");
+    errors_at(&format!("{shared}fn f(x: &dyn T) {{ take(x, &*x) }}\nfn main() {{}}"), &[], "shared reborrow of one input");
+    errors_at(&format!("{shared}fn f(x: &dyn T, y: &dyn T) {{ take(x, &*y) }}\nfn main() {{}}"), &[(3, "mismatched types")], "shared reborrow of a distinct input");
+    errors_at("trait T<'a, 'b> {}\nfn take<'a, 'b>(_: &dyn T<'a, 'b>, _: &dyn T<'b, 'a>) {}\npub fn f(x: &dyn T<'_, '_>) { take(x, x) }\nfn main() {}\n", &[(3, "mismatched types")], "reusing an input does not swap its lifetimes");
+    errors_at("trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'a, 'static>) {}\npub fn f(x: &dyn T<'_, 'static>) { take(x) }\nfn main() {}\n", &[], "matching a fixed slot beside an elided slot");
+    let by_type = "trait T<'a, U> {}\nstruct S;\nimpl<'a> T<'a, ()> for S {}\nimpl T<'static, u8> for S {}\n";
+    errors_at(&format!("{by_type}fn f<'a>(s: &'a S) -> &'a dyn T<'a, ()> {{ let x: &dyn T<()> = s; x }}\nfn main() {{}}"), &[], "fresh lifetime of the impl selected by its type argument");
+    errors_at(&format!("{by_type}fn f<'a>(s: &'a S) -> &'a dyn T<'a, u8> {{ let x: &dyn T<u8> = s; x }}\nfn main() {{}}"), &[(5, "mismatched types")], "fixed lifetime of another impl for the same concrete type");
+    let second = "trait T<'a, 'b> {}\nfn take<'a>(_: &dyn T<'static, 'a>, _: &dyn T<'static, 'a>) {}\n";
+    errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>) {{ take(x, x) }}\nfn main() {{}}"), &[], "an elided trait argument after a static argument");
+    errors_at(&format!("{second}fn f(x: &dyn T<'static, '_>, y: &dyn T<'static, '_>) {{ take(x, y) }}\nfn main() {{}}"), &[(3, "mismatched types")], "distinct inputs after a static argument");
     // (a default object lifetime of the callee's, from its trait's `T: 'a` (`Box<dyn Outer<'r, dyn Inner>>`), given a
     // `dyn Inner + 'r` (object-lifetime/object-lifetime-default-trait-ref, a check-pass test of the suite's rustc;
     // rustc 1.97 reports E0228 there, the off-by-one the test is about))
     errors_at("trait Outer<'a, T: 'a + ?Sized> { fn o(&self) {} }\ntrait Inner {}\nfn dyn_trait<'r>(_: Box<dyn Outer<'r, dyn Inner>>) {}\npub fn check_dyn_trait<'r>(x: Box<dyn Outer<'r, dyn Inner + 'r>>) { dyn_trait(x) }\nfn main() {}\n", &[], "default object lifetime of the callee's");
+    errors_at("trait Outer<'a, T: 'a + ?Sized> {}\ntrait Inner {}\nfn take<'a>(_: Box<dyn Outer<'a, dyn Inner>>) {}\npub fn f<'x, 'y>(x: Box<dyn Outer<'x, dyn Inner + 'y>>) { take(x) }\nfn main() {}\n", &[(4, "may not live long enough")], "a distinct nested object lifetime");
     // (one that names no lifetime of the callee's is still apart: `Box<dyn Tr>` is `+ 'static`)
     errors_at("trait Tr {}\nfn take(_: Box<dyn Tr>) {}\npub fn give<'a>(x: Box<dyn Tr + 'a>) { take(x) }\nfn main() {}\n", &[(3, "")], "default 'static object lifetime");
+}
+
+#[test]
+fn trait_object_method_comparison_keeps_nested_binders() {
+    let src = "trait T<A> {} struct S;\ntrait M { fn f<'a>(&self, x: &dyn T<for<'b> fn(&'b u8, &'a u8)>); }\nimpl M for S { fn f<'a>(&self, _: &dyn T<for<'b> fn(&'a u8, &'b u8)>) {} }\nfn main() {}";
+    errors_at(src, &[(3, "incompatible type")], "a function pointer binder cannot exchange its region with a method lifetime");
+    errors_at(&src.replace("fn(&'a u8, &'b u8)", "fn(&'b u8, &'a u8)"), &[], "identical nested binders agree");
+}
+
+#[test]
+fn trait_object_coercions_keep_concrete_reborrow_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    errors_at(&format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[], "a reborrow keeps the concrete source lifetime");
+    errors_at(&format!("{header}fn f<'o, 'a>(s: &'o &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = &**s; x }}\nfn main() {{}}"), &[], "a nested reborrow finds the same concrete source lifetime");
+    errors_at(&format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> {{ let x: &dyn T = &*s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "a reborrow cannot choose an unrelated source lifetime");
+}
+
+#[test]
+fn trait_object_coercions_respect_concrete_slot_variance() {
+    let src = "trait T<'a> {}\nstruct S<'a>(&'a u8);\nimpl<'a> T<'a> for S<'a> {}\nfn f<'o, 'a: 'b, 'b>(s: &'o S<'a>) -> &'o dyn T<'b> { let x: &dyn T = s; x }\nfn main() {}";
+    errors_at(src, &[], "a covariant source lifetime can shorten to a proven lower bound");
+    let generic = src.replace("struct S<'a>(&'a u8);", "struct S<'a, U>(&'a u8, U);")
+        .replace("impl<'a> T<'a> for S<'a>", "impl<'a, U> T<'a> for S<'a, U>")
+        .replace("s: &'o S<'a>", "s: &'o S<'a, u8>");
+    errors_at(&generic, &[], "independent type parameters preserve the source lifetime's covariance");
+    let repeated = src.replace("S<'a>", "S<'a, 'a>").replace("struct S<'a, 'a>(&'a u8)", "struct S<'a, 'b>(&'a u8, &'b u8)");
+    errors_at(&repeated, &[], "every occurrence of a repeated covariant lifetime can shorten");
+    let repeated_invariant = repeated.replace("&'b u8);", "std::cell::Cell<&'b u8>);");
+    errors_at(&repeated_invariant, &[(4, "mismatched types")], "an invariant occurrence prevents shortening");
+    let contra = src.replace("S<'a>(&'a u8)", "S<'a>(fn(&'a u8))")
+        .replace("'a: 'b, 'b", "'a, 'b: 'a");
+    errors_at(&contra, &[], "a contravariant source lifetime can lengthen");
+    let reversed = contra.replace("'a, 'b: 'a", "'a: 'b, 'b");
+    errors_at(&reversed, &[(4, "lifetime may not live long enough")], "a contravariant lifetime cannot shorten");
+    let invariant = src.replace("S<'a>(&'a u8)", "S<'a>(std::cell::Cell<&'a u8>)");
+    errors_at(&invariant, &[(4, "mismatched types")], "a one-directional bound cannot vary an invariant slot");
+    let equivalent = invariant.replace("'a: 'b, 'b>", "'a: 'b, 'b: 'a>");
+    errors_at(&equivalent, &[], "reciprocal outlives bounds prove an invariant source lifetime equivalent");
+    let reference = "trait T<'a> {}\nimpl<'a> T<'a> for &'a u8 {}\nfn f<'a>(s: &'a &'static u8) -> &'a dyn T<'a> { let x: &dyn T = s; x }\nfn main() {}";
+    errors_at(reference, &[], "the concrete reference's lifetime can shorten during unsizing");
+    let boxed = reference.replace("for &'a u8", "for Box<&'a u8>")
+        .replace("s: &'a &'static u8", "s: &'a Box<&'static u8>");
+    errors_at(&boxed, &[], "the compiler aligns the written lifetime with the boxed source's region tree");
+    let invariant_reference = reference.replace("for &'a u8", "for &'a mut &'a u8")
+        .replace("s: &'a &'static u8", "s: &'a &'static mut &'static u8");
+    errors_at(&invariant_reference, &[(3, "")], "a lifetime used under a mutable reference is invariant");
+}
+
+#[test]
+fn trait_object_coercions_infer_omitted_adt_lifetime_arguments() {
+    let src = "trait T<U> {}\nstruct W<'a>(&'a u8);\nstruct S;\nimpl<'a> T<W<'a>> for S {}\nfn f<'a>(s: &'a S) -> &'a dyn T<W<'a>> { let x: &dyn T<W> = s; x }\nfn main() {}";
+    errors_at(src, &[], "an omitted lifetime on a named trait argument remains selectable");
+    let generic = src.replace("struct W<'a>(&'a u8)", "struct W<'a, U>(&'a U)");
+    let generic = generic.replace("T<W<'a>>", "T<W<'a, u8>>").replace("T<W> =", "T<W<u8>> =");
+    errors_at(&generic, &[], "insert the lifetime before an already-written type argument");
+}
+
+#[test]
+fn trait_object_coercions_keep_concrete_block_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    let plain = format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = {{ s }}; x }}\nfn main() {{}}");
+    errors_at(&plain, &[], "a block tail supplies the region of its concrete value");
+    let shadow = format!("{header}fn f<'o, 'a, 'b>(s: &'o S<'a>, other: &'o S<'b>) -> &'o dyn T<'b> {{ let x: &dyn T = {{ let s = other; {{ s }} }}; x }}\nfn main() {{}}");
+    errors_at(&shadow, &[], "the recorded tail refers to the shadowing local");
+    let bad = shadow.replace("dyn T<'b>", "dyn T<'a>");
+    errors_at(&bad, &[(2, "")], "the outer local's region does not determine the block's result");
+    let branch = format!("{header}fn f<'o, 'a: 'b, 'b>(go: bool, a: &'o S<'a>, b: &'o S<'b>) -> &'o dyn T<'b> {{ let x: &dyn T = if go {{ a }} else {{ b }}; x }}\nfn main() {{}}");
+    errors_at(&branch, &[], "a branch may shorten to a lifetime shared by both values");
+    errors_at(&branch.replace("'a: 'b", "'a"), &[(2, "lifetime may not live long enough")], "every branch constrains the result's lifetime");
+    let matched = branch.replace("if go { a } else { b }", "match go { true => a, false => b }");
+    errors_at(&matched, &[], "match arms also supply the region of their concrete values");
+}
+
+#[test]
+fn trait_object_coercions_keep_concrete_call_result_regions() {
+    let header = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\nfn get<'o, 'a>(s: &'o S<'a>) -> &'o S<'a> { s }\n";
+    let good = format!("{header}fn f<'o, 'a>(s: &'o S<'a>) -> &'o dyn T<'a> {{ let x: &dyn T = get(s); x }}\nfn main() {{}}");
+    errors_at(&good, &[], "a call result retains its inferred concrete region");
+    let bad = good.replace("fn f<'o, 'a>", "fn f<'o, 'a, 'b>").replace("-> &'o dyn T<'a>", "-> &'o dyn T<'b>");
+    let errors = check(&bad);
+    assert!(errors.iter().any(|(line, message)| *line == 3 && message.contains("lifetime may not live long enough")), "{errors:?}");
+}
+
+#[test]
+fn trait_objects_in_legacy_methods_use_impl_header_regions() {
+    let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
+    let errors = check_ed(src, 2018);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_ed(&src.replace("_: &Obj<'p>", "_: &Obj<'q>"), 2018);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let swapped = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'a, 'b> Tr<'b, 'a> for S { fn f(&self, _: &Obj<'b>) {} }\nfn main() {}";
+    assert!(check_ed(swapped, 2018).is_empty());
+    let errors = check_ed(&swapped.replace("_: &Obj<'b>", "_: &Obj<'a>"), 2018);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let mixed = "#![allow(bare_trait_objects)]\ntrait Obj<'a, 'b> {}\ntrait Tr<'a> { fn f<'b, 'c>(&self, x: &Obj<'a, 'b>, y: &Obj<'a, 'c>); }\nstruct S;\nimpl<'x> Tr<'x> for S { fn f<'y, 'z>(&self, _: &Obj<'x, 'y>, _: &Obj<'x, 'z>) {} }\nfn main() {}";
+    let errors = check_ed(mixed, 2018);
+    assert!(errors.is_empty(), "{errors:?}");
+    for conflicting in ["'x", "'y"] {
+        let errors = check_ed(&mixed.replace("&Obj<'x, 'z>", &format!("&Obj<'x, {conflicting}>")), 2018);
+        assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
+    let unused = "trait Obj<'a> {}\ntrait Tr<'a> { fn f(&self, x: &dyn Obj<'static>); }\nstruct S;\nimpl<'a> Tr<'a> for S { fn f(&self, _: &dyn Obj<'_>) {} }\nfn main() {}";
+    let errors = check_ed(unused, 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn trait_object_method_regions_include_implied_input_bounds() {
+    let header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a, 'b>(&self, x: &dyn Obj<'t, 'a>, y: &'a &'b u8); }\nstruct S;\n";
+    let method = "impl<'t> Tr<'t> for S { fn f<'a, 'b>(&self, _: &dyn Obj<'t, 'a>, _: &'a &'a u8) {} }";
+    let src = format!("{header}{method}\nfn main() {{}}");
+    errors_at(&src, &[], "the declaration input implies that the inner reference outlives the outer one");
+    let reversed = src.replace("y: &'a &'b u8", "y: &'b &'a u8");
+    errors_at(&reversed, &[(4, "incompatible type")], "the implied bound is directional");
+    let wrapped = src.replace("&'a &'b u8", "Option<&'a &'b u8>").replace("&'a &'a u8", "Option<&'a &'a u8>");
+    errors_at(&wrapped, &[], "a nested reference in a well-formed type argument implies the same bound");
+    let adt = src.replace("&'a &'b u8", "W<'a, 'b>").replace("&'a &'a u8", "W<'a, 'a>");
+    let adt = format!("struct W<'a, 'b: 'a>(&'a u8, &'b u8);\n{adt}");
+    errors_at(&adt, &[], "an input type's declared outlives bound applies at the call");
+    let nested = adt.replace("struct W<'a, 'b: 'a>(&'a u8, &'b u8);", "struct W<'a, 'b>(&'a &'b u8);");
+    errors_at(&nested, &[], "an input type's fields also imply outlives bounds");
+    let pointer = src.replace("&'a &'b u8", "fn(&'a &'b u8)").replace("&'a &'a u8", "fn(&'a &'a u8)");
+    errors_at(&pointer, &[(4, "incompatible type")], "a function pointer input's own reference bounds do not constrain the method");
+}
+
+#[test]
+fn trait_object_method_regions_agree_with_ordinary_references() {
+    let header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a, 'b>(&self, x: &dyn Obj<'t, 'a>, y: &'b u8); }\nstruct S;\n";
+    let implementation = "impl<'x> Tr<'x> for S { fn f<'b, 'a>(&self, x: &dyn Obj<'x, 'b>, y: &'a u8) {} }";
+    let errors = check_ed(&format!("{header}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let narrower = implementation.replace("y: &'a u8", "y: &'b u8");
+    let errors = check_ed(&format!("{header}{narrower}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    for (decl, renamed, tied) in [
+        ("(u8, &'b u8)", "(u8, &'a u8)", "(u8, &'b u8)"),
+        ("([&'b u8; 2],)", "([&'a u8; 2],)", "([&'b u8; 2],)"),
+    ] {
+        let header = header.replace("y: &'b u8", &format!("y: {decl}"));
+        let good = implementation.replace("y: &'a u8", &format!("y: {renamed}"));
+        let errors = check_ed(&format!("{header}{good}\nfn main() {{}}"), 2021);
+        assert!(errors.is_empty(), "{errors:?}");
+        let bad = implementation.replace("y: &'a u8", &format!("y: {tied}"));
+        let errors = check_ed(&format!("{header}{bad}\nfn main() {{}}"), 2021);
+        assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
+    for shape in ["fn({reference})", "fn() -> {reference}"] {
+        let declared = shape.replace("{reference}", "&'b u8");
+        let renamed = shape.replace("{reference}", "&'a u8");
+        let header = header.replace("y: &'b u8", &format!("y: {declared}"));
+        let good = implementation.replace("y: &'a u8", &format!("y: {renamed}"));
+        let errors = check_ed(&format!("{header}{good}\nfn main() {{}}"), 2021);
+        assert!(errors.is_empty(), "{errors:?}");
+        let bad = implementation.replace("y: &'a u8", &format!("y: {declared}"));
+        let errors = check_ed(&format!("{header}{bad}\nfn main() {{}}"), 2021);
+        assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    }
+
+    let higher_ranked = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>, y: for<'b> fn(&'b u8, &'a u8)); }\nstruct S;\nimpl<'x> Tr<'x> for S { fn f<'c>(&self, _x: &dyn Obj<'x, 'c>, _y: for<'d> fn(&'d u8, &'c u8)) {} }\nfn main() {}";
+    let errors = check_ed(higher_ranked, 2021);
+    assert!(errors.is_empty(), "renaming both binders preserves the signature: {errors:?}");
+    let swapped = higher_ranked.replace("fn(&'d u8, &'c u8)", "fn(&'c u8, &'d u8)");
+    let errors = check_ed(&swapped, 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let wrapped = format!("struct W<'a>(&'a u8);\n{}", header.replace("y: &'b u8", "y: W<'b>"));
+    let independent = implementation.replace("y: &'a u8", "y: W<'a>");
+    let errors = check_ed(&format!("{wrapped}{independent}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let tied = independent.replace("y: W<'a>", "y: W<'b>");
+    let errors = check_ed(&format!("{wrapped}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let covariant = wrapped.replace("y: W<'b>", "y: W<'static>");
+    let errors = check_ed(&format!("{covariant}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let unrelated = covariant.replace("W<'a>(&'a u8)", "W<'a>(&'a u8, std::cell::Cell<u8>)");
+    let errors = check_ed(&format!("{unrelated}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "an unrelated invariant field does not change the lifetime's variance: {errors:?}");
+    let invariant = covariant.replace("W<'a>(&'a u8)", "W<'a>(std::cell::Cell<&'a u8>)");
+    let errors = check_ed(&format!("{invariant}{tied}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let mixed = covariant.replace("W<'a>(&'a u8)", "W<'a, 'b>(&'a u8, std::cell::Cell<&'b u8>)")
+        .replace("y: W<'static>", "y: W<'static, 'static>");
+    let first = tied.replace("y: W<'b>", "y: W<'b, 'static>");
+    let errors = check_ed(&format!("{mixed}{first}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let second = tied.replace("y: W<'b>", "y: W<'static, 'b>");
+    let errors = check_ed(&format!("{mixed}{second}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("incompatible type")), "{errors:?}");
+
+    let linked = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &'a u8");
+    let errors = check_ed(&format!("{linked}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "an impl may accept an independent ordinary input: {errors:?}");
+
+    let elided = header.replace("fn f<'a, 'b>", "fn f<'a>").replace("y: &'b u8", "y: &u8");
+    let errors = check_ed(&format!("{elided}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_ed(&format!("{elided}{narrower}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let static_parameter = implementation.replace("y: &'a u8", "y: &'static u8");
+    let errors = check_ed(&format!("{header}{static_parameter}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    let static_parameter_in_trait = header.replace("y: &'b u8", "y: &'static u8");
+    let errors = check_ed(&format!("{static_parameter_in_trait}{implementation}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let bounded_header = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a: 'static>(&self, x: &dyn Obj<'t, 'a>, y: &'a u8); }\nstruct S;\n";
+    let bounded = "impl<'x> Tr<'x> for S { fn f<'b: 'static>(&self, x: &dyn Obj<'x, 'b>, y: &'static u8) {} }";
+    let errors = check_ed(&format!("{bounded_header}{bounded}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let returning = "trait Obj<'t, 'a> {}\ntrait Tr<'t> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>) -> &u8; }\nstruct S;\n";
+    let tied_to_receiver = "impl<'x> Tr<'x> for S { fn f<'b, 'r>(&'r self, x: &dyn Obj<'x, 'b>) -> &'r u8 { &0 } }";
+    let errors = check_ed(&format!("{returning}{tied_to_receiver}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let tied_to_argument = tied_to_receiver.replace("-> &'r u8", "-> &'b u8");
+    let errors = check_ed(&format!("{returning}{tied_to_argument}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+
+    let static_return_in_trait = returning.replace("-> &u8", "-> &'static u8");
+    let errors = check_ed(&format!("{static_return_in_trait}{tied_to_receiver}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+    let static_return = tied_to_receiver.replace("-> &'r u8", "-> &'static u8");
+    let errors = check_ed(&format!("{returning}{static_return}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let header_ref = "trait Obj<'t, 'a> {}\ntrait Tr<'t, 'u> { fn f<'a>(&self, x: &dyn Obj<'t, 'a>, y: &'t u8); }\nstruct S;\n";
+    let mapped = "impl<'x, 'y> Tr<'y, 'x> for S { fn f<'b>(&self, x: &dyn Obj<'y, 'b>, y: &'y u8) {} }";
+    let errors = check_ed(&format!("{header_ref}{mapped}\nfn main() {{}}"), 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+    let wrong_header = mapped.replace("y: &'y u8", "y: &'x u8");
+    let errors = check_ed(&format!("{header_ref}{wrong_header}\nfn main() {{}}"), 2021);
+    assert!(errors.iter().any(|(line, msg)| *line == 4 && msg.contains("incompatible type")), "{errors:?}");
+}
+
+#[test]
+fn trait_object_auto_traits_can_only_be_erased_by_direct_unsizing() {
+    let source = "use std::sync::Arc;\ntrait T<'a> {}\nfn take<'a>(_: &mut Arc<dyn T<'a>>) {}\nfn pass<'b>(x: &mut Arc<dyn T<'b> + Send + Sync>) { take(x); }\nfn main() {}";
+    errors_at(source, &[(4, "mismatched types")], "a mutable reference to a sized owner is invariant");
+    let direct = source.replace("&mut Arc<dyn T<'a>>", "&mut dyn T<'a>").replace("&mut Arc<dyn T<'b> + Send + Sync>", "&mut (dyn T<'b> + Send + Sync)");
+    errors_at(&direct, &[], "a directly unsized mutable pointee can lose auto traits");
+}
+
+#[test]
+fn trait_object_pointer_mutability_weakens_only_at_the_outer_pointer() {
+    let src = "trait T<'a> {}\nfn take<'a>(_: *const dyn T<'a>) {}\nfn pass<'b>(x: *mut dyn T<'b>) { take(x); }\nfn main() {}";
+    errors_at(src, &[], "an outer mutable pointer can become const");
+    let boxed = src.replace("_: *const dyn T<'a>", "_: Box<*const dyn T<'a>>").replace("x: *mut dyn T<'b>", "x: Box<*mut dyn T<'b>>");
+    errors_at(&boxed, &[(3, "mismatched types")], "a mutable pointer inside a box cannot become const");
+}
+
+#[test]
+fn inferred_dyn_argument_groups_use_outlives_equivalence() {
+    let header = "trait T<'a, 'b> {} struct S; impl<'a> T<'a, 'a> for S {}\n";
+    let source = |bounds| format!("{header}fn f<'o, {bounds}>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}");
+    errors_at(&source("'a: 'b, 'b: 'a"), &[], "reciprocal outlives bounds equate inferred trait arguments");
+    errors_at(&source("'a: 'b, 'b"), &[(2, "lifetime may not live long enough")], "one outlives bound does not equate trait arguments");
+    let tuple = format!("{header}fn f<'o, 'a: 'b, 'b: 'a>(s: &'o S) -> (&'o dyn T<'a, 'b>,) {{ let x: &dyn T = s; let pair = (x,); pair }}\nfn main() {{}}");
+    errors_at(&tuple, &[], "tuple elements use region equivalence too");
+}
+
+#[test]
+fn method_signatures_compare_anonymous_dyn_arguments() {
+    let header = "trait T<'a> {} struct S;\n";
+    let source = |decl, imp| format!("{header}trait M {{ fn f(&self, x: &dyn T<{decl}>); }}\nimpl M for S {{ fn f(&self, x: &dyn T<{imp}>) {{}} }}\nfn main() {{}}");
+    errors_at(&source("'_", "'static"), &[(3, "item signature doesn't match")], "an anonymous trait argument is independent");
+    errors_at(&source("'static", "'_"), &[], "an anonymous impl trait argument may instantiate to static");
+    errors_at(&source("'_", "'_"), &[], "both signatures may elide the same trait argument");
+
+    let pair = "trait P<'a, 'b> {} struct S;\ntrait M { fn f(&self, x: &dyn P<'_, '_>); }\nimpl M for S { fn f<'a>(&self, x: &dyn P<'a, 'a>) {} }\nfn main() {}";
+    errors_at(pair, &[(3, "item signature doesn't match")], "two anonymous trait arguments supply distinct regions");
+}
+
+#[test]
+fn nested_boxes_preserve_elided_dyn_lifetimes() {
+    let head = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
+    errors_at(&format!("{head}fn f<'a>() -> Box<dyn T<'a>> {{ let inner: Box<dyn T> = Box::new(S); inner }}\nfn main() {{}}"), &[], "a Box constructor preserves inference of its object arguments");
+    errors_at(&format!("{head}fn f<'a>() -> Box<Box<dyn T<'a>>> {{ let inner: Box<dyn T> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[], "a nested Box local retains the inner object's origin");
+    errors_at(&format!("{head}fn f<'a>() -> Box<Box<Box<dyn T<'a>>>> {{ let inner: Box<dyn T> = Box::new(S); Box::new(Box::new(inner)) }}\nfn main() {{}}"), &[], "nested Box expressions retain the inner object's origin");
+    errors_at(&format!("{head}fn f<'a>(x: Box<Box<dyn T<'a>>>) -> Box<Box<dyn T<'static>>> {{ x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a fixed input can not change the inner trait argument");
+
+    let pair = "trait P<'a, 'b> {} struct S; impl<'a> P<'a, 'a> for S {}\n";
+    errors_at(&format!("{pair}fn f<'a, 'b>() -> Box<Box<dyn P<'a, 'b>>> {{ let inner: Box<dyn P> = Box::new(S); let outer = Box::new(inner); outer }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "nested boxes cannot split one inferred lifetime into two");
+}
+
+#[test]
+fn elided_dyn_call_arguments_follow_trait_lifetime_constraints() {
+    let repeated = concat!(
+        "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n",
+        "fn take<'a>(_: &dyn T<'a, 'a>) {}\n",
+    );
+    errors_at(&format!("{repeated}fn f(s: &S) {{ let x: &dyn T = s; take(x); }}\nfn main() {{}}"), &[], "fresh slots may unify");
+    errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "fixed input slots remain independent");
+
+    let method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'b>); } struct S;\n";
+    errors_at(&format!("{method}impl M for S {{ fn f<'b, 'a>(&self, x: &dyn T<'a>, y: &dyn T<'b>) {{}} }}\nfn main() {{}}"), &[], "a reordered method binder preserves its lifetime relationships");
+    errors_at(&format!("{method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &dyn T<'a>) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a shared method lifetime differs from two independent ones");
+
+    let mixed_method = "trait T<'a> {} trait M { fn f<'a, 'b>(&self, x: &dyn T<'a>, y: &'b u8); } struct S;\n";
+    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'q, 'p>(&self, x: &dyn T<'p>, y: &'q u8) {{}} }}\nfn main() {{}}"), &[], "reordered lifetimes keep their relationships with ordinary references");
+    errors_at(&format!("{mixed_method}impl M for S {{ fn f<'a, 'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a trait object cannot acquire a relationship with an independent parameter");
+
+    let static_method = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>, y: &'a u8); } struct S;\n";
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[], "renaming both object and ordinary references preserves their relationship");
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "a fixed static parameter is distinct from a method lifetime");
+
+
+    let elided = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>, y: &u8); } struct S;\n";
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'b u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided parameter is independent of the trait argument");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'a>(&self, x: &dyn T<'a>, y: &'a u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "identical trait-argument spelling does not erase the relationship");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b, 'c>(&self, x: &dyn T<'b>, y: &'c u8) {{}} }}\nfn main() {{}}"), &[], "an independent elided parameter can be written explicitly");
+    errors_at(&format!("{elided}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &'static u8) {{}} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided input cannot be narrowed to static");
+    errors_at(&format!("{static_method}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>, y: &u8) {{}} }}\nfn main() {{}}"), &[], "the impl may generalize an ordinary input");
+
+    let result = "trait T<'a> {} trait M { fn f<'a>(&self, x: &dyn T<'a>) -> &u8; } struct S;\n";
+    errors_at(&format!("{result}impl M for S {{ fn f<'b, 'c>(&'c self, x: &dyn T<'b>) -> &'c u8 {{ &0 }} }}\nfn main() {{}}"), &[], "the receiver may name the region shared with the result");
+    errors_at(&format!("{result}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>) -> &'b u8 {{ &0 }} }}\nfn main() {{}}"), &[(2, "item signature doesn't match")], "an elided result takes its region from the receiver");
+    errors_at(&format!("{result}impl M for S {{ fn f<'b>(&self, x: &dyn T<'b>) -> &'static u8 {{ &0 }} }}\nfn main() {{}}"), &[], "the impl may return a static reference");
+
+    let many = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{many}fn f<'b>(s: &S, y: &dyn T<'b>, z: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[], "distinct sources may carry the same named lifetime");
+    errors_at(&format!("{many}fn f<'b, 'c>(s: &S, y: &dyn T<'b>, z: &dyn T<'c>) {{ let x: &dyn T = s; take(x, y, z); }}\nfn main() {{}}"), &[(3, "mismatched types")], "different named lifetimes remain independent");
+
+    let forwarded = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{forwarded}fn f(x: &dyn T) {{ let y = id(x); take(x, y); take(id(y), x); }}\nfn main() {{}}"), &[], "call results can forward an unnamed input lifetime");
+    errors_at(&format!("{forwarded}fn f(x: &dyn T, y: &dyn T) {{ let z = id(y); take(x, z); }}\nfn main() {{}}"), &[(4, "mismatched types")], "unrelated inputs keep distinct lifetimes across calls");
+
+    let result = "trait T<'a> {}\nfn id<'o, 'a>(x: &'o dyn T<'a>) -> &'o dyn T<'a> { x }\nfn get<'o, 'a>(_: &'o dyn T<'a>) -> &'a u8 { &0 }\n";
+    errors_at(&format!("{result}fn f<'o>(x: &'o dyn T) -> &'o u8 {{ get(id(x)) }}\nfn main() {{}}"), &[], "the forwarded trait lifetime still outlives the original borrow");
+    errors_at(&format!("{result}fn f<'o>(x: &'o dyn T) -> &'static u8 {{ get(id(x)) }}\nfn main() {{}}"), &[(4, "may not live long enough")], "forwarding a borrow does not make it static");
+
+    let nested = "trait T<U> {}\nfn take<'a>(_: &dyn T<&'a u8>) {}\n";
+    errors_at(&format!("{nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[], "a reference lifetime inside a trait argument");
+    let static_nested = "trait T<U> {}\nfn take(_: &dyn T<&'static u8>) {}\n";
+    errors_at(&format!("{static_nested}fn f(x: &dyn T<&u8>) {{ take(x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "a fixed unnamed reference lifetime cannot lengthen to static");
+
+    let bounded = "trait T<'a> {}\nfn take<'a, 'b>(_: &dyn T<'a>, _: &'b u8) where 'a: 'b {}\n";
+    errors_at(&format!("{bounded}fn f(x: &dyn T) {{ let byte = 0; take(x, &byte); }}\nfn main() {{}}"), &[], "the borrow fits within the object argument's lifetime");
+    let static_bound = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>) where 'a: 'static {}\n";
+    errors_at(&format!("{static_bound}fn f(x: &dyn T) {{ take(x); }}\nfn main() {{}}"), &[(3, "may not live long enough")], "the outlives bound is enforced");
+}
+
+#[test]
+fn trait_object_coercions_preserve_projected_source_regions() {
+    let types = "trait T<'a> {}\nstruct S<'a>(&'a u8);\nimpl<'a> T<'a> for S<'a> {}\nstruct W<'a, 'b> { first: S<'b>, last: S<'a> }\n";
+    let borrowed = "fn f<'o, 'a, 'b>(w: &'o W<'a, 'b>) -> &'o dyn T<'b> { let x: &dyn T = &w.first; x }";
+    errors_at(&format!("{types}{borrowed}\nfn main() {{}}"), &[], "the first field uses the second lifetime of the structure");
+    let other = borrowed.replace("dyn T<'b>", "dyn T<'a>");
+    errors_at(&format!("{types}{other}\nfn main() {{}}"), &[(5, "`'b` must outlive `'a`")], "the other field's lifetime is independent");
+
+    let reference = "struct WRef<'a, 'b> { field: &'a S<'b> }\nfn f<'a, 'b>(w: WRef<'a, 'b>) -> &'a dyn T<'b> { let x: &dyn T = w.field; x }";
+    errors_at(&format!("{types}{reference}\nfn main() {{}}"), &[], "a projected reference keeps the field's pointee region");
+}
+
+#[test]
+fn inferred_trait_object_regions_use_the_impl_type_argument_bounds() {
+    let types = "trait T<'a> {}\nstruct S<U>(U);\nimpl<'a, U: 'a> T<'a> for S<U> {}\n";
+    for ty in ["u8", "&'a u8", "Vec<&'a u8>"] {
+        let f = format!("fn f<'a>(s: &'a S<{ty}>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}");
+        errors_at(&format!("{types}{f}\nfn main() {{}}"), &[], ty);
+    }
+
+    let known = "fn f<'a, 'b, U: 'b>(s: &'a S<U>, _: &'b ()) -> &'a dyn T<'b> { let x: &dyn T = s; x }";
+    errors_at(&format!("{types}{known}\nfn main() {{}}"), &[], "the caller's type parameter bound");
+    let unknown = known.replace("U: 'b", "U");
+    errors_at(&format!("{types}{unknown}\nfn main() {{}}"), &[(4, "the parameter type `U` may not live long enough")], "the caller needs the type parameter bound");
+
+    let shorter = "fn f<'a, 'b>(s: &'a S<&'a u8>, _: &'b ()) -> &'a dyn T<'b> { let x: &dyn T = s; x }";
+    errors_at(&format!("{types}{shorter}\nfn main() {{}}"), &[(4, "lifetime may not live long enough")], "the inferred region must fit within the borrow");
+}
+
+#[test]
+fn trait_object_coercions_carry_fixed_and_selectable_lifetimes() {
+    let fresh = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); take(y, x); }}\nfn main() {{}}"), &[], "named and inferred arguments in either order");
+    errors_at(&format!("{fresh}fn f<'b>(x: &dyn T, y: &dyn T<'b>) {{ take(x, y); }}\nfn main() {{}}"), &[(3, "mismatched types")], "an unnamed input stays fixed");
+    errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'b> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[], "the return agrees with the call's lifetime");
+    errors_at(&format!("{fresh}fn f<'s, 'b>(s: &'s S, y: &dyn T<'b>) -> &'s dyn T<'static> {{ let x: &dyn T = s; take(x, y); x }}\nfn main() {{}}"), &[(3, "may not live long enough")], "returning a local cannot undo an earlier call constraint");
+
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'b> = x; }}\nfn main() {{}}"), &[], "a wildcard annotation can use a constrained lifetime");
+    errors_at(&format!("{fresh}fn f<'b>(s: &S, y: &dyn T<'b>) {{ let x: &dyn T = s; take(x, y); let _: &dyn T<'static> = x; }}\nfn main() {{}}"), &[(3, "may not live long enough")], "a wildcard annotation cannot replace the chosen lifetime");
+
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> (&'a dyn T<'a>,) {{ let x: &dyn T = s; let pair = (x,); pair }}\nfn main() {{}}"), &[], "a tuple preserves an inferred trait lifetime");
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> ((&'a dyn T<'a>, u8), u8) {{ let x: &dyn T = s; let pair = ((x, 2), 3); let copy = pair; copy }}\nfn main() {{}}"), &[], "copying a nested tuple preserves the object's origin");
+    errors_at(&format!("{fresh}fn f<'o, 'a>(s: &'o S, y: &dyn T<'a>) -> (&'o dyn T<'static>,) {{ let x: &dyn T = s; let pair = (x,); take(x, y); pair }}\nfn main() {{}}"), &[(3, "may not live long enough")], "a tuple cannot replace the lifetime fixed by an earlier call");
+    errors_at(&format!("{fresh}fn f<'o>(s: &'o dyn T) -> (&'o dyn T<'static>,) {{ let pair = (s,); pair }}\nfn main() {{}}"), &[(3, "mismatched types")], "a tuple cannot make an unnamed input lifetime static");
+
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; let pair = ((x,),); (pair.0).0 }}\nfn main() {{}}"), &[], "projection retains the nested object's origin");
+
+    errors_at(&format!("{fresh}fn f<'a>(s: *const S) -> *const dyn T<'a> {{ let x: *const dyn T = s; x }}\nfn main() {{}}"), &[], "a raw pointer unsizes with an inferred trait argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: *mut S) -> *mut dyn T<'a> {{ let x: *mut dyn T = s; x }}\nfn main() {{}}"), &[], "a mutable raw pointer keeps the same inferred trait argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: *mut S) -> *const dyn T<'a> {{ let x: *mut dyn T = s; x }}\nfn main() {{}}"), &[], "changing pointer mutability preserves the inferred lifetime");
+    errors_at(&format!("{fresh}fn f(s: *const dyn T) -> *const dyn T<'static> {{ let x = s; x }}\nfn main() {{}}"), &[(3, "mismatched types")], "an incoming raw pointer has a fixed trait lifetime");
+
+    let qualified = "mod m { pub trait T<'a> {} pub struct S; impl<'a> T<'a> for S {} }\n";
+    errors_at(&format!("{qualified}fn f<'a>(s: &'a m::S) -> &'a dyn m::T<'a> {{ let x: &dyn m::T = s; x }}\nfn main() {{}}"), &[], "a qualified principal keeps the impl's inferred lifetimes");
+
+    let partial = "trait T<'a, 'b> {} struct S; impl<'a, 'b> T<'a, 'b> for S {}\n";
+    errors_at(&format!("{partial}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'a, '_> = s; x }}\nfn main() {{}}"), &[], "an explicit trait argument leaves other slots open");
+    let tied = "trait T<'a, 'b> {} struct S; impl<'a> T<'a, 'a> for S {}\n";
+    errors_at(&format!("{tied}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T<'_, 'a> = s; x }}\nfn main() {{}}"), &[], "an earlier inferred slot can share a later explicit lifetime");
+    errors_at(&format!("{tied}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<'b, 'a> {{ let x: &dyn T<'_, 'a> = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a repeated slot remains tied to the explicit lifetime");
+
+    let mixed = "trait T<'a, 'b> {} struct S; impl<'a> T<'static, 'a> for S {}\n";
+    errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'static, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a fixed static slot beside a selectable slot");
+    errors_at(&format!("{mixed}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "the static slot cannot be rebound");
+
+    let source = "trait T<'a> {} struct S<'a>(&'a u8); impl<'a> T<'a> for S<'a> {}\n";
+    errors_at(&format!("{source}fn f<'a>(s: &'a S<'a>) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the trait slot of a concrete source's lifetime");
+    errors_at(&format!("{source}fn f<'a, 'b>(s: &'b S<'a>) -> &'b dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "the source lifetime cannot become static");
+
+    let nested = "trait T<U> {} struct S; impl<'a> T<(&'a u8, &'a u8)> for S {}\n";
+    errors_at(&format!("{nested}fn f<'a>(s: &'a S) -> &'a dyn T<(&'a u8, &'a u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[], "equal inferred lifetimes in a tuple argument");
+    errors_at(&format!("{nested}fn f<'a, 'b>(s: &'a S) -> &'a dyn T<(&'a u8, &'b u8)> {{ let x: &dyn T<(&u8, &u8)> = s; x }}\nfn main() {{}}"), &[(2, "lifetime may not live long enough")], "the impl equates lifetimes within the tuple argument");
+
+    let bounded = "trait T<'a, 'b> {} struct S; impl<'a: 'b, 'b> T<'a, 'b> for S {}\n";
+    errors_at(&format!("{bounded}fn f<'a>(s: &'a S) -> &'a dyn T<'a, 'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "equal lifetime arguments satisfy an impl's outlives bound");
+    errors_at(&format!("{bounded}fn f<'o, 'a: 'b, 'b>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the caller proves the impl's bound");
+    errors_at(&format!("{bounded}fn f<'o, 'a, 'b>(s: &'o S) -> &'o dyn T<'a, 'b> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "may not live long enough")], "independent lifetimes do not prove the bound");
+    errors_at(&format!("{bounded}fn f<'a, 'b>() -> Box<dyn T<'a, 'b>> {{ Box::new(S) as Box<dyn T> }}\nfn main() {{}}"), &[(2, "may not live long enough")], "a direct unsizing proves the same bound");
+
+    let static_arg = "trait T<U> {} struct S; impl T<&'static u8> for S {}\n";
+    errors_at(&format!("{static_arg}fn f(s: &S) -> &dyn T<&'static u8> {{ let x: &dyn T<&u8> = s; x }}\nfn main() {{}}"), &[], "a fixed lifetime inside a trait type argument");
+    errors_at(&format!("{fresh}fn f<'a>(s: &'a mut S) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "a mutable concrete reference unsizes to a shared object reference");
+
+    for (module, owner) in [("rc", "Rc"), ("sync", "Arc")] {
+        let prefix = format!("use std::{module}::{owner}; trait T<'a> {{}} struct S; impl<'a> T<'a> for S {{}}\n");
+        errors_at(&format!("{prefix}fn f<'a>() -> {owner}<dyn T<'a>> {{ let x: {owner}<dyn T> = {owner}::new(S); x }}\nfn main() {{}}"), &[], owner);
+        errors_at(&format!("{prefix}fn f(x: {owner}<dyn T>) -> {owner}<dyn T<'static>> {{ x }}\nfn main() {{}}"), &[(2, "mismatched types")], owner);
+        let id = format!("{prefix}fn id<'a>(x: {owner}<dyn T<'a>>) -> {owner}<dyn T<'a>> {{ x }}\n");
+        errors_at(&format!("{id}fn f<'b>(x: {owner}<dyn T<'b>>) -> {owner}<dyn T<'b>> {{ id(x) }}\nfn main() {{}}"), &[], owner);
+    }
 }
 
 #[test]
@@ -8516,6 +8996,29 @@ fn part105_trait_objects_eliding_the_fns_lifetimes() {
     // `&'a dyn Trait<'a>`, and a `Box<dyn Fn(&u8, &u8)>` returned for a `Box<dyn for<'b> Fn(&'b u8, &'b u8)>`, more
     // general than it: each accepted, as by rustc 1.97; the other way is still E0308)
     errors_at("pub trait Trait<'a> { fn short(&self) -> isize; }\nimpl<'s> Trait<'s> for (isize, isize) { fn short(&self) -> isize { self.1 } }\npub trait MakerTrait { fn mk() -> Self; }\nimpl<'t> MakerTrait for Box<dyn Trait<'t> + 'static> {\n    fn mk() -> Box<dyn Trait<'t> + 'static> {\n        let tup: Box<(isize, isize)> = Box::new((4, 5));\n        tup as Box<dyn Trait>\n    }\n}\npub fn f<'a>(t: &'a (isize, isize)) -> &'a dyn Trait<'a> { let o: &dyn Trait = t; o }\npub fn g() -> Box<dyn for<'b> Fn(&'b u8, &'b u8)> { let b: Box<dyn Fn(&u8, &u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[], "elided dyn lifetimes of the fn's");
+    errors_at("trait T<'a> {}\npub fn f(v: Box<dyn T<'_>>) -> Box<dyn T<'static>> { v }\nfn main() {}\n", &[(2, "mismatched types")], "an unnamed input lifetime is fixed");
+    errors_at("trait T<'a> {}\npub fn f<'a>(v: &'a dyn T) -> &'a dyn T<'static> { let local = v; local }\nfn main() {}\n", &[(2, "mismatched types")], "a local copied from an elided input");
+    errors_at("trait T<'a> {}\nstruct S; impl<'a> T<'a> for S {}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a> { let x: &dyn T<'_> = s; x }\nfn main() {}\n", &[], "explicit inference at concrete unsizing");
+    assert!(check_ed("trait T<'a> {}\nfn f<'a>(s: &'a mut T<'a>) -> &'a mut dyn T<'a> { s }\nfn main() {}\n", 2015).is_empty());
+    let reb = "trait T<'a> {} struct S; impl<'a> T<'a> for S {}\n";
+    errors_at(&format!("{reb}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; &*x }}\nfn main() {{}}"), &[], "reborrow of a freshly unsized object");
+    errors_at(&format!("{reb}fn f<'a>(s: &'a mut S) -> &'a mut dyn T<'a> {{ let x: &mut dyn T = s; &mut *x }}\nfn main() {{}}"), &[], "a mutable reborrow keeps the freshly unsized object’s lifetime");
+    errors_at(&format!("{reb}fn f<'a>(x: &'a mut dyn T) -> &'a mut dyn T<'static> {{ &mut *x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a mutable reborrow cannot choose a new lifetime for an input");
+    errors_at(&format!("{reb}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let mut x: &dyn T = s; x }}\nfn main() {{}}"), &[], "an unmodified mutable binding keeps its coercion");
+    errors_at(&format!("{reb}fn f<'a>(s: &'a S, a: &'a dyn T) -> &'a dyn T<'static> {{ let mut x: &dyn T = s; x = a; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a later assignment prevents choosing the initial trait lifetime");
+    errors_at(&format!("{reb}fn f<'a>(s: &'a S, a: &'a dyn T) -> &'a dyn T<'static> {{ let mut x: &dyn T = s; let ref mut y = x; *y = a; x }}\nfn main() {{}}"), &[(2, "mismatched types")], "a mutable pattern can write the binding");
+
+    let fixed = "trait T<'a> {} struct S; impl T<'static> for S {}\n";
+    errors_at(&format!("{fixed}fn f(s: &S) -> &dyn T<'static> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[], "the selected impl fixes the omitted argument to static");
+    errors_at(&format!("{fixed}fn f<'a>(s: &'a S) -> &'a dyn T<'a> {{ let x: &dyn T = s; x }}\nfn main() {{}}"), &[(2, "")], "a fixed static argument cannot become an arbitrary lifetime");
+    let obj = "trait T<'a,'b> {}\nstruct S;\n";
+    let body = "pub fn f<'a,'b>(s: &'a S) -> &'a dyn T<'a,'b> { let x: &dyn T = s; x }\nfn main() {}\n";
+    errors_at(&format!("{obj}impl<'a,'b> T<'a,'b> for S {{}}\n{body}"), &[], "each trait lifetime is independently selectable");
+    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\n{body}"), &[(4, "lifetime may not live long enough")], "the selected impl equates the trait lifetimes");
+    errors_at(&format!("{obj}impl<'a> T<'a,'a> for S {{}}\nfn f<'a>(s: &'a S) -> &'a dyn T<'a,'a> {{ let x: &dyn T = s; let y = x; y }}\nfn main() {{}}"), &[], "a destination can preserve equal impl slots");
+    let repeated = "trait T<'a> {}\nfn take<'a>(_: &dyn T<'a>, _: &dyn T<'a>) {}\n";
+    errors_at(&format!("{repeated}fn f(x: &dyn T) {{ take({{ let _ = 0; x }}, x); }}\nfn main() {{}}"), &[], "a block tail has the input's origin");
+    errors_at(&format!("{repeated}fn f(x: &dyn T, y: &dyn T) {{ take({{ let x = y; x }}, x); }}\nfn main() {{}}"), &[(3, "mismatched types")], "a shadowed block tail does not take the outer origin");
     errors_at("pub fn h() -> Box<dyn Fn(&u8, &u8)> { let b: Box<dyn for<'b> Fn(&'b u8, &'b u8)> = Box::new(|_, _| ()); b }\nfn main() {}\n", &[(1, "mismatched types")], "dyn binder less general");
 }
 

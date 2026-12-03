@@ -1,0 +1,18 @@
+copied 9
+InvalidInput the source path is neither a regular file nor a symlink to a regular file
+InvalidInput file name contained an unexpected NUL byte
+line "one"
+line "two"
+["a.txt", "b.txt"]
+true
+true
+b
+Some("flag") None
+("--f", "lag")
+true
+0
+Some([1, 2]) None Some([3])
+[a]
+[b]
+["y", "x"]
+["ssl"]

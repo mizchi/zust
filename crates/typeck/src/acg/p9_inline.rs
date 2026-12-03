@@ -57,6 +57,12 @@ impl<'p> Cx<'p> {
         if !self.prog.opt || self.inline_depth >= 2 || self.inlined >= MAX_PER_FN || sig.ret == Ty::Never {
             return Ok(None);
         }
+        // The callee's region state resolves the trait lifetimes in its result.
+        if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
+            regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
+        }) {
+            return Ok(None);
+        }
         let (body_id, env) = {
             let g = self.insts.lock().unwrap();
             if g.get(target).is_some_and(|i| i.once) { return Ok(None); }
