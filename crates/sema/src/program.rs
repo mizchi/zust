@@ -7165,6 +7165,43 @@ impl Program {
         }
     }
 
+    /// Select an element from the initializer of a constant array or slice.
+    pub(crate) fn const_index_part(
+        &self, b: &crate::parse::Expr, i: &crate::parse::Expr, sp: crate::parse::Span, depth: u32,
+    ) -> R<(crate::parse::Expr, bool, Option<Ty>)> {
+        use crate::parse::Expr;
+        let value = self.eval_t(i, depth, None)?.0;
+        let index = usize::try_from(value).map_err(|_| "invalid array index in constant")?;
+        let out_of_bounds = |len: usize| placed_at(
+            format!("index out of bounds: the length is {len} but the index is {index} (E0080)"),
+            sp.start,
+        );
+        let ty = self.const_ty_of(b);
+        if matches!(strip_parens(b), Expr::Field(..)) && let Some(Ty::Array(_, n)) = ty && index >= n as usize {
+            return Err(out_of_bounds(n as usize));
+        }
+        let (part, other) = self.const_part(b, depth, &|x| match x {
+            Expr::Array(xs) => Some(xs.get(index).cloned().ok_or_else(|| out_of_bounds(xs.len()))),
+            Expr::Repeat(x, len) => Some((|| {
+                let n = self.eval_t(len, depth + 1, It::of_name("usize"))?.0;
+                let n = usize::try_from(n).map_err(|_| "invalid array length in constant")?;
+                if index >= n {
+                    return Err(out_of_bounds(n));
+                }
+                Ok((**x).clone())
+            })()),
+            Expr::Lit(t, p) => {
+                let (byte, bs) = crate::ast_consteval::str_lit(t)?;
+                if !byte {
+                    return None;
+                }
+                Some(bs.get(index).map(|b| Expr::Lit(b.to_string(), *p)).ok_or_else(|| out_of_bounds(bs.len())))
+            }
+            _ => None,
+        })?;
+        Ok((part?, other, ty))
+    }
+
     fn const_field(&self, expr: &crate::parse::Expr, field: &str, depth: u32) -> R<(crate::parse::Expr, bool)> {
         use crate::parse::Expr;
         self.const_part(expr, depth, &|x| match x {
@@ -7739,36 +7776,7 @@ impl Program {
             }
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, sp) => {
-                let value = self.eval_t(i, depth, None)?.0;
-                let index = usize::try_from(value).map_err(|_| "invalid array index in constant")?;
-                let out_of_bounds = |len: usize| placed_at(
-                    format!("index out of bounds: the length is {len} but the index is {index} (E0080)"),
-                    sp.start,
-                );
-                let ty = self.const_ty_of(b);
-                if matches!(strip_parens(b), Expr::Field(..)) && let Some(Ty::Array(_, n)) = ty && index >= n as usize {
-                    return Err(out_of_bounds(n as usize));
-                }
-                let (part, other) = self.const_part(b, depth, &|x| match x {
-                    Expr::Array(xs) => Some(xs.get(index).cloned().ok_or_else(|| out_of_bounds(xs.len()))),
-                    Expr::Repeat(x, len) => Some((|| {
-                        let n = self.eval_t(len, depth + 1, It::of_name("usize"))?.0;
-                        let n = usize::try_from(n).map_err(|_| "invalid array length in constant")?;
-                        if index >= n {
-                            return Err(out_of_bounds(n));
-                        }
-                        Ok((**x).clone())
-                    })()),
-                    Expr::Lit(t, p) => {
-                        let (byte, bs) = crate::ast_consteval::str_lit(t)?;
-                        if !byte {
-                            return None;
-                        }
-                        Some(bs.get(index).map(|b| Expr::Lit(b.to_string(), *p)).ok_or_else(|| out_of_bounds(bs.len())))
-                    }
-                    _ => None,
-                })?;
-                let part = part?;
+                let (part, other, ty) = self.const_index_part(b, i, *sp, depth)?;
                 // (an element of a typed constant array is its element type: `const A: [u8; 1] = [!0]`)
                 let et = match ty {
                     Some(Ty::Array(e, _)) => It::of_ty(*e),
