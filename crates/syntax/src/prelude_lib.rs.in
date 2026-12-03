@@ -3641,6 +3641,24 @@ impl<T> Iterator for __IterEmpty<T> {
     fn next(&mut self) -> Option<T> {
         None
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}
+// (std's Empty is double-ended, exact-size and Clone for any T: syn's punctuated.rs boxes one as a `dyn IterTrait`)
+impl<T> __IterEmpty<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        None
+    }
+    pub fn clone(&self) -> __IterEmpty<T> {
+        __IterEmpty { _p: PhantomData }
+    }
+}
+// (std's: no bound on T)
+impl<T> ExactSizeIterator for __IterEmpty<T> {
+    fn len(&self) -> usize {
+        0
+    }
 }
 pub type Empty<T> = __IterEmpty<T>;
 pub fn __core_empty<T>() -> __IterEmpty<T> {
@@ -4466,6 +4484,10 @@ impl<T> Iter<T> {
         } else {
             None
         }
+    }
+    // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
+    pub fn clone(&self) -> Iter<T> {
+        Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
 
@@ -7010,23 +7032,60 @@ impl<const N: usize> Seek for Cursor<[u8; N]> {
     }
 }
 
+// (a cursor over a Vec grows it: zeros up to the position, then the bytes)
+fn __exr_cursor_write_vec(v: &mut Vec<u8>, pos: &mut u64, buf: &[u8]) -> usize {
+    let at = *pos as usize;
+    while v.len() < at {
+        v.push(0);
+    }
+    let mut i = 0;
+    while i < buf.len() {
+        if at + i < v.len() {
+            v[at + i] = buf[i];
+        } else {
+            v.push(buf[i]);
+        }
+        i += 1;
+    }
+    *pos += buf.len() as u64;
+    buf.len()
+}
+
+// (a cursor over a slice writes what fits: std's `Cursor<&mut [u8]>` / `Cursor<Box<[u8]>>`)
+fn __exr_cursor_write_slice(dst: &mut [u8], pos: &mut u64, buf: &[u8]) -> usize {
+    let at = if (*pos as usize) < dst.len() { *pos as usize } else { dst.len() };
+    let room = dst.len() - at;
+    let n = if buf.len() < room { buf.len() } else { room };
+    let mut i = 0;
+    while i < n {
+        dst[at + i] = buf[i];
+        i += 1;
+    }
+    *pos += n as u64;
+    n
+}
+
 impl Write for Cursor<Vec<u8>> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        let at = self.pos as usize;
-        while self.inner.len() < at {
-            self.inner.push(0);
-        }
-        let mut i = 0;
-        while i < buf.len() {
-            if at + i < self.inner.len() {
-                self.inner[at + i] = buf[i];
-            } else {
-                self.inner.push(buf[i]);
-            }
-            i += 1;
-        }
-        self.pos += buf.len() as u64;
-        Ok(buf.len())
+        Ok(__exr_cursor_write_vec(&mut self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<&mut Vec<u8>> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_vec(self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<&mut [u8]> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_slice(self.inner, &mut self.pos, buf))
+    }
+}
+
+impl Write for Cursor<Box<[u8]>> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_slice(&mut self.inner, &mut self.pos, buf))
     }
 }
 
@@ -7997,6 +8056,35 @@ pub enum __CowStr {
     Owned(String),
 }
 
+// (std's `From<..> for String` beside the inherent `String::from(&str)`: a `char` / `Cow<str>` / `Box<str>` argument
+// (a String's own is the reflexive `From<T> for T`), and the bound `R: From<Cow<'a, str>>` (serde's borrow_cow_str) of a String)
+impl From<&str> for String {
+    fn from(s: &str) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(s);
+        r
+    }
+}
+impl From<char> for String {
+    fn from(c: char) -> String {
+        let mut r = String::new();
+        r.push(c);
+        r
+    }
+}
+impl From<__CowStr> for String {
+    fn from(s: __CowStr) -> String {
+        s.into_owned()
+    }
+}
+impl From<Box<str>> for String {
+    fn from(s: Box<str>) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(&s);
+        r
+    }
+}
+
 impl __CowStr {
     pub fn into_owned(self) -> String {
         match self {
@@ -8738,6 +8826,33 @@ impl FromStr for SocketAddrV6 {
             Some(a) => Ok(a),
             None => Err(AddrParseError(5)),
         }
+    }
+}
+
+// (`SocketAddr::from(v4)` / `SocketAddr::from((ip, port))`, as std's)
+impl From<SocketAddrV4> for SocketAddr {
+    fn from(a: SocketAddrV4) -> SocketAddr {
+        SocketAddr::V4(a)
+    }
+}
+impl From<SocketAddrV6> for SocketAddr {
+    fn from(a: SocketAddrV6) -> SocketAddr {
+        SocketAddr::V6(a)
+    }
+}
+impl From<(IpAddr, u16)> for SocketAddr {
+    fn from(p: (IpAddr, u16)) -> SocketAddr {
+        SocketAddr::new(p.0, p.1)
+    }
+}
+impl From<(Ipv4Addr, u16)> for SocketAddr {
+    fn from(p: (Ipv4Addr, u16)) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(p.0, p.1))
+    }
+}
+impl From<(Ipv6Addr, u16)> for SocketAddr {
+    fn from(p: (Ipv6Addr, u16)) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(p.0, p.1, 0, 0))
     }
 }
 
@@ -10810,6 +10925,17 @@ impl<T: ?Sized> Arc<T> {
     pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
         Arc { p: ptr as *mut T }
     }
+    // (a count more / less for the Arc that into_raw gave: as std's, through one taken back and forgotten)
+    pub unsafe fn increment_strong_count(ptr: *const T) {
+        let a = Arc { p: ptr as *mut T };
+        let b = a.clone();
+        __core_forget(a);
+        __core_forget(b);
+    }
+    pub unsafe fn decrement_strong_count(ptr: *const T) {
+        let a = Arc { p: ptr as *mut T };
+        drop(a);
+    }
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
@@ -12086,6 +12212,10 @@ fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
     unsafe {
         __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
     }
+}
+// (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
+fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
+    unsafe { __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0) == -110 }
 }
 fn __exr_futex_wake_all(p: *mut u32) {
     __exr_futex_wake(p, 2147483647);
@@ -13676,21 +13806,106 @@ impl<T> Poll<T> {
     }
 }
 
-pub struct Waker {
-    _w: u8,
+// (`std::task::RawWaker` / `RawWakerVTable`: a waker is a data pointer and a table of the four functions, as std's;
+// the no-op one has no table)
+#[derive(Debug)]
+pub struct RawWakerVTable {
+    clone: unsafe fn(*const ()) -> RawWaker,
+    wake: unsafe fn(*const ()),
+    wake_by_ref: unsafe fn(*const ()),
+    drop: unsafe fn(*const ()),
 }
 
-static __EXR_NOOP_WAKER: Waker = Waker { _w: 0 };
+impl RawWakerVTable {
+    pub const fn new(clone: unsafe fn(*const ()) -> RawWaker, wake: unsafe fn(*const ()), wake_by_ref: unsafe fn(*const ()), drop: unsafe fn(*const ())) -> RawWakerVTable {
+        RawWakerVTable { clone, wake, wake_by_ref, drop }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RawWaker {
+    data: *const (),
+    vtable: *const RawWakerVTable,
+}
+
+impl RawWaker {
+    pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
+        RawWaker { data, vtable: vtable as *const RawWakerVTable }
+    }
+    pub fn data(&self) -> *const () {
+        self.data
+    }
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        unsafe { &*self.vtable }
+    }
+}
+
+pub struct Waker {
+    data: *const (),
+    vtable: *const RawWakerVTable,
+}
+
+static __EXR_NOOP_WAKER: Waker = Waker { data: 0 as *const (), vtable: 0 as *const RawWakerVTable };
+// (the no-op waker's table as `vtable()` shows it: four functions that do nothing, whose clone keeps this table)
+unsafe fn __exr_noop_waker_clone(p: *const ()) -> RawWaker {
+    RawWaker { data: p, vtable: &__EXR_NOOP_WAKER_VTABLE as *const RawWakerVTable }
+}
+unsafe fn __exr_noop_waker_fn(_p: *const ()) {}
+static __EXR_NOOP_WAKER_VTABLE: RawWakerVTable = RawWakerVTable {
+    clone: __exr_noop_waker_clone,
+    wake: __exr_noop_waker_fn,
+    wake_by_ref: __exr_noop_waker_fn,
+    drop: __exr_noop_waker_fn,
+};
 
 impl Waker {
     pub fn noop() -> &'static Waker {
         &__EXR_NOOP_WAKER
     }
-    pub fn wake(self) {}
-    pub fn wake_by_ref(&self) {}
-    // (every Waker here is the no-op one, which std's will_wake also finds the same: its data and vtable)
-    pub fn will_wake(&self, _other: &Waker) -> bool {
-        true
+    pub unsafe fn from_raw(raw: RawWaker) -> Waker {
+        Waker { data: raw.data, vtable: raw.vtable }
+    }
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker {
+        Waker { data, vtable: vtable as *const RawWakerVTable }
+    }
+    pub fn wake(self) {
+        let (data, vtable) = (self.data, self.vtable);
+        core::mem::forget(self);
+        if !vtable.is_null() {
+            unsafe { ((*vtable).wake)(data) }
+        }
+    }
+    pub fn wake_by_ref(&self) {
+        if !self.vtable.is_null() {
+            unsafe { ((*self.vtable).wake_by_ref)(self.data) }
+        }
+    }
+    pub fn will_wake(&self, other: &Waker) -> bool {
+        self.data == other.data && self.vtable == other.vtable
+    }
+    pub fn data(&self) -> *const () {
+        self.data
+    }
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        if self.vtable.is_null() {
+            return &__EXR_NOOP_WAKER_VTABLE;
+        }
+        unsafe { &*self.vtable }
+    }
+    pub fn clone(&self) -> Waker {
+        if self.vtable.is_null() {
+            return Waker { data: self.data, vtable: self.vtable };
+        }
+        let r = unsafe { ((*self.vtable).clone)(self.data) };
+        Waker { data: r.data, vtable: r.vtable }
+    }
+}
+
+impl Drop for Waker {
+    fn drop(&mut self) {
+        if !self.vtable.is_null() {
+            unsafe { ((*self.vtable).drop)(self.data) }
+        }
     }
 }
 
@@ -13742,6 +13957,20 @@ impl<T> Future for __FutPending<T> {
 }
 pub fn __exr_future_pending<T>() -> __FutPending<T> {
     __FutPending { _t: None }
+}
+// (`std::future::poll_fn(f)`: a future whose poll is f's call)
+pub struct __PollFn<F, T> {
+    f: F,
+    _t: Option<T>,
+}
+impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for __PollFn<F, T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (self.get_mut().f)(cx)
+    }
+}
+pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> __PollFn<F, T> {
+    __PollFn { f, _t: None }
 }
 
 impl<P> Pin<P> {
@@ -14242,6 +14471,15 @@ pub struct Condvar {
     __cv_n: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitTimeoutResult(bool);
+
+impl WaitTimeoutResult {
+    pub fn timed_out(&self) -> bool {
+        self.0
+    }
+}
+
 impl Condvar {
     pub const fn new() -> Condvar {
         Condvar { __cv_n: 0 }
@@ -14263,6 +14501,17 @@ impl Condvar {
             g = self.wait(g).unwrap();
         }
         Ok(g)
+    }
+    // (one wait of at most dur, as std's: it may return early; timed out when the monotonic clock says so)
+    pub fn wait_timeout<T>(&self, guard: MutexGuard<T>, dur: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
+        let n = __exr_atomic_load(self.__p());
+        __exr_unlock(guard.m);
+        let ts = [if dur.secs > 9223372036854775807 { 9223372036854775807 } else { dur.secs as i64 }, dur.nanos as i64];
+        // (timed out by the wait's own outcome, before the mutex is taken again: a notified wait that relocks late is
+        // not a timeout)
+        let timed_out = __exr_futex_wait_timed_out(self.__p(), n, &ts);
+        __exr_lock(guard.m);
+        Ok((guard, WaitTimeoutResult(timed_out)))
     }
     pub fn notify_one(&self) {
         __exr_atomic_xadd(self.__p(), 1);
@@ -20202,6 +20451,42 @@ pub trait BuildHasher {
         let mut h = self.build_hasher();
         x.hash(&mut h);
         h.finish()
+    }
+}
+
+// (`std::hash::RandomState`: SipHash-1-3 keys of its own, as std's, from the monotonic clock and a count, so two
+// states hash a value differently. The prelude's HashMap takes no hasher, so this is for hash_one / build_hasher)
+#[derive(Clone, Debug)]
+pub struct RandomState {
+    k0: u64,
+    k1: u64,
+}
+
+static mut __EXR_RS_N: u64 = 0;
+
+impl RandomState {
+    pub fn new() -> RandomState {
+        let n = __exr_atomic_xadd(unsafe { &mut __EXR_RS_N as *mut u64 }, 1);
+        let t = __exr_mono_ns_or_max() as u64;
+        RandomState { k0: t ^ 0x9e3779b97f4a7c15, k1: n.wrapping_mul(0xbf58476d1ce4e5b9) ^ (t >> 17) }
+    }
+}
+
+impl RandomState {
+    pub fn default() -> RandomState {
+        RandomState::new()
+    }
+}
+
+impl BuildHasher for RandomState {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher {
+        let mut h = DefaultHasher::new();
+        h.v0 ^= self.k0;
+        h.v1 ^= self.k1;
+        h.v2 ^= self.k0;
+        h.v3 ^= self.k1;
+        h
     }
 }
 

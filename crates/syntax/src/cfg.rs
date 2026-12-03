@@ -796,7 +796,9 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // The insides of macro calls and macro_rules! are not looked at (evaluated after expansion: cfg_if!'s `if #[cfg(..)] { .. }`).
         // std's formatting macros (`println!("{}", cfg!(unix))`) are not expanded later, so their insides are evaluated too
-        if toks[i].0 == 0 && t(i) != b"cfg" && t(i + 1) == b"!" && !format_like(t(i)) {
+        // (and `thread_local!`'s, statics written as items: a cfg'd field of an initializer's struct literal, tokio's
+        //  `static CONTEXT: Context = const { Context { #[cfg(feature = "rt")] thread_id: .., .. } }`)
+        if toks[i].0 == 0 && t(i) != b"cfg" && t(i) != b"thread_local" && t(i + 1) == b"!" && !format_like(t(i)) {
             *env |= matches!(t(i), b"env" | b"option_env");
             let g = if t(i + 2) == b"(" || t(i + 2) == b"[" || t(i + 2) == b"{" {
                 Some(i + 2)

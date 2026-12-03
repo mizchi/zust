@@ -218,6 +218,7 @@ compile-fail	associated-types/ambiguous-associated-type-error-78622.rs
 run-pass	associated-types/assoc-type-add-output-via-operator-syntax.rs
 compile-fail	associated-types/assoc-type-element-mismatch-in-hrtb.rs
 check-pass	associated-types/assoc-type-in-generic-struct-bound.rs
+build-pass	associated-types/assoc-type-in-strategy-pattern-iterator.rs
 run-pass	associated-types/assoc-type-in-struct-constructor.rs
 check-pass	associated-types/assoc-type-in-unused-where-clause.rs
 run-pass	associated-types/assoc-type-layout-unsized-allowed-sized-used.rs
@@ -1347,6 +1348,7 @@ check-pass	cast/ptr-to-trait-obj-ok.rs
 build-pass	cast/raw-pointer-from-str-comparison.rs
 compile-fail	cast/raw-ptr-to-dyn-fn-raw-ptr.rs
 run-pass	cast/supported-cast.rs
+run-pass	cast/trait-object-cast-segfault-4333.rs
 compile-fail	cast/trait-object-size-error-14366.rs
 run-pass	cast/u8-to-char-cast-9918.rs
 compile-fail	cast/unsupported-cast.rs
@@ -2552,6 +2554,8 @@ compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
 run-pass	dst/dst-coercions.rs
+run-pass	dst/dst-deref-mut.rs
+run-pass	dst/dst-deref.rs
 run-pass	dst/dst-field-align.rs
 run-pass	dst/dst-index-success.rs
 run-pass	dst/dst-irrefutable-bind.rs
@@ -3911,6 +3915,7 @@ run-pass	imports/import-in-block.rs
 compile-fail	imports/import-loop-2.rs
 compile-fail	imports/import-loop.rs
 run-pass	imports/import-prefix-macro.rs
+run-pass	imports/import-rename.rs
 run-pass	imports/import-rpass.rs
 run-pass	imports/import-trailing-comma.rs
 compile-fail	imports/import-trait-method.rs
@@ -4052,6 +4057,7 @@ run-pass	inference/issue-3743.rs
 check-pass	inference/issue-70703.rs
 compile-fail	inference/issue-71309.rs
 compile-fail	inference/issue-72690.rs
+compile-fail	inference/issue-80816.rs
 compile-fail	inference/issue-83606.rs
 compile-fail	inference/issue-86094-suggest-add-return-to-coerce-ret-ty.rs
 compile-fail	inference/issue-86162-1.rs
@@ -4583,6 +4589,7 @@ compile-fail	lint/lint-invalid-atomic-ordering-update.rs
 check-pass	lint/lint-level-macro-def-mod.rs
 check-pass	lint/lint-level-macro-def.rs
 compile-fail	lint/lint-malformed.rs
+compile-fail	lint/lint-match-arms-2.rs
 compile-fail	lint/lint-match-arms.rs
 check-pass	lint/lint-missing-copy-implementations-allow.rs
 check-pass	lint/lint-missing-doc-test.rs
@@ -4842,6 +4849,7 @@ check-pass	macros/format-args-temporaries.rs
 compile-fail	macros/format-empty-block-unit-tuple-suggestion-130170.rs
 compile-fail	macros/format-parse-errors.rs
 compile-fail	macros/global-asm.rs
+run-pass	macros/html-literals.rs
 compile-fail	macros/invalid-fragment-specifier.rs
 compile-fail	macros/invalid-macro-matcher.rs
 compile-fail	macros/issue-102878.rs
@@ -5042,6 +5050,7 @@ run-pass	match/issue-5530.rs
 compile-fail	match/issue-56685.rs
 compile-fail	match/issue-70972-dyn-trait.rs
 run-pass	match/issue-72680.rs
+compile-fail	match/issue-74050-end-span.rs
 compile-fail	match/issue-82866.rs
 check-pass	match/issue-84434.rs
 compile-fail	match/issue-91058.rs
@@ -5282,6 +5291,7 @@ compile-fail	mismatched_types/suggest-removing-tuple-struct-field.rs
 compile-fail	mismatched_types/trait-bounds-cant-coerce.rs
 compile-fail	mismatched_types/trait-impl-fn-incompatibility.rs
 compile-fail	mismatched_types/transforming-option-ref-issue-127545.rs
+compile-fail	mismatched_types/wrap-suggestion-privacy.rs
 compile-fail	missing/missing-block-hint.rs
 compile-fail	missing/missing-comma-in-match.rs
 compile-fail	missing/missing-derivable-attr.rs
@@ -8468,6 +8478,7 @@ compile-fail	traits/closure-rc-not-send.rs
 compile-fail	traits/coercion-generic-bad.rs
 compile-fail	traits/coercion-generic-regions.rs
 run-pass	traits/coercion-generic.rs
+run-pass	traits/coercion.rs
 check-pass	traits/composition-trivial.rs
 run-pass	traits/conditional-dispatch.rs
 check-pass	traits/const-traits/call-generic-method-nonconst-bound.rs
@@ -8767,6 +8778,8 @@ compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs
 run-pass	traits/tryfrominterror-result-comparison.rs
+run-pass	traits/typeclasses-eq-example-static.rs
+run-pass	traits/typeclasses-eq-example.rs
 run-pass	traits/ufcs-object.rs
 compile-fail	traits/unspecified-self-in-trait-ref.rs
 check-pass	traits/use-before-def.rs
@@ -9084,6 +9097,7 @@ compile-fail	typeck/suppressed-error.rs
 compile-fail	typeck/tail-return-type-mismatch.rs
 compile-fail	typeck/terr-in-field.rs
 compile-fail	typeck/terr-sorts.rs
+check-pass	typeck/tuple-ref-order-distinct-impls.rs
 compile-fail	typeck/type-arguments-on-local-variable-60989.rs
 compile-fail	typeck/type-inference-for-associated-types-69683.rs
 compile-fail	typeck/type-placeholder-fn-in-const.rs

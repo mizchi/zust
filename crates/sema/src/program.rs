@@ -4193,6 +4193,16 @@ impl Program {
                 Some(true)
             }
             (Ty::Ref(true, i), "ExactSizeIterator") => Some(self.implements(*i, tr)),
+            // (and std's DoubleEndedIterator of those whose `next_back` the prelude gives as their own method (iter::Empty,
+            // which syn's punctuated.rs boxes as a `dyn IterTrait` through a blanket impl bounded by it))
+            (Ty::Struct(sid), "DoubleEndedIterator")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "next").is_some()
+                    && self.method(sid, "next_back").is_some() =>
+            {
+                Some(true)
+            }
             // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
             // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
             // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
@@ -4768,6 +4778,26 @@ impl Program {
                 let n = self.structs[self.base_of(sid) as usize].name.as_str();
                 if matches!(n, "String" | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "Option" | "Result") {
                     return true;
+                }
+            }
+        }
+        // (std's `From<X> for Vec<E>`, which zustc's `Vec::from` builds by X's type (vec_from), as a bound:
+        // `R: From<Cow<'a, [u8]>>` with R = Vec<u8> (serde's borrow_cow_bytes), `R: From<&str>`)
+        if let (Ty::Struct(sid), Some(x)) = (t, tr.strip_prefix("From").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))) {
+            let base = self.base_of(sid);
+            if self.structs[base as usize].name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+                if let Some(&e) = self.structs[sid as usize].args.first() {
+                    let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+                    let x = plain(x);
+                    let en = plain(&self.tn(e));
+                    let u8s = e == Ty::U8;
+                    // (the borrowed forms clone the elements: std has them for `E: Clone` only)
+                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};"));
+                    let owned = [format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("[{en};"));
+                    let fits = owned || (borrowed && self.implements(e, "Clone")) || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
+                    if fits {
+                        return true;
+                    }
                 }
             }
         }
@@ -13080,6 +13110,7 @@ impl Program {
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
                 ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
+                ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),

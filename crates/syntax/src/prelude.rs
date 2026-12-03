@@ -348,6 +348,9 @@ fn gated_impl(h: usize) -> Option<&'static str> {
                     ["impl", param, bound, "Sized", tr, "for", "mut", target]
                         if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
                     ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+                    // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
+                    // String by From / into, not for every `String::from("..")`)
+                    ["impl", "From", .., "for", "String"] => Some("__string_from"),
                     // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
                     ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
                     // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
@@ -696,7 +699,8 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
                         | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
-                        | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "ControlFlow"
+                        | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
+                        | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn"
                         | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
                         | "SplitNStr" | "SliceSplitN" | "PoisonError"
                         | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
@@ -721,12 +725,12 @@ const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
-    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "Context", "Future",
+    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
-    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "ControlFlow", "Repeat",
+    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
@@ -2221,7 +2225,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
-    if need.contains(VEC_FROM) || need.contains("Vec") && need.contains("into") {
+    // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
+    if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
@@ -2731,6 +2736,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 need.insert("into_inner");
             }
         }
+        // (`poll_fn` names no prelude item of its own (`__exr_future_poll_fn`): by the text)
+        if sc.has("poll_fn") {
+            need.extend(["__PollFn", "__exr_future_poll_fn", "Future"]);
+        }
         if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
@@ -3167,6 +3176,24 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             op_impls.push("From");
             changed = true;
         }
+        // (String's From impls beside its inherent `from(&str)` (gated_impl's `__string_from`): for a program that
+        // converts into a String by From / into, or from a Cow; in the loop, as String can enter `need` late)
+        if !need.contains("__string_from")
+            && need.contains("String")
+            && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From"))
+        {
+            if !include_from {
+                include_from = true;
+                op_impls.push("From");
+            }
+            // (`impl From<__CowStr> for String` brings __CowStr, whose `impl Deref` wants the trait: decided before
+            // the loop for a program that names Cow, not for this one)
+            if !op_impls.contains(&"Deref") {
+                op_impls.push("Deref");
+            }
+            need.extend(["__string_from", "from"]);
+            changed = true;
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")) {
@@ -3325,14 +3352,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            // (vec::IntoIter's clone: only for a program that writes `Clone`, a bound of an iterator it is given (every
-            // program clones something; few clone an IntoIter))
+            // (vec::IntoIter's, slice::Iter's and iter::Empty's clone: only for a program that writes `Clone`, a bound
+            // of an iterator it is given (every program clones something; few clone an IntoIter))
             // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| word(w) == "IntoIter") && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
+                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }

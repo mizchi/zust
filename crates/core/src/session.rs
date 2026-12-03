@@ -3152,6 +3152,52 @@ impl Session {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: `{tn}` cannot be shared between threads safely: the type of a `static` must be Sync (E0277)"));
         }
+        // (E0277: a trait's higher-ranked where clause on its own associated type (`trait X<'a> where for<'b> <Self as
+        // X<'b>>::U: Clone`) is not implied by a bound `T: X<'a>`, as a supertrait is: a free fn with such a bound must state it
+        // (rustc's hr-associated-type-bound-object). Where the fn's header names the associated type with a bound of
+        // its own (`<T as X<'b>>::U: Clone`, `T::U: Clone`), it is taken as stated)
+        {
+            let mut where_assoc: Vec<(&str, &str, &[String])> = vec![];
+            for (ti, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+                // (a higher-ranked one only: a plain `where Self::Output: Copy` is a bound on the associated type, which
+                // a bound `T: Op` implies (assoc-type-bound-through-where-clause))
+                if !sm.assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|b| b == "#where"))
+                    || !blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or("")).split('{').next().unwrap_or("").contains("for<")
+                {
+                    continue;
+                }
+                for (tr, a, bs) in &sm.assoc_bounds {
+                    if bs.first().is_some_and(|b| b == "#where") && bs.len() > 1 {
+                        where_assoc.push((tr.as_str(), a.as_str(), &bs[1..]));
+                    }
+                }
+            }
+            if !where_assoc.is_empty() {
+                for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+                    if !matches!(items[ii].kind, ItemKind::Normal) || sm.fns.len() != 1 {
+                        continue;
+                    }
+                    let (_, sig) = &sm.fns[0];
+                    if sig.impl_of.is_some() || sig.trait_of.is_some() {
+                        continue;
+                    }
+                    for (g, bounds) in &sig.generics {
+                        for b in bounds {
+                            let tn = b.split('<').next().unwrap_or(b).trim();
+                            let tn = tn.rsplit("::").next().unwrap_or(tn);
+                            for (_, a, need) in where_assoc.iter().filter(|w| w.0 == tn) {
+                                let head: String = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or("")).split('{').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+                                let pat = format!("::{a}:");
+                                let stated = head.match_indices(&pat).any(|(j, _)| head[j + pat.len()..].chars().next() != Some(':'));
+                                if !stated {
+                                    return Err(format!("{}:1: the trait bound `<{g} as {}>::{a}: {}` is not satisfied (E0277)", items[ii].line, b.trim(), need.join(" + ")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (E0277: an impl of a trait of the program's needs its supertraits, all the way up, of its self type, with the
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
@@ -3219,6 +3265,36 @@ impl Session {
                 };
                 for sup in &supers {
                     if assumed.contains(sup) {
+                        continue;
+                    }
+                    // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
+                    // and `u16: From` of any argument is not the goal (the prelude's `From` holds only String's impls))
+                    let with_args = sums.iter().enumerate().take(user.min(items.len())).find_map(|(ti, ts)| {
+                        if !ts.trait_decl.as_deref().is_some_and(|d| d == tr || supers.iter().any(|x| x == d)) {
+                            return None;
+                        }
+                        let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
+                        let h = h.split('{').next().unwrap_or("");
+                        let i = h.find(&format!("{sup}<"))? + sup.len() + 1;
+                        let mut depth = 1;
+                        let end = h[i..].char_indices().find(|&(_, c)| {
+                            depth += match c { '<' => 1, '>' => -1, _ => 0 };
+                            depth == 0
+                        })?.0;
+                        Some(h[i..i + end].trim().to_string())
+                    });
+                    if let Some(args) = with_args {
+                        // (of a type of the program's own, with no impl of that trait at all for any argument, the
+                        // obligation fails whatever the argument (`impl UInt for X` with no `impl From<..> for X`); one
+                        // with an impl of another argument is not told apart. A primitive's, `u16: From<u8>`, is std's)
+                        let own = match t {
+                            Ty::Struct(sid) => prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&si| (si as usize) < user),
+                            _ => false,
+                        };
+                        if own && args != "Self" && prog.tdb.holds_rigid(&prog, t, sup) == crate::traits::Ans::No {
+                            let n = crate::traits::display_ty(&prog, t);
+                            return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, &format!("{sup}<{args}>"))));
+                        }
                         continue;
                     }
                     // (an impl whose where clause is on another type, `impl<T> IntoWasmAbi for Vec<T> where Box<[T]>:

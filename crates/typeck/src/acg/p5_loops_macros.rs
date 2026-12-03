@@ -2284,7 +2284,15 @@ impl Cx<'_> {
                 Some(GArg::Ty(t)) if p.segs[n - 2].args.len() == 1 => Some(self.parse_ty(t)?),
                 _ => inner,
             };
-            let (v, t) = self.expr(&cargs[0], inner)?;
+            // (a call whose value is coerced to an unsized type: what it is coerced to solves its type parameters)
+            if let (None, Some(Ty::Box(u)), Expr::Call(..)) = (inner, expected, crate::acg::strip_paren(&cargs[0])) {
+                if u.is_unsized() {
+                    self.unsize_to = Some(*u);
+                }
+            }
+            let r = self.expr(&cargs[0], inner);
+            self.unsize_to = None;
+            let (v, t) = r?;
             if t == Ty::Never {
                 return Ok(Some((None, Ty::Never)));
             }
@@ -2650,6 +2658,8 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Str) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![m(x, "as_bytes")]),
             t if named(t, "String") => m(x, "into_bytes"),
             t if named(t, "Vec") => x,
+            // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
+            t if named(t, "Cow") => m(x, "into_owned"),
             _ => return Ok(None),
         };
         Ok(Some(self.keep_expr(ne)))
