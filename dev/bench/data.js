@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796341313195,
+  "lastUpdate": 1796341318005,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -212982,6 +212982,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.982,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "29ccc6755ee72e3d00b3a7966e63de7a8fa27d40",
+          "message": "Support trait object upcasts along non-generic supertraits (#760)\n\nRefs #2 and #87.\n\nUse vtable offsets to select the method layout of a non-generic supertrait. Support callable trait upcasts with matching signatures and preserve a numeric Box receiver's type when the clone is coerced to a trait object.\n\nRust test/ui gains seven run-pass cases, one build-pass case, and one compile-fail case. CI and KPI passed with no previously passing cases lost.",
+          "timestamp": "2026-12-04T08:35:29+09:00",
+          "tree_id": "8fd98f45ec4a0a4625a38bee14fe7db39f227ba3",
+          "url": "https://github.com/mizchi/zust/commit/29ccc6755ee72e3d00b3a7966e63de7a8fa27d40"
+        },
+        "date": 1796341317141,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.378,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.042,
             "unit": "%"
           }
         ]
