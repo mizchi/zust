@@ -783,6 +783,26 @@ fn swallowed_block_at_the_keyword() {
     assert_eq!(first(ok), None);
 }
 
+#[test]
+fn associated_type_feature_gates() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (input, expected) in [
+        ("trait T {\n    type Result = u8;\n}\nfn main() {}", "associated type defaults are unstable (E0658)"),
+        ("struct T; impl T {\n    pub type Result = u8;\n}\nfn main() {}", "inherent associated types are unstable (E0658)"),
+    ] {
+        let diagnostics = session.check(input);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((2, 5, expected)), "{input}");
+    }
+    for input in [
+        "#![feature(associated_type_defaults)]\ntrait T { type Result = u8; }\nfn main() {}",
+        "#![feature(inherent_associated_types)]\nstruct T; impl T { pub type Result = u8; }\nfn main() {}",
+        "trait B { type Out; } trait T { type Result: B<Out = u8>; }\nfn main() {}",
+        "trait T { type Result; } struct S; impl T for S { type Result = u8; }\nfn main() {}",
+    ] {
+        assert!(session.check(input).is_empty(), "{input}");
+    }
+}
+
 /// E0658 for the attributes and ABIs behind a feature gate the source does not enable, with rustc's messages; none
 /// when the source enables it
 #[test]

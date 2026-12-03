@@ -2781,6 +2781,9 @@ impl Session {
         // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
         let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
+        if let Some(err) = gated_associated_type(src0, &src, &items[..user_src], &sums, &ext_items, ol) {
+            return Err(err);
+        }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
         if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
@@ -20699,6 +20702,53 @@ const GATED: &[(&str, &str)] = &[
     ("register_tool", "register_tool"),
     ("thread_local", "thread_local"),
 ];
+
+/// The syntax of a trait default or an inherent associated type needs its own feature gate.
+fn gated_associated_type(
+    original: &str, src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], own_lines: usize,
+) -> Option<String> {
+    let features = std::cell::OnceCell::new();
+    for (i, item) in items.iter().enumerate() {
+        if imported[i] {
+            continue;
+        }
+        let text = &src[item.start..item.end];
+        let (feature, message) = match item.kind {
+            ItemKind::TraitMember(_) if text.contains('=') => {
+                let (declaration, _) = after_attrs(text);
+                if after_word(declaration, "type").is_none() {
+                    continue;
+                }
+                let Ok(parsed) = crate::parse::parse_file(text) else { continue };
+                if !matches!(parsed.items.first().map(|item| &item.kind), Some(crate::parse::ItemKind::Type(_, _, _, Some(_)))) {
+                    continue;
+                }
+                ("associated_type_defaults", "associated type defaults are unstable")
+            }
+            ItemKind::ImplMember(owner) if !sums[i].assocs.is_empty() && sums[owner as usize].impl_trait.is_none() => {
+                ("inherent_associated_types", "inherent associated types are unstable")
+            }
+            _ => continue,
+        };
+        let enabled: &Vec<String> = features.get_or_init(|| {
+            let end = if own_lines > 0 {
+                original.match_indices('\n').nth(own_lines - 1).map_or(original.len(), |(end, _)| end)
+            } else {
+                original.len()
+            };
+            enabled_features(&original[..end])
+        });
+        if enabled.iter().any(|f| f == feature) {
+            continue;
+        }
+        let (declaration, skipped) = after_attrs(text);
+        let at = item.end - declaration.len();
+        let line = item.line + skipped;
+        let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        return Some(format!("{line}:{col}: {message} (E0658)"));
+    }
+    None
+}
 
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
