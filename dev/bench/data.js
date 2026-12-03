@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796281974372,
+  "lastUpdate": 1796281978223,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -235385,6 +235385,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5711,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ac8dbb790ecf5ef729c20cd2eead56e1da32e571",
+          "message": "Evaluate static integer arrays with const control flow (#670)\n\n* Evaluate static integer arrays with const control flow\n\n* Record the const array regression fixture output\n\n* Preserve the type of rewritten const match expressions\n\n* Infer const match scrutinee types from integer patterns",
+          "timestamp": "2026-12-03T15:56:09+09:00",
+          "tree_id": "0fe93b8147965389fb24d74af2e14835b8451dcd",
+          "url": "https://github.com/mizchi/zust/commit/ac8dbb790ecf5ef729c20cd2eead56e1da32e571"
+        },
+        "date": 1796281977562,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2044,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1629,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5713,
             "unit": "tests"
           }
         ]
