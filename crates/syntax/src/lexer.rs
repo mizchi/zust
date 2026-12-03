@@ -1150,6 +1150,25 @@ mod tests {
         assert!(out.contains("fn user__item() -> dep__inner__dep__Item { dep__inner__dep__Item }"), "{out}");
     }
 
+    #[test]
+    fn a_glob_uses_the_deferred_module_alias_before_the_extern_crate() {
+        for dep_body in [
+            "pub use other as dep;",
+            "mod exports { pub use other as dep; } pub use self::exports::*;",
+        ] {
+            let src = format!(
+                "
+                pub mod other {{ pub fn value() -> u8 {{ 1 }} }}
+                mod dep {{ {dep_body} }}
+                mod d {{ pub fn value() -> u8 {{ 2 }} }}
+                mod user {{ use dep::dep as d; use d::*; pub fn run() -> u8 {{ value() }} }}
+                "
+            );
+            let out = flatten_modules_in(&src, &["other".into(), "dep".into(), "d".into(), "user".into()]).unwrap();
+            assert!(out.contains("fn user__run() -> u8 { other__value() }"), "{out}");
+        }
+    }
+
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
     /// `use core_alloc::alloc::{alloc, dealloc};` beside its own `mod alloc`, whose `alloc::AllocErr` stays its own)
     #[test]
@@ -5698,6 +5717,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
     let mut use_ranges = Vec::new();
+    let mut glob_uses = Vec::new();
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
     let mut named_atomic_imports = LSet::default();
@@ -5754,13 +5774,17 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         let block = block_of[k];
         let lead = use_lead(k);
         for (i, (path, local)) in items.into_iter().enumerate() {
-            if uses_spin_hint && !matches!(local.as_slice(), b"*" | b"_") && !path.is_empty() {
+            if local.as_slice() == b"*" {
+                glob_uses.push((sc, k, path, pub_before(&toks, s, k), lead));
+                continue;
+            }
+            if uses_spin_hint && local.as_slice() != b"_" && !path.is_empty() {
                 sync_uses.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
             if uses_atomic && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
                 explicit_atomic_imports.push((k, path.clone(), local.clone(), selfs.contains(&i)));
             }
-            if local.as_slice() != b"*" && local.as_slice() != b"_" && !path.is_empty() {
+            if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
                 if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| m != usize::MAX) {
                     match close_at.get(&block) {
@@ -6063,32 +6087,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         }
         None
     };
-    // (the globs first, until no more resolve: a `use` may name a module that a later glob brings in)
-    let mut glob_uses: Vec<(usize, usize, Vec<Vec<u8>>, bool, bool)> = vec![];
-    for &(k, e) in &use_ranges {
-        let mut items = vec![];
-        use_walk(&toks, s, k + 1, e, vec![], &mut items);
-        for (path, local) in items {
-            if local.as_slice() == b"*" {
-                glob_uses.push((scope_of(k), k, path, pub_before(&toks, s, k), use_lead(k)));
-            }
-        }
-    }
+    // A use may name a module that another glob or a deferred alias brings into scope.
     let mut done = vec![false; glob_uses.len()];
     loop {
         let mut added = vec![];
         let mut aliases = vec![];
         {
             let names = names_with!(&globs, &no_imports);
-            for (i, (sc, at, path, _, lead)) in glob_uses.iter().enumerate() {
-                if done[i] {
-                    continue;
-                }
-                if let Some(m) = resolve_path(*sc, path, *at, &names, *lead) {
-                    done[i] = true;
-                    added.push(((*sc, m), glob_uses[i].3));
-                }
-            }
             // `use dep::dep as d` can reach the reexport through an explicit alias or a glob.
             repeated_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
@@ -6098,6 +6103,17 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 aliases.push((*at, sc, local.clone(), target));
                 false
             });
+            if aliases.is_empty() {
+                for (i, (sc, at, path, public, lead)) in glob_uses.iter().enumerate() {
+                    if done[i] {
+                        continue;
+                    }
+                    if let Some(m) = resolve_path(*sc, path, *at, &names, *lead) {
+                        done[i] = true;
+                        added.push(((*sc, m), *public));
+                    }
+                }
+            }
         }
         let resolved_alias = !aliases.is_empty();
         for (at, sc, local, target) in aliases {
@@ -6113,6 +6129,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 }
             }
         }
+        if resolved_alias {
+            // An alias can shadow a dependency that a previous glob resolved through.
+            globs.clear();
+            vis.globs.clear();
+            done.fill(false);
+            continue;
+        }
         let before = (globs.len(), vis.globs.len());
         for (g, is_pub) in added {
             if is_pub {
@@ -6122,8 +6145,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 globs.push(g);
             }
         }
-        // A newly visible module alias or glob can resolve another import in the next pass.
-        if !resolved_alias && (globs.len(), vis.globs.len()) == before {
+        if (globs.len(), vis.globs.len()) == before {
             break;
         }
     }
