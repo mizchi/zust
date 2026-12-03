@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796339134817,
+  "lastUpdate": 1796339139218,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -255399,6 +255399,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.7,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5813,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aedd913bbdf2b1afb9b0e97d51da55015b0130e2",
+          "message": "Support eager concat arguments and string patterns (#756)\n\nRefs #83.\n\nExpand literal-producing macros inside concat!, count enclosing eager calls toward the recursion limit, and accept concat! and stringify! as string patterns. Match rustc's numeric literal text and reuse macro names and bare variant lookups on the expansion and pattern paths.\n\nRust test/ui gains two run-pass tests and one check-pass test with no regressions. CI, self-host, Playground, popular crates and KPI checks passed.",
+          "timestamp": "2026-12-04T07:56:56+09:00",
+          "tree_id": "b8ba1bd117e270d69d2c38e203d5ca2bb6b9014f",
+          "url": "https://github.com/mizchi/zust/commit/aedd913bbdf2b1afb9b0e97d51da55015b0130e2"
+        },
+        "date": 1796339138546,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2066,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
             "unit": "tests"
           },
           {
