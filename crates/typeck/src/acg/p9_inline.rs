@@ -233,7 +233,7 @@ impl<'p> Cx<'p> {
             if ty.is_agg() {
                 // (already copied by the caller: use that memory and drop it at the end of the body)
                 self.scopes.last_mut().unwrap().push((name, Loc::Ptr(v), ty));
-                self.own_local(Loc::Ptr(v), ty);
+                self.own_local(Loc::Ptr(v), ty, true);
             } else {
                 self.bind(name, ty, Some(v));
             }
