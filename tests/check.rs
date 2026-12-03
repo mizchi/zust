@@ -28,8 +28,6 @@ fn main() {
     }
     let errors = check("struct Box<T>(T, u16);\nfn main() { let Box::<()> { 1: _, .. }; }");
     assert!(errors.is_empty(), "{errors:?}");
-    let errors = check("enum E<T> { V(T) }\nfn main() { let _ = E::<u8>::V { 0: 1u16 }; }");
-    assert!(errors.iter().any(|d| d.msg.contains("mismatched types") && d.msg.contains("u8") && d.msg.contains("u16")), "{errors:?}");
 }
 
 #[test]

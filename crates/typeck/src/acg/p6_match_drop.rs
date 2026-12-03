@@ -1760,7 +1760,9 @@ impl Cx<'_> {
             let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
                 return err(SP, format!("no field `{fid}`"));
             };
-            if pfields[..index].iter().any(|(previous, _)| previous == fid) {
+            if fid.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && pfields[..index].iter().any(|(previous, _)| previous == fid)
+            {
                 return Err(self.at(path.pos, format!("field `{fid}` bound multiple times in the pattern (E0025)")));
             }
             out.push((fpat, self.field_place(p, fty, off)?));

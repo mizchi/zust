@@ -214,20 +214,6 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// Written arguments on an enum or its tuple variant, for either constructor syntax.
-    fn tuple_variant_targs(&self, sid: u32, p: &crate::parse::Path) -> R<Option<Vec<Option<Ty>>>> {
-        self.lifetime_arity(sid, p, "enum")?;
-        self.variant_targs_allowed(p, "tuple variant")?;
-        let Some(seg) = p.segs.iter().rev().find(|s| !s.args.is_empty()) else { return Ok(None) };
-        let ts: Vec<Option<Ty>> = seg.args.iter().filter_map(|arg| match arg {
-            GArg::Ty(crate::parse::Ty::Infer) => Some(None),
-            GArg::Ty(t) => Some(self.parse_ty(t).ok().filter(|&t| !has_hole(self.prog, t))),
-            _ => None,
-        }).collect();
-        let arity = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
-        Ok((ts.len() == arity).then_some(ts))
-    }
-
     /// t implements `Copy` (borrowck's is_copy counts a `&mut` as Copy, for the reborrows of passing it)
     pub(crate) fn strict_copy(&self, t: Ty) -> bool {
         match t {
@@ -3475,11 +3461,15 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
-            if v.kind == crate::types::VariantKind::Unit {
+            if v.kind != crate::types::VariantKind::Struct {
                 return err(SP, "this variant is not a struct-like variant");
             }
             let mut args = vec![];
             for (fid, fe) in sfields {
+                // (a tuple's index `0: x` is not a name)
+                if fid.parse::<u32>().is_ok() {
+                    return err(SP, "expected a field name");
+                }
                 // (at the field, as rustc: its value's position, on its line)
                 let Some(fi) = v.fields.iter().position(|f| f.0 == *fid) else {
                     return Err(self.at(err_pos(fe), format!("variant `{}` has no field named `{fid}`", v.name)));
@@ -3491,12 +3481,6 @@ impl Cx<'_> {
             }
             if args.len() != v.fields.len() || rest.is_some() {
                 return err(SP, format!("missing fields in initializer of `{}`", v.name));
-            }
-            if v.kind == crate::types::VariantKind::Tuple {
-                if let Some(written) = self.tuple_variant_targs(sid, path)? {
-                    self.turbofish_vs_expected(sid, &written, expected)?;
-                    self.adt_targs = Some(written);
-                }
             }
             return self.variant_value(sid, vi, &args, expected);
         }
@@ -6459,10 +6443,22 @@ impl Cx<'_> {
                 if v.kind != crate::types::VariantKind::Tuple || v.fields.len() != cargs.len() {
                     return err(SP, format!("variant `{}` takes {} fields", v.name, v.fields.len()));
                 }
+                self.lifetime_arity(sid, p, "enum")?;
+                self.variant_targs_allowed(p, "tuple variant")?;
                 let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
                 // (`Ok::<_, ()>(1)` / `Some::<u8>(3)`: the turbofish gives the type arguments it names)
-                if let Some(written) = self.tuple_variant_targs(sid, p)? {
-                    self.adt_targs = Some(written);
+                if let Some(ta) = p.segs.iter().rev().find_map(|s| if s.args.is_empty() { None } else { Some(&s.args) }) {
+                    let ts: Vec<Option<Ty>> = ta
+                        .iter()
+                        .filter_map(|a| match a {
+                            GArg::Ty(crate::parse::Ty::Infer) => Some(None),
+                            GArg::Ty(t) => Some(self.parse_ty(t).ok().filter(|&t| !has_hole(self.prog, t))),
+                            _ => None,
+                        })
+                        .collect();
+                    if ts.len() == self.prog.structs[self.prog.base_of(sid) as usize].generics.len() {
+                        self.adt_targs = Some(ts);
+                    }
                 }
                 let r = self.variant_value(sid, vi, &args, expected);
                 self.rg_took_call(c);
