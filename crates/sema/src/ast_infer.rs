@@ -749,8 +749,14 @@ impl Inf<'_> {
         let args = p.segs.iter().rev().find(|s| !s.args.is_empty())?;
         let mut ts = vec![];
         for a in &args.args {
-            if let GArg::Ty(t) = a {
-                ts.push(self.parse_ty(t)?);
+            match a {
+                GArg::Ty(t) => ts.push(self.parse_ty(t)?),
+                // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
+                GArg::Const(e) => {
+                    let syn = crate::ast_types::const_arg_syn(e).ok()?;
+                    ts.push(self.prog.resolve_env(&syn, self.env).ok()?);
+                }
+                _ => {}
             }
         }
         let base = self.prog.base_of(sid);
@@ -2279,7 +2285,12 @@ impl Inf<'_> {
                 let v = if let Some((sid, vi)) = self.variant_by(p) {
                     self.adt_ctor(sid, Some(vi), args)
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
-                    self.adt_ctor(sid, None, args)
+                    // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
+                    let v = self.adt_ctor(sid, None, args);
+                    if p.segs.last().is_some_and(|s| !s.args.is_empty()) && let Some(t) = self.variant_turbofish(p, sid) {
+                        self.unify_written(v, t);
+                    }
+                    v
                 } else if let Some(sid) = self.struct_by_turbofish(p) {
                     // (`S::<u32> { t: 1 }`: the instance the turbofish writes)
                     let v = self.adt_ctor(sid, None, args);
