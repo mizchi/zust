@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796292227467,
+  "lastUpdate": 1796292231532,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -239426,6 +239426,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8455de2fea192ef80d3e74683e4e056f867a73ce"
         },
         "date": 1796289508064,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2050,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1631,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c4dd386551827e960bc32a192d6de3d7e2b0a6b",
+          "message": "Keep crate-named macro reexports out of module alias expansion (#706)\n\n* Keep crate-named macro reexports out of module alias expansion\n\n* Resolve same-name module reexports before flattening\n\n* Resolve deferred module aliases with glob imports\n\n* Reevaluate glob imports when deferred module aliases resolve",
+          "timestamp": "2026-12-03T18:54:38+09:00",
+          "tree_id": "adc69ba12b5ddec750693ef58ae13a2beec25c03",
+          "url": "https://github.com/mizchi/zust/commit/1c4dd386551827e960bc32a192d6de3d7e2b0a6b"
+        },
+        "date": 1796292230935,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
