@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796325656151,
+  "lastUpdate": 1796325660553,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -250195,6 +250195,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2053,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5782,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c4da6d3cec5377500d8a26edc8ed2db3deff18e",
+          "message": "#84: support numeric fields in tuple struct patterns (#735)\n\n* #84: support numeric fields in tuple struct patterns\n\n* Resolve types of brace-form tuple variants and Box patterns\n\n* Keep numeric field support focused on patterns and tuple structs",
+          "timestamp": "2026-12-04T04:08:59+09:00",
+          "tree_id": "717ed28c9972ba10eea90d62ee5da11174c23967",
+          "url": "https://github.com/mizchi/zust/commit/1c4da6d3cec5377500d8a26edc8ed2db3deff18e"
+        },
+        "date": 1796325659872,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2055,
             "unit": "tests"
           },
           {
