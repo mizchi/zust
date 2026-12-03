@@ -5166,7 +5166,10 @@ impl Cx<'_> {
                         t => self.prog.tn(t),
                     };
                     let name = format!("{owner}::{m}");
-                    self.trait_candidate_where(&name, tr0.unwrap_or(""), |i| self.self_fits(i, t))
+                    // (of the trait's arguments the call has first, as a struct's above: `impl Pick<bool> for u8` beside
+                    // `impl Pick<u8> for u8`)
+                    self.trait_candidate_where(&name, tr0.unwrap_or(""), |i| self.self_fits(i, t) && !self.impl_targs_differ(i, &args))
+                        .or_else(|| self.trait_candidate_where(&name, tr0.unwrap_or(""), |i| self.self_fits(i, t)))
                         .or_else(|| self.prog.index.get(&name).copied().filter(|&i|
                             self.prog.sigs[i as usize].impl_trait.is_none() && !self.prog.tdb.user.contains(tr0.unwrap_or(""))))
                 }
@@ -8464,8 +8467,9 @@ impl Cx<'_> {
                         t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..))
                     })
                 };
-                // (and under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)
-                if keep_path || self.path_call_by_self_bound(&tr, &ms) {
+                // (and under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound.
+                // Not with a `&dyn Tr<T>` receiver, which the method call's vtable answers)
+                if keep_path || (self.path_call_by_self_bound(&tr, &ms) && !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0])) {
                     return None;
                 }
                 if let Some(ds) = self.prog.traits.get(&tr) {
