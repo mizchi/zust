@@ -1185,7 +1185,7 @@ impl Session {
             };
             // (`use core::debug_assert as safety_assert;`: the alias's calls as the std macro's own, as a file's load
             // does (load_file_in). The `extern crate` items keep their places before the first byte it changed)
-            match crate::macros::std_macro_aliases(s) {
+            match crate::macros::std_macro_aliases(s, true) {
                 Some(t) => {
                     let same = s.bytes().zip(t.bytes()).take_while(|(a, b)| a == b).count();
                     externs.retain(|(p, x)| p + x.len() <= same);

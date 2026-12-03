@@ -310,7 +310,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         Err(e) => return Err(format!("{display}: {e}")),
     }
     // (`use core::debug_assert as safety_assert;`: the calls of the alias as the std macro's own)
-    if let Some(s) = crate::macros::std_macro_aliases(changed.as_deref().unwrap_or(&raw)) {
+    if let Some(s) = crate::macros::std_macro_aliases(changed.as_deref().unwrap_or(&raw), map.inputs.len() == 1) {
         changed = Some(s);
     }
     let src: &str = changed.as_deref().unwrap_or(&raw);

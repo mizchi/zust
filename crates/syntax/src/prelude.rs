@@ -2778,13 +2778,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
-    if sc.has(".len()") {
+    let mut range_len = false;
+    if need.contains("len") && sc.has(".len()") {
         if sc.has("Range<") {
             need.insert("ExactSizeIterator");
         } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
             // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`
             // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable. The ranges' impls alone)
             need.insert("__range_len");
+            range_len = true;
         }
     }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
@@ -3332,7 +3334,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // Iterator's (default) methods only when Iterator is used (the max of `a.max(b)` does not look them up)
             if let ItemKind::TraitMember(h) = it.kind {
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
-                if !iter_lib && is_iterator_trait(h as usize) && !(need.contains("__range_len") && gated_trait(h as usize) == Some("ExactSizeIterator")) {
+                if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
                 }
                 // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
@@ -3352,7 +3354,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (declarations of Hash / Hasher and so on only when the trait's name is needed: not by names like `fn write`)
                 if let Some(tn) = gated_trait(h as usize) {
                     // (ExactSizeIterator also for a range's `len` alone)
-                    let wanted = need.contains(tn) || (tn == "ExactSizeIterator" && need.contains("__range_len"));
+                    let wanted = need.contains(tn) || (range_len && tn == "ExactSizeIterator");
                     if !wanted || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes")) {
                         continue;
                     }
