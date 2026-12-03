@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-03, 7a44272<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-03, 1c4da6d<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -35,7 +35,7 @@ same run.
 | name resolution | <!-- ui:resolve -->91.4% (32 / 35) | <!-- cf:resolve -->80.9% (152 / 188) | a `::name` path in edition 2018 is a crate's even beside a module of that name (`mod std` and `use ::std::io`) ([uniform-paths/basic](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/uniform-paths/basic.rs)) |
 | imports, `use` | <!-- ui:imports -->93.2% (82 / 88) | <!-- cf:imports -->67.5% (85 / 126) | |
 | statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->100.0% (20 / 20) | <!-- cf:statics -->66.7% (12 / 18) | |
-| structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->91.0% (81 / 89) | <!-- cf:structs,structs-enums -->95.4% (62 / 65) | |
+| structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->92.1% (82 / 89) | <!-- cf:structs,structs-enums -->95.4% (62 / 65) | |
 | parser | <!-- ui:parser -->92.9% (92 / 99) | <!-- cf:parser -->88.7% (669 / 754) | |
 | closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->87.0% (167 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->87.1% (122 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->93.2% (41 / 44) | <!-- cf:derives,deriving -->75.6% (34 / 45) | |
@@ -295,7 +295,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>rfcs</code>: 41 failing (pass tests 68 / 85 · compile-fail 63 / 87)</summary>
+<details><summary><code>rfcs</code>: 40 failing (pass tests 69 / 85 · compile-fail 63 / 87)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -305,7 +305,7 @@ at no annotated line. Each reason links to some of the tests.
 | run | mismatched types: expected `…`, found `…` | 2 | [rfc-1857-stabilize-drop-order/drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1857-stabilize-drop-order/drop-order.rs), [rfc-3348-c-string-literals/basic.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-3348-c-string-literals/basic.rs) |
 | run | no method named `…` found for `…` | 2 | [rfc-1789-as-cell/from-mut.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-1789-as-cell/from-mut.rs), [rfc-2091-track-caller/file-is-nul-terminated.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2091-track-caller/file-is-nul-terminated.rs) |
 | check | `…` doesn't implement `…` | 1 | [rfc-2361-dbg-macro/dbg-macro-ref-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2361-dbg-macro/dbg-macro-ref-impl.rs) |
-| | 14 other reasons | 14 | |
+| | 13 other reasons | 13 | |
 
 </details>
 
@@ -386,7 +386,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>array-slice-vec</code>: 20 failing (pass tests 42 / 58 · compile-fail 16 / 20)</summary>
+<details><summary><code>array-slice-vec</code>: 19 failing (pass tests 43 / 58 · compile-fail 16 / 20)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -396,7 +396,7 @@ at no annotated line. Each reason links to some of the tests.
 | run | array length must be a literal or a const | 2 | [huge-largest-array.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/huge-largest-array.rs), [vec-fixed-length.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/vec-fixed-length.rs) |
 | build | cannot find constant `…` | 1 | [large-zst-array-compilation-time-68010.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/large-zst-array-compilation-time-68010.rs) |
 | check | no method named `…` found for `…` | 1 | [infer_array_len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/array-slice-vec/infer_array_len.rs) |
-| | 6 other reasons | 6 | |
+| | 5 other reasons | 5 | |
 
 </details>
 
@@ -1044,19 +1044,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>structs-enums</code>: 7 failing (pass tests 52 / 58 · compile-fail 16 / 17)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| run | run: panicked: assertion `…` failed | 2 | [align-enum.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/align-enum.rs), [nonzero-enum.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/nonzero-enum.rs) |
-| fail | accepted: no error reported | 1 | [issue-2718-a.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/issue-2718-a.rs) |
-| run | cannot find struct or variant | 1 | [struct-aliases.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/struct-aliases.rs) |
-| run | expected an identifier (found `…`) | 1 | [numeric-fields.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/numeric-fields.rs) |
-| run | run: panicked: assertion failed: is_aligned_to(&*large, 0x10000) | 1 | [align-struct.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/align-struct.rs) |
-| run | run: panicked: assertion failed: mem::size_of::<Box<i32>>() == mem::size_of::<Nullable<Box<i32>>>() | 1 | [enum-layout-optimization.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/enum-layout-optimization.rs) |
-
-</details>
-
 <details><summary><code>transmute</code>: 7 failing (pass tests 4 / 4 · compile-fail 4 / 11)</summary>
 
 | kind | reason | tests | examples |
@@ -1162,6 +1149,18 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>structs-enums</code>: 6 failing (pass tests 53 / 58 · compile-fail 16 / 17)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| run | run: panicked: assertion `…` failed | 2 | [align-enum.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/align-enum.rs), [nonzero-enum.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/nonzero-enum.rs) |
+| fail | accepted: no error reported | 1 | [issue-2718-a.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/issue-2718-a.rs) |
+| run | cannot find struct or variant | 1 | [struct-aliases.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/struct-aliases.rs) |
+| run | run: panicked: assertion failed: is_aligned_to(&*large, 0x10000) | 1 | [align-struct.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/align-struct.rs) |
+| run | run: panicked: assertion failed: mem::size_of::<Box<i32>>() == mem::size_of::<Nullable<Box<i32>>>() | 1 | [enum-layout-optimization.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/enum-layout-optimization.rs) |
+
+</details>
+
 <details><summary><code>threads-sendsync</code>: 6 failing (pass tests 52 / 58 · compile-fail 1 / 1)</summary>
 
 | kind | reason | tests | examples |
@@ -1235,7 +1234,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x10a0e2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0xd3b72a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
