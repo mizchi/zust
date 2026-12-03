@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796341308305,
+  "lastUpdate": 1796341313195,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -158164,6 +158164,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 197.879,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "29ccc6755ee72e3d00b3a7966e63de7a8fa27d40",
+          "message": "Support trait object upcasts along non-generic supertraits (#760)\n\nRefs #2 and #87.\n\nUse vtable offsets to select the method layout of a non-generic supertrait. Support callable trait upcasts with matching signatures and preserve a numeric Box receiver's type when the clone is coerced to a trait object.\n\nRust test/ui gains seven run-pass cases, one build-pass case, and one compile-fail case. CI and KPI passed with no previously passing cases lost.",
+          "timestamp": "2026-12-04T08:35:29+09:00",
+          "tree_id": "8fd98f45ec4a0a4625a38bee14fe7db39f227ba3",
+          "url": "https://github.com/mizchi/zust/commit/29ccc6755ee72e3d00b3a7966e63de7a8fa27d40"
+        },
+        "date": 1796341312443,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.401,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.985,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.931,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.502,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.327,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.143,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.521,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 252.958,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.48,
             "unit": "MiB"
           }
         ]
