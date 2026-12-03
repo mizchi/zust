@@ -5,17 +5,6 @@ use crate::acg::clif::{AbiParam, Signature, TrapCode, types};
 use crate::ir::{Block, IntCC, StackSlot, Value};
 use lit::Lit;
 
-/// 式がこの種類のリテラルか
-fn lit_kind<F: Fn(&Lit) -> bool>(e: &Expr, f: F) -> bool {
-    match e {
-        Expr::Lit(t, _) => match lit::lit(t) {
-            Some(l) => f(&l),
-            None => false,
-        },
-        _ => false,
-    }
-}
-
 /// ループのラベル (syn の `l.name.ident` と同じく `'` を除く)
 fn label_name(l: &Option<String>) -> Option<String> {
     l.as_ref().map(|s| s.trim_start_matches('\'').to_string())
@@ -1413,12 +1402,6 @@ impl Cx<'_> {
                 let lp = const_lit_pat(self.prog, pat).unwrap();
                 self.pat_test(&lp, p, fail)
             }
-            Pat::Lit(l) if matches!(&**l, Expr::Macro(path, ..) if path.literal_macro_name().is_some()) => {
-                let Expr::Macro(path, group, span) = &**l else { unreachable!() };
-                let text = lit_macro_text(path.literal_macro_name().unwrap(), group).map_err(|e| self.at(span.start, e))?;
-                let literal = Pat::Lit(Box::new(Expr::Lit(format!("{text:?}"), span.start)));
-                self.pat_test(&literal, p, fail)
-            }
             // (`G::<5> => ..` with `struct G<const N: usize>;`: a unit struct's pattern, checked against the value's
             // type (through references) and always matching)
             Pat::Path(path) if path.segs.last().is_some_and(|s| !s.args.is_empty()) && self.variant_on(path, p.ty()).is_none() => {
@@ -1554,9 +1537,9 @@ impl Cx<'_> {
                 Ok(())
             }
             // バイト列のパターン (`match w { b"pub" => .. }`、w: &[u8] / &[u8; N]): 長さと中身で比べる
-            Pat::Lit(l) if lit_kind(l, |x| matches!(x, Lit::ByteStr(_))) => {
+            Pat::Lit(l) if matches!(&**l, Expr::Lit(t, _) if t.starts_with("b\"") || t.starts_with("br\"") || t.starts_with("br#")) => {
                 let Expr::Lit(text, _) = &**l else { unreachable!() };
-                let Some(Lit::ByteStr(bs)) = lit::lit(text) else { unreachable!() };
+                let Some(Lit::ByteStr(bs)) = lit::lit(text) else { return err(expr_start(l), "invalid byte string literal") };
                 // (the program's: a literal of a reference's type takes no reference off (rustc's match ergonomics), so a
                 // `&&[u8]` or a `&mut [u8; N]` is another type (E0308))
                 if self.user_code && !matches!(p.ty(), Ty::Ref(false, Ty::Slice(Ty::U8) | Ty::Array(Ty::U8, _))) {
@@ -1589,7 +1572,7 @@ impl Cx<'_> {
                 Ok(())
             }
             // 文字列のパターン (`match s { "add" => .. }`): &str (と &&str) の中身で比べる
-            Pat::Lit(l) if lit_kind(l, |x| matches!(x, Lit::Str(_))) => {
+            Pat::Lit(l) if matches!(&**l, Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#")) => {
                 let Expr::Lit(text, _) = &**l else { unreachable!() };
                 let sref = Ty::Ref(false, intern(Ty::Str));
                 // (the program's: no reference is taken off a `&&str` (E0308), as for a byte string)
@@ -1612,6 +1595,12 @@ impl Cx<'_> {
                 let cond = self.eq_at(v.unwrap(), c.unwrap(), sref, SP)?;
                 self.require(cond, fail);
                 Ok(())
+            }
+            Pat::Lit(l) if matches!(&**l, Expr::Macro(path, ..) if path.literal_macro_name().is_some()) => {
+                let Expr::Macro(path, group, span) = &**l else { unreachable!() };
+                let text = lit_macro_text(path.literal_macro_name().unwrap(), group).map_err(|e| self.at(span.start, e))?;
+                let literal = Pat::Lit(Box::new(Expr::Lit(format!("{text:?}"), span.start)));
+                self.pat_test(&literal, p, fail)
             }
             _ => {
                 let (p, _) = self.pat_deref(p, BindMode::Move);
