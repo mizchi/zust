@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340933942,
+  "lastUpdate": 1796340937829,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256502,6 +256502,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2067,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5818,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "962d1a8f246badb20d49ec91bbb1a608ab759353",
+          "message": "Evaluate indexed values and pointer constants in static initializers (#759)\n\nRefs #80.\n\nUse the constant index evaluator in the static data writer, follow named function pointer constants to emit relocations, and evaluate needs_drop on concrete types in data initializers.\n\nRust test/ui gains three run-pass cases without regressions. CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:28:01+09:00",
+          "tree_id": "39833a5430f859661e525cc63588ba6dca35c0ec",
+          "url": "https://github.com/mizchi/zust/commit/962d1a8f246badb20d49ec91bbb1a608ab759353"
+        },
+        "date": 1796340937344,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2070,
             "unit": "tests"
           },
           {
