@@ -4811,12 +4811,12 @@ impl Cx<'_> {
                 self.turbofish_arg_kind(sig, first + i, a)?;
                 let ty = match a {
                     // (`f::<true>()`: a bool const argument, which the parser reads as a type path)
-                    GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => self.prog.resolve_env(&crate::ast_types::bool_arg(t).unwrap(), &self.env).or_else(|er| err(SP, er))?,
+                    GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|er| err(SP, er))?,
                     GArg::Ty(t) => self.parse_ty(t)?,
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
                         let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
-                        self.prog.resolve_env(&ts, &self.env).or_else(|er| err(SP, er))?
+                        self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
@@ -5888,14 +5888,14 @@ impl Cx<'_> {
         }
         // (`env::set_var` / `env::remove_var`: unsafe from edition 2024, safe before it, as std's; before it, the
         // `deprecated_safe_2024` lint's where the program denies it)
-        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && (self.prog.edition >= 2024 || self.prog.deny_deprecated_safe) {
+        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && (self.edition() >= 2024 || self.prog.deny_deprecated_safe) {
             let n = self.prog.names[id as usize].as_str();
             if let Some(shown) = match n {
                 "__exr_env_set_var" => Some("set_var"),
                 "__exr_env_remove_var" => Some("remove_var"),
                 _ => None,
             } {
-                if self.prog.edition < 2024 {
+                if self.edition() < 2024 {
                     return err(pos, format!("call to deprecated safe function `{shown}` is unsafe and requires unsafe block"));
                 }
                 return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));

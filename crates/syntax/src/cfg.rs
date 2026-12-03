@@ -24,6 +24,8 @@ pub struct CfgSet {
     /// the crate's edition, for what its tokens mean (2021's reserved prefixes: lexer::unknown_prefix). 0: unknown,
     /// and nothing edition-dependent is checked
     pub edition: u16,
+    /// Byte ranges of dependency macro definitions in the expansion input and their editions.
+    pub macro_editions: Vec<(usize, usize, u16)>,
 }
 
 impl CfgSet {

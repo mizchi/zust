@@ -2777,6 +2777,7 @@ fn part15_whole_variable_captures() {
     let d = check_ed(src, 2018);
     assert!(d.len() == 1 && d[0].0 == 7, "{d:?}");
     assert_eq!(check_ed(src, 2021), vec![]);
+    assert_eq!(check_ed("struct Foo { read: u8, write: u8 }\nimpl Foo { fn apply(&mut self) { Some(1).map(|n| { self.write = self.read + n; }); } }\nfn main() {}\n", 2015), vec![]);
     assert_eq!(check_ed("fn f() {\n    let x: Vec<()> = Vec::new();\n    || {\n        || {\n            x.len()\n        }\n    };\n}\nfn main() {}\n", 2015), vec![]);
 }
 

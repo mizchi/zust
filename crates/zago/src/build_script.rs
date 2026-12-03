@@ -22,7 +22,7 @@ use crate::toml;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zust_core::session::{CrateSpec, Options, Session};
+use zust_core::session::{CrateSpec, Options, Session, parse_edition};
 
 type R<T> = Result<T, String>;
 
@@ -308,6 +308,7 @@ impl<'a> Runner<'a> {
                 root: lib.path.clone(),
                 display: lib.path.display().to_string(),
                 lib: true,
+                edition: Some(parse_edition(&lib.edition)?),
                 deps,
                 aliases,
                 features: self.r.nodes[&m].features.iter().cloned().collect(),
@@ -327,6 +328,7 @@ impl<'a> Runner<'a> {
             root: script.to_path_buf(),
             display: script.display().to_string(),
             lib: false,
+            edition: Some(parse_edition(&pk.edition)?),
             deps,
             aliases,
             // (the package's features: cargo compiles build.rs with them too)

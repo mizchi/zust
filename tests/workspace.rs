@@ -163,6 +163,7 @@ fn exe_moved_between_crates_relinks() {
         root: dir.join(format!("{name}.rs")),
         display: format!("{name}.rs"),
         lib: false,
+        edition: None,
         deps: vec![],
         aliases: vec![],
         features: vec![],
@@ -307,6 +308,7 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
         root: dir.join(format!("{name}.rs")),
         display: format!("{name}.rs"),
         lib,
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -715,6 +717,7 @@ fn main() {
         root: dir.join(root),
         display: root.to_string(),
         lib: deps.is_empty(),
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -792,6 +795,7 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
             root: dir.join(format!("{name}.rs")),
             display: format!("{name}.rs"),
             lib: true,
+            edition: None,
             deps: vec![],
             aliases: vec![],
             features: vec![],
@@ -829,6 +833,7 @@ fn check_workspace_with_overlay_and_only() {
         root: dir.join(root),
         display: root.to_string(),
         lib,
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -945,6 +950,7 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
         root: dir.join("app.rs"),
         display: "app.rs".to_string(),
         lib: false,
+        edition: None,
         deps: vec![],
         aliases: vec![],
         features: vec![],
@@ -958,4 +964,51 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
     let r = s.build_workspace(&[spec], &dir.join("t"));
     assert!(r.is_err(), "a bare trait object accepted at 2021");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_uses_the_edition_of_each_crate() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
+    std::fs::write(dir.join("legacy.rs"), r#"
+pub type Object<'a> = &'a std::fmt::Debug;
+pub fn one(_: &std::fmt::Debug) -> u8 { 1 }
+pub fn two(object: Object<'_>) -> u8 {
+    let _: &std::fmt::Debug = object;
+    2
+}
+#[macro_export]
+macro_rules! count_patterns {
+    ($a:pat | $b:pat) => { 3u8 };
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, r#"
+fn main() {
+    let debug: &dyn std::fmt::Debug = &0u8;
+    println!("{} {} {}", legacy::one(debug), legacy::two(debug), legacy::count_patterns!(Some(_) | None));
+}
+"#).unwrap();
+    let mut crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, edition: 2018, ..Default::default() });
+    let target = dir.join("t");
+    let check = s.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty()), "{check:?}");
+    s.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("1 2 3\n", Some(0)), "{err}");
+
+    crates[0].edition = Some(2024);
+    let err = s.build_workspace(&crates, &target).unwrap_err();
+    assert!(err.contains("legacy"), "{err}");
+    let single = "fn allowed(_: &std::fmt::Debug) {}\nfn main() {}\n";
+    assert!(s.check(single).is_empty());
+
+    crates[0].edition = Some(2015);
+    std::fs::write(&app, "fn wrong(_: &std::fmt::Debug) {}\nfn main() {}\n").unwrap();
+    let check = s.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[0].errors.is_empty(), "{check:?}");
+    assert!(check[1].errors.iter().any(|e| e.contains("Debug")), "{check:?}");
 }

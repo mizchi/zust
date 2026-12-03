@@ -380,11 +380,11 @@ impl Cx<'_> {
             }
             ts.push(match a {
                 GArg::Ty(crate::parse::Ty::Infer) => None,
-                GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.prog.resolve_env(&crate::ast_types::bool_arg(t).unwrap(), &self.env).or_else(|e| err(SP, e))?),
+                GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|e| err(SP, e))?),
                 GArg::Ty(t) => Some(self.parse_ty(t)?).filter(|&t| !has_hole(self.prog, t)),
                 GArg::Const(e) => {
                     let syn = crate::ast_types::const_arg_syn(e).or_else(|e| err(SP, e))?;
-                    Some(self.prog.resolve_env(&syn, &self.env).or_else(|e| err(SP, e))?)
+                    Some(self.resolve_body_ty(&syn).or_else(|e| err(SP, e))?)
                 }
                 _ => continue,
             });
@@ -5482,8 +5482,8 @@ impl Cx<'_> {
         let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s) else {
             return Err(format!("`dyn {s}` is not a function type"));
         };
-        let ps = ps.iter().map(|t| self.prog.resolve_env(t, &self.env)).collect::<R<Vec<Ty>>>()?;
-        Ok((ps, self.prog.resolve_env(&r, &self.env)?))
+        let ps = ps.iter().map(|t| self.resolve_body_ty(t)).collect::<R<Vec<Ty>>>()?;
+        Ok((ps, self.resolve_body_ty(&r)?))
     }
 
     /// A call `f(x)` of a value that is not a function: a closure (or a reference to one) or `&dyn Fn`

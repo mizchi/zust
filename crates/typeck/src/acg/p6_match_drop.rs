@@ -1936,10 +1936,10 @@ impl Cx<'_> {
                     return Err(self.ref_mut_through_shared());
                 }
                 // (a binding by value of the default binding mode by reference, which `mut` resets (edition 2021))
-                let reset = !*by_ref && matches!(mode, BindMode::Ref(_)) && *mutable && self.prog.edition < 2024;
+                let reset = !*by_ref && matches!(mode, BindMode::Ref(_)) && *mutable && self.edition() < 2024;
                 let mode = match mode {
                     _ if *by_ref => BindMode::Ref(*mutable),
-                    BindMode::Ref(m) if *mutable && self.prog.edition < 2024 => {
+                    BindMode::Ref(m) if *mutable && self.edition() < 2024 => {
                         // (a value that is not Copy is moved out of the reference the pattern matched through, a `&mut`
                         // too, which is_copy takes for Copy as it does every reference: `let (mut r,) = &(&mut n,);`)
                         if !borrowck::is_copy(self.prog, p.ty(), 0) || holds_mut_ref(self.prog, p.ty(), 0) {
@@ -2196,7 +2196,7 @@ impl Cx<'_> {
                         Ty::Ref(_, Ty::Array(_, n)) => Some(*n as usize),
                         _ => None,
                     };
-                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.prog.edition < 2024, arr_n) {
+                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.edition() < 2024, arr_n) {
                         if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) && pre.len() + post.len() <= n {
                             let k = n - pre.len() - post.len();
                             let at = Ty::Array(intern(elem), k as _);
@@ -2234,10 +2234,11 @@ impl Cx<'_> {
                     self.bind(rname.clone(), Ty::Ref(m, intern(Ty::Slice(intern(elem)))), Some(fat));
                     // (in an `x @ sub`, how it binds, as pat_bind notes the other bindings (at_conflict): `ref mut a @
                     // [ref b @ ..]`)
+                    let edition = self.edition();
                     if let Some(top) = self.at_binds.last_mut() {
                         // (`mut rest @ ..` where the default binding mode is by reference: by value again before
                         // edition 2024, as an identifier's binding is)
-                        let kind = if *by_ref || (matches!(mode, BindMode::Ref(_)) && !(*mutable && self.prog.edition < 2024)) {
+                        let kind = if *by_ref || (matches!(mode, BindMode::Ref(_)) && !(*mutable && edition < 2024)) {
                             AtBind::Ref(m)
                         } else if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) {
                             AtBind::Copy

@@ -757,6 +757,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
+    item_editions: Vec<u16>,
+    alias_editions: FxMap<String, u16>,
     /// The source writes a lifetime in a path's generic arguments (regions::src_path_lts)
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
@@ -1979,8 +1981,13 @@ impl Program {
     /// (sums: the build rewrites a few of them for itself (`impl Alias`, closures of one name) and puts them back
     /// before it returns, so the caller's are as they were; only those are copied)
     pub fn build_with_edition(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool) -> R<Program> {
+        Self::build_with_item_editions(items, sums, need_main, user, edition, deny_bare, vec![])
+    }
+
+    /// Like build_with_edition, also accepting the edition of each item in a mixed-edition workspace.
+    pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool, item_editions: Vec<u16>) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, deny_bare);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, deny_bare, item_editions);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -1989,7 +1996,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool, item_editions: Vec<u16>) -> R<Program> {
         let sums: &[Summary] = &*sums_mut;
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
         //  when it would be, so not under `--test`. First, as it was when the summary reported it)
@@ -2063,6 +2070,8 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
+            item_editions,
+            alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
             path_lts: false,
             deny_unused_alloc: false,
@@ -2226,6 +2235,9 @@ impl Program {
                 // std's (resolve_with))
                 if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
+                    if !p.item_editions.is_empty() {
+                        p.alias_editions.insert(n.clone(), p.edition_of_item(si, edition));
+                    }
                     if !sm.adt_defaults.is_empty() {
                         p.add_alias_defaults(n, &sm.adt_defaults);
                     }
@@ -2567,6 +2579,7 @@ impl Program {
             if sm.assocs.is_empty() || !of_trait {
                 continue;
             }
+            p.edition = p.edition_of_item(ii, edition);
             for (k, a) in sm.assocs.iter().enumerate() {
                 if syn_has_app(&a.self_ty, &p.aliases) || syn_has_app(&a.value, &p.aliases) {
                     continue;
@@ -2618,6 +2631,7 @@ impl Program {
             if sm.assocs.is_empty() || !of_trait {
                 continue;
             }
+            p.edition = p.edition_of_item(ii, edition);
             for (k, a) in sm.assocs.iter().enumerate() {
                 if early.contains(&(ii, k)) {
                     continue;
@@ -2761,6 +2775,7 @@ impl Program {
         // The types of consts / statics
         let mut k = 0;
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
+            p.edition = p.edition_of_item(ii, edition);
             for (n, t, e) in &sm.consts {
                 if anon_const(n) {
                     if ii < user && !matches!(t, TySyn::Prim(Ty::Unit)) {
@@ -2826,6 +2841,7 @@ impl Program {
         // Associated types (first, since they resolve `Self::Item` in fn signatures)
         let early: FxSet<(usize, usize)> = early.into_iter().collect();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
+            p.edition = p.edition_of_item(ii, edition);
             for (k, a) in sm.assocs.iter().enumerate() {
                 // (registered above)
                 if early.contains(&(ii, k)) {
@@ -2865,6 +2881,7 @@ impl Program {
         // (twice: a value may name one read again here)
         for _ in 0..2 {
             for &(at, ii, k) in &reread {
+                p.edition = p.edition_of_item(ii, edition);
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
                 if let Ok(v) = p.resolve_g(&a.value, &gn) {
@@ -2911,6 +2928,7 @@ impl Program {
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
         let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
+            p.edition = p.edition_of_item(ii, edition);
             let first = p.names.len() as u32;
             let cnames: Vec<String> = sm.closures.iter().map(|c| format!("{}::call", c.name)).collect();
             let fns = sm
@@ -3374,6 +3392,7 @@ impl Program {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
+            p.edition = p.edition_of_item(ii, edition);
             // A concrete implementation can overlap an unbounded blanket.
             if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
                 let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
@@ -4184,7 +4203,20 @@ impl Program {
         }
         p.multi_trait_methods = multi;
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
+        p.edition = edition;
         Ok(p)
+    }
+
+    fn edition_of_item(&self, item: usize, default: u16) -> u16 {
+        self.item_editions.get(item).copied().unwrap_or(default)
+    }
+
+    #[inline]
+    pub fn edition_of_fn(&self, id: u32) -> u16 {
+        if self.item_editions.is_empty() {
+            return self.edition;
+        }
+        self.item_of.get(id as usize).copied().flatten().map_or(self.edition, |item| self.edition_of_item(item as usize, self.edition))
     }
 
     /// Whether discarding a value of type t needs drop glue (Box / `impl Drop` / types holding them)
@@ -6630,21 +6662,29 @@ impl Program {
 
     /// TySyn → Ty. Names in generics become type parameters
     pub fn resolve_g(&self, t: &TySyn, generics: &[&str]) -> R<Ty> {
-        self.resolve_with(t, &|n| {
+        self.resolve_g_edition(t, generics, self.edition)
+    }
+
+    fn resolve_g_edition(&self, t: &TySyn, generics: &[&str], edition: u16) -> R<Ty> {
+        self.resolve_with_edition(t, &|n| {
             generics
                 .iter()
                 .position(|g| *g == n)
                 .map(|i| Ty::Param(i as u8))
-        })
+        }, edition)
     }
 
     /// Asks names to resolve a name first, then looks up struct names
     fn resolve_with(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> R<Ty> {
-        let r = |t: &TySyn| self.resolve_with(t, names);
+        self.resolve_with_edition(t, names, self.edition)
+    }
+
+    fn resolve_with_edition(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>, edition: u16) -> R<Ty> {
+        let r = |t: &TySyn| self.resolve_with_edition(t, names, edition);
         Ok(match t {
             TySyn::Prim(t) => *t,
-            TySyn::Ref(m, inner) => Ty::Ref(*m, intern(self.bare_dyn(inner, names).unwrap_or_else(|| r(inner))?)),
-            TySyn::Ptr(m, inner) => Ty::Ptr(*m, intern(self.bare_dyn(inner, names).unwrap_or_else(|| r(inner))?)),
+            TySyn::Ref(m, inner) => Ty::Ref(*m, intern(self.bare_dyn(inner, names, edition).unwrap_or_else(|| r(inner))?)),
+            TySyn::Ptr(m, inner) => Ty::Ptr(*m, intern(self.bare_dyn(inner, names, edition).unwrap_or_else(|| r(inner))?)),
             TySyn::Slice(inner) => Ty::Slice(intern(r(inner)?)),
             TySyn::Str => Ty::Str,
             // (its type parameters marked, the types it names as written: see dyn_canon)
@@ -6791,18 +6831,19 @@ impl Program {
                 }
                 if let Some((g, t)) = self.aliases.get(n) {
                     if g.is_empty() {
-                        return self.resolve_with(t, names);
+                        let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                        return self.resolve_with_edition(t, names, alias_edition);
                     }
                     // (every parameter with a default: `Bytes` for `type Bytes<T = u8>`, as `Bytes<>`)
                     if self.alias_fills(n, 0) {
-                        return self.resolve_with(&TySyn::App(n.clone(), vec![]), names);
+                        return r(&TySyn::App(n.clone(), vec![]));
                     }
                 }
                 match self.struct_index.get(n) {
                     Some(&id) if self.structs[id as usize].generics.is_empty() => Ty::Struct(id),
                     // (every parameter with a default: `W` for `struct W<T = u8>`, as `W<>`)
                     Some(&id) if self.struct_defaults.get(&id).is_some_and(|ds| ds.iter().all(Option::is_some)) => {
-                        return self.resolve_with(&TySyn::App(n.clone(), vec![]), names);
+                        return r(&TySyn::App(n.clone(), vec![]));
                     }
                     Some(_) => return Err(format!("missing generics for `{n}`")),
                     // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
@@ -6840,12 +6881,13 @@ impl Program {
                 }
             }
             TySyn::App(n, args) if n == "Box" && args.len() == 1 && !self.struct_index.contains_key(n) => {
-                Ty::Box(intern(self.bare_dyn(&args[0], names).unwrap_or_else(|| r(&args[0]))?))
+                Ty::Box(intern(self.bare_dyn(&args[0], names, edition).unwrap_or_else(|| r(&args[0]))?))
             }
             // An alias with type parameters (`type R<T> = Result<T, String>;`), those left out taking their defaults
             // (`type Result<T, E = Error>` used as `Result<()>`)
             TySyn::App(n, args) if self.aliases.get(n).is_some_and(|a| a.0.len() == args.len() || self.alias_fills(n, args.len())) => {
                 let (g, t) = self.aliases[n].clone();
+                let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
                     self.fill_defaults(&g, &self.alias_defaults[n], &mut vals)?;
@@ -6860,10 +6902,10 @@ impl Program {
                     && m == n
                     && let Some(&id) = self.struct_index.get(n)
                 {
-                    let bvals = bargs.iter().map(|a| self.resolve_with(a, &sub)).collect::<R<Vec<Ty>>>()?;
+                    let bvals = bargs.iter().map(|a| self.resolve_with_edition(a, &sub, alias_edition)).collect::<R<Vec<Ty>>>()?;
                     return Ok(Ty::Struct(self.instantiate(id, bvals)?));
                 }
-                return self.resolve_with(&t, &sub);
+                return self.resolve_with_edition(&t, &sub, alias_edition);
             }
             // (`Result<T>` that is not an alias of the program's: `std::io::Result` imported by name, Err the prelude's IoError)
             TySyn::App(n, args) if n == "Result" && args.len() == 1 => {
@@ -10306,8 +10348,8 @@ impl Program {
 
     /// A trait's name written as a type behind a pointer before the 2021 edition (`Box<X>`, `&A<T>`): its trait object,
     /// as `dyn X` / `dyn A<T>`. None for any other type
-    fn bare_dyn(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> Option<R<Ty>> {
-        if self.edition >= 2021 {
+    fn bare_dyn(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>, edition: u16) -> Option<R<Ty>> {
+        if edition >= 2021 {
             return None;
         }
         let (n, args): (&String, &[TySyn]) = match t {
@@ -10328,7 +10370,7 @@ impl Program {
         }
         let mut src = vec![];
         for a in args {
-            let t = match self.resolve_with(a, names) {
+            let t = match self.resolve_with_edition(a, names, edition) {
                 Ok(t) => t,
                 Err(e) => return Some(Err(e)),
             };
@@ -10549,7 +10591,7 @@ impl Program {
                 .map(|(n, t)| {
                     Ok((
                         n.clone(),
-                        this.resolve_g(t, &gnames)
+                        this.resolve_g_edition(t, &gnames, this.edition_of_item(*ii, this.edition))
                             .map_err(|e| format!("{line}:1: {e}"))?,
                     ))
                 })
@@ -10680,12 +10722,16 @@ impl Program {
     }
 
     pub fn resolve_env(&self, t: &TySyn, env: &TyEnv) -> R<Ty> {
-        self.resolve_with(t, &|n| {
+        self.resolve_env_edition(t, env, self.edition)
+    }
+
+    pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {
+        self.resolve_with_edition(t, &|n| {
             if n == "Self" {
                 return env.self_ty.or(env.self_sid.map(Ty::Struct));
             }
             env.params.iter().find(|p| p.0 == n).map(|p| p.1)
-        })
+        }, edition)
     }
 
     /// Method `name` of struct `sid`

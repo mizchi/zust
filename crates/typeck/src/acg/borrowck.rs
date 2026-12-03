@@ -4090,7 +4090,7 @@ impl Cx<'_> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
-        let m = if self.prog.edition >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
+        let m = if self.edition() >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
         Some(1 << 63 | m)
     }
 
@@ -4295,20 +4295,24 @@ impl Cx<'_> {
         // borrows `self`, which conflicts with `self.thing.bar(..)`'s `&mut` (nll/issue-51268.rs). A unique borrow
         // through a `&mut` variable (`|| self.n += 1`) stays of `*self`: it needs no `mut self`. In a closure's body,
         // a variable the closure holds by reference is `*x` of its reference (nll/issue-40510-4.rs))
-        if self.prog.edition < 2021 {
+        if self.edition() < 2021 {
             let base = self.bk.locals[l as usize].via_ref as usize;
+            // Merge reads into a unique reborrow when the closure also writes through the reference.
+            // Otherwise a shorter read of the binding takes precedence and is mistaken for a mutable borrow of it.
+            let reborrow = matches!(t, Ty::Ref(true, _))
+                && paths.iter().any(|(p, _, mode, _)| p.local == l && *mode == CapMode::RefMut && p.proj.get(base) == Some(&Proj::Deref(false)))
+                && !muts.iter().chain(&calls).any(|p| p.local == l && p.proj.len() <= base);
             for (p, pt, mode, _) in &mut paths {
                 if p.local != l || p.proj.len() < base || (base == 1 && p.proj[0] != Proj::Deref(false)) {
                     continue;
                 }
-                let uniq = (*mode == CapMode::RefMut && p.proj.get(base) == Some(&Proj::Deref(false))) as usize;
-                if p.proj.len() > base + uniq {
-                    p.proj.truncate(base + uniq);
-                    *pt = match (uniq, t) {
-                        (0, _) => Some(t),
-                        (_, Ty::Ref(_, i)) => Some(*i),
-                        _ => None,
-                    };
+                if reborrow && matches!(*mode, CapMode::Ref | CapMode::RefMut) {
+                    p.proj.truncate(base);
+                    p.proj.push(Proj::Deref(false));
+                    *pt = if let Ty::Ref(_, inner) = t { Some(*inner) } else { None };
+                } else if p.proj.len() > base {
+                    p.proj.truncate(base);
+                    *pt = Some(t);
                 }
             }
         }

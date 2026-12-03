@@ -125,7 +125,7 @@ impl Cx<'_> {
         if big {
             return err(SP, format!("`{name}`: const argument {} is too large", k + 1));
         }
-        match self.prog.resolve_env(&ts, &self.env).or_else(|er| err(SP, er))? {
+        match self.resolve_body_ty(&ts).or_else(|er| err(SP, er))? {
             Ty::Array(_, n) => Ok(n),
             _ => err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
         }

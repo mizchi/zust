@@ -253,6 +253,7 @@ enum ExpectedSite {
 }
 
 struct Inf<'p> {
+    edition: u16,
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
@@ -398,6 +399,7 @@ fn infer_block(
     ordered_arguments: bool,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
+    let edition = root.map_or(prog.edition, |(id, _)| prog.edition_of_fn(id));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut as_targets = |g: &[(String, Vec<String>)]| {
@@ -429,6 +431,7 @@ fn infer_block(
         .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
         .map(|r| r.0);
     let mut s = Inf {
+        edition,
         s: Solver::new(prog, env),
         pending: vec![],
         keep: vec![],
@@ -519,7 +522,7 @@ fn infer_block(
                 let f = crate::parse::parse_file(&format!("type __B = {x};")).ok()?;
                 let Some(crate::parse::ItemKind::Type(_, _, _, Some(t))) = f.items.first().map(|i| &i.kind) else { return None };
                 let ts = crate::ast_types::tysyn(t, None).ok()?;
-                prog.resolve_env(&ts, env).ok().filter(|t| !prog.has_param(*t))
+                prog.resolve_env_edition(&ts, env, edition).ok().filter(|t| !prog.has_param(*t))
             })
             .collect();
         if let ([t], Some(&v)) = (&targets[..], pvars.get(k + recv as usize)) {
@@ -622,7 +625,7 @@ impl Inf<'_> {
     /// 書かれた型 (`Self` は env から)
     fn parse_ty(&self, t: &PTy) -> Option<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?;
-        self.prog.resolve_env(&ts, self.env).ok()
+        self.prog.resolve_env_edition(&ts, self.env, self.edition).ok()
     }
 
     fn strip_refs_ty(mut t: Ty) -> Ty {
@@ -792,7 +795,7 @@ impl Inf<'_> {
                 // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
                 GArg::Const(e) => {
                     let syn = crate::ast_types::const_arg_syn(e).ok()?;
-                    ts.push(self.prog.resolve_env(&syn, self.env).ok()?);
+                    ts.push(self.prog.resolve_env_edition(&syn, self.env, self.edition).ok()?);
                 }
                 _ => {}
             }

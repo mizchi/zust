@@ -33,6 +33,7 @@ enum Bind {
 struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
+    edition: u16,
 }
 
 /// rustc's fragment specifiers
@@ -48,8 +49,6 @@ thread_local! {
     /// A matcher's fragment that a token rustc does not allow after it follows (`$e:expr +`): the fragment as
     /// written, `$e:expr`, and rustc's message; the driver finds its place in the source
     pub static BAD_FOLLOW: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
-    /// Whether a `pat` fragment matches `a | b` (edition 2021 on): `|` cannot follow one then
-    pub static PAT_WITH_OR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 thread_local! {
@@ -1101,9 +1100,9 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 /// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
 #[cold]
 #[inline(never)]
-fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>, edition: u16) -> Option<String> {
+fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) -> Option<String> {
     let args: Vec<TokenTree> = TokenStream::from_str(text.get(a..b)?).ok()?.into_iter().collect();
-    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, edition)).max()?;
+    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
         TokenTree::Group(g) => match g.delimiter() {
@@ -1129,7 +1128,7 @@ pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
 
 pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
     let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
-    let rules = parse_rules(definition).ok()?;
+    let rules = parse_rules(definition, edition).ok()?;
     FRAG_FATAL.with(|fatal| {
         let previous = fatal.take();
         let selected = rules.iter().position(|r| fatal.get().is_none() && match_pat(&r.pat, &args, &mut HashMap::default(), edition));
@@ -1813,7 +1812,7 @@ fn dollar_bracket(ts: TokenStream) -> bool {
     })
 }
 
-fn parse_rules(inner: &str) -> Result<Vec<Rule>, String> {
+fn parse_rules(inner: &str, edition: u16) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
@@ -1843,14 +1842,14 @@ fn parse_rules(inner: &str) -> Result<Vec<Rule>, String> {
             BAD_DEF.with(|c| c.set(true));
         }
         // (`($e:expr +)`: a token after a fragment that rustc does not allow there)
-        if let Err(e) = check_follow(&pat, &[], PAT_WITH_OR.with(|c| c.get())) {
+        if let Err(e) = check_follow(&pat, &[], edition >= 2021) {
             bad_follow(e);
         }
         // (`$[..]` in the body: macro_def_err places rustc's error)
         if dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false) });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), edition });
         j += 4;
         if let Some(TokenTree::Punct(p)) = body.get(j) {
             if p.as_char() == ';' {
@@ -2212,7 +2211,7 @@ fn calls_only(body: &str) -> bool {
 /// 1. `macro_rules!` の定義を集めて消す (関数の本体や `mod m { .. }` の中の定義も)
 /// `first` gets, for each name, the offset of its first definition (usize::MAX when one is `#[macro_export]`: a path
 /// to it works anywhere in the crate)
-fn collect_defs(text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>) -> Result<(), String> {
+fn collect_defs(text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>, edition_at: &dyn Fn(usize) -> u16) -> Result<(), String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, _) = brackets(b, &toks);
@@ -2242,7 +2241,7 @@ fn collect_defs(text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut 
             }
             let ge = close[i + 3];
             let name = String::from_utf8_lossy(tk(i + 2)).into_owned();
-            let rules = parse_rules(&text[toks[i + 3].2..toks[ge].1])?;
+            let rules = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition_at(toks[i].1))?;
             macros.insert(name.clone(), rules);
             // `#[macro_export]` などの属性も消す (all of them: `#[macro_export] #[doc(hidden)] macro_rules! m`)
             let mut st = toks[i].1;
@@ -2785,6 +2784,12 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
         return Ok(None);
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
+    let edition_at = |origins: &ExpansionOrigins, offset| {
+        let Some(cfg) = cfg.filter(|c| !c.macro_editions.is_empty()) else { return edition };
+        let offset = origins.source_offset(offset);
+        cfg.macro_editions.iter().find(|&&(start, end, _)| start <= offset && offset < end)
+            .map_or(edition, |&(_, _, edition)| edition)
+    };
     let mut origins = ExpansionOrigins::default();
     let mut text = rename_shadowed_macros(src, &mut origins, None).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
@@ -2800,7 +2805,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             }
         }
     }
-    collect_defs(&mut text, &mut macros, Some(&mut first))?;
+    collect_defs(&mut text, &mut macros, Some(&mut first), &|at| edition_at(&origins, at))?;
     let exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -2848,14 +2853,14 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src);
-            collect_defs(&mut text, &mut macros, None)?;
+            collect_defs(&mut text, &mut macros, None, &|at| edition_at(&origins, at))?;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
         let mut pm_done = !pms.is_empty() && pm_items(&mut text, pms, env, cfg, &mut first, &mut origins)?;
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src);
-            collect_defs(&mut text, &mut macros, None)?;
+            collect_defs(&mut text, &mut macros, None, &|at| edition_at(&origins, at))?;
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -2993,7 +2998,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
                     FRAG_FATAL.with(|c| c.set(None));
                     for r in rules {
                         let mut binds = HashMap::default();
-                        if match_pat(&r.pat, &args, &mut binds, edition) {
+                        if match_pat(&r.pat, &args, &mut binds, r.edition) {
                             let mut body = String::new();
                             transcribe_h(&r.body, &binds, &mut body)?;
                             found = Some(body);
@@ -3018,7 +3023,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             let Some(body) = body else {
                 // (rustc's "no rules expected `!`", at the furthest token a rule's leading literal tokens reach: the
                 // `//!` a `(#[$m:meta])` rule cannot take)
-                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules, edition) {
+                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules) {
                     return Err(e);
                 }
                 let (line, col) = pos();
@@ -3341,7 +3346,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false) });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), edition: 2021 });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -3390,7 +3395,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     for round in 0..=depth_limit {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src);
-            collect_defs(&mut text, &mut macros, None)?;
+            collect_defs(&mut text, &mut macros, None, &|_| 2021)?;
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
