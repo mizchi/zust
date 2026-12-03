@@ -4591,7 +4591,7 @@ impl<T> IntoIter<T> {
         let mut v: Vec<T> = Vec::new();
         let mut k = self.i;
         while k < self.v.len {
-            v.push(unsafe { (*self.v.ptr.add(k)).clone() });
+            v.push(unsafe { <T as Clone>::clone(&*self.v.ptr.add(k)) });
             k += 1;
         }
         IntoIter { v, i: 0 }
