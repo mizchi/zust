@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796339624477,
+  "lastUpdate": 1796339629363,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -157480,6 +157480,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.117,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82d4f942138f98a8dc37f0bdb6a210af8bdecd34",
+          "message": "Compute size and alignment from raw pointer metadata (#757)\n\nRefs #80.\n\nLower size_of_val_raw and align_of_val_raw using the sized pointee's layout or the dynamically sized pointee's metadata. Check the unsafe context and preserve pointer coercions.\n\nRust test/ui gains consts/const-size_of_val-align_of_val.rs with no regressions. All CI and KPI checks passed.",
+          "timestamp": "2026-12-04T08:04:57+09:00",
+          "tree_id": "d91e50f41c5c2aaca69d4e12c75d51fb478e985e",
+          "url": "https://github.com/mizchi/zust/commit/82d4f942138f98a8dc37f0bdb6a210af8bdecd34"
+        },
+        "date": 1796339628852,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.535,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.334,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.259,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.216,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.142,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.626,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.172,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 294.838,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.211,
             "unit": "MiB"
           }
         ]
