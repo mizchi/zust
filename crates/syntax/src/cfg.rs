@@ -1068,6 +1068,12 @@ mod tests {
             "fn main() {}\n#[cfg(any())] type Hidden = unsafe extern \"C\" fn(u8, args: ..., u8);",
             "fn main() {}\n#[cfg(any())] #[derive(Default)] enum Hidden { #[default = \"x\"] A }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |x| #[track_caller] { x }; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = |#[allow(unused)] x: u8| x; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { match x { S { 0: x, .. } => () } }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { S { x, .. } = s; }",
+            "fn main() {}\n#[cfg(any())] mod Hidden { ::dep::example! {} }",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = S { x: 1 } + ..4; }",
+            "fn main() {}\n#[cfg(any())] fn Hidden(_: impl Trait<Assoc::<>: Clone>) {}",
             "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {
             let mut err = None;

@@ -1548,7 +1548,15 @@ impl Parser {
                 let b = self.block()?;
                 v.push(GArg::Const(Expr::Block(None, false, b)));
             } else {
-                v.push(GArg::Ty(self.ty()?));
+                let arg = self.ty()?;
+                if self.fragment && !self.punct_at(0, "::") && self.is_punct(":")
+                    && let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
+                {
+                    self.i += 1;
+                    v.push(GArg::Bind(path.segs[0].name.clone(), Ty::Impl(self.bounds()?)));
+                } else {
+                    v.push(GArg::Ty(arg));
+                }
             }
             if !self.eat_punct(",") {
                 if self.eat_close_angle() {
@@ -2319,7 +2327,16 @@ impl Parser {
                 }
                 let r = self.eat_ident("ref");
                 let m = self.eat_ident("mut");
-                let n = self.decl_ident()?;
+                let n = match self.tok(0) {
+                    Some(t) if self.fragment && t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
+                        && t.text.bytes().all(|c| c.is_ascii_digit()) =>
+                    {
+                        let name = t.text.clone();
+                        self.i += 1;
+                        name
+                    }
+                    _ => self.decl_ident()?,
+                };
                 // (`Foo { ref x: pat }`: a binding mode is the shorthand's, so no `:` follows it, rustc's "expected `,`"
                 // at the `:`)
                 if (r || m) && self.is_punct(":") && !self.punct_at(1, ":") {
@@ -2804,6 +2821,9 @@ impl Parser {
         } else {
             self.expect_punct("|")?;
             while !self.is_punct("|") {
+                if self.fragment && self.is_punct("#") {
+                    self.attrs()?;
+                }
                 let p = self.pat_no_or()?;
                 let t = if self.eat_punct(":") { Some(self.ty_no_bounds()?) } else { None };
                 ps.push((p, t));
@@ -2824,6 +2844,9 @@ impl Parser {
     }
 
     fn primary_expr(&mut self, ss: bool) -> R<Expr> {
+        if self.fragment && self.punct_at(0, "..") && !self.punct_at(0, "...") {
+            return self.range_expr(ss);
+        }
         let Some(t) = self.tok(0) else { return Err(self.err("expected an expression")) };
         let t = t.clone();
         if self.fragment && t.kind == TokKind::Ident && t.text == "try" && self.peek_is(1, "{") {
@@ -3173,6 +3196,9 @@ impl Parser {
                 }
                 if self.punct_at(0, "..") {
                     self.i += 2;
+                    if self.fragment && self.is_close() {
+                        break;
+                    }
                     base = Some(Box::new(self.expr(true)?));
                     break;
                 }
@@ -3881,6 +3907,9 @@ impl Parser {
     }
 
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
+        if self.fragment && self.punct_at(0, "::") {
+            return self.item_macro();
+        }
         let mut quals = Vec::new();
         loop {
             if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern") || self.fragment && self.peek_ident(1, "async")) {
@@ -4270,16 +4299,20 @@ impl Parser {
                 if quals.iter().any(|q| q == "unsafe") && self.is_open("{") {
                     return Err(self.err("expected an item"));
                 }
-                // `name!(..);` (a macro in item position)
-                let p = self.path(false)?;
-                if !self.eat_punct("!") {
-                    return Err(self.err("expected an item"));
-                }
-                let g = self.group_text()?;
-                self.eat_punct(";");
-                Ok(ItemKind::Macro(p, g))
+                self.item_macro()
             }
         }
+    }
+
+    /// A macro invocation in item position.
+    fn item_macro(&mut self) -> R<ItemKind> {
+        let path = self.path(false)?;
+        if !self.eat_punct("!") {
+            return Err(self.err("expected an item"));
+        }
+        let group = self.group_text()?;
+        self.eat_punct(";");
+        Ok(ItemKind::Macro(path, group))
     }
 }
 
