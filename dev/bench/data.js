@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796341318005,
+  "lastUpdate": 1796341322975,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256903,6 +256903,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5818,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "29ccc6755ee72e3d00b3a7966e63de7a8fa27d40",
+          "message": "Support trait object upcasts along non-generic supertraits (#760)\n\nRefs #2 and #87.\n\nUse vtable offsets to select the method layout of a non-generic supertrait. Support callable trait upcasts with matching signatures and preserve a numeric Box receiver's type when the clone is coerced to a trait object.\n\nRust test/ui gains seven run-pass cases, one build-pass case, and one compile-fail case. CI and KPI passed with no previously passing cases lost.",
+          "timestamp": "2026-12-04T08:35:29+09:00",
+          "tree_id": "8fd98f45ec4a0a4625a38bee14fe7db39f227ba3",
+          "url": "https://github.com/mizchi/zust/commit/29ccc6755ee72e3d00b3a7966e63de7a8fa27d40"
+        },
+        "date": 1796341322263,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2077,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5819,
             "unit": "tests"
           }
         ]
