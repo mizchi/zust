@@ -1448,9 +1448,9 @@ impl Cx<'_> {
                 let two = self.b.ins().iconst(types::I32, 2);
                 self.b.ins().select(uno, two, c)
             }
-            Ty::Ref(_, Ty::Str | Ty::Slice(_)) => {
+            Ty::Ref(_, Ty::Str | Ty::Slice(_)) | Ty::Box(Ty::Str | Ty::Slice(_)) => {
                 let e = match t {
-                    Ty::Ref(_, Ty::Slice(e)) => **e,
+                    Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => **e,
                     _ => Ty::U8,
                 };
                 let pa = self.b.ins().load(PTR, mf(), a, 0);
