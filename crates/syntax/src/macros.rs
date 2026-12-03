@@ -42,6 +42,7 @@ struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
     edition: u16,
+    external: bool,
 }
 
 /// rustc's fragment specifiers
@@ -1139,7 +1140,7 @@ pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
 
 pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
     let args: Vec<_> = TokenStream::from_str(arguments).ok()?.into_iter().collect();
-    let rules = parse_rules(definition, edition).ok()?;
+    let rules = parse_rules(definition, edition, false).ok()?;
     FRAG_FATAL.with(|fatal| {
         let previous = fatal.take();
         let selected = rules.iter().position(|r| fatal.get().is_none() && match_pat(&r.pat, &args, &mut HashMap::default(), edition));
@@ -1905,7 +1906,7 @@ fn dollar_bracket(ts: TokenStream) -> bool {
     })
 }
 
-fn parse_rules(inner: &str, edition: u16) -> Result<Vec<Rule>, String> {
+fn parse_rules(inner: &str, edition: u16, external: bool) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
@@ -1942,7 +1943,7 @@ fn parse_rules(inner: &str, edition: u16) -> Result<Vec<Rule>, String> {
         if dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), edition });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), edition, external });
         j += 4;
         if let Some(TokenTree::Punct(p)) = body.get(j) {
             if p.as_char() == ';' {
@@ -2324,7 +2325,7 @@ fn calls_only(body: &str) -> bool {
 /// to it works anywhere in the crate)
 fn collect_defs(
     text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>,
-    crate_module: Option<&str>, may_have_std_aliases: bool, edition_at: &dyn Fn(usize) -> u16,
+    crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool),
 ) -> Result<(), String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -2360,7 +2361,8 @@ fn collect_defs(
             }
             let ge = close[i + 3];
             let name = String::from_utf8_lossy(tk(i + 2)).into_owned();
-            let rules = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition_at(toks[i].1))?;
+            let (edition, external) = origin_at(toks[i].1);
+            let rules = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition, external)?;
             macros.insert(name.clone(), rules);
             // `#[macro_export]` などの属性も消す (all of them: `#[macro_export] #[doc(hidden)] macro_rules! m`)
             let mut st = toks[i].1;
@@ -3005,16 +3007,19 @@ fn expand_joined(
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
     let macro_editions = cfg.map_or(&[][..], |c| c.macro_editions.as_slice());
-    let edition_at = |origins: &ExpansionOrigins, offset| {
+    let origin_at = |origins: &ExpansionOrigins, offset| {
         if macro_editions.is_empty() {
-            return edition;
+            return (edition, false);
         }
         let offset = match origins.definition_origin(offset) {
             Ok(offset) => offset,
-            Err(edition) => return edition,
+            Err(edition) => {
+                let external = origins.spans.as_ref().is_some_and(|spans| spans.at(offset).context.external);
+                return (edition, external);
+            }
         };
         macro_editions.iter().find(|&&(start, end, _)| start <= offset && offset < end)
-            .map_or(edition, |&(_, _, edition)| edition)
+            .map_or((edition, false), |&(_, _, edition)| (edition, true))
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
@@ -3033,7 +3038,7 @@ fn expand_joined(
         }
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
-    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| edition_at(&origins, at))?;
+    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
     let exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -3081,7 +3086,7 @@ fn expand_joined(
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| edition_at(&origins, at))?;
+            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -3091,7 +3096,7 @@ fn expand_joined(
         }
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| edition_at(&origins, at))?;
+            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -3230,8 +3235,8 @@ fn expand_joined(
                         let mut binds = HashMap::default();
                         if match_pat(&r.pat, &args, &mut binds, r.edition) {
                             let mut body = String::new();
-                            template_context = origins.spans.as_mut().map(|spans| spans.expansion(r.edition));
-                            let input_edition = |at| edition_at(&origins, args_start + at);
+                            template_context = origins.spans.as_mut().map(|spans| spans.expansion(r.edition, r.external));
+                            let input_edition = |at| origin_at(&origins, args_start + at).0;
                             let input_span = |at| origins.spans.as_ref().unwrap().at(args_start + at);
                             let mut editions = (!macro_editions.is_empty() || template_context.is_some()).then(|| DefinitionEditions {
                                 template: r.edition,
@@ -3645,7 +3650,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), edition: 2021 });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), edition: 2021, external: false });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -3695,7 +3700,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| 2021)?;
+            collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false))?;
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
@@ -4515,7 +4520,7 @@ mod env_tests {
                 let close = end + prefix[end..].find(')').unwrap();
                 let first = spans.at(start);
                 let last = spans.at(close);
-                assert_eq!(first.joined_edition(last), expected, "{call}: {prefix} ({first:?} to {last:?})");
+                assert_eq!(first.joined(last).edition, expected, "{call}: {prefix} ({first:?} to {last:?})");
                 assert_eq!(spans.at(prefix.find("following").unwrap()).context.edition, consumer);
                 use crate::parse::{Expr, ItemKind, Stmt, parse_file_with_macro_spans};
                 let parsed = parse_file_with_macro_spans(prefix, &spans, 0).unwrap();
@@ -4527,7 +4532,7 @@ mod env_tests {
                 }
                 let Expr::Call(callee, _) = expr else { panic!("{prefix}") };
                 let Expr::Path(_, path) = &**callee else { panic!("{prefix}") };
-                assert_eq!(path.call_edition, Some(expected), "{call}: {prefix}");
+                assert_eq!(path.call_origin.map(|origin| (origin.edition, origin.external)), Some((expected, expected == definition)), "{call}: {prefix}");
                 assert_eq!(text, expand_cfg(&src, Some(&cfg)).unwrap().unwrap());
             }
         }

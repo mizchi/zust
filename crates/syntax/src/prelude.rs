@@ -1527,6 +1527,12 @@ fn has_fs_copy(source: &str) -> bool {
     crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
 }
 
+fn has_env_mutation(source: &str) -> bool {
+    ["set_var", "remove_var"].iter().any(|name| {
+        crate::lexer::may_have_module_function(source, "env", name) && has_module_function(source, b"env", name.as_bytes())
+    })
+}
+
 #[inline]
 fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
@@ -2748,13 +2754,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.insert("__exr_fs_copy");
     }
-    if sc.has("env::") {
+    let env_path = sc.has("env::");
+    if env_path {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
-        if sc.has("set_var") || sc.has("remove_var") {
-            // (and the formatting of their panics' messages, the key and the value by `{:?}`)
-            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
-            need.extend(FMT_NAMES.iter().copied());
-        }
+    }
+    // A declarative macro can write the path as `std :: env :: set_var`.
+    let env_mutation = if env_path {
+        sc.has("set_var") || sc.has("remove_var")
+    } else {
+        sc.any_pre("env_mutation", &["set_var", "remove_var"], &has_env_mutation)
+    };
+    if env_mutation {
+        need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
+        need.extend(FMT_NAMES.iter().copied());
     }
     if sc.has("process::exit") {
         need.insert("process_exit");

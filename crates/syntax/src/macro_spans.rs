@@ -4,6 +4,13 @@
 pub(crate) struct Context {
     pub edition: u16,
     pub expansion: u32,
+    pub external: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallOrigin {
+    pub edition: u16,
+    pub external: bool,
 }
 
 #[cfg(test)]
@@ -14,7 +21,7 @@ mod tests {
     fn edits_keep_the_origins_of_retained_interface_tokens() {
         let src = "use std::println as print;\nfn discard() { 2; }\npub fn retain<T>() { print!(\"hi\"); env(); }\n";
         let mut spans = MacroSpans::new(2024);
-        let template = spans.expansion(2021);
+        let template = spans.expansion(2021, true);
         let discarded = src.find('2').unwrap();
         spans.replace(discarded, 1, 1, [(0, template.into())]);
         let body = src.find("print!(").unwrap();
@@ -50,24 +57,24 @@ impl From<Context> for TokenOrigin {
 }
 
 impl TokenOrigin {
-    /// The edition of a span formed from two tokens. When the original contexts
+    /// The origin of a span formed from two tokens. When the original contexts
     /// differ, the template occurrences can place both tokens in the same expansion.
-    pub fn joined_edition(self, end: Self) -> u16 {
+    pub fn joined(self, end: Self) -> Context {
         let a = self.context;
         let b = end.context;
         if a == b {
-            return b.edition;
+            return b;
         }
         if end.metavariable == Some(a) {
-            return a.edition;
+            return a;
         }
         if self.metavariable == Some(b) {
-            return b.edition;
+            return b;
         }
         if let Some(template) = self.metavariable.filter(|&m| end.metavariable == Some(m)) {
-            return template.edition;
+            return template;
         }
-        if a.expansion == 0 { b.edition } else { a.edition }
+        if a.expansion == 0 { b } else { a }
     }
 }
 
@@ -83,7 +90,7 @@ pub struct MacroSpans {
 impl MacroSpans {
     pub fn new(edition: u16) -> Self {
         Self {
-            root: Context { edition, expansion: 0 }.into(),
+            root: Context { edition, expansion: 0, external: false }.into(),
             changes: Vec::new(),
             next_expansion: 1,
         }
@@ -101,10 +108,10 @@ impl MacroSpans {
         }
     }
 
-    pub fn has_other_edition(&self) -> bool {
-        let same_edition = |context: Context| context.edition == self.root.context.edition;
+    pub fn has_macro_context(&self) -> bool {
+        let changes_semantics = |context: Context| context.external || context.edition != self.root.context.edition;
         self.changes.iter().any(|&(_, origin)| {
-            !same_edition(origin.context) || origin.metavariable.is_some_and(|context| !same_edition(context))
+            changes_semantics(origin.context) || origin.metavariable.is_some_and(changes_semantics)
         })
     }
 
@@ -125,7 +132,7 @@ impl MacroSpans {
             context: remap(origin.context),
             metavariable: origin.metavariable.map(remap),
         };
-        let root = Context { edition, expansion: 0 }.into();
+        let root = Context { edition, expansion: 0, external: false }.into();
         self.changes.push((start, source.map_or(root, |source| remap_origin(source.at(0)))));
         if let Some(source) = source {
             self.changes.extend(source.changes.iter().filter(|&&(at, _)| 0 < at && at < len).map(|&(at, origin)| {
@@ -155,10 +162,10 @@ impl MacroSpans {
         result
     }
 
-    pub(crate) fn expansion(&mut self, edition: u16) -> Context {
+    pub(crate) fn expansion(&mut self, edition: u16, external: bool) -> Context {
         let expansion = self.next_expansion;
         self.next_expansion += 1;
-        Context { edition, expansion }
+        Context { edition, expansion, external }
     }
 
     /// Remap a stream of non-overlapping replacements in the original text.

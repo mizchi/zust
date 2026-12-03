@@ -1089,7 +1089,7 @@ macro_rules! assertion {
             ("hoisted", "fixtures::hoisted!()", definition),
             ("assertion", "fixtures::assertion!()", definition),
         ] {
-            std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    let _ = std::env::var(\"ZUST_MACRO_TEST\");\n    {invocation};\n}}\n")).unwrap();
+            std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    {invocation};\n}}\n")).unwrap();
             let target = dir.join(kind);
             for _ in 0..2 {
                 let check = session.check_workspace(&crates, &target, vec![]).unwrap();
@@ -1107,6 +1107,24 @@ macro_rules! assertion {
             } else {
                 build.unwrap_or_else(|e| panic!("{kind}: {e}"));
                 session.build_workspace(&crates, &target).unwrap();
+            }
+        }
+    }
+    for consumer in [2021, 2024] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition=2021\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (invocation, should_error) in [
+            ("fixtures::template!()", false),
+            ("fixtures::forward!(std::env::set_var(\"ZUST_MACRO_TEST\", \"example\"))", true),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!("#![deny(deprecated_safe_2024)]\nfn main() {{ {invocation}; }}\n")).unwrap();
+            let check = session.check_workspace(&crates, &dir.join("deny-lint"), vec![]).unwrap();
+            assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{check:?}");
+            if should_error {
+                let error = if consumer == 2021 { "deprecated safe function" } else { "E0133" };
+                assert!(check[1].errors.iter().any(|e| e.contains(error)), "{check:?}");
+            } else {
+                assert!(check[1].errors.is_empty(), "{check:?}");
             }
         }
     }

@@ -11165,7 +11165,7 @@ impl Program {
         if n < 2 || (n > 2 && self.strip_mods_p(&PPath::of(p)).is_none_or(|q| q.segs.len() != 2)) {
             return None;
         }
-        let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_edition: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
+        let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
         let ts = crate::ast_types::tysyn(&ty, Some(&TySyn::Named("Self".into()))).ok()?;
         self.resolve_env(&ts, env).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
@@ -13727,7 +13727,7 @@ pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate
     // (i128::MIN has no positive literal to negate)
     if v == i128::MIN {
         let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-        return Expr::Path(None, crate::parse::Path { call_edition: None, global: false, segs: vec![seg("i128"), seg("MIN")], pos });
+        return Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg("i128"), seg("MIN")], pos });
     }
     if v < 0 {
         Expr::Paren(Box::new(Expr::Unary("-".into(), Box::new(Expr::Lit(format!("{}{sfx}", -v), pos)), Default::default())))

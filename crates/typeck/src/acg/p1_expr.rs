@@ -252,9 +252,9 @@ impl Cx<'_> {
         let (m, pre) = p.segs.split_last()?;
         let ty = match q {
             None if pre.len() == 2 && pre.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(n, _)| *n == pre[0].name) => {
-                crate::parse::Ty::Path(None, crate::parse::Path { call_edition: None, global: false, segs: pre.to_vec(), pos: p.pos })
+                crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: pre.to_vec(), pos: p.pos })
             }
-            Some(q) if pre.len() >= 2 => crate::parse::Ty::Path(Some(Box::new(q.clone())), crate::parse::Path { call_edition: None, global: p.global, segs: pre.to_vec(), pos: p.pos }),
+            Some(q) if pre.len() >= 2 => crate::parse::Ty::Path(Some(Box::new(q.clone())), crate::parse::Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos }),
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
@@ -6035,7 +6035,7 @@ impl Cx<'_> {
         // make, `Clone::clone(&x)`, as the type inference reads it (#153))
         if let Expr::Path(None, p) = &**func {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { call_edition: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
             }
@@ -6087,7 +6087,7 @@ impl Cx<'_> {
                         && p.segs[1..k].iter().all(|s| s.args.is_empty() && s.name.starts_with(|c: char| c.is_ascii_lowercase()))
                         && self.prog.struct_index.contains_key(p.segs[k].name.as_str())
                 }) {
-                    let np = crate::parse::Path { call_edition: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+                    let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
                     return self.expr(ne, expected);
                 }
@@ -6218,7 +6218,7 @@ impl Cx<'_> {
                                 None
                             };
                             if let Some(Ok(Expr::Path(q, tp))) = src.map(|s| crate::parse::parse_expr(&s)) {
-                                let ne = self.keep_expr(Expr::Call(Box::new(Expr::Path(q, crate::parse::Path { call_edition: None, pos: p.pos, ..tp })), cargs.clone()));
+                                let ne = self.keep_expr(Expr::Call(Box::new(Expr::Path(q, crate::parse::Path { call_origin: None, pos: p.pos, ..tp })), cargs.clone()));
                                 return self.expr(ne, expected);
                             }
                         }
@@ -6330,8 +6330,8 @@ impl Cx<'_> {
                 if ty.name == "str" && ty.args.is_empty() && !p.global && !m.name.starts_with("from_") {
                     let receiver = self.peek(first);
                     if matches!(receiver, Some(Ty::Ref(..))) && self.callee(func).is_none() {
-                        let q = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: vec![ty.clone()], pos: p.pos });
-                        let mp = Path { call_edition: None, global: false, segs: vec![m.clone()], pos: p.pos };
+                        let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
+                        let mp = Path { call_origin: None, global: false, segs: vec![m.clone()], pos: p.pos };
                         if let Some(e) = self.builtin_ufcs(&q, &mp, first, &cargs[1..]) {
                             let e = self.keep_expr(e);
                             return self.expr(e, expected);
@@ -6540,7 +6540,7 @@ impl Cx<'_> {
                 }
             } else if n >= 2 && !p.segs[n - 2].args.is_empty() {
                 let seg = p.segs[n - 2].clone();
-                let ty = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: vec![seg], pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 let st = self.parse_ty(&ty)?;
                 self.seg_self = Some(st);
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
@@ -6561,7 +6561,7 @@ impl Cx<'_> {
                 // `T::dec(r)` (T a concrete type in the instance): the generic impl's type arguments from Self (not
                 // from a struct's defaults: `W::new(5u64)` of `struct W<T = u8>` infers them)
                 let seg = p.segs[0].clone();
-                let ty = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: vec![seg], pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             } else if n >= 3
                 && qs.is_none()
@@ -6571,7 +6571,7 @@ impl Cx<'_> {
                 // `P::E::inject(&())` (P::E an associated type of a type parameter, a concrete type in the instance,
                 // `Fam<usize>`): the generic impl's type arguments from that type, as of `T::dec(r)`
                 // (normalize-under-binder/issue-62529-1)
-                let ty = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             }
         }

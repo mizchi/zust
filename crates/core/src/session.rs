@@ -17725,7 +17725,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if has_impl || prog.has_param(t) {
                 return None;
             }
-            let tt = crate::parse::path_text(&crate::parse::Path { call_edition: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
+            let tt = crate::parse::path_text(&crate::parse::Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
             return Some(format!("the trait bound `{text}: {tt}` is not satisfied (E0277)"));
         };
         if s.name == "Self" {
@@ -17824,7 +17824,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if bounds.iter().any(gives) {
             return None;
         }
-        let t = crate::parse::path_text(&crate::parse::Path { call_edition: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
+        let t = crate::parse::path_text(&crate::parse::Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
         Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
     }
     fn has_fnptr(t: &crate::types::TySyn) -> bool {
@@ -18077,7 +18077,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     if let Expr::Path(None, p) = e {
                         if let [ty @ .., last] = p.segs.as_slice() {
                             if !ty.is_empty() && ty.last().is_some_and(|s| !s.args.is_empty()) {
-                                let q = PTy::Path(None, crate::parse::Path { call_edition: None, global: false, segs: ty.to_vec(), pos: p.pos });
+                                let q = PTy::Path(None, crate::parse::Path { call_origin: None, global: false, segs: ty.to_vec(), pos: p.pos });
                                 found = adt_fnptr_item_error(prog, sums, src, items, user, &q, &last.name, &lts).map(|m| (p.pos, m));
                             }
                         }

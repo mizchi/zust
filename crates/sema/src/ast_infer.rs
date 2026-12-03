@@ -180,7 +180,7 @@ fn ident(p: &Path) -> Option<&str> {
 }
 
 fn path1(name: &str) -> Path {
-    Path { call_edition: None, global: false, segs: vec![seg(name)], pos: Default::default() }
+    Path { call_origin: None, global: false, segs: vec![seg(name)], pos: Default::default() }
 }
 
 fn seg(name: &str) -> crate::parse::Seg {
@@ -208,7 +208,7 @@ pub fn ufcs_ref_recv(a0: &Expr, kind: Option<bool>) -> Expr {
 pub fn flatten_into_iter(recv: &Expr, s: &str) -> Expr {
     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
     let segs = vec![seg(s), seg("into_iter")];
-    let f = Expr::Path(None, crate::parse::Path { call_edition: None, global: false, segs, pos: Default::default() });
+    let f = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs, pos: Default::default() });
     mcall(mcall(recv.clone(), "map", vec![f]), "flatten", vec![])
 }
 
@@ -2948,7 +2948,7 @@ impl Inf<'_> {
         // make, `Clone::clone(&x)` (#153))
         if let Expr::Path(None, p) = f {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { call_edition: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 // (kept to the end of the inference: the call records its callee's address, read after it)
                 let ki = self.keep.len();
                 self.keep.push(vec![tail]);
@@ -3100,7 +3100,7 @@ impl Inf<'_> {
                 let ty: Option<PTy> = match q {
                     Some(t) => Some((**t).clone()),
                     None if rest.len() == 2 && rest[0].name != "Default" => {
-                        Some(PTy::Path(None, Path { call_edition: None, global: false, segs: vec![rest[0].clone()], pos: Default::default() }))
+                        Some(PTy::Path(None, Path { call_origin: None, global: false, segs: vec![rest[0].clone()], pos: Default::default() }))
                     }
                     None => None,
                 };

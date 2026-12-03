@@ -2074,7 +2074,7 @@ impl Session {
                         dd.push_str(&defs[j]);
                     }
                     let dep_edition = crates[j].edition.unwrap_or(self.opts.edition);
-                    if dd.len() > start && dep_edition != edition {
+                    if dd.len() > start {
                         macro_editions.push((start, dd.len(), dep_edition));
                     }
                     if let Some(p) = &crates[j].proc_macro {
@@ -2165,10 +2165,12 @@ impl Session {
                 }
                 let pkey = key_hex(kh.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
-                let edition = crates[i].edition.unwrap_or(self.opts.edition);
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
+                let needs_lint_context = !macro_editions.is_empty()
+                    && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
+                let track_macro_spans = mixed || needs_lint_context;
                 // The text cache format does not encode macro span provenance.
-                let cache_expansion = !self.opts.no_cache && !mixed;
+                let cache_expansion = !self.opts.no_cache && !track_macro_spans;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
                 if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
@@ -2200,12 +2202,14 @@ impl Session {
                     let dep_offset = full.len();
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
-                    cfg.macro_editions = macro_editions.into_iter()
-                        .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))
-                        .collect();
+                    if track_macro_spans {
+                        cfg.macro_editions = macro_editions.into_iter()
+                            .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))
+                            .collect();
+                    }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                    let expanded = if mixed {
+                    let expanded = if track_macro_spans {
                         crate::macros::expand_with_spans(&full, &cfg, &pms, crate_module).map(|(expanded, origins)| {
                             spans = Some(origins);
                             expanded
@@ -2255,7 +2259,7 @@ impl Session {
                     origins.truncate(exp.len());
                 }
                 let mut map = map;
-                map.macro_spans = spans.filter(crate::macro_spans::MacroSpans::has_other_edition);
+                map.macro_spans = spans.filter(crate::macro_spans::MacroSpans::has_macro_context);
                 let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());

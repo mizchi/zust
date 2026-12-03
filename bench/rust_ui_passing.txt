@@ -5859,6 +5859,7 @@ compile-fail	or-patterns/multiple-pattern-typo.rs
 compile-fail	or-patterns/nested-undelimited-precedence.rs
 compile-fail	or-patterns/or-patterns-binding-type-mismatch.rs
 check-pass	or-patterns/or-patterns-default-binding-modes.rs
+compile-fail	or-patterns/or-patterns-syntactic-fail-2018.rs
 compile-fail	or-patterns/or-patterns-syntactic-fail.rs
 run-pass	or-patterns/or-patterns-syntactic-pass-2021.rs
 check-pass	or-patterns/or-patterns-syntactic-pass.rs
