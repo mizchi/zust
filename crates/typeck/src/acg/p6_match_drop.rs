@@ -1413,6 +1413,12 @@ impl Cx<'_> {
                 let lp = const_lit_pat(self.prog, pat).unwrap();
                 self.pat_test(&lp, p, fail)
             }
+            Pat::Lit(l) if matches!(&**l, Expr::Macro(path, ..) if path.literal_macro_name().is_some()) => {
+                let Expr::Macro(path, group, span) = &**l else { unreachable!() };
+                let text = lit_macro_text(path.literal_macro_name().unwrap(), group).map_err(|e| self.at(span.start, e))?;
+                let literal = Pat::Lit(Box::new(Expr::Lit(format!("{text:?}"), span.start)));
+                self.pat_test(&literal, p, fail)
+            }
             // (`G::<5> => ..` with `struct G<const N: usize>;`: a unit struct's pattern, checked against the value's
             // type (through references) and always matching)
             Pat::Path(path) if path.segs.last().is_some_and(|s| !s.args.is_empty()) && self.variant_on(path, p.ty()).is_none() => {

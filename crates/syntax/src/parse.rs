@@ -414,6 +414,17 @@ impl std::fmt::Debug for Path {
     }
 }
 
+impl Path {
+    pub fn literal_macro_name(&self) -> Option<&str> {
+        let name = match self.segs.as_slice() {
+            [name] if !self.global => name,
+            [root, name] if matches!(root.name.as_str(), "core" | "std") && root.args.is_empty() => name,
+            _ => return None,
+        };
+        (name.args.is_empty() && matches!(name.name.as_str(), "concat" | "stringify")).then_some(name.name.as_str())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Seg {
     pub name: String,
@@ -2472,6 +2483,11 @@ impl Parser<'_> {
         let path = self.path(false)?;
         if self.is_punct("!") {
             self.i += 1;
+            if path.literal_macro_name().is_some() {
+                let span = Span { start: path.pos, at: self.pos() };
+                let group = self.group_text_laid_out()?;
+                return Ok(Pat::Lit(Box::new(Expr::Macro(path, group, span))));
+            }
             return Ok(Pat::Macro(self.group_text()?));
         }
         if self.is_open("(") {
