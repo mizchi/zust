@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796325651814,
+  "lastUpdate": 1796325656151,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -207456,6 +207456,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 93.635,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c4da6d3cec5377500d8a26edc8ed2db3deff18e",
+          "message": "#84: support numeric fields in tuple struct patterns (#735)\n\n* #84: support numeric fields in tuple struct patterns\n\n* Resolve types of brace-form tuple variants and Box patterns\n\n* Keep numeric field support focused on patterns and tuple structs",
+          "timestamp": "2026-12-04T04:08:59+09:00",
+          "tree_id": "717ed28c9972ba10eea90d62ee5da11174c23967",
+          "url": "https://github.com/mizchi/zust/commit/1c4da6d3cec5377500d8a26edc8ed2db3deff18e"
+        },
+        "date": 1796325655472,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 81.818,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 91.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 93.716,
             "unit": "%"
           }
         ]
