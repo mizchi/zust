@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796306599948,
+  "lastUpdate": 1796306604383,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -243878,6 +243878,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c65ecd02448c2f133c4c06c9768c515ead64d0ec"
         },
         "date": 1796305742126,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2051,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 85.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 116,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5738,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "320610bd4d3ae63d6d72533a00a88d8adf2ded0e",
+          "message": "Lower explicit dereferences to unsized trait targets (#721)\n\n* Lower dereferences through unsized trait targets\n\n* Record the dereference example output for the driver suite",
+          "timestamp": "2026-12-03T22:57:03+09:00",
+          "tree_id": "628be89d08e2d2956123c16dfe1cf741020f36a0",
+          "url": "https://github.com/mizchi/zust/commit/320610bd4d3ae63d6d72533a00a88d8adf2ded0e"
+        },
+        "date": 1796306603723,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
