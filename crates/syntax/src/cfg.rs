@@ -591,10 +591,18 @@ pub(crate) fn strip_noting_insertions(src: &str, c: &CfgSet, env: &mut Option<bo
 
 /// Configures written items and reports the first syntax error in a removed item.
 pub fn strip_validating(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, syntax_error: &mut Option<String>) -> Option<String> {
-    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(syntax_error))
+    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(&mut |start, end| {
+        if syntax_error.is_none() {
+            *syntax_error = disabled_item_error(src, start, end);
+        }
+    }))
 }
 
-fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), syntax_error: Option<&mut Option<String>>) -> Option<String> {
+pub(crate) fn strip_recording_disabled(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, spans: &mut Vec<(usize, usize)>) -> Option<String> {
+    strip_noting_inner(src, c, env, externs, &mut |_, _| {}, Some(&mut |start, end| spans.push((start, end))))
+}
+
+fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     let has_cfg = src.contains("cfg");
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
@@ -603,14 +611,14 @@ fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &m
             return None;
         }
     }
-    strip_relevant(src, c, env, externs, inserted, syntax_error)
+    strip_relevant(src, c, env, externs, inserted, disabled)
 }
 
-fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), syntax_error: Option<&mut Option<String>>) -> Option<String> {
+fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_tokens(src, c, &mut select, &mut seen, externs, syntax_error);
+    let r = strip_tokens(src, c, &mut select, &mut seen, externs, disabled);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
@@ -778,15 +786,15 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, syntax_error: Option<&mut Option<String>>) -> Option<String> {
+fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     if !c.test_harness {
-        strip_toks::<true>(src, c, select, env, externs, syntax_error)
+        strip_toks::<true>(src, c, select, env, externs, disabled)
     } else {
-        strip_toks::<false>(src, c, select, env, externs, syntax_error)
+        strip_toks::<false>(src, c, select, env, externs, disabled)
     }
 }
 
-fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut syntax_error: Option<&mut Option<String>>) -> Option<String> {
+fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
@@ -965,13 +973,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
                 let e = thing_end(s, &toks, rb + 1);
-                if let Some(err) = syntax_error.as_deref_mut().filter(|err| err.is_none()) {
+                if let Some(record) = disabled.as_deref_mut() {
                     let head = item_head(s, &toks, rb + 1);
                     if matches!(t(head), b"fn" | b"struct" | b"union" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"auto" | b"default")
                         || t(head) == b"const" && t(head + 1) != b"{"
                         || t(rb + 1) == b"extern" && t(head) == b"{"
                     {
-                        *err = disabled_item_error(src, toks[rb + 1].1, toks[e].2);
+                        record(toks[rb + 1].1, toks[e].2);
                     }
                 }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
@@ -985,7 +993,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
 }
 
 /// Place the parser's item-relative diagnostic at the original source position.
-fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
+pub(crate) fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
     let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
     let mut parts = error.splitn(3, ':');
     let line: u32 = parts.next()?.parse().ok()?;
@@ -1020,6 +1028,8 @@ mod tests {
             "fn main() {}\n#[cfg(any())] trait Hidden { fn unsupported(_: _); }",
             "fn main() {}\n#[cfg(any())] impl Hidden { default fn f() {} default type Out = u8; }",
             "fn main() { #[cfg(any())] const { 1 }; }",
+            "fn main() {}\n#[cfg(any())] type Hidden = dyn Trait<Assoc: Copy>;",
+            "fn main() {}\n#[cfg(any())] fn Hidden() { let box x = y; }",
         ] {
             let mut err = None;
             let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();

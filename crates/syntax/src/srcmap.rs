@@ -31,12 +31,33 @@ pub struct SrcMap {
     /// While loading (load_crate_overlay): texts read in place of the files' (an editor's unsaved documents), as
     /// (file_key of the path, text). Empty once loaded
     pub overlay: Vec<(String, String)>,
+    /// During workspace loading, defer parsing disabled items until after the build fingerprint.
+    pub defer_disabled_syntax: bool,
+    pub disabled_items: Vec<DisabledItems>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DisabledItems {
+    src: String,
+    file: String,
+    spans: Vec<(usize, usize)>,
+}
+
+impl DisabledItems {
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.spans.iter().map(|&(start, end)| &self.src[start..end])
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.spans.iter().find_map(|&(start, end)| crate::cfg::disabled_item_error(&self.src, start, end))
+            .map(|e| format!("{}:{e}", self.file))
+    }
 }
 
 impl SrcMap {
     /// A single file (one range)
     pub fn single(name: &str) -> SrcMap {
-        SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None, overlay: vec![] }
+        SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None, ..SrcMap::default() }
     }
 
     /// A line of the combined source → (file name, line in the file)
@@ -139,11 +160,12 @@ pub fn load_crate_keeping_externs(root: &Path, display: &str, cfg: &crate::cfg::
     load_crate_in(root, display, cfg, SrcMap { keep_externs: true, ..SrcMap::default() })
 }
 
-/// [`load_crate`], reading each of `overlay`'s files (path, text) as that text instead of what is on disk: an editor's
-/// documents not saved yet (zust-analyzer). A file only in the overlay is not looked for: `mod x;` finds files on disk
-pub fn load_crate_overlay(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, overlay: &[(std::path::PathBuf, String)]) -> Result<(String, SrcMap), String> {
+/// Loads workspace source, reading overlay text in place of the corresponding file on disk.
+/// A file only in the overlay is not looked for: `mod x;` finds files on disk.
+/// The caller validates disabled item syntax when the workspace fingerprint changes.
+pub fn load_crate_overlay(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, overlay: &[(PathBuf, String)]) -> Result<(String, SrcMap), String> {
     let overlay = overlay.iter().map(|(p, t)| (file_key(p), t.clone())).collect();
-    let (text, mut map) = load_crate_in(root, display, cfg, SrcMap { overlay, ..SrcMap::default() })?;
+    let (text, mut map) = load_crate_in(root, display, cfg, SrcMap { overlay, defer_disabled_syntax: true, ..SrcMap::default() })?;
     map.overlay = vec![];
     Ok((text, map))
 }
@@ -255,10 +277,13 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let mut env = (!directives).then_some(false);
     let mut externs = vec![];
     let mut cfg_error = None;
-    let stripped = if directives {
-        crate::cfg::strip_validating(&src, cfg, &mut env, &mut externs, &mut cfg_error)
-    } else {
+    let mut disabled_spans = vec![];
+    let stripped = if !directives {
         crate::cfg::strip_extern_crates(&src, cfg, &mut externs)
+    } else if map.defer_disabled_syntax {
+        crate::cfg::strip_recording_disabled(&src, cfg, &mut env, &mut externs, &mut disabled_spans)
+    } else {
+        crate::cfg::strip_validating(&src, cfg, &mut env, &mut externs, &mut cfg_error)
     };
     if map.inputs.is_empty() && map.keep_externs {
         map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| {
@@ -272,6 +297,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             // (the root file's `extern crate` items, for a caller that asked)
             if map.inputs.is_empty() && map.keep_externs {
                 map.externs = externs.iter().map(|&(a, b)| (a, src[a..b].to_string())).collect();
+            }
+            if !disabled_spans.is_empty() {
+                map.disabled_items.push(DisabledItems { src, file: display.to_string(), spans: disabled_spans });
             }
             t
         }

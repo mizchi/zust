@@ -1760,6 +1760,21 @@ impl Parser {
         self.ty_inner(false)
     }
 
+    /// A receiver parses as a function pointer parameter before AST validation.
+    #[cold]
+    fn fragment_fn_param(&mut self) -> R<Ty> {
+        let start = self.i;
+        if self.eat_punct("&") {
+            self.lifetime();
+        }
+        self.eat_ident("mut");
+        if self.eat_ident("self") {
+            return if self.eat_punct(":") { self.ty() } else { Ok(Ty::Infer) };
+        }
+        self.i = start;
+        self.ty()
+    }
+
     fn ty_inner(&mut self, plus: bool) -> R<Ty> {
         if self.eat_punct("!") {
             return Ok(Ty::Never);
@@ -1933,14 +1948,16 @@ impl Parser {
             self.outer_bounds = saved.0;
             self.pred_binder = saved.1;
             let bs = bs?;
-            // (`dyn Tr<Item: Bound>`)
-            if !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
+            if bs.is_empty() || !self.fragment && !bs.iter().any(|b| matches!(b, Bound::Trait(..))) {
                 return Err(self.err("at least one trait is required for an object type"));
             }
-            // (not `Output = impl Tr`, which is parsed as `Output: Tr` is: impl-trait/in-trait/late-bound-in-object-assocty.rs)
-            let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
-            if atb {
-                return Err(self.err("associated type bounds are not allowed in `dyn` types"));
+            if !self.fragment {
+                // AST validation rejects an associated type bound here. An equality such as
+                // `Output = impl Tr` uses the same AST node, but does not have this restriction.
+                let atb = bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n))))));
+                if atb {
+                    return Err(self.err("associated type bounds are not allowed in `dyn` types"));
+                }
             }
             // (`dyn Future<Output = T>` (+ Send ..): futures run at once, so behind `Box` / `Pin<Box<..>>` the type is T;
             // a marker type until the Box or Pin around it)
@@ -1976,20 +1993,8 @@ impl Parser {
                 if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
                     self.i += 2;
                 }
-                // A receiver is valid syntax here. AST validation rejects it in function pointer types.
-                let start = self.i;
-                if self.fragment {
-                    if self.eat_punct("&") {
-                        self.lifetime();
-                    }
-                    self.eat_ident("mut");
-                }
-                if self.fragment && self.eat_ident("self") {
-                    ps.push(if self.eat_punct(":") { self.ty()? } else { Ty::Infer });
-                } else {
-                    self.i = start;
-                    ps.push(self.ty()?);
-                }
+                let param = if self.fragment { self.fragment_fn_param()? } else { self.ty()? };
+                ps.push(param);
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -2176,6 +2181,10 @@ impl Parser {
     }
 
     fn pat_atom(&mut self) -> R<Pat> {
+        if self.fragment && self.eat_ident("box") {
+            // Only the syntax is checked in a fragment. Active box patterns are unsupported.
+            return self.pat_atom();
+        }
         if self.is_ident("_") {
             self.i += 1;
             return Ok(Pat::Wild);
@@ -3853,7 +3862,7 @@ impl Parser {
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
         let mut quals = Vec::new();
         loop {
-            if self.is_ident("const") && (["fn", "unsafe", "extern"].iter().any(|q| self.peek_ident(1, q)) || self.fragment && self.peek_ident(1, "async")) {
+            if self.is_ident("const") && (self.peek_ident(1, "fn") || self.peek_ident(1, "unsafe") || self.peek_ident(1, "extern") || self.fragment && self.peek_ident(1, "async")) {
                 quals.push("const".to_string());
                 self.i += 1;
             } else if self.specialization_modifier(0) {
@@ -3882,11 +3891,13 @@ impl Parser {
             }
         }
         let Some(t) = self.tok(0) else { return Err(self.err("expected an item")) };
-        let kw = t.text.clone();
         if t.kind != TokKind::Ident {
             return Err(self.err("expected an item"));
         }
-        match kw.as_str() {
+        let kw = t.text.as_str();
+        let is_union = kw == "union";
+        let is_auto = kw == "auto";
+        match kw {
             "fn" => {
                 self.i += 1;
                 let sig = self.fn_sig(quals)?;
@@ -3929,7 +3940,7 @@ impl Parser {
                 self.where_clause(&mut g)?;
                 self.self_wf_overflow(w1, &n);
                 self.eat_punct(";");
-                if kw == "union" {
+                if is_union {
                     return Ok(ItemKind::Union(n, g, f));
                 }
                 Ok(ItemKind::Struct(n, g, f))
@@ -4043,8 +4054,8 @@ impl Parser {
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
             }
-            "trait" | "auto" if kw == "trait" || self.fragment && self.peek_ident(1, "trait") => {
-                self.i += if kw == "auto" { 2 } else { 1 };
+            "trait" | "auto" if !is_auto || self.fragment && self.peek_ident(1, "trait") => {
+                self.i += if is_auto { 2 } else { 1 };
                 let n = self.decl_ident()?;
                 let mut g = self.generics()?;
                 if !self.gdefaults.is_empty() {

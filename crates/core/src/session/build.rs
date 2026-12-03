@@ -1930,9 +1930,16 @@ impl Session {
             h.add(&self.opts.edition);
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
-            h.add(&loaded[i].as_ref().unwrap().0);
-            for f in &loaded[i].as_ref().unwrap().1.files {
+            let (text, map) = loaded[i].as_mut().unwrap();
+            h.add(text);
+            for f in &map.files {
                 h.add(f);
+            }
+            let disabled_items = std::mem::take(&mut map.disabled_items);
+            // The configured text has spaces in place of these items. Include
+            // their written syntax so an edit of the same length is checked.
+            for text in disabled_items.iter().flat_map(|file| file.texts()) {
+                h.add(text);
             }
             for &j in &deps {
                 h.add(&crates[j].name);
@@ -1952,6 +1959,13 @@ impl Session {
                 }
                 rep.crates.push((c.name.clone(), BuildReport::default()));
                 continue;
+            }
+            if let Some(e) = disabled_items.iter().find_map(crate::srcmap::DisabledItems::error) {
+                if checking {
+                    prep_err[i].get_or_insert(e);
+                } else {
+                    return Err(e);
+                }
             }
             stale.push((i, fp));
         }
