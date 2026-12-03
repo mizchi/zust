@@ -27,7 +27,7 @@ fn main() {
     }
     {
         macro_rules! Ready { () => { 1 } }
-        let Ready @ _ = 3;
+        let (Ready @ _,) = (3,);
         assert_eq!(Ready!() + Ready, 4);
     }
 }
