@@ -2679,7 +2679,10 @@ impl Cx<'_> {
                 if let Some(at) = self.const_reads_local(e) {
                     return Err(self.at(at, "attempt to use a non-constant value in a constant (E0435)".into()));
                 }
-                self.block(b, expected)
+                let saved = std::mem::replace(&mut self.const_initializer, true);
+                let result = self.block(b, expected);
+                self.const_initializer = saved;
+                result
             }
             e => {
                 let k = format!("{e:?}");

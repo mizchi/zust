@@ -620,7 +620,7 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
         // (the probe's initializer from its third line: in the check's lines, which start at CONST_CHECK_LINE)
         let first = CONST_CHECK_LINE + body_out.matches('\n').count() + 2;
         places.push(starts[k].map(|(l, c)| ConstPlace { first, lines: init.matches('\n').count() + 1, line: l, col: c }));
-        body_out.push_str(&format!("#[allow(dead_code, unused)] fn {name}{k}() {{\n    let _zc: {ty} = (\n{init}\n    );\n}}\n"));
+        body_out.push_str(&format!("#[allow(dead_code, unused)] const fn {name}{k}() {{\n    let _zc: {ty} = (\n{init}\n    );\n}}\n"));
     }
     Some((body_out, lines, name, places))
 }
@@ -14977,7 +14977,9 @@ impl Session {
                                     // that has no size, which rustc rejects another way)
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
-                                    let m = e.find("cycle detected when const-evaluating").or_else(|| e.find("mismatched types").filter(|&m| {
+                                    let m = e.find("cycle detected when const-evaluating")
+                                        .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");
                                         let derefs = |t: &str| {
@@ -14993,10 +14995,11 @@ impl Session {
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
+                                        let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)");
                                         // (at its place in the initializer, where the check's error has one in it)
                                         match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
-                                            Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {}", &e[m..])),
-                                            None => errs.push(format!("{l}:1: {}", &e[m..])),
+                                            Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {diagnostic}")),
+                                            None => errs.push(format!("{l}:1: {diagnostic}")),
                                         }
                                     }
                                 }

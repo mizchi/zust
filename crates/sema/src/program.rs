@@ -80,6 +80,7 @@ pub struct FnSig {
     pub panic_handler: bool,
     /// SigSyn::is_unsafe
     pub is_unsafe: bool,
+    pub is_const: bool,
     /// SigSyn::ret_from (which reference arguments the return value may borrow from)
     pub ret_from: u64,
     /// SigSyn::regions
@@ -1593,6 +1594,7 @@ impl Insts {
             panic_handler: false,
             ret_from: b.ret_from,
             is_unsafe: b.is_unsafe,
+            is_const: b.is_const,
             // (of the generic signature: its slots leave out the type parameters' own)
             regions: b.regions.clone(),
         };
@@ -3156,6 +3158,7 @@ impl Program {
                     panic_handler: ss.panic_handler,
                     ret_from: ss.ret_from,
                     is_unsafe: ss.is_unsafe,
+                    is_const: ss.is_const,
                     regions: p.alias_spliced(&ss).or_else(|| ss.regions.as_deref().cloned()).map(|r| {
                         let mut r = r;
                         // (a result that is a projection: the slots of its part that is the result's type, the value

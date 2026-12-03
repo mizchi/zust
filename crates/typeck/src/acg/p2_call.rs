@@ -6107,6 +6107,19 @@ impl Cx<'_> {
             }
         }
         let sig0 = self.prog.sigs[id as usize].clone();
+        if self.user_code && (self.const_fn || self.const_initializer)
+            && !sig0.is_const && sig0.self_ty.is_none() && sig0.trait_of.is_none()
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
+        {
+            let callee = if self.prog.closures.contains_key(&id) {
+                "closure".to_string()
+            } else {
+                let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
+                format!("function `{name}`")
+            };
+            let context = if self.const_initializer { "constants" } else { "constant functions" };
+            return err(span, format!("cannot call non-const {callee} in {context} (E0015)"));
+        }
         if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
             self.lifetime_args(&sig0, tf, recv.is_some())?;
         }

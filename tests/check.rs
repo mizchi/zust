@@ -228,6 +228,32 @@ fn constants_checked_where_defined() {
 }
 
 #[test]
+fn const_context_rejects_non_const_calls() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const BAD: u8 = runtime();
+const fn bad() -> u8 {
+    runtime()
+}
+fn main() { let _ = const { runtime() }; }
+"#);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6]) {
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+        assert!(diagnostic.msg.contains("cannot call non-const function `runtime`"), "{diagnostic:?}");
+        assert!(diagnostic.msg.ends_with("(E0015)"), "{diagnostic:?}");
+    }
+
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const fn id<T>(value: T) -> T { value }
+const GOOD: u8 = id(7u8);
+const fn make_fn() -> fn() -> u8 { || runtime() }
+fn main() { let _ = (GOOD, make_fn()()); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }

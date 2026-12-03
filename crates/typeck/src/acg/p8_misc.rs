@@ -992,7 +992,9 @@ impl Cx<'_> {
             return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", self.prog.consts[ci as usize].name));
         }
         EVALUATING.with(|v| v.borrow_mut().push(ci));
+        let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
+        self.const_initializer = saved;
         EVALUATING.with(|v| {
             v.borrow_mut().pop();
         });
