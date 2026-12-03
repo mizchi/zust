@@ -9420,7 +9420,11 @@ impl Program {
         let pack = self.packed.get(name).copied().unwrap_or(u32::MAX);
         let min = self.min_align.get(name).copied().unwrap_or(1);
         if !self.unions.contains(name) {
-            let (out, size, align) = self.struct_layout_packed(fields, pack);
+            let (out, size, align) = if 1 < pack && pack < u32::MAX && !self.repr_c.contains(name) {
+                self.packed_rust_layout(fields, pack)
+            } else {
+                self.struct_layout_packed(fields, pack)
+            };
             let align = align.max(min);
             return (out, size.next_multiple_of(align), align);
         }
@@ -9433,6 +9437,25 @@ impl Program {
             out.push((n, t, 0));
         }
         (out, size.next_multiple_of(align), align)
+    }
+
+    /// A Rust packed struct groups fields by their capped alignment, keeping a DST tail last.
+    fn packed_rust_layout(&self, fields: Vec<(String, Ty)>, pack: u32) -> (Vec<(String, Ty, u32)>, u32, u32) {
+        let mut out: Vec<_> = fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect();
+        let mut order: Vec<_> = out.iter().enumerate().map(|(index, &(_, ty, _))| {
+            let (size, align) = self.size_align(ty);
+            (index, size, align.max(1).min(pack))
+        }).collect();
+        let fixed_fields = order.len() - usize::from(out.last().is_some_and(|&(_, ty, _)| ty.is_unsized()));
+        order[..fixed_fields].sort_by_key(|&(_, _, align)| std::cmp::Reverse(align));
+        let (mut offset, mut align) = (0u32, 1u32);
+        for (index, size, field_align) in order {
+            offset = offset.next_multiple_of(field_align);
+            out[index].2 = offset;
+            offset += size;
+            align = align.max(field_align);
+        }
+        (out, offset.next_multiple_of(align), align)
     }
 
     fn struct_layout(&self, fields: Vec<(String, Ty)>) -> (Vec<(String, Ty, u32)>, u32, u32) {
