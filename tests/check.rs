@@ -321,6 +321,28 @@ fn main() {
 }
 
 #[test]
+fn stable_const_arguments_require_standalone_parameters() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let valid = r#"
+struct Id<const N: usize>;
+fn take<const N: usize>(_: Id<{ N }>, _: [u8; N]) {}
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = [
+        "struct Id<const N: usize>;\nfn take<const N: usize>(_: Id<{{N}}>) {}\nfn main() {}",
+        "fn take<const N: usize>() { let _: [u8; (N)]; }\nfn main() {}",
+        "fn call<const N: usize>() {}\nfn take<const N: usize>() { call::<{N + 1}>(); }\nfn main() {}",
+    ];
+    for (source, line) in invalid.into_iter().zip([2, 1, 2]) {
+        let errors = check(source);
+        assert!(errors.iter().any(|d| d.line == line && d.msg == "generic parameters may not be used in const operations"), "{errors:?}");
+    }
+}
+
+#[test]
 fn const_parameter_aliases_are_validated_after_resolution() {
     let cases = [
         (
