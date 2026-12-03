@@ -3818,6 +3818,7 @@ fn extern_statics_in_a_static_value() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
+    assert_eq!(first("extern \"C\" {\n    static X: i32 = __exr_extern_static;\n}\nfn main() {}\n"), Some((2, "incorrect `static` inside `extern` block".to_string())));
     assert_eq!(first("extern \"C\" {\n    pub static symbol: u32;\n}\nstatic CRASH: u32 = symbol;\nfn main() {}\n"), Some((4, "cannot access extern static `symbol` (E0080)".to_string())));
     assert_eq!(first("extern \"C\" {\n    static symbol: u32;\n}\nstatic OK: u32 = 1;\nfn main() {\n    let _ = unsafe { symbol };\n}\n"), None);
     // (its address is no read; a read through it is, `*&X`)

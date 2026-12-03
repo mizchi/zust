@@ -2927,7 +2927,8 @@ impl Parser<'_> {
         if let Some(m) = self.swallowed_block(kw, &c, "missing condition for `if` expression", Some("this `if` expression is missing a block after the condition")) {
             return Err(m);
         }
-        let then = self.block()?;
+        let after_cond = self.i;
+        let then = self.block().map_err(|error| self.if_block_error(&c, kw, after_cond, error))?;
         let els = if self.eat_ident("else") {
             if self.eat_ident("if") {
                 Some(Box::new(self.if_expr()?))
@@ -2944,6 +2945,22 @@ impl Parser<'_> {
             None
         };
         Ok(Expr::If(Box::new(c), then, els))
+    }
+
+    /// A nested `if` in a let chain is only ambiguous when the outer body is missing.
+    #[cold]
+    fn if_block_error(&self, condition: &Expr, start: usize, after_cond: usize, error: String) -> String {
+        let Expr::Binary(op, _, right, span) = condition else { return error };
+        if self.i != after_cond || op != "&&" || !matches!(&**right, Expr::If(..)) {
+            return error;
+        }
+        let operator = (start + 1..after_cond).rev()
+            .find(|&i| self.shift(self.toks[i].line, self.toks[i].col) == span.at);
+        if let Some(i) = operator && self.toks.get(i + 2).is_some_and(|t| t.kind == TokKind::Ident && t.text == "if") {
+            let end = &self.toks[i + 1];
+            return format!("{}:{}: unexpected `if` in the condition expression", end.line, end.col + 2);
+        }
+        error
     }
 
     fn closure(&mut self) -> R<Expr> {
@@ -3263,10 +3280,17 @@ impl Parser<'_> {
                 let mut arms = Vec::new();
                 while !self.is_close() {
                     self.attrs()?;
+                    let start = self.i;
                     let apos = self.pos();
                     let pat = self.pat()?;
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
-                    self.expect_punct("=>")?;
+                    if let Err(error) = self.expect_punct("=>") {
+                        if self.peek_is(0, "}") || guard.is_some() && self.is_punct(",") {
+                            let t = &self.toks[start];
+                            return Err(format!("{}:{}: `match` arm with no body", t.line, t.col + 1));
+                        }
+                        return Err(error);
+                    }
                     let body = if self.blocky_start() {
                         let first = self.i;
                         let e = self.primary_expr(true)?;
@@ -4439,6 +4463,7 @@ impl Parser<'_> {
                 Ok(ItemKind::Const(n, t, e))
             }
             "static" => {
+                let start = self.i;
                 self.i += 1;
                 let m = self.eat_ident("mut");
                 let n = self.decl_ident()?;
@@ -4461,6 +4486,10 @@ impl Parser<'_> {
                     self.init_text = EXTERN_STATIC.to_string();
                     let seg = Seg { name: EXTERN_STATIC.to_string(), args: vec![], fn_args: None, text: EXTERN_STATIC.to_string() };
                     return Ok(ItemKind::Static(m, n, t, Expr::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() })));
+                }
+                if self.in_extern && !self.fragment && self.is_punct("=") {
+                    let keyword = &self.toks[start];
+                    return Err(format!("{}:{}: incorrect `static` inside `extern` block", keyword.line, keyword.col + 1));
                 }
                 self.expect_punct("=")?;
                 let st = self.i;
