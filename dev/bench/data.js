@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796306591073,
+  "lastUpdate": 1796306595726,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -150184,6 +150184,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.883,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "320610bd4d3ae63d6d72533a00a88d8adf2ded0e",
+          "message": "Lower explicit dereferences to unsized trait targets (#721)\n\n* Lower dereferences through unsized trait targets\n\n* Record the dereference example output for the driver suite",
+          "timestamp": "2026-12-03T22:57:03+09:00",
+          "tree_id": "628be89d08e2d2956123c16dfe1cf741020f36a0",
+          "url": "https://github.com/mizchi/zust/commit/320610bd4d3ae63d6d72533a00a88d8adf2ded0e"
+        },
+        "date": 1796306595022,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.237,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.932,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.76,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 17.696,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.166,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.287,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.263,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 245.689,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 193.812,
             "unit": "MiB"
           }
         ]
