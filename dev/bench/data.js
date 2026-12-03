@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796288039505,
+  "lastUpdate": 1796288043776,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -237952,6 +237952,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2045,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1629,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a368f412f5b96844f5f410a5ca0e4ebf38f3026",
+          "message": "Support unaligned x86 vector loads and scalar inserts (#699)\n\n* Support unaligned x86 vector loads and scalar inserts\n\nLower LDDQU through the existing unaligned loads and zero-fill the high lanes of CVTSI32/64. Infer a SIMD pointer argument through a local, and recognize slice-to-array TryFrom bounds for the scalar parser fallback.\n\n* Record slice conversion corpus expectations",
+          "timestamp": "2026-12-03T17:44:51+09:00",
+          "tree_id": "191deaf5219b655d31933079d4736c5ec8b50906",
+          "url": "https://github.com/mizchi/zust/commit/5a368f412f5b96844f5f410a5ca0e4ebf38f3026"
+        },
+        "date": 1796288043150,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2046,
             "unit": "tests"
           },
           {
