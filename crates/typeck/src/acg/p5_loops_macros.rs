@@ -3288,6 +3288,10 @@ impl Cx<'_> {
                 // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
                 let ty = crate::parse::Ty::Path(None, path_of(&a));
                 self.parse_ty(&ty).ok()
+            } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
+                // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
+                // its impl's const under the name the impl wrote)
+                Some(t)
             } else {
                 None
             };

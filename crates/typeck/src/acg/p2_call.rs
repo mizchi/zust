@@ -1254,7 +1254,8 @@ impl Cx<'_> {
                 }
             }
             let mutating = matches!(method.as_str(), "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right" | "as_mut_ptr" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut");
-            if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter") {
+            // (nor `into`, which takes the box: `From<T> for T` and std's other impls for it)
+            if !matches!(method.as_str(), "clone" | "into_vec" | "into_iter" | "into") {
                 let r = Expr::Ref(mutating, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default())));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
                 // (the new receiver's type, for what looks the method up by it)
@@ -1380,6 +1381,21 @@ impl Cx<'_> {
                 let dst = self.temp_fresh(target);
                 self.clone_into(src, dst, target)?;
                 return Ok((Some(dst), target));
+            }
+            // (a local's own type over the inference's, which may be another instance's: `lit.into()` of `fn
+            // literal<B: Into<Box<[u8]>>>(lit: B)` with B a `Box<[u8]>`)
+            let rt = match strip_paren(recv) {
+                Expr::Path(None, p) if p.segs.len() == 1 => self.lookup(&p.segs[0].name).map(|(_, t)| t).or(rt),
+                _ => rt,
+            };
+            // (the same box, `From<T> for T`: the value itself (`B: Into<Box<[u8]>>` with a `Box<[u8]>`))
+            if std_into && rt == Some(target) {
+                return self.expr(recv, Some(target));
+            }
+            // (a borrowed slice into a `Box<[T]>`, std's `From<&[T]> for Box<[T]>` (T: Clone): its elements cloned)
+            if std_into && matches!((target, rt), (Ty::Box(Ty::Slice(a)), Some(Ty::Ref(_, Ty::Slice(b)))) if a == b) {
+                let c = self.keep_expr(mcall(mcall((**recv).clone(), "to_vec", vec![]), "into_boxed_slice", vec![]));
+                return self.expr(c, Some(target));
             }
             let boxed = match (Some(target), rt) {
                 _ if !std_into => None,
@@ -6154,7 +6170,19 @@ impl Cx<'_> {
         }
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         if let Some((r, rt)) = recv {
-            self.prog.match_ty(sig0.params[0], rt, &mut sol);
+            if !self.prog.match_ty(sig0.params[0], rt, &mut sol) {
+                // (the receiver's own type over what the inference's expected result guessed for it: an array's
+                // `into_iter()` through `G: IntoIterator` is a `Copied<Iter<T>>`, not the `IntoIter<T>` it took
+                // (`groups.into_iter().enumerate()`, regex-automata's GroupInfo::new))
+                let mut s2 = vec![None; sol.len()];
+                if self.prog.match_ty(sig0.params[0], rt, &mut s2) {
+                    for (x, y) in sol.iter_mut().zip(s2) {
+                        if y.is_some() {
+                            *x = y;
+                        }
+                    }
+                }
+            }
             vals.push((r, rt, span));
             self.trait_args_from_impl(&sig0, &mut sol);
         }

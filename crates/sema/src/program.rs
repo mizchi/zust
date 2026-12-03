@@ -4833,6 +4833,14 @@ impl Program {
                     _ => {}
                 }
             }
+            // (std's `From<&[T]> for Box<[T]>` (T: Clone) and `From<&str> for Box<str>`)
+            if target.starts_with("Box<") {
+                match t {
+                    Ty::Ref(_, Ty::Slice(e)) if self.implements(**e, "Clone") && target == plain(&format!("Box<[{}]>", self.tn(**e))) => return true,
+                    Ty::Ref(_, Ty::Str) if target == "Box<str>" => return true,
+                    _ => {}
+                }
+            }
             if let Some(&xs) = self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()) {
                 let xt = Ty::Struct(xs);
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
@@ -4903,10 +4911,16 @@ impl Program {
             {
                 true
             }
-            // Types with eq / clone methods (the prelude's String / Vec and so on)
+            // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
+            // the trait: an inherent `fn clone` alone is no Clone)
             Ty::Struct(sid)
-                if (tr == "PartialEq" && self.method(sid, "eq").is_some())
-                    || (tr == "Clone" && self.method(sid, "clone").is_some()) =>
+                if ((tr == "PartialEq" && self.method(sid, "eq").is_some())
+                    || (tr == "Clone" && self.method(sid, "clone").is_some()))
+                    && {
+                        let b = self.base_of(sid);
+                        !self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from)
+                            || self.impls.contains(&(b, tr.to_string()))
+                    } =>
             {
                 true
             }

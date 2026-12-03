@@ -2660,7 +2660,16 @@ impl Inf<'_> {
                     _ => {}
                 }
             }
-            match self.elem_of(bv) {
+            // (a chain through a program trait's method, `v.iter().with_ids()` of an extension trait: its own
+            // Item, not the base's element)
+            let prog = self.prog;
+            let user_adapter = |a: &String| {
+                !matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned")
+                    && prog.user_traits.iter().any(|tr| {
+                        prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| prog.names[d as usize].rsplit("::").next() == Some(a.as_str())))
+                    })
+            };
+            match self.elem_of(bv).filter(|_| !adapters.iter().any(user_adapter)) {
                 Some(el) => match mode {
                     Some(m) => self.with(Shape::Ref(m, el)),
                     None => el,
@@ -2977,7 +2986,14 @@ impl Inf<'_> {
                 // (nor a constant or static of the program's: `const _mm_add_ps: fn(i32, i32) -> i32 = add;`)
                 let konst = segs.len() == 1 && self.prog.const_index.contains_key(last.as_str());
                 if crate::simd_sig::maybe_simd(last) && arch && !local && !ctor && !konst && self.fn_by(p).is_none() {
-                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last).filter(|(ps, _)| ps.len() == args.len()) {
+                    // (an x86 immediate, `_mm256_extract_epi64(v, 0)`'s lane, is the call's last argument and no
+                    // parameter of the signature: acg takes it as a constant)
+                    if let Some((ps, r)) = crate::simd_sig::simd_sig(last)
+                        .filter(|(ps, _)| ps.len() == args.len() || (ps.len() + 1 == args.len() && crate::simd_sig::x86_split(last).is_some()))
+                    {
+                        if ps.len() < args.len() {
+                            self.expr(&args[ps.len()]);
+                        }
                         for (a, k) in args.iter().zip(ps) {
                             let av = self.expr(a);
                             match k {
@@ -4556,6 +4572,14 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
+            "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
+                let root = self.find(r);
+                matches!(self.shape[root as usize], Some(Shape::Arr(..)) | Some(Shape::Known(Ty::Array(..))))
+            } => {
+                let id = self.prog.index["__exr_array_map"];
+                self.apply_recv(Some(id), avs, r)
+            }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
             "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>

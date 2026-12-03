@@ -109,6 +109,19 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
     }
     a
 }
+// `[T; N]::map(f)`: each element moved out once, in order, into the new array
+pub fn __exr_array_map<T, const N: usize, U, F: FnMut(T) -> U>(a: [T; N], mut f: F) -> [U; N] {
+    let a = ManuallyDrop::new(a);
+    let src = &a as *const ManuallyDrop<[T; N]> as *const T;
+    let mut out: [U; N] = unsafe { core::mem::zeroed() };
+    let p = &mut out as *mut [U; N] as *mut U;
+    let mut i = 0;
+    while i < N {
+        unsafe { p.add(i).write(f(src.add(i).read())) };
+        i += 1;
+    }
+    out
+}
 pub fn __core_forget<T>(x: T) {
     let _m = ManuallyDrop::new(x);
 }
@@ -12215,7 +12228,11 @@ fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
 }
 // (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
 fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
-    unsafe { __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0) == -110 }
+    // (libc's syscall returns -1 and sets errno: ETIMEDOUT is 110)
+    unsafe {
+        let r = __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        r == -110 || (r == -1 && *__exr_errno_location() == 110)
+    }
 }
 fn __exr_futex_wake_all(p: *mut u32) {
     __exr_futex_wake(p, 2147483647);
