@@ -1839,7 +1839,7 @@ impl Cx<'_> {
         // (and `()`, and a reference to one (`r.use_mut()` with `r: &mut ()`): Self is the referent, and the reference
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
         // (not where Program::prim_probe found the number's own method first, #360)
-        if let Some(&bid) = self.prog.blanket.get(method).filter(|_| !prim_own) {
+        if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| !prim_own) {
             let pt = self.peek(recv);
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
             // (or the reference's own impl, `impl Tr for &u8` (`u8::__ref_m`): rustc's probe takes the receiver's type
@@ -2576,7 +2576,7 @@ impl Cx<'_> {
                         }
                         // (a blanket impl's `self`-by-value method for the reference as it is, `(*self).into_maybe_abi()`
                         // of a `&Box<str>` with `impl<T: OptionIntoWasmAbi> MaybeIntoWasmAbi for T`)
-                        if let Some(&bid) = self.prog.blanket.get(method).filter(|_| matches!(p0_ty, Ty::Ref(..)) && is_place_expr(recv)) {
+                        if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| matches!(p0_ty, Ty::Ref(..)) && is_place_expr(recv)) {
                             let bsig = &self.prog.sigs[bid as usize];
                             let by_value = !matches!(bsig.params.first(), Some(Ty::Ref(..)));
                             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
@@ -2596,7 +2596,7 @@ impl Cx<'_> {
                         }
                         // (a blanket impl's `&self` method of a number a deref reached, `w.next()` of a `W<u8>` that
                         // derefs to a u8, with `impl<T: ToTokens + ?Sized> Ext for T` and `u8: ToTokens`)
-                        if let (Some(&bid), Place::Mem(a, o, pt), true) = (self.prog.blanket.get(method), &p, derefs > 0) {
+                        if let (Some(&bid), Place::Mem(a, o, pt), true) = (self.prog.blanket_method(method).as_ref(), &p, derefs > 0) {
                             let (a, o, pt) = (*a, *o, *pt);
                             let bsig = &self.prog.sigs[bid as usize];
                             let by_ref = bsig.has_self && matches!(bsig.params.first(), Some(Ty::Ref(false, _)));
@@ -2729,7 +2729,7 @@ impl Cx<'_> {
                 self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c))
             });
             let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id))).filter(|&id| {
-                if self.prog.blanket.get(&name) != Some(&id) || self.prog.method(sid, "deref").is_none() {
+                if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
                 }
                 let bsig = &self.prog.sigs[id as usize];
@@ -3552,6 +3552,15 @@ impl Cx<'_> {
 
     /// 組み込みの AsRef (`s.as_ref()` → `s.as_bytes()` / `&s[..]`)。受け手が as_ref を持つ構造体 (Option など) なら None
     pub(crate) fn as_ref_rewrite(&self, recv: &Expr, expected: Option<Ty>) -> Option<Expr> {
+        // (std's Cow: its one AsRef is `AsRef<T>` of `Cow<'_, T>`, what it derefs to (the prelude's `Cow<T>` for a
+        // `Cow<[T]>`, `__CowStr` for a `Cow<str>`): `c.deref()`, regex's `self.as_ref().replace_append(..)`)
+        if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
+            let b = self.prog.base_of(sid);
+            let prelude = self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+            if prelude && matches!(self.prog.structs[b as usize].name.as_str(), "Cow" | "__CowStr") {
+                return Some(mcall(paren(recv.clone()), "deref", vec![]));
+            }
+        }
         let (target, is_string, seq) = self.as_ref_target(recv, expected)?;
         let r = paren(recv.clone());
         // (a `&&str` (an `AsRef<str>` instance at `&str`, through `iter()`): the `&str` it points to, `*x`)
@@ -4002,7 +4011,7 @@ impl Cx<'_> {
     fn unit_trait_method(&mut self, recv: &Expr, by_ref: bool, method: &str, (gargs, margs): (&[GArg], &[Expr]), msp: crate::parse::Span, expected: Option<Ty>, written: bool) -> R<Option<V>> {
         // (only an impl for `()` itself, or a default of a trait implemented for it: a blanket impl's method is left to
         // the method call, which checks the impl's bounds)
-        let Some(pm) = self.prog.prim_method(Ty::Unit, method).filter(|&pm| self.prog.blanket.get(method) != Some(&pm)) else { return Ok(None) };
+        let Some(pm) = self.prog.prim_method(Ty::Unit, method).filter(|&pm| self.prog.blanket_method(method).as_ref() != Some(&pm)) else { return Ok(None) };
         // (a call that names its trait, `P2::pm(&())` beside `impl P1 for ()` with a `pm` too: that trait's impl, of
         // the same-named fns of the impls for `()`)
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string()).and_then(|want| {
@@ -5014,31 +5023,55 @@ impl Cx<'_> {
             for b in bounds {
                 let Some((tr, xs)) = crate::ast_summary::bound_args(b) else { continue };
                 let Some(want) = xs.iter().map(|x| self.prog.resolve_g(x, &names).ok()).collect::<Option<Vec<Ty>>>() else { continue };
-                if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
+                if want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
+                    let mut cands = caller(&tr, st);
+                    if cands.is_empty() {
+                        cands = self.prog.impl_targs.get(&tr).into_iter().flatten()
+                            .filter_map(|(ist, args, ng)| {
+                                let mut isol = vec![None; *ng];
+                                if !self.prog.match_ty(*ist, st, &mut isol) {
+                                    return None;
+                                }
+                                let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
+                                a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
+                            })
+                            .collect();
+                    }
+                    cands.dedup();
+                    if let [a] = cands.as_slice() {
+                        if a.len() == want.len() {
+                            let mut s2 = sol.to_vec();
+                            if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
+                                sol.copy_from_slice(&s2);
+                            }
+                        }
+                    }
+                }
+                // Solve associated bindings after positional arguments, using the bound's own trait.
+                let Some((name, target)) = assoc_constraint(b) else { continue };
+                let Ok(target) = self.prog.resolve_g(&target, &names) else { continue };
+                if !self.prog.has_param(self.prog.partial_subst(target, sol)) {
                     continue;
                 }
-                let mut cands = caller(&tr, st);
-                if cands.is_empty() {
-                    let Some(imps) = self.prog.impl_targs.get(&tr) else { continue };
-                    cands = imps
-                        .iter()
-                        .filter_map(|(ist, args, ng)| {
-                            let mut isol = vec![None; *ng];
-                            if !self.prog.match_ty(*ist, st, &mut isol) {
-                                return None;
-                            }
-                            let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
-                            a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
-                        })
-                        .collect();
-                }
-                cands.dedup();
-                if let [a] = cands.as_slice() {
-                    if a.len() == want.len() {
-                        let mut s2 = sol.to_vec();
-                        if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
-                            sol.copy_from_slice(&s2);
+                let actual = if want.is_empty() {
+                    self.prog.normalize(st, &tr, &name).or_else(|| {
+                        if tr == "IntoIterator" && !self.prog.user_traits.contains(&tr) {
+                            self.prog.std_into_iter_assoc(st, &name)
+                        } else {
+                            None
                         }
+                    })
+                } else {
+                    let args: Vec<Ty> = want.iter().map(|&t| self.prog.partial_subst(t, sol)).collect();
+                    if args.iter().any(|&t| self.prog.has_param(t)) {
+                        continue;
+                    }
+                    self.prog.assoc_of_targs(st, &tr, &args, &name)
+                };
+                if let Some(actual) = actual.filter(|&t| !self.prog.has_param(t)) {
+                    let mut s2 = sol.to_vec();
+                    if self.prog.match_ty(target, actual, &mut s2) {
+                        sol.copy_from_slice(&s2);
                     }
                 }
             }
@@ -7001,7 +7034,9 @@ impl Cx<'_> {
         // glue drops it in place through the pair)
         if self.prog.names[id as usize] == "__core_drop_in_place" && vals.len() == 1 {
             // (`*mut` only: `drop_in_place(p)` of a `*const` is E0308)
-            if let Ty::Ptr(true, t) = vals[0].1 {
+            // (and a `&mut` given where the `*mut` is taken, `ptr::drop_in_place(&mut self[..])` (smallvec's Drop): the
+            // same pair)
+            if let Ty::Ptr(true, t) | Ty::Ref(true, t) = vals[0].1 {
                 // (and of a pointer to a trait object, a slice or a str, an Rc's or an Arc's value: the pair, too)
                 if (t.is_dst_struct() || matches!(*t, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) && tf_ok(*t, self) {
                     if !self.needs_drop(*t) {

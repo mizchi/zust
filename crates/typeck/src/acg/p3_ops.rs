@@ -1428,13 +1428,18 @@ impl Cx<'_> {
         })
     }
 
-    /// Value of a type-only condition (`__exr_int_kind::<T>() == 0` / `needs_drop::<T>()` with `!` / `||` / `&&`).
+    /// Value of a type-only condition (`__exr_int_kind::<T>() == 0` / `needs_drop::<T>()` / `__exr_is_copy::<T>()` with `!` / `||` / `&&`).
     /// The prelude's per-type branches then skip compiling the unused side (and make no instances for it)
     pub(crate) fn type_cond(&self, e: &Expr) -> Option<bool> {
         let targ = |c: &Expr| -> Option<(String, Ty)> {
-            let Expr::Call(func, _) = c else { return None };
-            let Expr::Path(_, p) = &**func else { return None };
+            let Expr::Call(func, args) = c else { return None };
+            let Expr::Path(qself, p) = &**func else { return None };
             let last = p.segs.last()?;
+            if last.name == "__exr_is_copy"
+                && (!args.is_empty() || qself.is_some() || p.global || p.segs.len() != 1 || self.user_code && self.fn_item(func).is_some())
+            {
+                return None;
+            }
             let Some(GArg::Ty(t)) = last.args.first() else { return None };
             Some((last.name.clone(), self.parse_ty(t).ok()?))
         };
@@ -1474,7 +1479,14 @@ impl Cx<'_> {
             },
             c @ Expr::Call(..) => {
                 let (name, t) = targ(c)?;
-                (name == "needs_drop" && !self.prog.has_param(t)).then(|| self.needs_drop(t))
+                if self.prog.has_param(t) {
+                    return None;
+                }
+                match name.as_str() {
+                    "needs_drop" => Some(self.needs_drop(t)),
+                    "__exr_is_copy" => Some(super::borrowck::is_proven_copy(self.prog, t)),
+                    _ => None,
+                }
             }
             _ => None,
         }

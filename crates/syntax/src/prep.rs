@@ -162,11 +162,14 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
         Some(t) => t.as_str(),
         None => s3,
     };
-    let cv = crate::ctors::rewrite_ctor_values(s4);
-    let text = match cv {
-        Some(t) => t,
-        None => s4.to_string(),
-    };
+    let has_paths = s4.contains("::");
+    let text = crate::ctors::rewrite_ctor_values(s4, has_paths);
+    // Only shorthand projections such as I::Output need the SliceIndex bound's argument.
+    let text = if has_paths {
+        crate::slice_index::qualify_outputs(text.as_deref().unwrap_or(s4)).or(text)
+    } else {
+        text
+    }.unwrap_or_else(|| s4.to_owned());
     Ok(Prep { text, moved })
 }
 

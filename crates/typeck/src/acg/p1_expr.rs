@@ -803,6 +803,14 @@ impl Cx<'_> {
                 let Some(i) = i else {
                     return err(SP, "index diverges");
                 };
+                // (an index of a parameter bound by std's SliceIndex, in a generic body checked as written (smallvec's `fn
+                // index(&self, index: I) -> &I::Output { &(**self)[index] }`): the place is the projection's, no code
+                // of it runs)
+                if let Ty::Struct(ks) = it
+                    && self.prog.structs[ks as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b.trim_start().starts_with("SliceIndex") || b.contains("::SliceIndex")))
+                {
+                    return Ok(Place::Mem(base, 0, self.prog.slice_index_output(it, Ty::Slice(intern(elem)))));
+                }
                 self.same(SP, it, Ty::Usize)?;
                 // (indexing an array of length 3 or more with the k of `for k in 0..3` is known to be in range)
                 let in_range = match (&**index, self.iconst_of(len)) {
@@ -3198,6 +3206,34 @@ impl Cx<'_> {
         }
         // `&a[lo..hi]` → slice (fat pointer)
         if let Expr::Index(b, ix, _) = &**rexpr {
+            // (not of a struct with an `Index` of its own for the range, `impl Index<RangeFrom<usize>> for W` or
+            // smallvec's `impl<A: Array, I: SliceIndex<[A::Item]>> Index<I> for SmallVec<A>`: the place below, its
+            // `index` / `index_mut`)
+            if let Some(key) = self.own_range_index_key(ix)
+                && let Some(mut recv_ty) = self.peek(b)
+                && let Ty::Struct(sid) = self.strip_refs(recv_ty)
+                && self.vec_fields(sid).is_none()
+                && let Some((index, _, out)) = self.prog.index_method(recv_ty, key, "index")
+                && !self.prog.has_param(out)
+            {
+                let method = if m {
+                    self.prog.index_method(recv_ty, key, "index_mut").map(|(id, _, _)| id)
+                        .ok_or_else(|| "cannot mutably index this value: the range has no applicable IndexMut implementation".to_string())?
+                } else {
+                    index
+                };
+                let mut recv = b.clone();
+                while let Ty::Ref(_, inner) = recv_ty {
+                    recv = Box::new(Expr::Unary("*".to_string(), recv, Default::default()));
+                    recv_ty = *inner;
+                }
+                let recv = self.keep_expr(Expr::Ref(m, recv));
+                self.lets.insert(&**ix as *const Expr as usize, key);
+                let previous = self.keep_overload.replace(Some(method));
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true);
+                self.keep_overload.set(previous);
+                return result;
+            }
             if let Expr::Range(..) = &**ix {
                 let r = self.slice_range(b, ix, m)?;
                 // (a borrow of the elements: `&mut x[1..3]` with x: &[T] is E0596, and it conflicts as `&mut x[1]`)
@@ -5324,6 +5360,30 @@ impl Cx<'_> {
                 sol[g] = Some(self.prog.subst(t, &args));
             }
         }
+    }
+
+    /// `b[lo..hi]` of a struct with an `Index` of its own for that range of usize (`impl Index<RangeFrom<usize>> for
+    /// W`, smallvec's `impl<A: Array, I: SliceIndex<[A::Item]>> Index<I> for SmallVec<A>`): what its `index` gives a
+    /// reference to
+    pub(crate) fn own_range_index(&self, b: &Expr, rg: &Expr) -> Option<Ty> {
+        let t = self.strip_refs(self.peek(b)?);
+        let Ty::Struct(_) = t else { return None };
+        let key = self.own_range_index_key(rg)?;
+        self.prog.index_method(t, key, "index").map(|(_, _, out)| out).filter(|&o| !self.prog.has_param(o))
+    }
+
+    fn own_range_index_key(&self, rg: &Expr) -> Option<Ty> {
+        let Expr::Range(lo, hi, incl) = rg else { return None };
+        let name = match (lo.is_some(), hi.is_some(), *incl) {
+            (true, true, false) => "Range",
+            (true, true, true) => "RangeInclusive",
+            (true, false, _) => "RangeFrom",
+            (false, true, false) => "RangeTo",
+            (false, true, true) => "RangeToInclusive",
+            (false, false, _) => "RangeFull",
+        };
+        let &base = self.prog.struct_index.get(name)?;
+        if name == "RangeFull" { Some(Ty::Struct(base)) } else { self.prog.instantiate(base, vec![Ty::Usize]).ok().map(Ty::Struct) }
     }
 
     /// `a..b` / `a..=b` as a value: the prelude's Range / RangeInclusive

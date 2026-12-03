@@ -2761,6 +2761,28 @@ impl Session {
                 }
             }
         }
+        let ol = self.ctx.own_lines as usize;
+        // (an item past this crate's own lines is a dependency's, but for one hoisted out of a fn body of this crate
+        // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
+        let marks = crate::prep::hoist_marks(&src);
+        let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
+        // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
+        // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+            let dr = &self.ctx.dep_ranges;
+            prog.item_crate = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| match (i < user, ext_items[i]) {
+                    (false, _) => u32::MAX,
+                    (true, false) => u32::MAX - 1,
+                    (true, true) => {
+                        let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32;
+                        dr.iter().position(|r| r.0 <= line && line < r.1).map_or(u32::MAX, |c| c as u32)
+                    }
+                })
+                .collect();
+        }
         resolve_opaque(&mut prog, &src, &items)?;
         // (the words of the program's `use` declarations, fn bodies' too: from the lexer's identifier tokens, the
         // `use` keyword's to its `;`)
@@ -3503,11 +3525,6 @@ impl Session {
                 return Err(e);
             }
         }
-        let ol = self.ctx.own_lines as usize;
-        // (an item past this crate's own lines is a dependency's, but for one hoisted out of a fn body of this crate
-        // (prep::HOIST_MARK): hoisted items come last, and are this crate's when they were written in its lines)
-        let marks = crate::prep::hoist_marks(&src);
-        let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {
@@ -3692,6 +3709,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 let rid = *prog.struct_index.get(rn)?;
                 prog.instantiate(rid, vec![it]).ok().map(Ty::Struct)
             });
+            let _scope = prog.scope_guard(id);
             let (_, r, _) = crate::ast_infer::infer_ctx(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], decl, Some((id, 0)));
             let sig = match decl {
                 Some(d) => crate::program::FnSig { ret: d, ..sig },

@@ -5800,6 +5800,16 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                         depth += i32::from(s[start] == b'}') - i32::from(s[start] == b'{');
                     }
                 }
+                // (an array type in the header, `impl Tr for [u8; N]`: its `;` is no item's end)
+                b']' => {
+                    let mut depth = 1;
+                    while j > 0 && depth != 0 {
+                        j -= 1;
+                        let (kind, start, end) = toks[j];
+                        if kind != 1 || end != start + 1 { continue; }
+                        depth += i32::from(s[start] == b']') - i32::from(s[start] == b'[');
+                    }
+                }
                 b';' | b'{' | b'}' => break,
                 _ => {}
             }

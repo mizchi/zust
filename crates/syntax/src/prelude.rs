@@ -2204,6 +2204,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    // (`I: SliceIndex<[T]>`: the index types its impls are for, which a program may never name)
+    if sc.has("SliceIndex") {
+        need.extend(["SliceIndex", "__slice_ix", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"]);
+    }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
@@ -2286,7 +2290,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "__exr_fs_remove_file", "__exr_fs_rename", "__exr_fs_read_link", "__exr_has_nul", "from_utf8", "as_mut_ptr", "vec", "__exr_env_var_os", "__exr_env_split_paths", "IntoIter", "into_iter", "Deref", "deref",
             "Command", "__ExitStatus", "__ProcOutput", "IoError", "Result", "Option", "String", "Vec", "Display", "Debug", "push", "split",
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
-            "IntoIterator", "extend_from_slice", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
+            "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)
@@ -2535,7 +2539,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Codegen turns `x.clone()` into __exr_clone::<T> (also inside the prelude's Vec::clone / cloned / to_vec, and a
     // slice's to_owned, which is its to_vec)
     // (not needed for types without drop, or for types with their own clone (String / Vec))
-    if ["clone", "cloned", "to_vec", "to_owned", "resize"].iter().any(|n| need.contains(n)) {
+    if ["clone", "cloned", "to_vec", "to_owned", "resize", "extend_from_slice"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_clone");
     }
     if need.contains("join") || need.contains("concat") {
@@ -3754,4 +3758,14 @@ fn map_on_array(src: &str) -> bool {
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
         st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn slice_index_bound_selects_the_trait_and_its_impls() {
+    let src = "use std::slice::SliceIndex; struct S<T>(Vec<T>); impl<T, I: SliceIndex<[T]>> std::ops::Index<I> for S<T> { type Output = I::Output; fn index(&self, i: I) -> &I::Output { &self.0[i] } }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    assert!(selected.contains("pub trait SliceIndex<T: ?Sized> {"));
+    assert!(selected.contains("impl<T> SliceIndex<[T]> for usize {"));
+    assert!(selected.contains("impl<T> SliceIndex<[T]> for RangeFull {"));
 }

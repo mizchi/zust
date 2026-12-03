@@ -11,6 +11,7 @@ pub mod ast_summary;
 pub mod ast_types;
 pub mod cfg;
 pub mod ctors;
+pub mod slice_index;
 pub mod enc;
 pub mod front;
 pub mod lexer;
