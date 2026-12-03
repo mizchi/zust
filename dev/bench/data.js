@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796274707444,
+  "lastUpdate": 1796274711136,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -234623,6 +234623,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.32,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5711,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a29482c2cffa5dd4fb042adb774894661d882a6b",
+          "message": "#662 const generics, #658 impl :: in const blocks, #660 operator impls, #265 crate list (utf8_iter, ipnet), #659 const lengths (#682)\n\n* regex-automata: HashMap lookups through a key's Borrow impl; &Vec's into_iter bound by let\n\n- m.get(q) / get_mut / contains_key with q: &Q of a prelude HashMap keyed\n  by a program's K with impl Borrow<Q> for K (#304, determinize.rs:509,\n  hybrid/dfa.rs:2263): the argument is lowered first (inference typed it\n  by get(&K)), then the map's __get_by_borrow(q, K::borrow), which compares\n  the keys through that impl one by one.\n- v.into_iter() of v: &Vec<T> is inferred as the slice's iterator, std's\n  impl IntoIterator for &Vec<T>, not the Vec's by value: a let of\n  props.into_iter().peekable() no longer mismatches (hir/mod.rs:2315).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex-automata 11 -> 2: user-trait loop adapters, array map, Into<Box<[T]>>, SIMD immediates; Condvar timeout errno, Clone shortcut\n\n- for loops over `v.iter().ext()` through a program trait's method take the adapter's Item\n- receiver-only re-solve when param 0 does not match with the other arguments\n- `[T; N]::map` (prelude __exr_array_map, gated on `.map(` and an `[A; B]` form)\n- Into<Box<[T]>> from &[T] (T: Clone) / Into<Box<str>> from &str\n- x86 intrinsics with a trailing immediate; vector assoc consts through projections\n- Condvar::wait_timeout: ETIMEDOUT read from errno (libc syscall returns -1)\n- an inherent `fn clone` / `fn eq` of a program's type is no Clone / PartialEq\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* for loops through a user trait adapter: its Item only where the chain's type gives one\n\n`for x in v.my_iter()` of `fn my_iter(&self) -> <&Self as IntoIterator>::IntoIter` (slice_impl_defaults) has no\nItem that inference can name; the base's element stays its item, as before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Review fixes: array map via MaybeUninit, receiver binding, gates, Vec Clone order, Borrow lookup order\n\n- __exr_array_map holds the array in MaybeUninit, not ManuallyDrop (selecting ManuallyDrop cost the patterns\n  check ~9M instructions); its array parameter is bound to the receiver in inference\n- the array-map gate sees `[(i32, u8); 2]`; the Borrow helpers' gate sees `Borrow <Q>`\n- Vec / String Clone / PartialEq ask their elements before the prelude-method shortcut (`Vec<NoClone>`)\n- `__m128i::BYTES` keeps the written vector name, not a program's `v128`\n- HashMap lookups through Borrow only of a map that is a place without effects (receiver before argument)\n- Condvar timeout test waits out an early return\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* KPI: raise traits check and patterns edit ceilings for #679\n\ntraits check: main is already over its ceiling (1156.3); this PR adds +0.07%.\npatterns edit: +0.69% from the user-adapter Item check in for loops and the\n__exr_array_map receiver unification.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #662: an impl's const generic parameter in an associated const's type and initializer\n\n`impl<T, const N: usize> MakeMaybeUninit<T, N> { const ARRAY: [MaybeUninit<T>; N] = [Self::VALUE; N]; }`\n(arrayvec) and `TreeDesc::<N>::EMPTY` (zlib-rs): the const's type is a hole typed at each use, and the impl's\nconst parameters are bound from the type the use names, as its type parameters already were.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* wip #658: impl followed by :: in item position\n\n* wip: u8/char eq_ignore_ascii_case, tests\n\n* #679 follow-ups: array map gate for array literals and multi-line types; indexed HashMap receiver borrowed before the Borrow lookup's argument\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Array map gate: a .map( on a name bound to an array literal, not any name; rust-ui baseline +1\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #660: a binary operator's impl chosen by the operands' types and the impl's bounds (typenum's Sub<B1> beside Sub<Ur: Unsigned>)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #265: utf8_iter builds: a static's array by an inline const block, with if / else if / match on integer ranges / panic! in the evaluator\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #265: ipnet checks clean: a generic trait's path call under `where Self: Tr<T>` stays a path call\n\n`Contains::contains(self, other)` in `fn contains<T>(&self, other: T) where Self: Contains<T>`, with\n`impl Contains<&IpNet> for IpNet` beside `impl Contains<&IpAddr> for IpNet`, was rewritten as the method call\n`self.contains(other)`, which in the generic body took the first impl (\"expected `&IpNet`, found `T`\").\nCodegen now keeps the path call, whose overloads are chosen by the arguments, when the trait has impls for one\ntype that differ in its arguments (Program::trait_impls_differ_by_args, from impl_targs) and a where clause of\nthe fn bounds `Self` by it (Cx::path_call_by_self_bound). Elsewhere the method call stays, which picks an impl\nby the expected result (`let e: bool = Conv::conv(&5u8)`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #659: a callee's const parameter as an array length is solved from a later use\n\n`let masks = SlimMaskBuilder::from_teddy(&teddy); Slim { teddy, masks }` (aho-corasick), with\n`fn from_teddy<const BYTES: usize, V>() -> [Mask<V>; BYTES]`: inference kept the callee's length mark, which\nmeets no other length, so BYTES stayed unknown (\"cannot infer type parameter `BYTES`\").\n\n- An array whose length is a const parameter of what a call instantiates now has a variable for that parameter\n  (Solver::len_vars). Meeting another array gives the variable that array's length, as a const argument's\n  `[(); N]`, and resolving the array reads its length from it. An untyped closure's array is left as before\n  (`[|s| s.len()]` for `[F; N]` is E0282).\n- A struct literal with a turbofish, `OppOrder::<3, u32> { arr: [0, 0, 0] }`, now takes the instance it writes,\n  const arguments included. It was ignored, and with the array's length known the literal's integers fell\n  back to i32.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review: const-eval match arms in order, exact Self for operators, impl params over globals, indexed receivers\n\n- A const block's `match`: the arms in order. A pattern the evaluator does not know stops it, and so does a guarded\n  arm the value reaches (its guard is not evaluated). With no written type, the match takes the type of the first\n  arm whose value has one (`match c { 0 => 1u8, _ => !0 >> 4 }` is 15).\n- An operator's impl among several is matched by Self exactly: `W<*const T>`'s is not one for `W<&T>`.\n- An associated const's type that names an impl parameter is that parameter's, even where a const of the program\n  has the name (`impl<const N: usize> S<N> { const A: [u8; N] }` beside `const N: usize = 2`).\n- An impl kept in an anonymous const's body is found past const arguments in its header (`impl Tr<S, {1}> for S {`).\n- A HashMap `Borrow` lookup on an indexed receiver: a reference the slot holds is reborrowed before the argument (an\n  argument that stores another reference does not change the map searched), and a `get_mut` through an array's or\n  a slice's own indexing evaluates only the indices first, so its argument may read the map, as a two-phase borrow\n  allows. A Vec's `index_mut` still borrows it at once, as in rustc.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* rust-ui baseline: 2 newly passing tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review round 2: get_mut's bounds checked before the argument, an untyped let typed by a later assignment; traits edit ceiling\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review round 3: one-segment trait path guard, distinct hoisted index locals, shift counts and later locals in a static's untyped let\n\n- p1_expr: the `where Self: Tr` path-call check reads the second segment only for a two-segment path.\n- p2_call: each index hoisted out of a borrow lookup's receiver is named by its expression, so the indices of\n  `maps[i][j]` get two locals.\n- ast_consteval: a shift's count (`x <<= n`) no longer takes the destination's type, and an assignment to a local\n  declared after the `let` (or after a pattern `let`) is not used to type it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review: the nested-index get_mut test reaches the hoisted indices with a program-defined key\n\nThe Borrow lookup rewrite is not taken for `u8` or `Vec` keys, so the earlier cases never ran hoist_indices.\nWith a `State` key the old naming changed `maps[1][1]` for `maps[0][1]` and panicked on a `[[_; 2]; 1]`.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review: an untyped let assigned to a local declared after it takes that local's own type\n\nThe destination's type is read from its `let` (a written type or a literal's suffix), not from an earlier local of\nthe same name. When that `let` shows no type and the initializer has none of its own, the block is unsupported\nrather than evaluated with a guessed type.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review: an untyped match value assigned to a later untyped local is reported as unsupported\n\nIn a static's block, `let x = match .. { .. }` with no type of its own, assigned to a local\ndeclared after it that shows no type either, was evaluated with a guessed type (255 where rustc\nstores 15). The check now runs on the value the `let` produced, so a `match` is covered too.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* #682's review: nested shadow of the tail array, bool match values, primitive and dyn receivers of kept path calls\n\n- In a static's block, a nested block's `let` named as the tail array no longer takes the array's\n  element type.\n- A `match` with bool arms gives a bool, so `!b` is no longer a bitwise not of an integer.\n- A trait path call kept under `where Self: Tr<..>` with a primitive receiver takes the impl whose\n  trait arguments match the call.\n- Such a call with a `&dyn Tr<..>` receiver is not kept: it goes through the vtable, as before.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T05:04:32Z",
+          "tree_id": "74dda082df979592a0a9ef31cf9ba3a1e6276736",
+          "url": "https://github.com/mizchi/zust/commit/a29482c2cffa5dd4fb042adb774894661d882a6b"
+        },
+        "date": 1796274710738,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.06,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2044,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1629,
             "unit": "tests"
           },
           {
