@@ -3058,6 +3058,15 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
 }
 
+fn concat_argument_expansion(body: &str) -> bool {
+    use crate::parse::Expr;
+    match crate::parse::parse_expr(body) {
+        Ok(Expr::Lit(..) | Expr::Macro(..)) => true,
+        Ok(Expr::Unary(op, inner, _)) => op == "-" && matches!(*inner, Expr::Lit(..)),
+        _ => false,
+    }
+}
+
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
     out_spans: Option<&mut MacroSpans>,
@@ -3176,6 +3185,7 @@ fn expand_joined(
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut reps: Vec<(usize, usize, String, OriginMarks, Option<Context>)> = vec![];
+        let mut eager_concat: Vec<(usize, u32)> = vec![];
         let mut i = 0;
         let n = toks.len();
         while i + 2 < n {
@@ -3183,6 +3193,9 @@ fn expand_joined(
             match (i..n - 2).find(|&j| toks[j].0 == 0 && toks[j + 1].0 == 1 && b[toks[j + 1].1] == b'!' && close[j + 2] != usize::MAX) {
                 Some(j) => i = j,
                 None => break,
+            }
+            while eager_concat.last().is_some_and(|&(end, _)| i >= end) {
+                eager_concat.pop();
             }
             // (the builtin's: `stringify!`, `std::stringify!` / `core::stringify!` and their absolute `::std::` form; not
             // a library's macro of that name, `re::stringify!` / `re::std::stringify!`, which can be another macro
@@ -3192,8 +3205,10 @@ fn expand_joined(
             // (a label or a lifetime is no path segment: `break 'done ::std::stringify!(..)`. The tokens keep only its
             // name; the quote is the byte before it)
             let label = |k: usize| toks[k].1 > 0 && b[toks[k].1 - 1] == b'\'';
-            let bare_stringify = tk(i) == b"stringify" && !colons(i);
-            let key = if bare_stringify { origins.stringify_name(toks[i].1) } else { std::str::from_utf8(tk(i)).unwrap_or("") };
+            let (_, ident_start, ident_end) = toks[i];
+            let name = text.get(ident_start..ident_end).unwrap_or("");
+            let bare_stringify = name == "stringify" && !colons(i);
+            let key = if bare_stringify { origins.stringify_name(ident_start) } else { name };
             let mut rules = macros.get(key).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
@@ -3207,7 +3222,7 @@ fn expand_joined(
                 };
                 macros.get(aliases.binding(key, i, qualifier)?.target)
             });
-            if tk(i) == b"stringify"
+            if name == "stringify"
                 && ((bare_stringify && rules.is_none())
                     || (i >= 3
                         && toks[i - 3].0 == 0
@@ -3229,7 +3244,7 @@ fn expand_joined(
             // `re::answer!()`), is that crate's even beside a `macro_rules! answer`)
             let pm_bang = match &pm_scope {
                 Some(sc) if tk(i) != b"macro_rules" => {
-                    let mut segs = vec![std::str::from_utf8(tk(i)).unwrap_or("")];
+                    let mut segs = vec![name];
                     let mut k = i;
                     while k >= 3 && toks[k - 3].0 == 0 && path_seg(tk(k - 3)) && sym(k - 2, b':') && sym(k - 1, b':') {
                         segs.insert(0, std::str::from_utf8(tk(k - 3)).unwrap_or(""));
@@ -3245,18 +3260,24 @@ fn expand_joined(
                 _ => None,
             };
             if rules.is_none() && pm_bang.is_none() {
+                if name == "concat" && (!colons(i) || std_path(b, &toks, i)) {
+                    eager_concat.push((close[i + 2], depth[i] + 1));
+                }
                 i += 1;
                 continue;
+            }
+            // Each enclosing eager builtin uses a recursion level of its own.
+            if !eager_concat.is_empty() && round.saturating_add(eager_concat.len()) >= depth_limit {
+                return Err(too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit));
             }
             // (textual scope: a `macro_rules!` macro is usable only after its definition; E0433-like
             // "cannot find macro" for `m!()` above the only `macro_rules! m` (not `crate::m!` / exported ones))
             if rules.is_some() && round == 0 && !(i >= 2 && sym(i - 1, b':')) {
-                let nm = std::str::from_utf8(tk(i)).unwrap_or("");
                 // (`use m;` after the definition makes it a path-scoped item, usable above too)
-                let later = first.get(nm).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
+                let later = first.get(name).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
                     && !(0..toks.len().saturating_sub(1)).any(|k| toks[k].0 == 0 && tk(k) == b"use" && {
                         let mut j = k + 1;
-                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == nm.as_bytes()) {
+                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == name.as_bytes()) {
                             j += 1;
                         }
                         j < toks.len() && !sym(j, b';')
@@ -3271,7 +3292,7 @@ fn expand_joined(
                     if vis {
                         return Err(format!("{line}:{}: can't qualify macro invocation with `pub`", col + 1));
                     }
-                    return Err(format!("{line}:{}: cannot find macro `{nm}` in this scope", col + 1));
+                    return Err(format!("{line}:{}: cannot find macro `{name}` in this scope", col + 1));
                 }
             }
             let ge = close[i + 2];
@@ -3399,10 +3420,13 @@ fn expand_joined(
             let spliced = !top && stmt_pos && alone && only_cfg_attrs(&body);
             // (the call's own `;` goes when the expansion ends a statement itself: no stray `;` after attributes)
             let drop_semi = spliced && sym(ge + 1, b';') && body.trim_end().ends_with(';');
+            // A direct `concat!` argument can expand to a literal or to another macro call that produces one.
+            let eager_literal = eager_concat.last().is_some_and(|&(_, arg_depth)| depth[i] == arg_depth)
+                && concat_argument_expansion(&body);
             let rep = if operand {
                 definition_editions.iter_mut().for_each(|(at, _)| *at += 1);
                 format!("({body})")
-            } else if top || after_expr {
+            } else if top || after_expr || eager_literal {
                 body
             } else if spliced {
                 // (followed by `;` or the block's end: the statements go into the block as they are; the
@@ -3765,7 +3789,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
         let std_calls = if may_import_as_stringify(&text) { standard_code_alias_offsets(&text) } else { Vec::new() };
-        find_calls(ts, &macros, &origins, &text, &std_calls, 0, false, true, &mut reps)?;
+        let scope = ReferenceScope { depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round };
+        find_calls(ts, &macros, &origins, &text, &std_calls, scope, &mut reps)?;
         if reps.is_empty() {
             return Ok(Some(text));
         }
@@ -3813,6 +3838,16 @@ fn std_path_tt(toks: &[TokenTree], i: usize) -> bool {
     k < i && matches!(&toks[k], TokenTree::Ident(r) if r == "core" || r == "std" || r == "alloc")
 }
 
+#[derive(Clone, Copy)]
+struct ReferenceScope {
+    depth: usize,
+    brace: bool,
+    item: bool,
+    concat_args: bool,
+    eager_depth: usize,
+    remaining: usize,
+}
+
 /// `name!(..)` / `name![..]` / `name!{..}` の呼び出し (いちばん外側だけ。中は次の周で展開する)
 fn find_calls(
     ts: TokenStream,
@@ -3820,12 +3855,10 @@ fn find_calls(
     origins: &ExpansionOrigins,
     text: &str,
     std_calls: &[usize],
-    depth: usize,
-    brace: bool,
-    // (a place of items: the top level, or a `mod m { .. }` body (expand_cfg's item_scope))
-    item: bool,
+    scope: ReferenceScope,
     out: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), String> {
+    let ReferenceScope { depth, brace, item, concat_args, eager_depth, remaining } = scope;
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     let mut i = 0;
     while i < toks.len() {
@@ -3837,6 +3870,10 @@ fn find_calls(
                     let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
                     let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
                     if let Some(rules) = macros.get(key).filter(|_| !std_path_tt(&toks, i)) {
+                        if eager_depth != 0 && eager_depth >= remaining {
+                            let lc = name.span().start();
+                            return Err(format!("{}:{}: recursion limit reached while expanding `{name}!`", lc.line, lc.column + 1));
+                        }
                         let original = text.get(g.span().byte_range()).unwrap_or("");
                         let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original).into_iter().collect();
                         let mut done = false;
@@ -3911,7 +3948,7 @@ fn find_calls(
                                     };
                                 let rep = if operand {
                                     format!("({body})")
-                                } else if top || spliced || after_expr {
+                                } else if top || spliced || after_expr || concat_args && concat_argument_expansion(&body) {
                                     body
                                 } else if stmt_pos {
                                     stmt_expansion(body, alone, more, &mut Vec::new())
@@ -4019,7 +4056,10 @@ fn find_calls(
                     }
                     found
                 };
-                find_calls(g.stream(), macros, origins, text, std_calls, depth + 1, brace, module, out)?;
+                let concat_args = i >= 2 && punct(i - 1, '!') && matches!(&toks[i - 2], TokenTree::Ident(name) if name == "concat")
+                    && ((!colons(i - 2) && !macros.contains_key("concat")) || std_path_tt(&toks, i - 2));
+                let inner_scope = ReferenceScope { depth: depth + 1, brace, item: module, concat_args, eager_depth: eager_depth + usize::from(concat_args), ..scope };
+                find_calls(g.stream(), macros, origins, text, std_calls, inner_scope, out)?;
             }
         }
         i += 1;

@@ -44,51 +44,48 @@ fn split_top(s: &str, sep: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
-/// The texts of a macro's arguments (split on top-level `,`; an empty last element is dropped)
 /// The text of `stringify!(tokens)` / `concat!("a", 1, 'c', true, stringify!(x))`, unquoted
 pub(crate) fn lit_macro_text(name: &str, g: &str) -> Result<String, String> {
     if name == "stringify" {
         return Ok(tokens_text(strip_delims(g).unwrap_or("")));
     }
     let mut out = String::new();
+    let expected = || "expected a literal (only literals, like `\"foo\"`, `-42` and `3.14`, can be passed to `concat!()`)".to_string();
     for a in macro_arg_texts(g) {
-        let a = a.trim();
-    // (`concat!(stringify!($Rng), " {{ .. }}")`: a nested concat! / stringify! is its text, as rustc expands them first)
-    if let Ok(Expr::Macro(mp, mg, _)) = crate::parse::parse_expr(a) {
-        if mp.segs.len() == 1 && matches!(mp.segs[0].name.as_str(), "concat" | "stringify") {
-            out.push_str(&lit_macro_text(&mp.segs[0].name, &mg)?);
+        let expr = crate::parse::parse_expr(a.trim()).map_err(|_| expected())?;
+        if let Expr::Macro(path, group, _) = &expr && let Some(inner) = path.literal_macro_name() {
+            out.push_str(&lit_macro_text(inner, group)?);
             continue;
         }
-    }
-        // (only literals: `concat!(x)` with a variable is an error)
-        let lit = matches!(crate::parse::parse_expr(a), Ok(Expr::Lit(..)))
-            || matches!(crate::parse::parse_expr(a), Ok(Expr::Unary(op, x, _)) if op == "-" && matches!(*x, Expr::Lit(..)))
-            || a == "true" || a == "false";
-        if !lit {
-            return Err("expected a literal (only literals, like `\"foo\"`, `-42` and `3.14`, can be passed to `concat!()`)".into());
+        let (token, negative) = match expr {
+            Expr::Lit(token, _) => (token, false),
+            Expr::Unary(op, inner, _) if op == "-" => match *inner {
+                Expr::Lit(token, _) => (token, true),
+                _ => return Err(expected()),
+            },
+            _ => return Err(expected()),
+        };
+        let literal = lit::lit(&token).ok_or_else(expected)?;
+        if negative {
+            if !matches!(literal, Lit::Int(_) | Lit::Float(_)) {
+                return Err(expected());
+            }
+            out.push('-');
         }
-        match crate::ast_consteval::str_lit(a) {
-            Some((false, b)) => out.push_str(&String::from_utf8_lossy(&b)),
-            _ if a.starts_with('\'') && a.ends_with('\'') && a.len() >= 3 => {
-                match crate::parse::parse_expr(a) {
-                    Ok(Expr::Lit(t, _)) => match lit::lit(&t) {
-                        Some(Lit::Char(c)) => out.push(c),
-                        _ => out.push_str(&a[1..a.len() - 1]),
-                    },
-                    _ => out.push_str(&a[1..a.len() - 1]),
-                }
-            }
-            _ => {
-                // (numbers and bools as written, without a suffix)
-                let t: String = a.chars().filter(|&c| c != '_').collect();
-                let t = t.trim_end_matches(|c: char| c.is_ascii_alphabetic() && !t.starts_with("true") && !t.starts_with("false"));
-                out.push_str(if a == "true" || a == "false" { a } else { t });
-            }
+        match literal {
+            Lit::Int(n) => out.push_str(n.base10_digits()),
+            Lit::Float(_) => out.extend(token.trim_end_matches("f32").trim_end_matches("f64").chars().filter(|&ch| ch != '_')),
+            Lit::Bool(value) => out.push_str(if value { "true" } else { "false" }),
+            Lit::Char(ch) => out.push(ch),
+            Lit::Str(text) => out.push_str(&text),
+            Lit::Byte(_) | Lit::ByteStr(_) => return Err("cannot concatenate a byte string literal".into()),
+            Lit::CStr(_) => return Err("cannot concatenate a C string literal".into()),
         }
     }
     Ok(out)
 }
 
+/// Split a macro invocation into its arguments, allowing a trailing comma.
 fn macro_arg_texts(g: &str) -> Vec<String> {
     let Some(inner) = strip_delims(g) else { return vec![] };
     let mut v = split_top(inner, ",").unwrap_or_default();

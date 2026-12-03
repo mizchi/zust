@@ -13292,42 +13292,7 @@ impl Program {
             &p.segs
         };
         if segs.len() == 1 {
-            let n = segs[0].name.as_str();
-            let en = match n {
-                "Some" | "None" => "Option",
-                "Ok" | "Err" => "Result",
-                // A variant brought in by `use Expr::*;` (it starts uppercase, and no other enum has the name)
-                // (a struct of the same name wins: `TokenTree::Punct(Punct { .. })`)
-                _ if n.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                    // (but not a struct of the prelude with named fields (its iterator `Skip { .. }`), which a program
-                    // never writes as a value: `use Ord::*;`'s unit variant `Skip` is the variant)
-                    let v = self.variant_names.get(n).copied().flatten();
-                    let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
-                    let prelude_named = |id: u32| {
-                        let sd = &self.structs[id as usize];
-                        !sd.fields.is_empty() && sd.fields[0].0 != "0" && self.struct_item.get(id as usize).is_some_and(|&ii| ii >= self.prelude_from)
-                    };
-                    if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && prelude_named(id))) {
-                        return None;
-                    }
-                    return v;
-                }
-                // (a lowercase one too, `use color::{red, green};` of `enum color { red, green }`: a variant of an enum
-                // of the program's that a `use` goes through (the prelude's own `a` / `b` are its locals), when no fn,
-                // constant or struct has the name)
-                _ if !self.use_prefixes.is_empty() => {
-                    let v = self.variant_names.get(n).copied().flatten()?;
-                    let user = self.struct_item.get(v.0 as usize).is_some_and(|&ii| ii < self.prelude_from);
-                    let en = &self.structs[v.0 as usize].name;
-                    let used = self.imported_variants.iter().any(|(e, m)| e == en && (m == "*" || m == n));
-                    let other = self.index.contains_key(n) || self.const_index.contains_key(n) || self.struct_index.contains_key(n);
-                    return (user && used && !other).then_some(v);
-                }
-                _ => return None,
-            };
-            let sid = *self.struct_index.get(en)?;
-            let vi = self.structs[sid as usize].variants.iter().position(|v| v.name == n)?;
-            return Some((sid, vi));
+            return self.variant_by_name(&segs[0].name);
         }
         if segs.len() != 2 {
             return None;
@@ -13341,6 +13306,45 @@ impl Program {
         }
         let vn = &segs[1].name;
         sd.variants.iter().position(|v| &v.name == vn).map(|vi| (sid, vi))
+    }
+
+    /// Resolve a bare enum variant name without constructing a path.
+    pub fn variant_by_name(&self, n: &str) -> Option<(u32, usize)> {
+        let en = match n {
+            "Some" | "None" => "Option",
+            "Ok" | "Err" => "Result",
+            // A variant brought in by `use Expr::*;` (it starts uppercase, and no other enum has the name)
+            // (a struct of the same name wins: `TokenTree::Punct(Punct { .. })`)
+            _ if n.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                // (but not a struct of the prelude with named fields (its iterator `Skip { .. }`), which a program
+                // never writes as a value: `use Ord::*;`'s unit variant `Skip` is the variant)
+                let v = self.variant_names.get(n).copied().flatten();
+                let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
+                let prelude_named = |id: u32| {
+                    let sd = &self.structs[id as usize];
+                    !sd.fields.is_empty() && sd.fields[0].0 != "0" && self.struct_item.get(id as usize).is_some_and(|&ii| ii >= self.prelude_from)
+                };
+                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && prelude_named(id))) {
+                    return None;
+                }
+                return v;
+            }
+            // (a lowercase one too, `use color::{red, green};` of `enum color { red, green }`: a variant of an enum
+            // of the program's that a `use` goes through (the prelude's own `a` / `b` are its locals), when no fn,
+            // constant or struct has the name)
+            _ if !self.use_prefixes.is_empty() => {
+                let v = self.variant_names.get(n).copied().flatten()?;
+                let user = self.struct_item.get(v.0 as usize).is_some_and(|&ii| ii < self.prelude_from);
+                let en = &self.structs[v.0 as usize].name;
+                let used = self.imported_variants.iter().any(|(e, m)| e == en && (m == "*" || m == n));
+                let other = self.index.contains_key(n) || self.const_index.contains_key(n) || self.struct_index.contains_key(n);
+                return (user && used && !other).then_some(v);
+            }
+            _ => return None,
+        };
+        let sid = *self.struct_index.get(en)?;
+        let vi = self.structs[sid as usize].variants.iter().position(|v| v.name == n)?;
+        Some((sid, vi))
     }
 
     /// a const parameter's declared type name, through an alias (`type Switch = bool;` with `const B: Switch`: bool)
