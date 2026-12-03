@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289007541,
+  "lastUpdate": 1796289012443,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -146992,6 +146992,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.207,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7a329f4d648ebf59035c4bb67c47a201860b1f64",
+          "message": "Support UTF-8 SIMD probes with prefetch hints (#705)\n\nCheck the x86 prefetch pointer and its 3-bit immediate, evaluating the pointer before omitting the cache hint. Expose the unchecked mutable byte-to-string conversion through a typed prelude signature that preserves the mutable borrow.",
+          "timestamp": "2026-12-03T18:02:12+09:00",
+          "tree_id": "1a6da0290b8a42a4f93746d6e13332e13e1f1818",
+          "url": "https://github.com/mizchi/zust/commit/7a329f4d648ebf59035c4bb67c47a201860b1f64"
+        },
+        "date": 1796289011704,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.511,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.256,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.371,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 28.28,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.987,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.376,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.804,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 295.028,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 193.484,
             "unit": "MiB"
           }
         ]
