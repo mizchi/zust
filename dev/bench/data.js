@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796286948728,
+  "lastUpdate": 1796286952482,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -146080,6 +146080,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 192.855,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c039bb4a64d5d54480b48d640fc415ded2f9b295",
+          "message": "Reduce expression parser work during operator lookahead (#692)\n\nDispatch binary operators by their leading punctuation and return the spelling together with its precedence. Allocate the AST operator only after consuming it. Skip compound-assignment probes when punctuation cannot be joint.",
+          "timestamp": "2026-12-03T17:28:29+09:00",
+          "tree_id": "74456109164be70275da7abe58f0dd86b107e4b9",
+          "url": "https://github.com/mizchi/zust/commit/c039bb4a64d5d54480b48d640fc415ded2f9b295"
+        },
+        "date": 1796286952071,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.487,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.306,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.574,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 27.701,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.175,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.633,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.901,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 294.33,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 193.266,
             "unit": "MiB"
           }
         ]
