@@ -2375,7 +2375,10 @@ impl Cx<'_> {
         let mut wrap: Option<bool> = None;
         // (whether a `&` was among the references taken off: `r.count()` with `r: &&mut I` cannot take the inner `&mut`)
         let mut shared_layer = false;
-        let mut p = if is_place_expr(recv) {
+        // A bare unit variant such as None is a temporary receiver.
+        let recv_is_place = is_place_expr(recv)
+            && !matches!(strip_paren(recv), Expr::Path(None, p) if self.is_variant_path(p));
+        let mut p = if recv_is_place {
             self.place(recv)?
         } else {
             // (a temporary receiver whose drop may use what it borrows (`D(&*v).iter()` with `impl Drop for D`): it
@@ -2485,7 +2488,7 @@ impl Cx<'_> {
             let c = std::iter::once(first).chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&c| fits(c))?;
             Some(self.prog.names[c as usize].clone())
         };
-        let ref_call = ref_impl(p0_ty).filter(|_| is_place_expr(recv));
+        let ref_call = ref_impl(p0_ty).filter(|_| recv_is_place);
         let prog = self.prog;
         let pin_base = match p0_ty {
             Ty::Struct(s) => {
@@ -2580,7 +2583,7 @@ impl Cx<'_> {
                         }
                         // (a blanket impl's `self`-by-value method for the reference as it is, `(*self).into_maybe_abi()`
                         // of a `&Box<str>` with `impl<T: OptionIntoWasmAbi> MaybeIntoWasmAbi for T`)
-                        if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| matches!(p0_ty, Ty::Ref(..)) && is_place_expr(recv)) {
+                        if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| matches!(p0_ty, Ty::Ref(..)) && recv_is_place) {
                             let bsig = &self.prog.sigs[bid as usize];
                             let by_value = !matches!(bsig.params.first(), Some(Ty::Ref(..)));
                             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
@@ -2613,7 +2616,7 @@ impl Cx<'_> {
                                 // meets it while the arguments are evaluated)
                                 let t0 = self.bk.call_temps.len();
                                 let mut held = false;
-                                if self.bk_on() && is_place_expr(recv) {
+                                if self.bk_on() && recv_is_place {
                                     let flows = self.bk_ret_from(bid, 0);
                                     let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(p0_ty)), flows);
                                     let hold = match (&ev, borrowck::root_local(recv)) {
@@ -2665,7 +2668,7 @@ impl Cx<'_> {
                                     Some(Ty::Ref(m, _)) => Some(*m),
                                     _ => None,
                                 };
-                                if is_place_expr(recv) {
+                                if recv_is_place {
                                     let (v, t) = if let Some(m) = by_ref {
                                         if m { self.forget_variant(recv); }
                                         self.borrow_resolved_place(recv, p_recv, m, None)?
@@ -2987,7 +2990,7 @@ impl Cx<'_> {
             let flows = self.bk_ret_from(id, 0);
             // (a receiver a call made, borrowed by `&self` / `&mut self` for a result that borrows it, in a `let`'s
             // initializer: a temporary freed at the end of the statement (E0716 when the result is used after))
-            if let (Ty::Ref(m, _), false, true) = (recv_ty, is_place_expr(recv), flows) {
+            if let (Ty::Ref(m, _), false, true) = (recv_ty, recv_is_place, flows) {
                 // (not a receiver a call returned as a reference (`id(&a).get()`): dropping the reference frees
                 // nothing)
                 if !through_ref && !matches!(p0.ty(), Ty::Ref(..)) {
@@ -3113,7 +3116,7 @@ impl Cx<'_> {
         }
         // (a method of what a user's `Deref` gives (`x.get()` with get on the target): `deref(&self)` borrows the
         // receiver shared, and a result that borrows from self borrows from it)
-        if self.bk_on() && via_deref && is_place_expr(recv) {
+        if self.bk_on() && via_deref && recv_is_place {
             let flows = self.bk_ret_from(id, 0);
             let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(st)), flows);
             // (an argument that names the receiver (`w.read(drop(w))`): the loan lasts while the arguments are
@@ -3258,7 +3261,7 @@ impl Cx<'_> {
             let srcs = self.bk_frame_end();
             // (a `&self` receiver is used at the call, after the arguments: what it holds is live while they are
             // made, as rustc's reborrow of it is (a `&mut self` one's two-phase borrow is activated there))
-            if matches!(recv_ty, Ty::Ref(false, _)) && is_place_expr(recv) {
+            if matches!(recv_ty, Ty::Ref(false, _)) && recv_is_place {
                 self.bk_acc(recv, borrowck::Acc::Read);
             }
             self.bk_flow_into(recv, &srcs);
