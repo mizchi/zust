@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289499667,
+  "lastUpdate": 1796289504344,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -198191,6 +198191,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7a329f4d648ebf59035c4bb67c47a201860b1f64"
         },
         "date": 1796289017166,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80.952,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.479,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8455de2fea192ef80d3e74683e4e056f867a73ce",
+          "message": "Evaluate boolean lookup tables from local const functions (#702)\n\n* Evaluate boolean lookup tables from local const functions\n\nKeep boolean array elements typed as booleans when read back. Evaluate matches! with the existing integer-pattern evaluator and allow the array initializer to return the result of its local const function.\n\n* Keep boolean element types in constant arrays\n\nCarry the expected array type and honor the local annotation. Preserve boolean bitwise results and named constants when substituting array initializers, so reading an element before another assignment retains logical negation.\n\n* Normalize boolean values read during array constant evaluation\n\nUse the low bit when converting an evaluated scalar to a boolean, matching how boolean values are stored. Keep casts to bool and boolean aliases recognizable before logical operations, comparisons and matches.",
+          "timestamp": "2026-12-03T18:08:18+09:00",
+          "tree_id": "59a2423f6ed058534703524a669b454a8a53c7ec",
+          "url": "https://github.com/mizchi/zust/commit/8455de2fea192ef80d3e74683e4e056f867a73ce"
+        },
+        "date": 1796289503428,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
