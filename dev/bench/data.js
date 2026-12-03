@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796309872728,
+  "lastUpdate": 1796309877324,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -244620,6 +244620,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/76eaaee4e1e89d34b9d500741c83138943a7a07f"
         },
         "date": 1796309319489,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2051,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 85.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 116,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5761,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e6a652df1a49630f5b12f171db590288a1dc011",
+          "message": "Resolve imported Ready and Pending future types (#722)\n\n* Qualify imported standard future types\n\n* Preserve local types that shadow future imports\n\n* Keep future imports in their namespace and absolute module\n\n* Preserve macro names and at-pattern bindings beside future imports\n\n* Qualify future imports only at type uses\n\n* Qualify future types inside as projections",
+          "timestamp": "2026-12-03T23:42:54+09:00",
+          "tree_id": "f9289864affc1fc2c3945a706639458f85f435d9",
+          "url": "https://github.com/mizchi/zust/commit/7e6a652df1a49630f5b12f171db590288a1dc011"
+        },
+        "date": 1796309876631,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
