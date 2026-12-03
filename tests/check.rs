@@ -2716,6 +2716,23 @@ fn calls_of_the_fn_traits_methods() {
     assert_ne!(first("#![feature(fn_traits)]\nfn main() {\n    let f = || ();\n    f.call(());\n}\n").map(|d| d.2), e(4, 7).map(|d| d.2), "enabled");
     assert_eq!(first("trait Call { fn call(&self, _x: ()) {} }\nimpl Call for u8 {}\nfn main() {\n    1u8.call(());\n}\n"), None, "the program's");
     assert_eq!(first("trait FnLike { fn call(&self); }\nfn c<F: FnLike>(f: F) {\n    f.call();\n}\nfn main() {}\n"), None, "a trait of the program's named Fn..");
+    let handlers = r#"
+        trait Handler { fn call(self) -> u8; }
+        impl<F: FnOnce() -> u8> Handler for F {
+            fn call(self) -> u8 { self() }
+        }
+        fn named<H: Handler>(handler: H) -> u8 { handler.call() }
+        fn opaque(handler: impl Handler) -> u8 { handler.call() }
+        fn main() {
+            assert_eq!(named(|| 6u8), 6u8);
+            assert_eq!(opaque(|| 7u8), 7u8);
+        }
+    "#;
+    assert_eq!(first(handlers), None, "a program trait used with a closure");
+    assert_eq!(
+        first("fn invoke(f: impl Fn()) { f.call(()); }\nfn main() { invoke(|| ()); }"), e(1, 29),
+        "an unstable method of an argument-position impl Fn",
+    );
 }
 
 #[test]
