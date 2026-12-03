@@ -694,17 +694,26 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                 _ => false,
             }
         }
-        fn in_block(stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<It> {
+        // (sh: the locals declared after name's `let`, which an assignment's destination may then be: none is taken)
+        fn in_block(stmts: &[Stmt], name: &str, env: &[(String, CVal)], sh: &mut Vec<String>) -> Option<It> {
             for st in stmts {
                 // (a local of the same name after this one is another)
-                if let Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), ..) = st {
-                    if n == name {
-                        return None;
+                if let Stmt::Let(pat, ..) = st {
+                    if let crate::parse::Pat::Ident(_, _, n, None) = pat {
+                        if n == name {
+                            return None;
+                        }
+                        sh.push(n.clone());
+                    } else {
+                        // (a pattern's names are not looked into: no destination is taken after it)
+                        sh.push(String::new());
                     }
                 }
                 let Stmt::Expr(e, _) = st else { continue };
                 let t = match e {
-                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
+                    // (a shift's count does not take the type of what it shifts: `x <<= n`)
+                    Expr::AssignOp(op, ..) if op == "<<" || op == ">>" => None,
+                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) && !sh.iter().any(|s| s.is_empty()) => {
                         let local = match &**l {
                             Expr::Index(a, _, _) => match &**a {
                                 Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
@@ -713,16 +722,16 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
                             _ => None,
                         };
-                        local.and_then(|n| match env.iter().rev().find(|(k, _)| k == n) {
+                        local.filter(|n| !sh.iter().any(|s| s == n)).and_then(|n| match env.iter().rev().find(|(k, _)| k == n) {
                             Some((_, CVal::Arr(_, t))) if matches!(&**l, Expr::Index(..)) => *t,
                             Some((_, CVal::Int(_, t))) if !matches!(&**l, Expr::Index(..)) => *t,
                             _ => None,
                         })
                     }
-                    Expr::While(None, _, b) => in_block(&b.stmts, name, env),
-                    Expr::If(_, a, b) => in_block(&a.stmts, name, env).or_else(|| match b.as_deref() {
-                        Some(Expr::Block(None, false, b)) => in_block(&b.stmts, name, env),
-                        Some(x @ Expr::If(..)) => in_block(&[Stmt::Expr(x.clone(), false)], name, env),
+                    Expr::While(None, _, b) => in_block(&b.stmts, name, env, &mut sh.clone()),
+                    Expr::If(_, a, b) => in_block(&a.stmts, name, env, &mut sh.clone()).or_else(|| match b.as_deref() {
+                        Some(Expr::Block(None, false, b)) => in_block(&b.stmts, name, env, &mut sh.clone()),
+                        Some(x @ Expr::If(..)) => in_block(&[Stmt::Expr(x.clone(), false)], name, env, &mut sh.clone()),
                         _ => None,
                     }),
                     _ => None,
@@ -733,7 +742,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
             None
         }
-        in_block(stmts, name, env)
+        in_block(stmts, name, env, &mut vec![])
     }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
     // are u8 for a `[u8; 1]`)

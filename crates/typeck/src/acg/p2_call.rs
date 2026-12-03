@@ -9052,7 +9052,8 @@ impl Cx<'_> {
                 let Some(nb) = self.hoist_indices(b)? else { return Ok(None) };
                 let (iv, it) = self.expr(ix, None)?;
                 let Some(iv) = iv else { return Ok(None) };
-                let n = format!("__bk_ix{}", self.keep.len());
+                // (named by the index expression: each index of `maps[0][1]` its own local, which no other shadows)
+                let n = format!("__bk_ix{:x}", &**ix as *const Expr as usize);
                 self.bind(n.clone(), it, Some(iv));
                 Expr::Index(Box::new(nb), Box::new(Expr::Path(None, path_of(&n))), *sp)
             }
