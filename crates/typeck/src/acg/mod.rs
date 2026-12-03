@@ -3586,8 +3586,12 @@ impl Cx<'_> {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
                         //  `offset_of!`, whose check that the field exists rustc makes and zustc does not yet)
                         if let Pat::Struct(path, fields, _) = pat && !pat_binds_any(pat) {
-                            if !fields.is_empty() && ann_ty.as_ref().is_some_and(|t| matches!(self.parse_ty(t), Ok(Ty::Box(_)))) {
-                                self.check_box_pattern_fields(path, fields)?;
+                            if !fields.is_empty() && path.segs.last().is_some_and(|seg| seg.name == "Box") {
+                                let is_box = ann_ty.as_ref().is_some_and(|t| matches!(self.parse_ty(t), Ok(Ty::Box(_))))
+                                    || matches!(self.parse_ty(&crate::parse::Ty::Path(None, path.clone())), Ok(Ty::Box(_)));
+                                if is_box {
+                                    self.check_box_pattern_fields(path, fields)?;
+                                }
                             }
                             continue;
                         }

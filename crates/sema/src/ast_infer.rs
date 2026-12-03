@@ -2335,7 +2335,13 @@ impl Inf<'_> {
                     args.push((n.clone(), self.expr_for_param(x, param)));
                 }
                 let v = if let Some((sid, vi)) = self.variant_by(p) {
-                    self.adt_ctor(sid, Some(vi), args)
+                    let v = self.adt_ctor(sid, Some(vi), args);
+                    if self.prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Tuple
+                        && let Some(t) = self.variant_turbofish(p, sid)
+                    {
+                        self.unify_written(v, t);
+                    }
+                    v
                 } else if let Some(sid) = self.struct_by(p).or_else(aliased) {
                     // (with the instance a turbofish writes, `OppOrder::<3, u32> { arr: [0, 0, 0] }`)
                     let v = self.adt_ctor(sid, None, args);
