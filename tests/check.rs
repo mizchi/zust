@@ -224,9 +224,6 @@ fn edits_match_fresh_check(keep: bool) {
     assert!(compared > 50, "{compared}");
 }
 
-/// A kept program is built again when an impl moves to the line of another: the build reports an unbounded blanket
-/// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
-/// that one)
 #[test]
 fn associated_item_constraints_are_rejected_in_value_arguments() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
@@ -240,6 +237,23 @@ fn associated_item_constraints_are_rejected_in_value_arguments() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn associated_type_of_an_unbounded_parameter_is_rejected() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for input in [
+        "fn f<T>(\n    _: Option<T::Item>,\n) {}\nfn main() {}\n",
+        "fn f<'a, T: 'a>()\nwhere <T>::Item: Copy {}\nfn main() {}\n",
+    ] {
+        let errors = check(input);
+        assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated type `Item` not found for `T` (E0220)")), "{errors:?}");
+    }
+    let errors = check("trait Has { type Item; }\nfn f<T>(_: T::Item) where T: Has, T::Item: Copy {}\nfn g<T: Has>(_: <T as Has>::Item) {}\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A kept program is built again when an impl moves to the line of another: the build reports an unbounded blanket
+/// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
+/// that one)
 #[test]
 fn kept_program_follows_the_lines_of_impls() {
     let one = "trait Tr {}\nimpl<T> Tr for T {} impl Tr for u8 {}\nfn main() {\n    let _a = 1;\n}\n";
