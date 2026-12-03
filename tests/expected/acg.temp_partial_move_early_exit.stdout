@@ -1,0 +1,81 @@
+-- while let
+got 5
+drop 5
+drop 6
+continue
+drop 3
+drop 4
+got 1
+drop 1
+drop 2
+-- for
+for 12
+drop 12
+drop 11
+for 14
+drop 14
+drop 13
+-- break
+b 24
+drop 24
+drop 23
+drop 21
+drop 22
+-- struct
+drop 30
+drop 31
+q 32
+-- enum
+A 40
+drop 40
+drop 41
+B 51
+drop 51
+drop 50
+drop 52
+C
+-- guard
+first 70
+drop 70
+drop 71
+second 81
+drop 81
+drop 80
+-- try
+drop 91
+early got 90
+drop 90
+-- result
+ok 101
+drop 101
+drop 100
+err 101
+drop 101
+-- ret
+drop 112
+drop 110
+drop 111
+112
+drop 12
+drop 10
+drop 11
+13
+-- let else
+drop 120
+drop 121
+121
+else
+0
+-- nested value
+drop 141
+drop 130
+drop 131
+drop 140
+n 271
+-- if let chain value
+drop 160
+drop 150
+drop 151
+y 310
+-- end
+drop 32

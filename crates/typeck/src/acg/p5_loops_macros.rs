@@ -882,8 +882,34 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// A `for` loop's item (at place, owned by the pass) after its pattern p bound from it (ob, pv0: the owning
+    /// bindings and the moved parts before): what p did not move out of it is dropped at the end of the pass, as the
+    /// temporary of `match next() { Some(p) => body }` is (`for (_, v) in pairs`, `for (n, _) in pairs`)
+    fn for_item_rest(&mut self, p: &Pat, place: Place, ob: usize, pv0: (usize, usize)) {
+        let Place::Mem(a, 0, t) = place else { return };
+        if matches!(p, Pat::Wild) || matches!(t, Ty::Ref(..)) || !self.needs_drop(t) {
+            return;
+        }
+        // (the bindings' scope is the innermost: own_rest takes the one around it, as release_outer leaves it)
+        let top = self.scopes.pop();
+        if self.owned_binds > ob {
+            let parts = self.pat_parts(place, pv0);
+            self.own_rest(Loc::Ptr(a), t, parts);
+        } else {
+            // (nothing that is dropped moved out: all of it, as a temporary scrutinee no pattern moved from)
+            let flag = self.new_flag(true);
+            let depth = self.scopes.len();
+            self.temps.push(Owned { loc: Loc::Ptr(a), ty: t, flag, depth, off: 0 });
+        }
+        if let Some(top) = top {
+            self.scopes.push(top);
+        }
+    }
+
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
+        // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
+        let t_rest = self.temps.len();
         self.scopes.push(vec![]);
         let to_place = |this: &mut Self, val: Option<Value>, vt: Ty| match val {
             Some(a) if vt.is_agg() => Place::Mem(a, 0, vt),
@@ -904,10 +930,12 @@ impl Cx<'_> {
             // (`for (ref i, ref x) in v.iter().enumerate()`: the pair is a temporary of the iteration too)
             let srcs0 = self.bk_for_item_srcs(t);
             let saved = self.bk_for_item_begin(f, t);
+            let (ob, pv0) = (self.owned_binds, (self.pat_moved.len(), self.pat_vars.len()));
             let r = self.pat_bind(&tp[0], pi, BindMode::Move).and_then(|_| self.pat_bind(&tp[1], pv, BindMode::Move));
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.for_item_rest(&tp[1], pv, ob, pv0);
         } else {
             let place = to_place(self, val, vt);
             // (`for _ in arr`: `_` binds nothing; the element moved out of arr is dropped at once)
@@ -921,10 +949,12 @@ impl Cx<'_> {
             self.runtime_pat_guard(fpat, place)?;
             let srcs0 = self.bk_for_item_srcs(place.ty());
             let saved = self.bk_for_item_begin(f, place.ty());
+            let (ob, pv0) = (self.owned_binds, (self.pat_moved.len(), self.pat_vars.len()));
             let r = self.pat_bind(fpat, place, BindMode::Move);
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.for_item_rest(fpat, place, ob, pv0);
             self.rg.pat = None;
         }
         let bound = self.pending_bound.take();
@@ -945,7 +975,7 @@ impl Cx<'_> {
             is_block: false,
             // break drops the scope of the pattern's bindings too
             depth: self.scopes.len() - 1,
-            temps: self.temps.len(),
+            temps: t_rest,
             no_value: Some("for"),
         });
         let (_, bt) = self.block(fbody, Some(Ty::Unit))?;
@@ -955,8 +985,10 @@ impl Cx<'_> {
         if bt != Ty::Never {
             // (a body with a value: at its tail, as rustc points)
             self.same(block_end_pos(fbody), bt, Ty::Unit)?;
+            self.drop_temps(t_rest);
             self.b.ins().jump(step, &[]);
         } else {
+            self.temps.truncate(t_rest);
             self.b.ins().trap(TrapCode::unwrap_user(1));
         }
         Ok(())

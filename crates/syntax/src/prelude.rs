@@ -696,7 +696,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
                         | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
-                        | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
+                        | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
                         | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "SipHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
@@ -725,7 +725,7 @@ fn owner(h: usize) -> Option<&'static str> {
 /// Prelude types a program may define for itself (no part of the compiler names them): when the program does, the
 /// prelude's own is renamed `__p_<name>` in the prelude text, so the two do not collide
 const SHADOWABLE: &[&str] = &[
-    "Chain", "Entry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
+    "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
@@ -2129,6 +2129,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     ] {
         if sc.has(m) {
             need.extend(tys.iter().copied());
+        }
+    }
+    // (`btree_map::IntoKeys<K, V>` / `IntoValues`, named as types: the map's `into_keys()` / `into_values()` iterators)
+    if sc.has("btree_map") {
+        for (std, own) in [("IntoKeys", "__BtIntoKeys"), ("IntoValues", "__BtIntoValues")] {
+            if sc.has(std) {
+                need.insert(own);
+            }
         }
     }
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with

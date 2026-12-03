@@ -2492,7 +2492,7 @@ impl Cx<'_> {
             Loc::Slot(ss)
         };
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc, ty, flag, depth: 0, off: 0 });
+        self.temps.push(Owned { loc, ty, flag, depth: self.scopes.len(), off: 0 });
         Some(flag)
     }
 
@@ -2749,7 +2749,7 @@ impl Cx<'_> {
             return;
         }
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: 0, off: 0 });
+        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0 });
     }
 
     /// ローカル変数 (の場所) の drop フラグ
@@ -3620,9 +3620,73 @@ impl Cx<'_> {
                 }
             }
         } else if let Some(f) = flag {
-            self.clear_flag(f);
+            let parts = self.rel_parts.take();
+            if !self.split_temp(f, parts) {
+                self.clear_flag(f);
+            }
         }
         Ok(())
+    }
+
+    /// A pattern moved parts out of a temporary (its flag f, `let (_, v) = pair();`, `match next() { Some((k, _)) =>
+    /// .. }`): what is left of it is owned part by part from here, and dropped where the temporary would be, as rustc
+    /// drops what a partial move leaves. False when it is not split (all of it moved, or its parts are not known):
+    /// the caller clears f, and nothing of it is dropped
+    fn split_temp(&mut self, f: StackSlot, parts: Option<PatParts>) -> bool {
+        let Some(o) = self.temps.iter().rev().find(|o| o.flag == f).copied() else { return false };
+        if o.off != 0 || !self.own_rest(o.loc, o.ty, parts) {
+            return false;
+        }
+        self.clear_flag(f);
+        true
+    }
+
+    /// What `parts` (the parts a pattern moved out) leave of the value of type ty at loc becomes temporaries of its
+    /// own, one a part that needs dropping. They are of the scope the pattern's bindings are in (the innermost, which
+    /// release_outer has set aside): an early exit drops them after those bindings (drop_for_exit). False when
+    /// nothing is owned (all of it moved, or its parts are not known)
+    pub(crate) fn own_rest(&mut self, loc: Loc, ty: Ty, parts: Option<PatParts>) -> bool {
+        let Some((moved, vars)) = parts else { return false };
+        if !matches!(loc, Loc::Ptr(_)) {
+            return false;
+        }
+        let moved: Vec<(i32, Ty)> = moved.into_iter().filter(|&(_, k)| self.needs_drop(k)).collect();
+        if moved.is_empty() || moved.iter().any(|&(mo, k)| mo == 0 && k == ty) {
+            return false;
+        }
+        self.part_vars = vars;
+        let mut rest = vec![];
+        let known = self.temp_rest(0, ty, &moved, &mut rest);
+        self.part_vars.clear();
+        if !known {
+            return false;
+        }
+        let depth = self.scopes.len();
+        // (the last pushed is dropped first: the fields in their order)
+        for &(off, k) in rest.iter().rev() {
+            let flag = self.new_flag(true);
+            self.temps.push(Owned { loc, ty: k, flag, depth, off });
+        }
+        true
+    }
+
+    /// The parts (offset, type) of the part (off, t) that `moved` leaves and that need dropping, into out. False when
+    /// a part that holds a moved one cannot be split (part_kids)
+    fn temp_rest(&self, off: i32, t: Ty, moved: &[(i32, Ty)], out: &mut Vec<(i32, Ty)>) -> bool {
+        let Some(kids) = self.part_kids(t, off, moved) else { return false };
+        for (o, k) in kids {
+            if moved.iter().any(|&(mo, mt)| mo == o && mt == k) {
+                continue;
+            }
+            let size = self.prog.size_align(k).0 as i32;
+            let inner: Vec<(i32, Ty)> = moved.iter().copied().filter(|&(mo, _)| o <= mo && mo < o + size).collect();
+            if inner.is_empty() {
+                out.push((o, k));
+            } else if !self.temp_rest(o, k, &inner, out) {
+                return false;
+            }
+        }
+        true
     }
 
     /// パターンの束縛のスコープ (いちばん内側) を除いて release する:
@@ -3852,13 +3916,20 @@ impl Cx<'_> {
 
     /// 早期脱出 (return / break / continue): 深さ depth 以上のローカル変数と temps[t..] を drop する
     pub(crate) fn drop_for_exit(&mut self, depth: usize, t: usize) {
-        let temps: Vec<Owned> = self.temps[t.min(self.temps.len())..].to_vec();
-        for o in temps.into_iter().rev() {
-            self.emit_owned_drop(o);
-        }
+        // (a temporary's depth is the number of scopes open where it was made: it outlives the locals of the scopes
+        // opened after it (a scrutinee's temporaries and the arm's bindings, `match f().g() { (a, _) => return }`),
+        // and goes before those of the scope its statement is in)
+        let mut temps: Vec<Owned> = self.temps[t.min(self.temps.len())..].iter().rev().copied().collect();
         let locals: Vec<Owned> = self.owned.iter().filter(|o| o.depth >= depth).copied().collect();
         for o in locals.into_iter().rev() {
+            while let Some(i) = temps.iter().position(|l| l.depth > o.depth) {
+                let l = temps.remove(i);
+                self.emit_owned_drop(l);
+            }
             self.emit_owned_drop(o);
+        }
+        for l in temps {
+            self.emit_owned_drop(l);
         }
     }
 

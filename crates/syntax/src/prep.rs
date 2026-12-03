@@ -1311,6 +1311,10 @@ const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("mpsc", "Receiver", "__Rcvr__"),
     // (`std::fmt::Write`, not `std::io::Write`)
     ("fmt", "Write", "__FWr"),
+    // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
+    ("btree_map", "Entry", "__BtE"),
+    ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
+    ("btree_map", "VacantEntry", "__BtVacantE"),
 ];
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
@@ -1326,7 +1330,8 @@ pub fn std_renames(src: &str) -> Option<String> {
     let has_atomic = src.contains("atomic");
     let has_mpsc = src.contains("mpsc");
     let has_fmt_write = src.contains("Write") && src.contains("fmt");
-    if !has_atomic && !has_mpsc && !has_fmt_write {
+    let has_bt_entry = src.contains("btree_map") && src.contains("Entry");
+    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry {
         return None;
     }
     let b = src.as_bytes();
@@ -1336,7 +1341,7 @@ pub fn std_renames(src: &str) -> Option<String> {
     // (src's tokens, when a name is to be renamed or a `use` is read)
     let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
     for &(m, name, to) in STD_RENAMES {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, _ => has_mpsc }) || !src.contains(name) {
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, _ => has_mpsc }) || !src.contains(name) {
             continue;
         }
         // (nothing is renamed without a `m::name` path or a `use` that may import the name from m (imports_from
@@ -1395,7 +1400,7 @@ pub fn std_renames(src: &str) -> Option<String> {
                 let k = t.partition_point(|x| x.1 < at);
                 t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at)
             };
-            if word && (after_m || (bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::")))) && code() {
+            if word && (after_m || (bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::") || cur[..at].ends_with("btree_map::")))) && code() {
                 out.push_str(to);
                 changed = true;
             } else {

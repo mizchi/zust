@@ -580,6 +580,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("btree_map", "Iter") => Some("BtIter"),
             ("btree_map", "IterMut") => Some("BtIterMut"),
             ("btree_map", "IntoIter") => Some("BtIntoIter"),
+            ("btree_map", "IntoKeys") => Some("__BtIntoKeys"),
+            ("btree_map", "IntoValues") => Some("__BtIntoValues"),
             ("hash_set", "IntoIter") => Some("SetIntoIter"),
             ("vec_deque", "Iter") => Some("DqIter"),
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),

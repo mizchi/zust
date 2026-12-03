@@ -10866,6 +10866,7 @@ impl Program {
             .map(|t| (t, generics.clone()))
             .collect();
         let mut visited_bases = HashSet::default();
+        let mut alias_fuel = 64u32;
         while let Some((t, gs)) = todo.pop() {
             match t {
                 TySyn::Named(n) if !gs.contains(&n) => {
@@ -10890,6 +10891,14 @@ impl Program {
                         todo.push((subst_tysyn(&body, &ps, &args), gs.clone()));
                     }
                 }
+                // (`type MapImpl<K, V> = BTreeMap<K, V>;` held as `MapImpl<String, Value>`: what the alias stands for
+                // holds by value, not each of its arguments (serde_json's `Value::Object(Map<String, Value>)`). Not
+                // an alias through itself, which resolving reports)
+                TySyn::App(n, args) if alias_fuel > 0 && !self.struct_index.contains_key(&n) && self.aliases.get(&n).is_some_and(|a| a.0.len() == args.len()) => {
+                    alias_fuel -= 1;
+                    let (ps, body) = self.aliases[&n].clone();
+                    todo.push((subst_tysyn(&body, &ps, &args), gs.clone()));
+                }
                 TySyn::App(n, args) => {
                     // The type arguments the type holds by value (`Vec<T>`'s T is behind a pointer, so it is not needed)
                     let mut by_value = vec![true; args.len()];
@@ -10904,9 +10913,11 @@ impl Program {
                             // (a struct of the build and its number of parameters by its name; its parameters and field
                             // types by its index: for what its fields hold by value)
                             let index = &self.struct_index;
+                            let aliases = &self.aliases;
                             let defs = HeldDefs {
                                 sid_of: &|m: &str| index.get(m).map(|&d| (d, sdefs[d as usize].3.len())),
                                 def_of: &|d: u32| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)),
+                                alias_of: &|m: &str| aliases.get(m).cloned(),
                             };
                             for (k, v) in by_value.iter_mut().enumerate() {
                                 *v = struct_holds_param(sid, k, &defs, 0, held);
@@ -13186,10 +13197,11 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
 }
 
 /// The structs of the build, for what they hold by value: a struct's index and number of parameters by its name, and its
-/// parameters and field types by its index
+/// parameters and field types by its index; a type alias's parameters and what it stands for, by its name
 struct HeldDefs<'a> {
     sid_of: &'a dyn Fn(&str) -> Option<(u32, usize)>,
     def_of: &'a dyn Fn(u32) -> (Vec<String>, Vec<TySyn>),
+    alias_of: &'a dyn Fn(&str) -> Option<(Vec<String>, TySyn)>,
 }
 
 /// Whether a struct holds its k-th parameter by value, from a depth on: (struct, k, depth) → the answer. Without it, n
@@ -13218,7 +13230,11 @@ fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mu
         TySyn::App(n, _) if n == "Box" => false,
         TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| np == args.len() && depth < 8) {
             Some((sid, _)) => args.iter().enumerate().any(|(k, a)| syn_holds_by_value(a, g, defs, depth + 1, held) && struct_holds_param(sid, k, defs, depth + 1, held)),
-            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
+            // (`map: MapImpl<K, V>` with `type MapImpl<K, V> = BTreeMap<K, V>;`: what the alias stands for)
+            None => match (defs.alias_of)(n).filter(|a| a.0.len() == args.len() && depth < 8 && (defs.sid_of)(n).is_none()) {
+                Some((ps, body)) => syn_holds_by_value(&subst_tysyn(&body, &ps, args), g, defs, depth + 1, held),
+                None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
+            },
         },
         TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth, held)),
         TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth, held),

@@ -1563,6 +1563,16 @@ impl Session {
         for &k in deps.iter().chain(std::iter::once(&i)) {
             let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
             externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
+            // (and the names its root gives them: `extern crate serde_core as serde;`. The item names the dependency
+            // as the crate does, so by its own alias for one too)
+            let its = if k == i { loaded[k].as_ref() } else { dep_loaded[k].as_ref().or(loaded[k].as_ref()) };
+            for (a, n) in its.iter().flat_map(|x| x.1.crate_aliases.iter()) {
+                let n = crates[k].aliases.iter().find(|x| x.0 == *n).map_or(n, |x| &x.1);
+                let entry = format!("{owner}:{a}={n}");
+                if !externs.contains(&entry) {
+                    externs.push(entry);
+                }
+            }
         }
         let dep_editions = if deps.iter().any(|&j| effective_edition(&crates[j]) != edition) {
             deps.iter().map(|&j| effective_edition(&crates[j])).collect()

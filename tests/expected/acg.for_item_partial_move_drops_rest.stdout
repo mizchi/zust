@@ -1,0 +1,110 @@
+-- copy bind
+n 10
+drop 11
+n 12
+drop 13
+-- ref bind
+a 20
+drop 20
+drop 21
+a 22
+drop 22
+drop 23
+a 24
+drop 24
+drop 25
+-- enumerate
+0 31
+drop 31
+drop 30
+1 33
+drop 33
+drop 32
+2 35
+drop 35
+drop 34
+-- continue break
+continue
+drop 44
+drop 45
+break
+drop 42
+drop 43
+drop 40
+drop 41
+-- labeled
+inner 65
+drop 65
+drop 64
+break o 54
+drop 63
+drop 62
+drop 60
+drop 61
+drop 54
+drop 55
+drop 50
+drop 51
+drop 52
+drop 53
+-- return
+drop 74
+drop 75
+drop 72
+drop 73
+drop 70
+drop 71
+72
+-- refs
+r 80
+r 82
+r 84
+r 81
+r 83
+r 85
+drop 80
+drop 81
+drop 82
+drop 83
+drop 84
+drop 85
+-- option items
+y 91
+drop 91
+drop 90
+y 93
+drop 93
+drop 92
+-- nested loop scrutinee
+a 104
+drop 104
+drop 105
+drop 100
+drop 101
+drop 102
+drop 103
+a 114
+drop 114
+drop 115
+drop 110
+drop 111
+drop 112
+drop 113
+drop 124
+drop 125
+drop 120
+drop 121
+drop 122
+drop 123
+-- closure
+drop 131
+drop 130
+131
+drop 144
+drop 145
+drop 140
+drop 141
+drop 142
+drop 143
+144
+-- end

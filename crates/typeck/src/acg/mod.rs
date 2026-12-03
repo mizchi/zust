@@ -3730,7 +3730,11 @@ impl Cx<'_> {
                             }
                             None => {
                                 let f = self.last_scrut;
-                                self.release(init, f)?;
+                                // (a temporary: what the pattern leaves of it is dropped with the statement's others)
+                                self.rel_parts = if is_place_expr(init) { None } else { self.pat_parts(place, pv0) };
+                                let r = self.release(init, f);
+                                self.rel_parts = None;
+                                r?;
                             }
                         }
                     }

@@ -416,6 +416,48 @@ fn renamed_dependencies_match_rustc() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `extern crate dep as serde;` at a library's root (serde_json's `extern crate serde_core as serde;`): the name is the
+/// crate's in each of its modules, those of other files too (`use serde::de::{self, Unexpected};`, `serde::ser::Error`
+/// in a path), and in a dependent's own root (`extern crate lib as l;` in a bin). The output is rustc's
+#[test]
+fn extern_crate_alias_reaches_modules_like_rustc() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_extern_alias_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put(
+        "dep/lib.rs",
+        "pub mod de {\n    pub enum Unexpected<'a> {\n        Unit,\n        Str(&'a str),\n        Bool(bool),\n    }\n    pub trait Expected {\n        fn name(&self) -> &str;\n    }\n    pub trait Error: Sized {\n        fn custom(msg: &str) -> Self;\n        fn invalid_type(unexp: Unexpected, exp: &dyn Expected) -> Self {\n            let _ = unexp;\n            Self::custom(exp.name())\n        }\n    }\n}\npub mod ser {\n    pub trait Error: Sized {\n        fn custom(msg: &str) -> Self;\n    }\n}\n",
+    );
+    put("js/lib.rs", "extern crate dep as serde;\npub use crate::de::bad;\npub use crate::error::Error;\npub mod de;\npub mod error;\n");
+    put(
+        "js/de.rs",
+        "use crate::error::Error;\nuse serde::de::{self, Expected, Unexpected};\nstruct Map;\nimpl Expected for Map {\n    fn name(&self) -> &str {\n        \"a map\"\n    }\n}\npub fn bad(n: u8) -> Error {\n    match n {\n        0 => de::Error::invalid_type(Unexpected::Unit, &Map),\n        1 => de::Error::invalid_type(Unexpected::Str(\"x\"), &Map),\n        2 => de::Error::invalid_type(Unexpected::Bool(true), &Map),\n        _ => <Error as serde::ser::Error>::custom(\"ser\"),\n    }\n}\n",
+    );
+    put(
+        "js/error.rs",
+        "use core::fmt::{self, Display};\nuse serde::{de, ser};\npub struct Error(pub String);\nimpl de::Error for Error {\n    fn custom(msg: &str) -> Error {\n        Error(msg.to_string())\n    }\n    fn invalid_type(unexp: de::Unexpected, exp: &dyn de::Expected) -> Self {\n        Error(format!(\"invalid type: {}, expected {}\", JsonUnexpected(unexp), exp.name()))\n    }\n}\nimpl ser::Error for Error {\n    fn custom(msg: &str) -> Error {\n        Error(format!(\"ser: {msg}\"))\n    }\n}\nstruct JsonUnexpected<'a>(de::Unexpected<'a>);\nimpl<'a> Display for JsonUnexpected<'a> {\n    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {\n        match self.0 {\n            de::Unexpected::Unit => formatter.write_str(\"null\"),\n            de::Unexpected::Str(s) => write!(formatter, \"string {:?}\", s),\n            de::Unexpected::Bool(b) => write!(formatter, \"bool {}\", b),\n        }\n    }\n}\n",
+    );
+    put(
+        "app/main.rs",
+        "extern crate js as json;\nmod show {\n    pub fn line(n: u8) -> String {\n        json::bad(n).0\n    }\n}\nfn main() {\n    for n in 0..4 {\n        println!(\"{}\", show::line(n));\n    }\n    let e: json::Error = json::de::bad(0);\n    println!(\"{}\", e.0.len());\n}\n",
+    );
+    put("ws.txt", "lib dep dep/lib.rs\nlib js js/lib.rs dep\nbin app app/main.rs js\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let out = dir.join("target");
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    s.build_workspace(&crates, &out).unwrap();
+    let rs = dir.join("target_rustc");
+    rustc_build(&crates, &rs);
+    let a = run(&out.join("app"), &dir, 0);
+    assert_eq!(a, run(&rs.join("app"), &dir, 0));
+    assert_eq!(a.0, "invalid type: null, expected a map\ninvalid type: string \"x\", expected a map\ninvalid type: bool true, expected a map\nser: ser\n34\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A workspace's crates built by rustc into rs, as zustc builds them: `--extern` for each dependency, a renamed one
 /// under its name (`--extern common=libcrypto_common.rlib`)
 fn rustc_build(crates: &[zustc::session::CrateSpec], rs: &Path) {
