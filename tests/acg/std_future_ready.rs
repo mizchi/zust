@@ -16,4 +16,9 @@ fn main() {
     let mut p: Pending<u8> = std::future::pending::<u8>();
     println!("{}", Pin::new(&mut p).poll(&mut cx).is_pending());
     println!("{}", std::future::ready(5u8).into_inner());
+    {
+        let r = Ready { value: 7u8 };
+        struct Ready { value: u8 }
+        assert_eq!(r.value, 7);
+    }
 }

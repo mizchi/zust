@@ -5281,6 +5281,16 @@ fn unaliased_future_type_imports_keep_their_module() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn future_type_imports_respect_block_local_structs() {
+    let source = "use std::future::Ready;\nfn future() -> Ready<u8> { loop {} }\n\
+                  fn main() { let r = Ready { x: 3 }; struct Ready { x: u8 } }";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("future::Ready<u8>"), "{renamed}");
+    assert!(renamed.contains("let r = Ready { x: 3 }; struct Ready { x: u8 }"), "{renamed}");
+}
+
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
 /// than the one zustc reads that bare name as, or 0: fmt's and io's `Result` / `Error` and thread's `Result` (`use
 /// core::fmt::{Formatter, Result};` makes `Result` fmt's alias, which has no parameters, not the prelude's enum). The
@@ -6551,7 +6561,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             // `fn say`. Not in a block that way: there its bare `say()` would take the import)
             let own = def_set.contains(&(sc, local.clone()));
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
-                && (!path.get(1).is_some_and(|p| p == b"sync") || use_lead(k)
+                && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // Keep imports of shared function names tied to the module they name.
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
@@ -6893,6 +6903,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let mut block_types: LMap<&[u8], Vec<(usize, usize, usize)>> = LMap::default();
     let has_value_aliases = !value_variant_aliases.is_empty();
     let has_record_aliases = !record_variant_paths.is_empty();
+    let future_type_imports: LSet<&[u8]> = imports.iter().map(|(_, name, path)| (name, path))
+        .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
+        .filter(|(_, path)| matches!(path.as_slice(),
+            b"std::future::Ready" | b"core::future::Ready" | b"std::future::Pending" | b"core::future::Pending"))
+        .map(|(name, _)| bare_name(name)).collect();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
     let assoc_body: Vec<bool> = {
         let mut out = vec![false; toks.len()];
@@ -6908,12 +6923,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 let kw = tok(k);
                 let base_type = matches!(kw, b"enum" | b"trait" | b"type" | b"union");
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
-                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type);
+                let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
+                let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
                 let value_item = has_value_aliases && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
-                let ty = base_type || atomic_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
+                let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
                 let value = value_item && value_variant_aliases.contains(tok(name))
                     // A const generic is scoped to its own item.
                     && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
