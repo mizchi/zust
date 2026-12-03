@@ -4239,6 +4239,19 @@ impl Program {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
         }
+        // Slice-to-array conversions are lowered by acg. A generic caller can also require their std trait bound.
+        if let Ty::Array(element, _) = t
+            && let Some(source) = tr.strip_prefix("TryFrom").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))
+            && !self.user_traits.contains("TryFrom")
+            && let Ok(file) = crate::parse::parse_file(&format!("type __TryFromSource = {source};"))
+            && let [item] = &file.items[..]
+            && let crate::parse::ItemKind::Type(_, _, _, Some(src)) = &item.kind
+            && let Ok(source) = crate::ast_types::tysyn(src, None).and_then(|t| self.resolve(&t))
+            && let Ty::Ref(_, Ty::Slice(input)) = source
+            && *input == element
+        {
+            return Some(self.implements(*element, "Copy"));
+        }
         let base_name = |t: Ty| match t {
             Ty::Struct(sid) => Some(self.structs[self.base_of(sid) as usize].name.as_str()),
             _ => None,

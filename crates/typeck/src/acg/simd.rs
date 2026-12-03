@@ -572,7 +572,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
     // (a 128-bit vector as the low half of a 256-bit one, the high half a copy: for conversions that read the low half)
     let both = |m: &mut crate::ir::Recorder, a: Value| m.simd(Shape::new(Lane::I8, VBits::B256), VOp::Concat, &[a, a]);
     let r = match x.op {
-        "loadu" | "load" => m.load(Type::Vec(w), v[0], 0),
+        "loadu" | "load" | "lddqu" => m.load(Type::Vec(w), v[0], 0),
         "storeu" | "store" => {
             m.store(v[1], v[0], 0);
             return Ok(None);
@@ -725,6 +725,11 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
             if lb < 32 { m.uextend(Type::I32, e) } else { e }
         }
         "cvtss" | "cvtsd" | "cvtsi128" | "cvtsi256" => m.simd(sh, VOp::Extract(0), v),
+        "cvtsi32" | "cvtsi64" => {
+            let lane = if x.op == "cvtsi32" { Lane::I32 } else { Lane::I64 };
+            let z = zero(m, w);
+            m.simd(Shape::new(lane, w), VOp::Replace(0), &[z, v[0]])
+        }
         // (`_mm_slli_si128` is a byte shift: below)
         "slli" | "srli" | "srai" if !f && x.suffix.starts_with("epi") => {
             // (a shift by the lane width or more: 0, or every bit the sign)
