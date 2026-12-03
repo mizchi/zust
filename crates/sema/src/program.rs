@@ -2680,16 +2680,23 @@ impl Program {
                     continue;
                 }
                 // (an impl's const whose type names the impl's parameters: a hole, typed at each use)
+                // (the impl's const parameter in the type, `[MaybeUninit<T>; N]` (arrayvec): a hole too)
+                let impl_const = |e: &str| match it.kind {
+                    crate::lexer::ItemKind::ImplMember(h) => e
+                        .strip_prefix("cannot find constant `")
+                        .and_then(|r| r.strip_suffix('`'))
+                        .is_some_and(|c| sums[h as usize].impl_generics.iter().any(|g| g.0 == c)),
+                    _ => false,
+                };
                 p.consts[k].ty = match p.resolve(t) {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
-                    Err(e) if n.contains("::") && e.starts_with("cannot find type") && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
+                    Err(e) if n.contains("::") && (e.starts_with("cannot find type") || impl_const(&e)) && matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !format!("{t:?}").contains("Assoc(") => Ty::Param(HOLE),
                     r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
-                    let only_tys = hs.impl_generics.iter().all(|g| !g.1.iter().any(|b| b.starts_with(CONST_GENERIC)));
-                    if !gn.is_empty() && only_tys {
+                    if !gn.is_empty() {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
                         let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
                         if (value_ty.is_some() || init_uses_params)
