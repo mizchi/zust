@@ -2745,8 +2745,13 @@ impl Session {
                 (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
             })
         });
-        // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
+        prog.const_trait_impl = items[..user_src].iter()
+            .take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr)
+            .any(|it| {
+                let attr = &src[it.start..it.end];
+                attr.contains("const_trait_impl") && enabled_features(attr).iter().any(|feature| feature == "const_trait_impl")
+            });
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
         // name may be in scope)
         for it in &items[..user] {
@@ -15156,6 +15161,7 @@ impl Session {
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let m = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find("cannot perform non-const deref coercion"))
                                         .or_else(|| e.find("function pointer calls are not allowed in "))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
@@ -20830,6 +20836,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
         | (p.deny_deprecated_safe as u16) << 11
+        | (p.const_trait_impl as u16) << 12
 }
 
 /// The attributes behind a feature gate, and the feature
