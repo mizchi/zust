@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796333046736,
+  "lastUpdate": 1796333051864,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -252822,6 +252822,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5794,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "92bf2cd66570b88fda83cbe175c3958b3aac1ca5",
+          "message": "#81: reject unsized trait object aliases as return types (#748)\n\n* #81: reject unsized trait object aliases as return types\n\n* Keep the parallel check fixture exercising late closure errors\n\n* Avoid unnecessary signature work in the Sized check",
+          "timestamp": "2026-12-04T06:12:47+09:00",
+          "tree_id": "bb42bf3bb96cb26d8906a74c12ac5b20b572147c",
+          "url": "https://github.com/mizchi/zust/commit/92bf2cd66570b88fda83cbe175c3958b3aac1ca5"
+        },
+        "date": 1796333050862,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2063,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1634,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 90.37,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 122,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5796,
             "unit": "tests"
           }
         ]
