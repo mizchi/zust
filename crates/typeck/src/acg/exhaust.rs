@@ -1,8 +1,7 @@
 //! Exhaustiveness of `match` (E0004): a small version of the usefulness algorithm (Maranget, "Warnings for pattern
 //! matching"). Constructors are those of bool, enums (Option, Result ..), structs and tuples; references are looked
-//! through (match ergonomics). Fixed-width integer patterns are split into disjoint intervals.
-//! Patterns the check does not model (macros and some types of constants, for example) make it give up, so it
-//! reports no false errors.
+//! through (match ergonomics). Fixed-width integer patterns are split into disjoint intervals. Slices are partitioned
+//! by length. Patterns the check cannot model, such as macros and unevaluated constants, skip the diagnostic.
 
 use super::*;
 use crate::parse::{Path, Pat};
@@ -62,49 +61,14 @@ impl Cx<'_> {
             expand_or(r, &mut rs);
         }
         let t = tys[0];
-        // (a slice's column: one per length up to one past the longest fixed one and at least the longest prefix and
-        // suffix of a `..` one; that last length stands for every longer one)
         if let Ty::Slice(e) = Self::strip_ref(t) {
-            if matches!(q[0], N::Slice(..)) || rs.iter().any(|r| matches!(r[0], N::Slice(..))) {
-                let mut fixed = 0usize;
-                let mut var = 0usize;
-                for h in rs.iter().map(|r| &r[0]).chain(std::iter::once(&q[0])) {
-                    match h {
-                        N::Slice(sl) => match &**sl {
-                            (v, None) => fixed = fixed.max(v.len() + 1),
-                            (a, Some(b)) => var = var.max(a.len() + b.len()),
-                        },
-                        N::Wild => {}
-                        _ => return Err(Unknown),
-                    }
-                }
-                let top = fixed.max(var);
-                let expand = |h: &N, k: usize| -> Option<Vec<N>> {
-                    match h {
-                        N::Wild => Some(vec![N::Wild; k]),
-                        N::Slice(sl) => match &**sl {
-                            (v, None) => (v.len() == k).then(|| v.clone()),
-                            (a, Some(b)) => (a.len() + b.len() <= k).then(|| {
-                                let mut out = a.clone();
-                                out.extend(std::iter::repeat_n(N::Wild, k - a.len() - b.len()));
-                                out.extend_from_slice(b);
-                                out
-                            }),
-                        },
-                        _ => None,
-                    }
-                };
+            // An or-pattern query is checked one alternative at a time below.
+            if !matches!(q[0], N::Or(..)) && (matches!(q[0], N::Slice(..)) || rs.iter().any(|r| matches!(r[0], N::Slice(..)))) {
+                let top = slice_top(rs.iter().map(|r| &r[0]).chain(std::iter::once(&q[0])))?;
                 for k in 0..=top {
-                    let Some(mut q2) = expand(&q[0], k) else { continue };
+                    let Some(mut q2) = slice_fields(&q[0], k) else { continue };
                     q2.extend_from_slice(&q[1..]);
-                    let spec: Vec<Vec<N>> = rs
-                        .iter()
-                        .filter_map(|r| {
-                            let mut x = expand(&r[0], k)?;
-                            x.extend_from_slice(&r[1..]);
-                            Some(x)
-                        })
-                        .collect();
+                    let spec = specialize_slice(&rs, k);
                     let mut ntys = vec![*e; k];
                     ntys.extend_from_slice(&tys[1..]);
                     if self.useful_q(&spec, &q2, &ntys, work)? {
@@ -299,7 +263,7 @@ impl Cx<'_> {
         if let Some((sign, max)) = int_domain(t0) {
             let point = |e: &crate::parse::Expr| {
                 let value = self.integer_pattern_bound(e, t0, sign, max)?;
-                Ok(N::Int(Box::new((value, value))))
+                Ok(integer_point(value))
             };
             if let Some(name) = const_ident_pat(self.prog, p) {
                 return point(&path_expr(name));
@@ -334,33 +298,30 @@ impl Cx<'_> {
                 }
             }
             Pat::Ident(..) if const_lit_pat(self.prog, p).is_some() => {
+                if matches!(t0, Ty::Array(Ty::U8, _) | Ty::Slice(Ty::U8)) {
+                    let name = const_ident_pat(self.prog, p).ok_or(Unknown)?;
+                    let c = &self.prog.consts[self.prog.const_index[name] as usize];
+                    if c.ty != t {
+                        return Err(Unknown);
+                    }
+                    let lit = const_lit_pat(self.prog, p).ok_or(Unknown)?;
+                    return self.norm(&lit, t, depth + 1);
+                }
                 if self.ctors(t0).is_some() {
                     return Err(Unknown);
                 }
                 N::Lit(None)
             }
-            // (a const of another type (`FOO` of a struct type): its value is not modeled)
             Pat::Ident(false, false, n, None) if self.prog.const_index.contains_key(n) || self.prog.const_by_last.contains_key(n) => {
-                return Err(Unknown);
+                return self.norm_const_sequence(n, t, t0);
             }
             Pat::Ident(_, _, _, None) => N::Wild,
-            Pat::Ident(_, _, _, Some(sub)) => return self.norm(sub, t0, depth + 1),
-            Pat::Lit(e) => {
-                let text = match &**e {
-                    crate::parse::Expr::Lit(s, _) => s.as_str(),
-                    _ => return Err(Unknown),
-                };
-                match (t0, text) {
-                    (Ty::Bool, "false") => N::Ctor(0, vec![]),
-                    (Ty::Bool, "true") => N::Ctor(1, vec![]),
-                    (t, s) if self.ctors(t).is_none() => N::Lit(Some(wrap_unsigned(lit_value(s), t))),
-                    _ => return Err(Unknown),
-                }
-            }
+            Pat::Ident(_, _, _, Some(sub)) => return self.norm(sub, t, depth + 1),
+            Pat::Lit(e) => return self.norm_literal(e, t, t0),
             Pat::Or(v, _) => {
                 let mut out = vec![];
                 for q in v {
-                    out.push(self.norm(q, t0, depth + 1)?);
+                    out.push(self.norm(q, t, depth + 1)?);
                 }
                 N::Or(out)
             }
@@ -421,6 +382,64 @@ impl Cx<'_> {
             // (ranges, macros: not modelled)
             _ => return Err(Unknown),
         })
+    }
+
+    fn norm_literal(&self, expr: &Expr, ty: Ty, base: Ty) -> Result<N, Unknown> {
+        let Expr::Lit(text, _) = expr else { return Err(Unknown) };
+        Ok(match (base, text.as_str()) {
+            (Ty::Bool, "false") => N::Ctor(0, vec![]),
+            (Ty::Bool, "true") => N::Ctor(1, vec![]),
+            (Ty::Array(Ty::U8, _) | Ty::Slice(Ty::U8), s) if matches!(ty, Ty::Ref(..)) && s.starts_with('b') => {
+                let Some(Lit::ByteStr(bytes)) = lit::lit(s) else { return Err(Unknown) };
+                return Self::fixed_sequence(base, bytes.into_iter().map(|b| integer_point(u128::from(b))));
+            }
+            (t, s) if self.ctors(t).is_none() => N::Lit(Some(wrap_unsigned(lit_value(s), t))),
+            _ => return Err(Unknown),
+        })
+    }
+
+    fn norm_const_sequence(&self, name: &str, ty: Ty, base: Ty) -> Result<N, Unknown> {
+        let elem = match base {
+            Ty::Array(elem, _) | Ty::Slice(elem) if elem.is_int() || matches!(elem, Ty::Bool | Ty::Ref(_, Ty::Str)) => *elem,
+            _ => return Err(Unknown),
+        };
+        let &ci = self.prog.const_index.get(name).ok_or(Unknown)?;
+        let c = &self.prog.consts[ci as usize];
+        if c.stat.is_some() || c.ty != ty {
+            return Err(Unknown);
+        }
+        let expr = crate::parse::parse_expr(&c.expr).map_err(|_| Unknown)?;
+        let init = match (c.ty, strip_paren(&expr)) {
+            (Ty::Ref(..), Expr::Ref(false, inner)) => strip_paren(inner),
+            (Ty::Array(..), init) => init,
+            _ => return Err(Unknown),
+        };
+        let Expr::Array(values) = init else { return Err(Unknown) };
+        if values.len() > 64 {
+            return Err(Unknown);
+        }
+        let elem_base = Self::strip_ref(elem);
+        let elements = values.iter().map(|value| {
+            let value = strip_paren(value);
+            if let Some((sign, max)) = int_domain(elem_base) {
+                self.integer_pattern_bound(value, elem_base, sign, max).map(integer_point)
+            } else {
+                self.norm_literal(value, elem, elem_base)
+            }
+        }).collect::<Result<Vec<_>, _>>()?;
+        Self::fixed_sequence(base, elements.into_iter())
+    }
+
+    fn fixed_sequence(ty: Ty, elements: impl ExactSizeIterator<Item = N>) -> Result<N, Unknown> {
+        let len = elements.len();
+        if len > 64 {
+            return Err(Unknown);
+        }
+        match ty {
+            Ty::Array(_, n) if n as usize == len => Ok(N::Ctor(0, elements.collect())),
+            Ty::Slice(_) => Ok(N::Slice(Box::new((elements.collect(), None)))),
+            _ => Err(Unknown),
+        }
     }
 
     fn integer_pattern_bound(&self, e: &crate::parse::Expr, t: Ty, sign: u128, max: u128) -> Result<u128, Unknown> {
@@ -519,9 +538,27 @@ impl Cx<'_> {
             }
             return Ok(None);
         }
-        // (slices: the reachability of arms (useful_q) reads them, not the witnesses of E0004)
         if rs.iter().any(|r| matches!(r[0], N::Slice(..))) {
-            return Err(Unknown);
+            let Ty::Slice(e) = Self::strip_ref(t) else { return Err(Unknown) };
+            let top = slice_top(rs.iter().map(|r| &r[0]))?;
+            // Keep each witness row bounded, as for fixed-length arrays.
+            if top > 64 {
+                return Err(Unknown);
+            }
+            for len in 0..=top {
+                let spec = specialize_slice(&rs, len);
+                let mut ntys = vec![*e; len];
+                ntys.extend_from_slice(&tys[1..]);
+                if let Some(witness) = self.useful(&spec, &ntys, work)? {
+                    let (elements, tail) = witness.split_at(len);
+                    let head = show("[]", elements, false);
+                    let head = if matches!(t, Ty::Ref(..)) { format!("&{head}") } else { head };
+                    let mut out = vec![head];
+                    out.extend_from_slice(tail);
+                    return Ok(Some(out));
+                }
+            }
+            return Ok(None);
         }
         let ctors = self.ctors(t);
         let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
@@ -561,6 +598,10 @@ impl Cx<'_> {
         out.extend(w);
         Ok(Some(out))
     }
+}
+
+fn integer_point(value: u128) -> N {
+    N::Int(Box::new((value, value)))
 }
 
 fn int_domain(t: Ty) -> Option<(u128, u128)> {
@@ -607,6 +648,53 @@ fn specialize_integer(rows: &[Vec<N>], value: u128, work: &mut u32) -> Result<Ve
         N::Int(range) => range.0 <= value && value <= range.1,
         _ => false,
     }).map(|r| r[1..].to_vec()).collect())
+}
+
+/// The last length represents every longer slice. It must be longer than all fixed patterns and leave
+/// disjoint space for the longest prefix and suffix, even when those come from different patterns.
+fn slice_top<'a>(heads: impl Iterator<Item = &'a N>) -> Result<usize, Unknown> {
+    let mut fixed = 0;
+    let mut prefix = 0;
+    let mut suffix = 0;
+    for head in heads {
+        match head {
+            N::Slice(fields) => match &**fields {
+                (items, None) => fixed = fixed.max(items.len() + 1),
+                (before, Some(after)) => {
+                    prefix = prefix.max(before.len());
+                    suffix = suffix.max(after.len());
+                }
+            },
+            N::Wild => {}
+            _ => return Err(Unknown),
+        }
+    }
+    Ok(fixed.max(prefix + suffix))
+}
+
+fn slice_fields(head: &N, len: usize) -> Option<Vec<N>> {
+    match head {
+        N::Wild => Some(vec![N::Wild; len]),
+        N::Slice(fields) => match &**fields {
+            (items, None) => (items.len() == len).then(|| items.clone()),
+            (before, Some(after)) if before.len() + after.len() <= len => {
+                let mut expanded = before.clone();
+                expanded.extend(std::iter::repeat_n(N::Wild, len - before.len() - after.len()));
+                expanded.extend_from_slice(after);
+                Some(expanded)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn specialize_slice(rows: &[Vec<N>], len: usize) -> Vec<Vec<N>> {
+    rows.iter().filter_map(|row| {
+        let mut fields = slice_fields(&row[0], len)?;
+        fields.extend_from_slice(&row[1..]);
+        Some(fields)
+    }).collect()
 }
 
 fn is_tuple_ty(prog: &crate::program::Program, t: Ty) -> bool {
