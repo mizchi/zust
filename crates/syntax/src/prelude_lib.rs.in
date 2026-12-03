@@ -20906,33 +20906,34 @@ fn __exr_sip_round<G>(v: &mut [u64; 4]) {
 
 impl DefaultHasher {
     pub fn new() -> DefaultHasher {
+        DefaultHasher::__new_with_keys(0, 0)
+    }
+    pub fn default() -> DefaultHasher {
+        DefaultHasher::new()
+    }
+    fn __new_with_keys(key0: u64, key1: u64) -> DefaultHasher {
         DefaultHasher {
-            v0: 0x736f6d6570736575,
-            v1: 0x646f72616e646f6d,
-            v2: 0x6c7967656e657261,
-            v3: 0x7465646279746573,
+            v0: key0 ^ 0x736f6d6570736575,
+            v1: key1 ^ 0x646f72616e646f6d,
+            v2: key0 ^ 0x6c7967656e657261,
+            v3: key1 ^ 0x7465646279746573,
             tail: 0,
             ntail: 0,
             length: 0,
         }
     }
-    pub fn default() -> DefaultHasher {
-        DefaultHasher::new()
-    }
-    fn __block(&mut self, m: u64) {
+    fn __block<const SIP24: bool>(&mut self, m: u64) {
         let mut v = [self.v0, self.v1, self.v2, self.v3];
         v[3] ^= m;
         __exr_sip_round::<()>(&mut v);
+        if SIP24 { __exr_sip_round::<()>(&mut v); }
         v[0] ^= m;
         self.v0 = v[0];
         self.v1 = v[1];
         self.v2 = v[2];
         self.v3 = v[3];
     }
-}
-
-impl Hasher for DefaultHasher {
-    fn write(&mut self, msg: &[u8]) {
+    fn __write<const SIP24: bool>(&mut self, msg: &[u8]) {
         let len = msg.len();
         self.length += len;
         let mut i = 0;
@@ -20947,7 +20948,7 @@ impl Hasher for DefaultHasher {
                 return;
             }
             let t = self.tail;
-            self.__block(t);
+            self.__block::<SIP24>(t);
             self.tail = 0;
             self.ntail = 0;
         }
@@ -20958,7 +20959,7 @@ impl Hasher for DefaultHasher {
                 m |= (msg[i + k] as u64) << (8 * k);
                 k += 1;
             }
-            self.__block(m);
+            self.__block::<SIP24>(m);
             i += 8;
         }
         while i < len {
@@ -20967,18 +20968,42 @@ impl Hasher for DefaultHasher {
             i += 1;
         }
     }
-    fn finish(&self) -> u64 {
+    fn __finish<const SIP24: bool>(&self) -> u64 {
         let b: u64 = ((self.length as u64 & 0xff) << 56) | self.tail;
         let mut v = [self.v0, self.v1, self.v2, self.v3];
         v[3] ^= b;
         __exr_sip_round::<()>(&mut v);
+        if SIP24 { __exr_sip_round::<()>(&mut v); }
         v[0] ^= b;
         v[2] ^= 0xff;
         __exr_sip_round::<()>(&mut v);
         __exr_sip_round::<()>(&mut v);
         __exr_sip_round::<()>(&mut v);
+        if SIP24 { __exr_sip_round::<()>(&mut v); }
         v[0] ^ v[1] ^ v[2] ^ v[3]
     }
+}
+
+impl Hasher for DefaultHasher {
+    fn write(&mut self, msg: &[u8]) { self.__write::<false>(msg); }
+    fn finish(&self) -> u64 { self.__finish::<false>() }
+}
+
+// std::hash::SipHasher uses the same state as DefaultHasher with two compression rounds and four final rounds.
+pub struct SipHasher(DefaultHasher);
+
+impl SipHasher {
+    pub fn new() -> SipHasher { SipHasher::new_with_keys(0, 0) }
+    pub fn new_with_keys(key0: u64, key1: u64) -> SipHasher { SipHasher(DefaultHasher::__new_with_keys(key0, key1)) }
+}
+
+impl Default for SipHasher {
+    fn default() -> SipHasher { SipHasher::new() }
+}
+
+impl Hasher for SipHasher {
+    fn write(&mut self, msg: &[u8]) { self.0.__write::<true>(msg); }
+    fn finish(&self) -> u64 { self.0.__finish::<true>() }
 }
 
 // bool::then / then_some
