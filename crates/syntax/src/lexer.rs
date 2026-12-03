@@ -1143,6 +1143,11 @@ mod tests {
                    mod user { use dep::dep as d; pub fn item() -> d::Item { d::Item } }";
         let out = flatten_modules_in(src, &["other".into(), "dep".into(), "user".into()]).unwrap();
         assert!(out.contains("fn user__item() -> other__Item { other__Item }"), "{out}");
+
+        let src = "mod dep { mod inner { pub mod dep { pub struct Item; } } pub use self::inner::*; }\
+                   mod user { use dep::dep as d; pub fn item() -> d::Item { d::Item } }";
+        let out = flatten_modules_in(src, &["dep".into(), "user".into()]).unwrap();
+        assert!(out.contains("fn user__item() -> dep__inner__dep__Item { dep__inner__dep__Item }"), "{out}");
     }
 
     /// An import from outside the program is not one of its modules, though its last name is one's (#254, bumpalo:
@@ -5780,38 +5785,6 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         }
         k = e + 1;
     }
-    // `use dep::dep as d` can name a module forwarded by `pub use other as dep`.
-    // Follow real modules and module aliases after collecting the direct imports.
-    while !repeated_module_imports.is_empty() {
-        let before = repeated_module_imports.len();
-        repeated_module_imports.retain(|(at, path, local)| {
-            let sc = scope_of(*at);
-            let lead = use_lead(*at);
-            let target = (1..path.len()).rev().find_map(|cut| {
-                let mut module = if lead { resolve_lead(sc, &path[..cut]) } else { resolve_mod(sc, &path[..cut]) }?;
-                for name in &path[cut..] {
-                    let mut child = mods.get(module).map(|m| m.0.clone()).unwrap_or_default();
-                    child.push(name.clone());
-                    module = mod_of_path.get(&child).or_else(|| mod_alias.get(&(module, name.clone()))).copied()?;
-                }
-                Some(module)
-            });
-            let Some(target) = target else { return true };
-            let block = block_of[*at];
-            let own = mods.get(sc).map_or(usize::MAX, |m| m.1);
-            match close_at.get(&block) {
-                Some(&close) if block != own => block_alias.push((block, close, local.clone(), target, sc)),
-                _ => {
-                    if pub_before(&toks, s, *at) {
-                        alias_pub.push((sc, local.clone()));
-                    }
-                    mod_alias.insert((sc, local.clone()), target);
-                }
-            }
-            false
-        });
-        if repeated_module_imports.len() == before { break; }
-    }
     // (a path at token `at` in scope `from`: its first segment through the aliases, the innermost block's first)
     // (a `mod x { .. }` declared in a block (a fn body): (the block's `{`, its `}`, the name, the module, the scope it is
     // declared in). Inside the block it shadows an alias `x` of the module's)
@@ -6004,19 +5977,19 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     }
     // (lead: the path is `::a::b`, whose first name is a crate's (the crate root's in 2015), not an alias a block
     // or a module brings in)
-    let resolve_mod_at = |from: usize, segs: &[Vec<u8>], at: usize, lead: bool| -> Option<usize> {
+    let resolve_mod_at = |from: usize, segs: &[Vec<u8>], at: usize, names: &Names, lead: bool| -> Option<usize> {
         if lead {
             return resolve_lead(from, segs);
         }
         let alias = segs.first().and_then(|f| {
             // (the innermost block's alias or module of that name, then the module's alias)
-            block_alias
+            names.block_alias
                 .iter()
                 .chain(block_mods.iter())
                 .filter(|b| b.0 < at && at < b.1 && b.2 == *f && b.4 == from)
                 .max_by_key(|b| b.0)
                 .map(|b| b.3)
-                .or_else(|| mod_alias.get(&(from, f.clone())).copied())
+                .or_else(|| names.mod_alias.get(&(from, f.clone())).copied())
         });
         if let Some(m) = alias {
             let mut p = mods[m].0.clone();
@@ -6052,6 +6025,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 vis: &vis,
                 mod_of_path: &mod_of_path,
                 mod_alias: &mod_alias,
+                block_alias: &block_alias,
                 globs: $g,
                 adj: {
                     let mut a: LMap<usize, Vec<(usize, usize)>> = LMap::default();
@@ -6078,11 +6052,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     //  `pub use linux::types::*;`. The longest prefix that names a module, then the rest segment by segment; from the
     //  scope itself, the crate root too, when none does. `lead`: the path starts from `::`, not from the scope)
     let resolve_path = |sc: usize, path: &[Vec<u8>], at: usize, names: &Names, lead: bool| -> Option<usize> {
-        if let Some(m) = resolve_mod_at(sc, path, at, lead) {
+        if let Some(m) = resolve_mod_at(sc, path, at, names, lead) {
             return Some(m);
         }
         for cut in (0..path.len()).rev() {
-            let start = if cut == 0 { Some(sc).filter(|_| !lead) } else { resolve_mod_at(sc, &path[..cut], at, lead) };
+            let start = if cut == 0 { Some(sc).filter(|_| !lead) } else { resolve_mod_at(sc, &path[..cut], at, names, lead) };
             if let Some(m) = start.and_then(|st| names.walk(sc, st, &path[cut..])) {
                 return Some(m);
             }
@@ -6103,6 +6077,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let mut done = vec![false; glob_uses.len()];
     loop {
         let mut added = vec![];
+        let mut aliases = vec![];
         {
             let names = names_with!(&globs, &no_imports);
             for (i, (sc, at, path, _, lead)) in glob_uses.iter().enumerate() {
@@ -6112,6 +6087,29 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 if let Some(m) = resolve_path(*sc, path, *at, &names, *lead) {
                     done[i] = true;
                     added.push(((*sc, m), glob_uses[i].3));
+                }
+            }
+            // `use dep::dep as d` can reach the reexport through an explicit alias or a glob.
+            repeated_module_imports.retain(|(at, path, local)| {
+                let sc = scope_of(*at);
+                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| m != usize::MAX) else {
+                    return true;
+                };
+                aliases.push((*at, sc, local.clone(), target));
+                false
+            });
+        }
+        let resolved_alias = !aliases.is_empty();
+        for (at, sc, local, target) in aliases {
+            let block = block_of[at];
+            let own = mods.get(sc).map_or(usize::MAX, |m| m.1);
+            match close_at.get(&block) {
+                Some(&close) if block != own => block_alias.push((block, close, local, target, sc)),
+                _ => {
+                    if pub_before(&toks, s, at) {
+                        vis.aliases.insert((sc, local.clone()));
+                    }
+                    mod_alias.insert((sc, local), target);
                 }
             }
         }
@@ -6124,8 +6122,8 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 globs.push(g);
             }
         }
-        // (a glob made visible by this pass counts too: a later one may go through it)
-        if (globs.len(), vis.globs.len()) == before {
+        // A newly visible module alias or glob can resolve another import in the next pass.
+        if !resolved_alias && (globs.len(), vis.globs.len()) == before {
             break;
         }
     }
@@ -7070,7 +7068,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             for cut in (1..segs.len()).rev() {
                 // (a module by its path, or through modules that globs bring in: `facade::api::T` with facade's
                 //  `pub use crate::pkg::*;`)
-                let m = resolve_mod_at(sc, &segs[..cut], k, leading)
+                let m = resolve_mod_at(sc, &segs[..cut], k, &names, leading)
                     .or_else(|| resolve_path(sc, &segs[..cut], k, &names, leading).filter(|&m| m != usize::MAX || segs[0].as_slice() == b"crate"));
                 if let Some(m) = m {
                     if m == usize::MAX && !(segs[0].as_slice() == b"crate") {
@@ -7898,6 +7896,7 @@ struct Names<'a> {
     mod_pub: &'a [bool],
     mod_of_path: &'a LMap<Vec<Vec<u8>>, usize>,
     mod_alias: &'a LMap<(usize, Vec<u8>), usize>,
+    block_alias: &'a [(usize, usize, Vec<u8>, usize, usize)],
     #[allow(dead_code)]
     globs: &'a [(usize, usize)],
     /// the globs by the module they are written in
