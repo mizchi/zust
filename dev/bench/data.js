@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796257397222,
+  "lastUpdate": 1796257400844,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -233861,6 +233861,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/185ca74a289ae0158bb903cfdb9f4a54e3bf35f4"
         },
         "date": 1796252895920,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 84.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2042,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1628,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 80.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 109,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.32,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5711,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "05a43d9215a324fd01e1c63b7d909807c7c05721",
+          "message": "T0: serde, syn and regex-syntax check clean; tokio 22 -> 2 (std::task Waker, Pin receivers, String/Vec From, dyn coercion inference) (#678)\n\n* tokio shapes: RawWaker, poll_fn, Condvar::wait_timeout, Pin<&mut &mut T> self\n\n- std::task: RawWaker / RawWakerVTable / Waker::from_raw, wake, will_wake, clone and drop through the vtable\n- future::poll_fn, Condvar::wait_timeout + WaitTimeoutResult, Arc::{increment,decrement}_strong_count\n- io::Cursor Write for Vec / &mut Vec / &mut [u8] / Box<[u8]>\n- SocketAddr From impls; hash::RandomState with BuildHasher\n- Pin<&mut &mut T> / Pin<&mut Box<T>> receivers: the method of the pointee, Pin's Target = P::Target\n- cfg inside thread_local! is evaluated\n- prelude selection: `const unsafe fn f` is named f, not `unsafe` (which the runtime names, so the item was in\n  every program); the new types gate their members as owners\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* serde: String/Vec From<Cow>, From::from into a type parameter\n\n- String's From<&str>/From<char>/From<Cow<str>>/From<Box<str>> impls,\n  selected only when a program converts into String through From/into/Cow.\n- implements() knows std's From<X> for Vec<E>; Vec::from(cow) takes the\n  owned items; From::from with a Vec expected goes the same way.\n- In check mode, From::from(x) with a type parameter's placeholder\n  expected resolves as R::from(x).\n\nserde and serde[derive] now check with 0 errors.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* syn: infer a generic call's type parameters from the trait object it is boxed as\n\n- `Box::new(f())` expected as `Box<dyn Tr<Item = X>>`: the object's bindings (with its supertraits') decide\n  f's type parameters that its arguments leave open (syn's punctuated.rs boxes `iter::empty()` as a\n  `dyn IterTrait<'a, T>`)\n- iter::Empty: size_hint, next_back, clone, ExactSizeIterator; slice::Iter: clone (std's are Clone for\n  any T); a prelude iterator with next + next_back is DoubleEndedIterator\n- those clones only for a program that writes a `Clone` bound, as vec::IntoIter's (cache budget)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* regex: elided argument lifetimes stay out of self; an impl's parameter from the caller's bound\n\n- args_kept_out_of_self: a sig that writes no lifetime (regions None), or an\n  argument path without lifetime args (R_ELIDED_ADT), cannot store the\n  argument's borrow in self (regex-syntax ast/visitor.rs:338).\n- impl_args_from_caller_bound: a trait method's impl parameter the\n  arguments leave open is taken from the caller's own bound of the same\n  trait on that self type (RangeFull: RangeBounds<T>, regex-automata\n  alphabet.rs:418).\n- The supertrait check of an impl skips a supertrait written with\n  arguments (trait UInt: From<u8>): its recorded name has lost them, so\n  u16: From failed once the prelude's From (String's impls) was in\n  (assoc_type_paths regression from the serde commit).\n\nregex-syntax now checks with 0 errors.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* prelude: select future::poll_fn by its text after the rebase on main\n\nmain now selects future::ready / pending by need; poll_fn names no prelude\nitem of its own (__exr_future_poll_fn), so std::future::poll_fn(f) in\ntokio's lib.rs lost it (\"cannot find value `poll_fn`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n* Review fixes: pinned receiver writes, supertrait args, unsizing hint, Waker/Condvar, rust-ui\n\n- A &mut self method of the pointee's impl called through Pin<&mut &[u8]> is\n  called on the pin's pointer, so its write reaches the slice\n- An unsafe method through a pin is E0133 outside unsafe\n- A supertrait written with arguments (trait UInt: From<u8>) is checked for the\n  program's own types: no impl of that trait at all is E0277\n- A higher-ranked trait where clause bounding an associated type must be\n  restated by a fn's bound (E0277); a plain one is implied\n- The unsizing hint of Box::new(..) no longer reaches calls in a constructor's\n  fields\n- Vec: From<&[E]> and the other borrowed forms need E: Clone\n- A null Waker's vtable() is a no-op vtable; Condvar::wait_timeout reports\n  timed_out from the futex's ETIMEDOUT; its test loops to a deadline\n- rust-ui baseline: 14 newly passing; KPI ceilings raised (see PR)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T00:16:09Z",
+          "tree_id": "f4542a6bdd37ea72279fa32cf36b85b51da4d992",
+          "url": "https://github.com/mizchi/zust/commit/05a43d9215a324fd01e1c63b7d909807c7c05721"
+        },
+        "date": 1796257400452,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
