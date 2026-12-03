@@ -8167,7 +8167,8 @@ impl Cx<'_> {
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        let unit_ref = matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
+        if !(unit_ref || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -8214,13 +8215,18 @@ impl Cx<'_> {
                     k += 1;
                 }
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
-                    self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)).map(|id| (id, tr.as_str()))
+                    let id = if unit_ref {
+                        self.prog.trait_fn_for(tr, method, t)
+                    } else {
+                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t))
+                    };
+                    id.map(|id| (id, tr.as_str()))
                 }) else {
                     continue;
                 };
                 let first = self.prog.sigs[id as usize].params.first().copied();
-                let takes_ref = matches!(first, Some(Ty::Ref(..)));
-                let takes_mut = matches!(first, Some(Ty::Ref(true, _)));
+                let takes_ref = matches!(first, Some(Ty::Ref(..))) && first != Some(t);
+                let takes_mut = takes_ref && matches!(first, Some(Ty::Ref(true, _)));
                 if method == "clone" && takes_mut && matches!(self.peek(recv), Some(Ty::Ref(false, _))) {
                     continue;
                 }
