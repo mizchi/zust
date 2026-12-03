@@ -141,9 +141,10 @@ impl Cx<'_> {
         }
         // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
-        // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`)
+        // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
+        // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r) {
                     let (av, at) = self.expr(&a[0], None)?;
                     let name = format!("__bk_arg{}", self.keep.len());

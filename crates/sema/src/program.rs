@@ -4911,6 +4911,13 @@ impl Program {
             {
                 true
             }
+            // Vec / String compare depending on their elements (before the methods below: `Vec<NoClone>` has a clone method)
+            Ty::Struct(sid)
+                if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
+                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String") =>
+            {
+                self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
+            }
             // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
             // the trait: an inherent `fn clone` alone is no Clone)
             Ty::Struct(sid)
@@ -4923,13 +4930,6 @@ impl Program {
                     } =>
             {
                 true
-            }
-            // Vec / String compare depending on their elements
-            Ty::Struct(sid)
-                if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
-                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String") =>
-            {
-                self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // (an impl for the struct, whose self type t matches and whose bounds t's arguments meet: `impl<T: Bar> Foo
             // for W<T>` is not for W<u8> without `impl Bar for u8`, `impl Foo for W<i32>` is not for W<u8> (issue #2))

@@ -1448,6 +1448,11 @@ impl Inf<'_> {
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
+        } else if self.prog.names[id as usize] == "__exr_array_map" {
+            // (the free helper an array's `map` calls: its array parameter is the receiver, `[T; N]`)
+            let p0 = sig.params[0];
+            let k = self.known_g(p0, vars);
+            self.unify(k, recv);
         }
     }
 

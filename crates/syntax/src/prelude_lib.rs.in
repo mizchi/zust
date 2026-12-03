@@ -111,8 +111,9 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
 }
 // `[T; N]::map(f)`: each element moved out once, in order, into the new array
 pub fn __exr_array_map<T, const N: usize, U, F: FnMut(T) -> U>(a: [T; N], mut f: F) -> [U; N] {
-    let a = ManuallyDrop::new(a);
-    let src = &a as *const ManuallyDrop<[T; N]> as *const T;
+    // (MaybeUninit, not ManuallyDrop: it never drops what it holds either, and selects far less of the prelude)
+    let a = MaybeUninit::new(a);
+    let src = a.as_ptr() as *const T;
     let mut out: [U; N] = unsafe { core::mem::zeroed() };
     let p = &mut out as *mut [U; N] as *mut U;
     let mut i = 0;

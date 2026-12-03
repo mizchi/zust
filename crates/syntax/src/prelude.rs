@@ -2186,7 +2186,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`)
     if sc.has(".map(") && writes_array_len(&sc.src) {
-        need.extend(["__exr_array_map", "ManuallyDrop"]);
+        need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
     // program may never name)
@@ -2314,7 +2314,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__cow_str_hash");
         }
         // (a key looked up through a program's `impl Borrow<Q> for K` (#304): acg's `__get_by_borrow` and the rest)
-        if sc.has("Borrow<") && sc.has("impl") {
+        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
             need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "is_some"]);
         }
     }
@@ -3700,25 +3700,29 @@ fn selects_split_terminator_only_for_its_callers() {
     }
 }
 
-/// Whether the text writes `[A; B]` with no call, block or string inside (an array type or a short repeat)
+/// Whether the text writes `[A; B]` with no call, block or string inside (an array type or a short repeat); a
+/// parenthesized part of A, `[(i32, u8); 2]`, is part of it
 fn writes_array_len(src: &str) -> bool {
-    let b = src.as_bytes();
-    let mut open: Option<usize> = None;
+    let mut open = false;
     let mut semi = false;
-    for (i, &c) in b.iter().enumerate() {
+    let mut depth = 0u32;
+    for &c in src.as_bytes() {
         match c {
             b'[' => {
-                open = Some(i);
+                open = true;
                 semi = false;
+                depth = 0;
             }
-            b';' if open.is_some() => semi = true,
+            b'(' if open && !semi => depth += 1,
+            b')' if open && depth > 0 => depth -= 1,
+            b';' if open && depth == 0 => semi = true,
             b']' => {
-                if open.is_some() && semi {
+                if open && semi {
                     return true;
                 }
-                open = None;
+                open = false;
             }
-            b'(' | b'.' | b'{' | b'}' | b'"' | b'\n' => open = None,
+            b'(' | b')' | b'.' | b'{' | b'}' | b'"' | b'\n' => open = false,
             _ => {}
         }
     }
