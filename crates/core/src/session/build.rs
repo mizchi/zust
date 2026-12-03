@@ -1476,6 +1476,11 @@ impl Session {
         let (own, own_map) = loaded[i].as_ref().unwrap();
         let mut src = own.clone();
         let mut map = own_map.clone();
+        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(self.opts.edition);
+        let edition = effective_edition(c);
+        if map.macro_spans.is_none() && deps.iter().any(|&j| dep_loaded[j].as_ref().unwrap().1.macro_spans.is_some()) {
+            map.macro_spans = Some(crate::macro_spans::MacroSpans::new(edition));
+        }
         let own_lines = n_lines(own) + 1;
         let mut at = own_lines + 1;
         src.push('\n');
@@ -1485,6 +1490,7 @@ impl Session {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
             let pruned;
+            let mut spans = m.macro_spans.clone();
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
                 (Some(reach), Some(its)) if !no_prune => {
                     let mut keep = vec![false; its.len()];
@@ -1493,7 +1499,7 @@ impl Session {
                             keep[k] = true;
                         }
                     }
-                    pruned = crate::stub::prune(t0, its, &keep);
+                    pruned = crate::stub::prune_with_spans(t0, its, &keep, spans.as_mut());
                     pruned.as_str()
                 }
                 _ => t0.as_str(),
@@ -1503,6 +1509,9 @@ impl Session {
                 map.segs.push((s + at - 1, f + f0, first));
             }
             map.files.extend(m.files.iter().cloned());
+            if let Some(joined) = &mut map.macro_spans {
+                joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+            }
             src.push_str(t);
             src.push('\n');
             let end = at + n_lines(t) + 1;
@@ -1539,8 +1548,6 @@ impl Session {
             let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
             externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
         }
-        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(self.opts.edition);
-        let edition = effective_edition(c);
         let dep_editions = if deps.iter().any(|&j| effective_edition(&crates[j]) != edition) {
             deps.iter().map(|&j| effective_edition(&crates[j])).collect()
         } else {
@@ -1716,6 +1723,7 @@ impl Session {
         deps: &[usize],
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
+        prepared: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>],
     ) -> (String, Vec<(usize, usize)>) {
         // (name → (crate, item))
@@ -1785,6 +1793,9 @@ impl Session {
         h.add(&(c.lib as u8));
         add_crate_cfg(&mut h, c, &self.opts);
         h.add(own);
+        if let Some(spans) = &own_map.macro_spans {
+            h.add(spans);
+        }
         for f in &own_map.files {
             h.add(f);
         }
@@ -1794,6 +1805,9 @@ impl Session {
             // another crate when they change, the text the same)
             h.add(&crates[j].aliases);
             h.add(&crates[j].edition.unwrap_or(self.opts.edition));
+            if let Some(spans) = &prepared[j].as_ref().unwrap().1.macro_spans {
+                h.add(spans);
+            }
             for f in &loaded[j].as_ref().unwrap().1.files {
                 h.add(f);
             }
@@ -2151,8 +2165,12 @@ impl Session {
                 }
                 let pkey = key_hex(kh.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
+                let edition = crates[i].edition.unwrap_or(self.opts.edition);
+                let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
+                // The text cache format does not encode macro span provenance.
+                let cache_expansion = !self.opts.no_cache && !mixed;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
-                if let Some(old) = (!self.opts.no_cache).then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
+                if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
                             if let Some((nl, body)) = rest.split_once('\n') {
@@ -2173,6 +2191,7 @@ impl Session {
                     }
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
+                let mut spans = None;
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty() {
                     text.clone()
                 } else {
@@ -2186,7 +2205,14 @@ impl Session {
                         .collect();
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                    let expanded = crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module).and_then(|expanded| {
+                    let expanded = if mixed {
+                        crate::macros::expand_with_spans(&full, &cfg, &pms, crate_module).map(|(expanded, origins)| {
+                            spans = Some(origins);
+                            expanded
+                        })
+                    } else {
+                        crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module)
+                    }.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {
@@ -2225,13 +2251,19 @@ impl Session {
                     }
                 };
                 let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                let exp = crate::macros::lower_std_macro_aliases(&exp, crate_module).unwrap_or(exp);
-                let stub = crate::stub::interface_text(&exp);
-                if !self.opts.no_cache {
+                if let Some(origins) = &mut spans {
+                    origins.truncate(exp.len());
+                }
+                let mut map = map;
+                map.macro_spans = spans.filter(crate::macro_spans::MacroSpans::has_other_edition);
+                let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
+                let mut stub_map = map.clone();
+                let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                if cache_expansion {
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{exp}{stub}", exp.len()));
                 }
                 let _ = need_dep[i];
-                dep_v[i] = Some((stub, map.clone()));
+                dep_v[i] = Some((stub, stub_map));
                 own_v[i] = Some((exp, map));
             }
             if self.opts.time {
@@ -2253,8 +2285,8 @@ impl Session {
                         dep_items[j] = Some(crate::stub::items(&dep_v[j].as_ref().unwrap().0));
                     }
                 }
-                let own = &own_v[i].as_ref().unwrap().0;
-                let (fp2, reached) = self.precise_fp(&crates[i], own, &loaded[i].as_ref().unwrap().1, &deps, crates, &loaded, &dep_items);
+                let (own, own_map) = own_v[i].as_ref().unwrap();
+                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items);
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
                 if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(p2.as_path()).is_ok_and(|old| old == fp2) {

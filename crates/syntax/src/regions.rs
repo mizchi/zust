@@ -897,7 +897,7 @@ impl<'a> Slots<'a> {
         };
         for p in &g.params {
             if let GParam::Ty(n, bs, _) = p {
-                let lhs = PTy::Path(None, crate::parse::Path { global: false, segs: vec![crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: String::new() }], pos: Default::default() });
+                let lhs = PTy::Path(None, crate::parse::Path { call_edition: None, global: false, segs: vec![crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: String::new() }], pos: Default::default() });
                 add(self, &lhs, bs);
             }
         }

@@ -14,7 +14,7 @@ use crate::key::{Key, KeyHasher};
 use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{self, ItemKind, SrcItem};
 use crate::parse::{Block, Expr, Pat, Stmt};
-use crate::front::{FrontMemo, with_prelude_in};
+use crate::front::{FrontMemo, with_prelude_with_spans};
 use crate::prof::{Timer, now_ns};
 use crate::program::{Insts, Program, TyEnv};
 use crate::types::{Summary, Ty};
@@ -63,6 +63,8 @@ pub struct Analysis {
     /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印)
     pub iface_fp: u64,
     pub src: String,
+    macro_spans: Option<crate::macro_spans::MacroSpans>,
+    macro_spans_key: Key,
     pub items: Vec<SrcItem>,
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
@@ -1215,7 +1217,14 @@ impl Session {
         crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
-        let (mut src, mut items, mut user, prelude_line0) = with_prelude_in(src0, &crates, &mut fix, Some(&cfg), &mut self.sel)?;
+        let mut macro_spans = self.ctx.map.macro_spans.clone();
+        let (mut src, mut items, mut user, prelude_line0) =
+            with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
+        let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {
+            let mut h = KeyHasher::new();
+            h.add(spans);
+            h.finish()
+        });
         self.ctx.map.colfix = fix;
         let edition = self.edition();
         let source_editions: Vec<_> = self.ctx.dep_ranges.iter().zip(&self.ctx.dep_editions)
@@ -1600,6 +1609,7 @@ impl Session {
         let iface_fp = {
             let mut h = KeyHasher::new();
             if binding_key != 0 { h.add(&binding_key); }
+            if macro_spans_key != 0 { h.add(&macro_spans_key); }
             h.add(&self.ctx.dep_ranges.len());
             // (the edition changes what a body's check finds: tail temporaries)
             h.add(&edition);
@@ -3629,7 +3639,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { archive, late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11019,8 +11029,15 @@ fn binds_ref_mut_of_place(p: &Pat) -> bool {
 }
 
 pub fn parse_fn(src: &str, it: &SrcItem) -> R<Option<ItemFn>> {
+    parse_fn_with_spans(src, it, None)
+}
+
+fn parse_fn_with_spans(src: &str, it: &SrcItem, spans: Option<&crate::macro_spans::MacroSpans>) -> R<Option<ItemFn>> {
     let text = &src[it.start..it.end];
-    let f = crate::parse::parse_file(text).map_err(|e| relocate(e, it, src))?;
+    let f = match spans {
+        Some(spans) => crate::parse::parse_file_with_macro_spans(text, spans, it.start),
+        None => crate::parse::parse_file(text),
+    }.map_err(|e| relocate(e, it, src))?;
     let Some(item) = f.items.into_iter().next() else { return Ok(None) };
     let crate::parse::ItemKind::Fn(mut sig, Some(mut block)) = item.kind else { return Ok(None) };
     let mut lets = vec![];
@@ -11258,7 +11275,7 @@ fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
     if let Some(cd) = a.prog.closures.get(&body) {
         let mut encl = a.encl.lock().unwrap();
         if !encl.contains_key(&ii) {
-            let f = parse_fn(&a.src, it)?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
+            let f = parse_fn_with_spans(&a.src, it, a.macro_spans.as_ref())?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
             let u = crate::ast_closure::closures_in_unsafe(&f.block);
             encl.insert(ii, crate::ast_closure::closures_of(&f.block).into_iter().zip(u).collect());
         }
@@ -11268,7 +11285,7 @@ fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
         let in_unsafe = *in_unsafe || a.prog.sigs.get(cd.parent as usize).is_some_and(|s| s.is_unsafe);
         return Ok(synth_closure(c, in_unsafe));
     }
-    let f = parse_fn(&a.src, it)?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
+    let f = parse_fn_with_spans(&a.src, it, a.macro_spans.as_ref())?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
     Ok(f)
 }
 
@@ -11406,6 +11423,7 @@ impl Session {
             h.add(&(self.opts.opt as u8));
             h.add(&lint);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+            if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -11499,6 +11517,7 @@ impl Session {
         h.add(&(self.opts.opt as u8));
         h.add(&lint);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+        if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
         h.add(&(self.opts.backend_id()));
         h.add(&a.items[ii].hash);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
@@ -17669,7 +17688,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if has_impl || prog.has_param(t) {
                 return None;
             }
-            let tt = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+            let tt = crate::parse::path_text(&crate::parse::Path { call_edition: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
             return Some(format!("the trait bound `{text}: {tt}` is not satisfied (E0277)"));
         };
         if s.name == "Self" {
@@ -17768,7 +17787,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if bounds.iter().any(gives) {
             return None;
         }
-        let t = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+        let t = crate::parse::path_text(&crate::parse::Path { call_edition: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
         Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
     }
     fn has_fnptr(t: &crate::types::TySyn) -> bool {
@@ -18021,7 +18040,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     if let Expr::Path(None, p) = e {
                         if let [ty @ .., last] = p.segs.as_slice() {
                             if !ty.is_empty() && ty.last().is_some_and(|s| !s.args.is_empty()) {
-                                let q = PTy::Path(None, crate::parse::Path { global: false, segs: ty.to_vec(), pos: p.pos });
+                                let q = PTy::Path(None, crate::parse::Path { call_edition: None, global: false, segs: ty.to_vec(), pos: p.pos });
                                 found = adt_fnptr_item_error(prog, sums, src, items, user, &q, &last.name, &lts).map(|m| (p.pos, m));
                             }
                         }

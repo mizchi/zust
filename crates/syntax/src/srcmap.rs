@@ -20,6 +20,8 @@ pub struct SrcMap {
     pub volatile: bool,
     /// Where renaming a module shifted columns: (line, column, shift) (lexer::rename_module_collisions_fix)
     pub colfix: Vec<(u32, u32, i32)>,
+    /// Edition provenance relative to the workspace's expanded source text.
+    pub macro_spans: Option<crate::macro_spans::MacroSpans>,
     /// The root file's `extern crate x;` items, which the configuring blanks: (byte offset, text)
     /// (cfg::strip_noting). Only read when `keep_externs` is set before loading (load_crate_keeping_externs)
     pub externs: Vec<(usize, String)>,

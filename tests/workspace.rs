@@ -1047,6 +1047,72 @@ fn main() {
 }
 
 #[test]
+fn workspace_environment_calls_use_macro_span_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("env_call_macro_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! template {
+    () => { std::env::set_var("ZUST_MACRO_TEST", "example") };
+}
+#[macro_export]
+macro_rules! assemble {
+    ($function:path, $name:expr, $value:expr) => { $function($name, $value) };
+}
+#[macro_export]
+macro_rules! forward {
+    ($expression:expr) => { $expression };
+}
+#[macro_export]
+macro_rules! hoisted {
+    () => {{
+        fn run() { std::env::remove_var("ZUST_MACRO_TEST"); }
+        run();
+    }};
+}
+#[macro_export]
+macro_rules! assertion {
+    () => { assert!({ std::env::remove_var("ZUST_MACRO_TEST"); true }) };
+}
+"#).unwrap();
+    let mut options = zustc::session::Options::default();
+    options.jobs = 1;
+    let mut session = zustc::session::Session::new(options);
+    for (definition, consumer) in [(2021, 2024), (2024, 2021)] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition={definition}\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (kind, invocation, edition) in [
+            ("template", "fixtures::template!()", definition),
+            ("assembled", "fixtures::assemble!(std::env::set_var, \"ZUST_MACRO_TEST\", \"example\")", definition),
+            ("forwarded", "fixtures::forward!(std::env::set_var(\"ZUST_MACRO_TEST\", \"example\"))", consumer),
+            ("hoisted", "fixtures::hoisted!()", definition),
+            ("assertion", "fixtures::assertion!()", definition),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    let _ = std::env::var(\"ZUST_MACRO_TEST\");\n    {invocation};\n}}\n")).unwrap();
+            let target = dir.join(kind);
+            for _ in 0..2 {
+                let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+                assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{kind}: {check:?}");
+                if edition == 2024 {
+                    assert!(check[1].errors.iter().any(|e| e.contains("E0133") && (e.contains("set_var") || e.contains("remove_var"))), "{kind}: {check:?}");
+                } else {
+                    assert!(check[1].errors.is_empty(), "{kind}: {check:?}");
+                }
+            }
+            let build = session.build_workspace(&crates, &target);
+            if edition == 2024 {
+                let error = build.err().unwrap_or_else(|| panic!("{kind}: built an unsafe call"));
+                assert!(error.contains("E0133"), "{kind}: {error}");
+            } else {
+                build.unwrap_or_else(|e| panic!("{kind}: {e}"));
+                session.build_workspace(&crates, &target).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_uses_the_edition_of_each_crate() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed_editions");
     std::fs::create_dir_all(&dir).unwrap();

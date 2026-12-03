@@ -1307,7 +1307,7 @@ pub(crate) const MUT_THROUGH_SHARED: &str = "cannot borrow data in a `&` referen
 
 /// 名前だけのパス
 pub fn path_of(n: &str) -> Path {
-    Path { global: false, segs: vec![crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() }], pos: Default::default() }
+    Path { call_edition: None, global: false, segs: vec![crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() }], pos: Default::default() }
 }
 
 /// 名前だけのパスの式 (`x`)
@@ -1319,7 +1319,7 @@ pub fn path_expr(n: &str) -> Expr {
 /// whose into_iter yields them by value (std's `array::IntoIter`, which the prelude does not have)
 pub fn vec_from(x: Expr) -> Expr {
     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-    let p = Path { global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
+    let p = Path { call_edition: None, global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
     Expr::Call(Box::new(Expr::Path(None, p)), vec![x])
 }
 
@@ -5011,7 +5011,7 @@ impl Cx<'_> {
     #[inline(never)]
     fn assoc_ty_callee(&self, q: Option<&Box<crate::parse::Ty>>, p: &Path, by_ty: &dyn Fn(Ty, &str) -> Option<u32>) -> Option<u32> {
         let (m, pre) = p.segs.split_last()?;
-        let ty = crate::parse::Ty::Path(q.cloned(), Path { global: p.global, segs: pre.to_vec(), pos: p.pos });
+        let ty = crate::parse::Ty::Path(q.cloned(), Path { call_edition: None, global: p.global, segs: pre.to_vec(), pos: p.pos });
         let t = self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))?;
         by_ty(t, &m.name)
     }
@@ -5106,7 +5106,7 @@ impl Cx<'_> {
         if self.lookup(&seg.name).is_some() {
             return None;
         }
-        let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
+        let ty = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: vec![seg], pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 

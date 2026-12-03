@@ -6,7 +6,7 @@ from pathlib import Path
 def ast_modules():
     syntax = Path("crates/syntax/src")
     base = Path("crates/base/src")
-    syntax_names = ("types", "parse", "ast_types", "ast_closure", "ast_summary", "regions", "wf", "lexer")
+    syntax_names = ("types", "parse", "ast_types", "ast_closure", "ast_summary", "regions", "wf", "lexer", "macro_spans")
     modules = [syntax / f"{name}.rs" for name in syntax_names] + [base / "key.rs", base / "fxhash.rs"]
     # ast_types recognizes Vec::Drain using the name assigned by the prelude.
     # Embedding the declaration keeps these syntax-only drivers independent of Cargo's generated prelude tables.

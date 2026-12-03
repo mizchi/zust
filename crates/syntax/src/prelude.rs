@@ -788,6 +788,12 @@ fn prelude_type_names() -> &'static crate::fxhash::FxSet<&'static str> {
 /// `std::` / `core::` / `alloc::` path, nor in an attribute. Debug output, `type_name` and diagnostics drop the prefix
 /// again. None if there is no such name. user_items: src split into items
 pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, crates: &[String]) -> Option<String> {
+    rename_user_collisions_with_spans(src, user_items, orig, crates, None)
+}
+
+pub(crate) fn rename_user_collisions_with_spans(
+    src: &str, user_items: &[SrcItem], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> Option<String> {
     let mut hit: Vec<&str> = vec![];
     for it in user_items {
         if let Some(w) = type_def_name(src, it) {
@@ -839,6 +845,7 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
     let aliases = std_module_aliases(src, &toks, orig, crates);
     let mut out = String::with_capacity(src.len() + 64);
     let mut at = 0;
+    let mut edits = Vec::new();
     for (k, t) in toks.iter().enumerate() {
         if t.0 != 0 || in_attr[k] || !defined.contains(&&src[t.1..t.2]) {
             continue;
@@ -860,8 +867,14 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
         out.push_str(&src[at..t.1]);
         out.push_str("__u_");
         at = t.1;
+        if spans.is_some() {
+            edits.push((at, at, "__u_".len()));
+        }
     }
     out.push_str(&src[at..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     Some(out)
 }
 
@@ -1289,6 +1302,12 @@ fn vec_path_before(b: &[u8], a: usize) -> bool {
 /// name is renamed in place, which moves that line's later columns by 4. Comments and strings are left alone
 /// `defined`: shadowed_defs of the source (the caller's, which rename_shadowed takes as well: one scan)
 pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crates: &[String]) -> Option<String> {
+    std_paths_to_shadowed_with_spans(user_src, defined, orig, crates, None)
+}
+
+pub(crate) fn std_paths_to_shadowed_with_spans(
+    user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> Option<String> {
     if defined.is_empty() || !(user_src.contains("std::") || user_src.contains("core::") || user_src.contains("alloc::")) {
         return None;
     }
@@ -1379,6 +1398,9 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
     }
     if reps.is_empty() {
         return None;
+    }
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
     }
     let mut out = String::with_capacity(user_src.len() + 16);
     let mut last = 0;

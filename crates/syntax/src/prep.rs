@@ -14,6 +14,7 @@
 
 use crate::fxhash::FxMap;
 use crate::lexer;
+use crate::macro_spans::MacroSpans;
 
 pub type R<T> = Result<T, String>;
 
@@ -69,34 +70,40 @@ fn has_raw_mod(src: &str) -> bool {
 
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
-    let tl = lexer::expand_thread_local(src);
+    prep_full_with_spans(src, crates, fix, cfg, None)
+}
+
+fn prep_full_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+) -> R<Prep> {
+    let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
     let s1: &str = match &tl {
         Some(t) => t.as_str(),
         None => src,
     };
-    let (expanded, may_have_std_aliases) = crate::macros::expand_for_prep(s1, cfg)?;
+    let (expanded, may_have_std_aliases) = crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?;
     let s2: &str = match &expanded {
         Some(t) => t.as_str(),
         None => s1,
     };
-    let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases(s2, None) } else { None };
+    let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
-    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods(s2) } else { None };
+    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut()) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
-    let qualified = lexer::qualify_glob_variants(s2, fix);
+    let qualified = lexer::qualify_glob_variants_with_spans(s2, fix, spans.as_deref_mut());
     let s2: &str = qualified.as_deref().unwrap_or(s2);
-    let flat = lexer::flatten_modules_fix(s2, crates, fix);
+    let flat = lexer::flatten_modules_fix_with_spans(s2, crates, fix, spans.as_deref_mut());
     let s3: &str = match &flat {
         Some(t) => t.as_str(),
         None => s2,
     };
     let mut moved = None;
-    let hoisted = lexer::hoist_nested_items_parts(s3).map(|(mut body, mut parts)| {
+    let hoisted = lexer::hoist_nested_items_parts_with_spans(s3, spans.as_deref_mut()).map(|(mut body, mut parts)| {
         let mut info: Vec<(usize, usize)> = Vec::new();
         let mut multiple_layers = false;
         let mut has_mod = false;
@@ -108,6 +115,7 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
             let mut at = 0;
             let mut line = 0;
             let (mut piece, mut piece_line) = (0, first_appended_line);
+            let before_move = spans.as_deref().cloned();
             for (pos, item) in parts {
                 line += count_nl(&body.as_bytes()[at..pos]);
                 at = pos;
@@ -124,10 +132,13 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
                 info.push((source_line, newlines));
                 has_mod |= item.contains("mod ");
                 body.push('\n');
+                if let (Some(spans), Some(prior)) = (spans.as_deref_mut(), &before_move) {
+                    spans.copy_into_tail(body.len(), prior, pos, item.len());
+                }
                 body.push_str(&item);
             }
             if !nested { break; }
-            let Some((next, children)) = lexer::hoist_nested_items_parts(&body) else { break };
+            let Some((next, children)) = lexer::hoist_nested_items_parts_with_spans(&body, spans.as_deref_mut()) else { break };
             multiple_layers |= !children.is_empty();
             body = next;
             parts = children;
@@ -143,15 +154,19 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
                 let mut pieces = Vec::with_capacity(info.len());
                 for &(line, count) in &info {
                     let end = newlines.nth(count).unwrap();
-                    pieces.push((line, count, &body[start..end]));
+                    pieces.push((line, count, start, end));
                     start = end;
                 }
-                pieces.sort_by_key(|&(line, _, _)| line);
+                pieces.sort_by_key(|&(line, _, _, _)| line);
                 let mut ordered = String::with_capacity(body.len());
                 ordered.push_str(&body[..sep]);
                 info.clear();
-                for (line, count, item) in pieces {
-                    ordered.push_str(item);
+                let before_sort = spans.as_deref().cloned();
+                for (line, count, start, end) in pieces {
+                    if let (Some(spans), Some(prior)) = (spans.as_deref_mut(), &before_sort) {
+                        spans.copy_into_tail(ordered.len(), prior, start, end - start);
+                    }
+                    ordered.push_str(&body[start..end]);
                     info.push((line, count));
                 }
                 ordered.push('\n');
@@ -159,17 +174,17 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
             }
             moved = Some(info);
         }
-        if has_mod { lexer::flatten_modules_fix(&body, crates, fix).unwrap_or(body) } else { body }
+        if has_mod { lexer::flatten_modules_fix_with_spans(&body, crates, fix, spans.as_deref_mut()).unwrap_or(body) } else { body }
     });
     let s4: &str = match &hoisted {
         Some(t) => t.as_str(),
         None => s3,
     };
     let has_paths = s4.contains("::");
-    let text = crate::ctors::rewrite_ctor_values(s4, has_paths);
+    let text = crate::ctors::rewrite_ctor_values_with_spans(s4, has_paths, spans.as_deref_mut());
     // Only shorthand projections such as I::Output need the SliceIndex bound's argument.
     let text = if has_paths {
-        crate::slice_index::qualify_outputs(text.as_deref().unwrap_or(s4)).or(text)
+        crate::slice_index::qualify_outputs_with_spans(text.as_deref().unwrap_or(s4), spans).or(text)
     } else {
         text
     }.unwrap_or_else(|| s4.to_owned());
@@ -234,6 +249,10 @@ fn hoist_mark(line0: usize) -> String {
 
 /// The full preprocessing's text, each hoisted item marked with the line it was written on
 pub fn marked(p: Prep) -> String {
+    marked_with_spans(p, None)
+}
+
+fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
     let Some(info) = &p.moved else { return p.text };
     let b = p.text.as_bytes();
     let total_nl = b.iter().filter(|&&c| c == b'\n').count();
@@ -254,11 +273,16 @@ pub fn marked(p: Prep) -> String {
     let mut out = String::with_capacity(p.text.len() + info.len() * 20);
     out.push_str(&p.text[..sep]);
     let mut at = sep;
+    let mut edits = Vec::new();
     for &(line, pnl) in info {
         // (at the `\n` before the piece: the piece runs pnl lines more, to the next `\n`)
         out.push('\n');
-        out.push_str(&hoist_mark(line));
+        let mark = hoist_mark(line);
+        out.push_str(&mark);
         let start = at + 1;
+        if spans.is_some() {
+            edits.push((start, start, mark.len()));
+        }
         let mut e = start;
         let mut seen = 0;
         while e < b.len() && !(b[e] == b'\n' && seen == pnl) {
@@ -271,6 +295,9 @@ pub fn marked(p: Prep) -> String {
         at = e;
     }
     out.push_str(&p.text[at..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     out
 }
 
@@ -1651,6 +1678,22 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     }
     fix.extend(fx);
     Ok(text)
+}
+
+pub(crate) fn prep_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo, spans: Option<&mut MacroSpans>,
+) -> R<String> {
+    let Some(spans) = spans else { return prep(src, crates, fix, cfg, memo) };
+    memo.calls += 1;
+    memo.inc = false;
+    memo.forget();
+    if src.starts_with('\u{feff}') {
+        spans.rewrite([(0, 3, 0)]);
+    }
+    let start = file_start(src);
+    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans))?;
+    memo.expanded_lint_source = p.expanded_lint_source.take();
+    Ok(marked_with_spans(p, Some(spans)))
 }
 
 fn remember_lint_source(mut prepared: Prep, memo: &mut PrepMemo) -> String {

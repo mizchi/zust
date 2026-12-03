@@ -69,7 +69,7 @@ pub(crate) fn vec_of(es: &[Expr]) -> Expr {
             }
         }
     }
-    let m = Expr::Macro(path_of("vec"), format!("[{}]", items.join(", ")), crate::parse::Span::default());
+    let m = Expr::Macro(path_of("vec"), format!("[{}]", items.join(", ")).into(), crate::parse::Span::default());
     if lets.is_empty() {
         return m;
     }
@@ -1471,7 +1471,7 @@ impl Cx<'_> {
             }
             if expected.is_some() && rt.is_none_or(|t| !matches!(t, Ty::Box(_) | Ty::Ref(..) | Ty::Str | Ty::Slice(_)) && !matches!(t, Ty::Struct(sid) if self.prog.method(sid, "into").is_some())) {
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-                let bn = crate::parse::Path { global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
+                let bn = crate::parse::Path { call_edition: None, global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
                 let c = Expr::Call(Box::new(Expr::Path(None, bn)), vec![(**recv).clone()]);
                 let c = self.keep_expr(c);
                 return self.expr(c, expected);
@@ -5920,6 +5920,14 @@ impl Cx<'_> {
 
     /// E0133: a call written in the source (pos.line != 0) to an `unsafe fn` outside `unsafe`
     pub(crate) fn check_unsafe_call(&self, id: u32, pos: Sp) -> R<()> {
+        self.check_unsafe_call_in_edition(id, pos, self.edition())
+    }
+
+    pub(crate) fn check_unsafe_path_call(&self, id: u32, path: &Path) -> R<()> {
+        self.check_unsafe_call_in_edition(id, path.pos, path.call_edition.unwrap_or_else(|| self.edition()))
+    }
+
+    fn check_unsafe_call_in_edition(&self, id: u32, pos: Sp, edition: u16) -> R<()> {
         if self.unsafe_ok == 0 && pos.line != 0 && self.prog.sigs[id as usize].is_unsafe {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             // (`__core_ptr_swap` is `ptr::swap`, kept apart from `mem::swap`'s `__core_swap`)
@@ -5931,14 +5939,14 @@ impl Cx<'_> {
         }
         // (`env::set_var` / `env::remove_var`: unsafe from edition 2024, safe before it, as std's; before it, the
         // `deprecated_safe_2024` lint's where the program denies it)
-        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && (self.edition() >= 2024 || self.prog.deny_deprecated_safe) {
+        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && (edition >= 2024 || self.prog.deny_deprecated_safe) {
             let n = self.prog.names[id as usize].as_str();
             if let Some(shown) = match n {
                 "__exr_env_set_var" => Some("set_var"),
                 "__exr_env_remove_var" => Some("remove_var"),
                 _ => None,
             } {
-                if self.edition() < 2024 {
+                if edition < 2024 {
                     return err(pos, format!("call to deprecated safe function `{shown}` is unsafe and requires unsafe block"));
                 }
                 return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
@@ -6070,7 +6078,7 @@ impl Cx<'_> {
                         continue;
                     }
                     let seg = crate::parse::Seg { name: t.clone(), args: vec![], fn_args: None, text: t.clone() };
-                    let e = Expr::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: Default::default() });
+                    let e = Expr::Path(None, crate::parse::Path { call_edition: None, global: false, segs: vec![seg], pos: Default::default() });
                     self.bk_flow_into(&e, &srcs);
                 }
             }
@@ -8409,7 +8417,7 @@ impl Cx<'_> {
         if p.global || !self.prog.struct_index.contains_key(ty.name.as_str()) || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some() {
             return None;
         }
-        let q = crate::parse::Ty::Path(None, Path { global: false, segs: vec![ty.clone()], pos: p.pos });
+        let q = crate::parse::Ty::Path(None, Path { call_edition: None, global: false, segs: vec![ty.clone()], pos: p.pos });
         let tr = crate::parse::Seg { name: tr.to_string(), args: vec![], fn_args: None, text: tr.to_string() };
         Some(self.ufcs_block(&q, &tr, m, p.pos, first, rest))
     }
@@ -8598,7 +8606,7 @@ impl Cx<'_> {
         // (`std::fmt::Write::write_str(&mut s, ..)`: as `Write::write_str(&mut s, ..)`, the trait's last two segments,
         // as the type inference reads it)
         if let Some(k) = self.prog.std_trait_path_skip(p) {
-            let tail = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+            let tail = crate::parse::Path { call_edition: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
             return self.prim_method_call(&Expr::Call(Box::new(Expr::Path(None, tail)), cargs.clone()));
         }
         // `Trait::m(&x, a)` / `crate::m::Trait::m(..)` (self を取るユーザ trait のメソッド): `x.m(a)` に
