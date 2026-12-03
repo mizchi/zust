@@ -4986,8 +4986,8 @@ impl Program {
                         v.iter().enumerate().any(|(k, (s, a, n))| {
                             let mut sol = vec![None; *n];
                             a.len() == 1
-                                && self.match_ty(*s, st, &mut sol)
-                                && self.match_ty(a[0], arg, &mut sol)
+                                && self.match_ty_exact(*s, st, &mut sol)
+                                && self.match_ty_exact(a[0], arg, &mut sol)
                                 && bounds.and_then(|b| b.get(k)).is_none_or(|bs| {
                                     bs.iter().zip(&sol).all(|(bs, a)| match a {
                                         Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
