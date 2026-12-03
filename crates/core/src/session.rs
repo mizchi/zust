@@ -55,6 +55,8 @@ struct ChkEnt {
 
 /// 解析の結果
 pub struct Analysis {
+    /// This standalone native build produces a static archive.
+    archive: bool,
     /// An error the type check precedes: reported only where it finds none (E0451, rustc's privacy pass)
     pub late_err: Option<String>,
     /// 宣言の指紋: fn アイテムは要約 (シグネチャ・クロージャ)、ほかのアイテムはテキストのハッシュを並べたもの。
@@ -1188,6 +1190,8 @@ impl Session {
         } else {
             src0
         };
+        let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
+            && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
         let mut crates = self.ctx.deps.clone();
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
@@ -2499,7 +2503,7 @@ impl Session {
             }
         }
         unsafe_impls(&src, &items[..user_src])?;
-        let need_main = self.ctx.lib.is_none() && !lib_attr;
+        let need_main = self.ctx.lib.is_none() && !lib_attr && !archive;
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
         let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.opts.edition, deny_bare));
         let kept = match (&self.prog_keep, prog_fp) {
@@ -2515,6 +2519,14 @@ impl Session {
                 k.prog = Some((f, prog.clone()));
             }
             k.last = f;
+        }
+        if archive {
+            for sig in &mut prog.sigs {
+                if sig.is_main {
+                    sig.is_main = false;
+                    sig.symbol = format!("_x{}", sig.symbol);
+                }
+            }
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
@@ -3572,7 +3584,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11731,6 +11743,35 @@ fn attribute_open(b: &[u8], at: usize) -> Option<(usize, bool)> {
     let inner = b.get(next) == Some(&b'!');
     let open = if inner { skip_space(b, next + 1) } else { next };
     (b.get(open) == Some(&b'[')).then_some((open, inner))
+}
+
+fn native_archive(src: &str) -> bool {
+    let b = src.as_bytes();
+    let start = if b.starts_with(b"#!") && attribute_open(b, 0).is_none() {
+        src.find('\n').unwrap_or(b.len())
+    } else {
+        0
+    };
+    let mut cursor = skip_space(b, start);
+    let mut archive = false;
+    while let Some((open, true)) = attribute_open(b, cursor) {
+        let Some(close) = attr_close(b, open) else { break };
+        let attribute = &src[open + 1..close];
+        if attribute.contains("crate_type") {
+            let clean = crate::cfg::blank_comments(attribute);
+            if let Some((name, value)) = clean.trim().split_once('=')
+                && matches!(name.trim(), "crate_type" | "r#crate_type")
+            {
+                match str_value(value.trim()).as_deref() {
+                    Some("lib" | "rlib" | "staticlib") => archive = true,
+                    Some("bin" | "dylib" | "cdylib" | "proc-macro") => return false,
+                    _ => {}
+                }
+            }
+        }
+        cursor = skip_space(b, close + 1);
+    }
+    archive
 }
 
 /// The `]` of the attribute whose `[` is at b[i], past the literals inside (`#[doc = "]"]`)
