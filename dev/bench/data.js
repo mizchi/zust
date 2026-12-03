@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796309307338,
+  "lastUpdate": 1796309311715,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -150412,6 +150412,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 193.812,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "76eaaee4e1e89d34b9d500741c83138943a7a07f",
+          "message": "Validate written Rust items before cfg removes them (#717)\n\n* Validate written Rust items before cfg removes them\n\n* Handle const blocks and specialization in disabled syntax\n\n* Reuse workspace validation of unchanged disabled items\n\n* Keep disabled syntax checks within item and configuration parsing\n\n* Reuse the declaration head while stripping disabled items\n\n* Keep semantic diagnostics out of disabled fragments\n\n* Load cache hash words directly without changing keys\n\n* Validate test and macro syntax before configuration\n\n* Parse disabled variadics and defer attribute checks\n\n* Accept Rust syntax in disabled patterns, closures, and items\n\n* Validate removed syntax across the Rust UI corpus\n\n* Keep contextual union names in disabled expressions\n\n* Parse disabled generic parameters and legacy type syntax\n\n* Preserve contextual syntax in disabled bounds and types\n\n* Accept remaining removed syntax found in Rust UI probes\n\n* Parse all higher-ranked binders in disabled types\n\n* Parse attributed range endpoints in disabled items",
+          "timestamp": "2026-12-03T23:41:01+09:00",
+          "tree_id": "cb3033e5d39d2f4faa8ca5b4aff7f9d0d44be6dc",
+          "url": "https://github.com/mizchi/zust/commit/76eaaee4e1e89d34b9d500741c83138943a7a07f"
+        },
+        "date": 1796309311274,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.675,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.388,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 28.964,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.084,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 291.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 194.992,
             "unit": "MiB"
           }
         ]
