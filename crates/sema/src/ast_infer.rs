@@ -3034,7 +3034,11 @@ impl Inf<'_> {
             // uuid's `let b = slice::from_raw_parts_mut(p.cast(), n); str::from_utf8_unchecked_mut(b)`)
             if matches!(last, "from_utf8_unchecked" | "from_utf8_unchecked_mut") && args.len() == 1
                 && (p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "str"))
-                && self.fn_by_name_absent(p)
+                && (p.segs.len() != 1 || self.lookup(last).is_none())
+                && self.fn_by(p).is_none_or(|id| {
+                    self.prog.names[id as usize] == "__core_from_utf8_unchecked_mut"
+                        && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from)
+                })
             {
                 let m = last.ends_with("_mut");
                 let av = self.expr(&args[0]);

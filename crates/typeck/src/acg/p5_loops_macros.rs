@@ -2347,7 +2347,8 @@ impl Cx<'_> {
         // (not a program's fn of the name: `S::slice_from_raw_parts(..)` of its own type, or a free fn `from_raw_parts`.
         // Looked up only for these names: the path's lookup (PPath::of, fn_by_p) is not free, and this runs for every
         // call of a path; for each one it cost the traits KPI 0.08%)
-        let own_fn = || (p.segs.len() == 1 && self.prog.index.contains_key(&name)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
+        let own_fn = || (p.segs.len() == 1 && (self.lookup(&name).is_some() || self.prog.index.contains_key(&name)))
+            || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some());
         if matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut" | "slice_from_raw_parts" | "slice_from_raw_parts_mut") && !owner && !own_fn() {
             if !raw {
                 self.check_unsafe_op(&name, p.pos)?;
@@ -2361,7 +2362,11 @@ impl Cx<'_> {
                 let u8s = Ty::Ref(m, intern(Ty::Slice(intern(Ty::U8))));
                 let (v, t) = self.expr(&cargs[0], Some(u8s))?;
                 self.same(SP, t, u8s)?;
-                return Ok(Some((v, Ty::Ref(m, intern(Ty::Str)))));
+                let text = Ty::Ref(m, intern(Ty::Str));
+                if self.rg_on() && let Some((_, regions)) = self.rt_expr(&cargs[0]) {
+                    self.rg.calls.insert(c as *const Expr as usize, (text, regions));
+                }
+                return Ok(Some((v, text)));
             }
             if cargs.len() != 2 {
                 return err(SP, format!("`{name}` takes 2 arguments"));
