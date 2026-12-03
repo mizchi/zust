@@ -228,6 +228,32 @@ fn constants_checked_where_defined() {
 }
 
 #[test]
+fn const_context_rejects_non_const_calls() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const BAD: u8 = runtime();
+const fn bad() -> u8 {
+    runtime()
+}
+fn main() { let _ = const { runtime() }; }
+"#);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6]) {
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+        assert!(diagnostic.msg.contains("cannot call non-const function `runtime`"), "{diagnostic:?}");
+        assert!(diagnostic.msg.ends_with("(E0015)"), "{diagnostic:?}");
+    }
+
+    let diagnostics = session.check(r#"fn runtime() -> u8 { 8 }
+const fn id<T>(value: T) -> T { value }
+const GOOD: u8 = id(7u8);
+const fn make_fn() -> fn() -> u8 { || runtime() }
+fn main() { let _ = (GOOD, make_fn()()); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }
@@ -2839,7 +2865,7 @@ fn returns_ranges_and_receivers_rustc_rejects() {
     assert_eq!(first("const X: () = {\n    return;\n};\nfn main() {}\n"), e(2, ret), "a const's block");
     assert_eq!(first("enum Bug {\n    V1 = return [0][0],\n}\nfn main() {}\n"), e(2, ret), "a discriminant");
     assert_eq!(first("fn main() {\n    [(); return];\n}\n"), e(2, ret), "a repeat's length");
-    assert_eq!(first("const F: fn() -> u8 = || { return 1; };\nconst G: u8 = { fn g() -> u8 { return 2; } g() };\nfn main() {}\n"), None, "a closure's or a fn's body in a const");
+    assert_eq!(first("const F: fn() -> u8 = || { return 1; };\nconst G: u8 = { const fn g() -> u8 { return 2; } g() };\nfn main() {}\n"), None, "a closure's or a fn's body in a const");
     let no_end = "inclusive range with no end (E0586)";
     assert_eq!(first("fn main() {\n    let v = [1, 2, 3];\n    let x = &v[1..=];\n}\n"), e(3, no_end), "an index");
     assert_eq!(first("fn main() {\n    for _ in 1..= {}\n}\n"), e(2, no_end), "a for loop's head");

@@ -314,6 +314,8 @@ pub struct SigSyn {
     pub panic_handler: bool,
     /// `unsafe fn`, or a fn of an `extern` block (calling it needs `unsafe`, E0133)
     pub is_unsafe: bool,
+    /// Whether the declaration is a const fn, even when the evaluator cannot inline its body.
+    pub is_const: bool,
     /// Which reference arguments the return value may borrow from (borrow checking): bit i for argument i (self
     /// first), bit 63 set when known. 0: not known (any of them). With bit 62 instead (OPAQUE_FROM), a result
     /// `impl Trait`: bits 0..31 the arguments it may borrow from by edition 2024's rules (every lifetime of the

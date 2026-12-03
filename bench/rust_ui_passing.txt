@@ -2063,6 +2063,7 @@ run-pass	consts/const-eval/write-to-uninhabited-enum-variant.rs
 check-pass	consts/const-eval/zst_operand_eval.rs
 run-pass	consts/const-expr-in-fixed-length-vec.rs
 run-pass	consts/const-expr-in-vec-repeat.rs
+compile-fail	consts/const-extern-fn/const-extern-fn-call-extern-fn.rs
 compile-fail	consts/const-extern-fn/const-extern-fn-requires-unsafe.rs
 run-pass	consts/const-extern-fn/const-extern-fn.rs
 compile-fail	consts/const-extern-fn/issue-68062-const-extern-fns-dont-need-fn-specifier-2.rs
@@ -2075,6 +2076,7 @@ check-pass	consts/const-fn-destructuring-arg.rs
 compile-fail	consts/const-fn-in-vec.rs
 run-pass	consts/const-fn-method.rs
 run-pass	consts/const-fn-nested.rs
+compile-fail	consts/const-fn-not-safe-for-const.rs
 run-pass	consts/const-fn-val.rs
 build-pass	consts/const-fn-zst-args.rs
 run-pass	consts/const-fn.rs
@@ -2154,6 +2156,7 @@ run-pass	consts/consts-in-patterns.rs
 compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
 check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
+compile-fail	consts/control-flow/issue-46843.rs
 run-pass	consts/control-flow/short-circuit-let.rs
 run-pass	consts/control-flow/short-circuit.rs
 check-pass	consts/control-flow/single_variant_match_ice.rs
@@ -2192,11 +2195,13 @@ build-pass	consts/issue-21562.rs
 run-pass	consts/issue-21721.rs
 run-pass	consts/issue-23833.rs
 run-pass	consts/issue-23968-const-not-overflow.rs
+compile-fail	consts/issue-28113.rs
 check-pass	consts/issue-28822.rs
 run-pass	consts/issue-29914-2.rs
 run-pass	consts/issue-29914.rs
 run-pass	consts/issue-29927-1.rs
 run-pass	consts/issue-29927.rs
+compile-fail	consts/issue-32829-2.rs
 run-pass	consts/issue-33537.rs
 check-pass	consts/issue-33903.rs
 compile-fail	consts/issue-3521.rs
@@ -2207,9 +2212,11 @@ run-pass	consts/issue-37550.rs
 run-pass	consts/issue-37991.rs
 check-pass	consts/issue-39161-bogus-error.rs
 compile-fail	consts/issue-39974.rs
+compile-fail	consts/issue-43105.rs
 check-pass	consts/issue-47789.rs
 check-pass	consts/issue-54387.rs
 run-pass	consts/issue-54582.rs
+compile-fail	consts/issue-56164.rs
 check-pass	consts/issue-62045.rs
 compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
@@ -2250,6 +2257,7 @@ compile-fail	consts/min_const_fn/cmp_fn_pointers.rs
 check-pass	consts/min_const_fn/min_const_fn_dyn.rs
 check-pass	consts/min_const_fn/min_const_fn_unsafe_ok.rs
 compile-fail	consts/min_const_fn/promotion.rs
+compile-fail	consts/mir_check_nonconst.rs
 compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
 run-pass	consts/module-const-array-size-13763.rs
@@ -2745,6 +2753,7 @@ compile-fail	error-codes/E0001.rs
 compile-fail	error-codes/E0004-2.rs
 compile-fail	error-codes/E0004.rs
 compile-fail	error-codes/E0005.rs
+compile-fail	error-codes/E0015.rs
 compile-fail	error-codes/E0023.rs
 compile-fail	error-codes/E0025.rs
 compile-fail	error-codes/E0026.rs
@@ -7859,6 +7868,7 @@ build-pass	static/static-str-deref-ref.rs
 check-pass	static/static-string-slice-9249.rs
 run-pass	static/static-struct-initialization-5688.rs
 check-pass	static/static-struct-with-option-8578.rs
+compile-fail	static/static-vec-repeat-not-constant.rs
 run-pass	statics/conditional-static-declaration-16010.rs
 build-pass	statics/enum-with-static-str-variant-13214.rs
 compile-fail	statics/extern-static-in-static-ice-143174.rs

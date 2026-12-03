@@ -132,6 +132,8 @@ impl<'p> Cx<'p> {
         self.origin = user_origin.unwrap_or(caller_origin);
         let s_ipb = self.index_panic_block.take();
         let s_caller = std::mem::replace(&mut self.caller_loc, false);
+        let s_const_fn = std::mem::replace(&mut self.const_fn, self.prog.sigs[body_id as usize].is_const);
+        let s_const_initializer = std::mem::take(&mut self.const_initializer);
         let s_self = std::mem::replace(&mut self.self_sid, env.self_sid);
         let s_sret = std::mem::replace(&mut self.sret, if sret { args.first().copied() } else { None });
         let s_lets = std::mem::replace(&mut self.lets, lets);
@@ -179,6 +181,8 @@ impl<'p> Cx<'p> {
         self.overflow_checks = s_ovf;
         self.index_panic_block = s_ipb;
         self.caller_loc = s_caller;
+        self.const_fn = s_const_fn;
+        self.const_initializer = s_const_initializer;
         self.self_sid = s_self;
         self.sret = s_sret;
         self.lets = s_lets;

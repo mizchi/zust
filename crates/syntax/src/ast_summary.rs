@@ -1060,6 +1060,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
             crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
+        is_const: sig.quals.iter().any(|q| q == "const"),
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),

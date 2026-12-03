@@ -127,6 +127,7 @@ crate::enc_struct!(SigSyn {
     panic_handler,
     ret_from,
     is_unsafe,
+    is_const,
     regions,
     preds,
     own_unsized,
