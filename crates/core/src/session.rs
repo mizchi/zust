@@ -1164,7 +1164,6 @@ impl Session {
         let mut cfg_err = self.cfg_err.take();
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
-        let aliased;
         let src0 = if self.ctx.map.inputs.is_empty() {
             let cfg = self.opts.cfg_with(&self.opts.features);
             let mut ext = vec![];
@@ -1172,7 +1171,7 @@ impl Session {
             if cfg_err.is_none() {
                 cfg_err = crate::cfg::fn_qualifier_order(src0).or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg));
             }
-            let s: &str = match configured {
+            match configured {
                 Some(t) => {
                     // (the `extern crate` items it blanked, for the names they define)
                     if externs.is_empty() {
@@ -1182,17 +1181,6 @@ impl Session {
                     stripped.as_str()
                 }
                 None => src0,
-            };
-            // (`use core::debug_assert as safety_assert;`: the alias's calls as the std macro's own, as a file's load
-            // does (load_file_in). The `extern crate` items keep their places before the first byte it changed)
-            match crate::macros::std_macro_aliases(s, true) {
-                Some(t) => {
-                    let same = s.bytes().zip(t.bytes()).take_while(|(a, b)| a == b).count();
-                    externs.retain(|(p, x)| p + x.len() <= same);
-                    aliased = t;
-                    aliased.as_str()
-                }
-                None => s,
             }
         } else {
             src0

@@ -3677,22 +3677,29 @@ fn find_calls(
     Ok(())
 }
 
-/// Rewrite invocations of a standard macro imported under an alias in this file.
-pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
+/// Lower standard macro aliases after declarative and procedural macros have consumed their input.
+pub fn lower_std_macro_aliases(src: &str, crate_module: Option<&str>) -> Option<String> {
     const STD: &[&str] = &[
         "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
         "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg",
     ];
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    // Find the colons with a single-byte search rather than scanning for ` as `
-    // in every source file, including files with no imports.
-    if !src.contains("use") || !src.match_indices(':').any(|(at, _)| {
-        if s.get(at + 1) != Some(&b':') { return false }
-        let rest = &src[at + 2..];
-        let name_end = rest.bytes().position(|c| !word(c)).unwrap_or(rest.len());
-        rest[name_end..].starts_with(" as ") && STD.contains(&&rest[..name_end])
-    }) || !s.contains(&b'!') {
+    if !s.contains(&b'!') || !src.match_indices("use").any(|(at, _)| {
+        if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
+            return false;
+        }
+        let path = src[at + 3..].trim_start();
+        let path = path.strip_prefix("::").map_or(path, str::trim_start);
+        let root_end = path.bytes().take_while(|&c| word(c)).count();
+        if !matches!(&path[..root_end], "std" | "core" | "alloc") {
+            return false;
+        }
+        let Some(rest) = path[root_end..].trim_start().strip_prefix("::") else { return false };
+        let rest = rest.trim_start();
+        let name_end = rest.bytes().take_while(|&c| word(c)).count();
+        STD.contains(&&rest[..name_end]) && rest[name_end..].trim_start().starts_with("as")
+    }) {
         return None;
     }
     let toks = crate::lexer::tokenize(s);
@@ -3700,16 +3707,11 @@ pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
     let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
     let id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     let colons = |k: usize| k >= 2 && t(k - 2) == ":" && t(k - 1) == ":";
-    let mut aliases = MacroAliases::new(src, &toks, &close, None, MacroSources::Standard(STD));
-    for i in 0..toks.len().saturating_sub(2) {
-        if t(i) == "macro_rules" && t(i + 1) == "!" {
-            aliases.names.remove(t(i + 2));
-        }
-    }
+    let aliases = MacroAliases::new(src, &toks, &close, crate_module, MacroSources::Standard(STD));
     if aliases.names.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::new();
     let mut at = 0;
     let mut opaque_end = 0;
     for i in 0..toks.len() {
@@ -3718,18 +3720,21 @@ pub fn std_macro_aliases(src: &str, crate_root: bool) -> Option<String> {
         {
             continue;
         }
-        if t(i) == "stringify" && close[i + 2] != usize::MAX {
-            opaque_end = close[i + 2];
-            continue;
-        }
-        let (start, qualifier) = if !colons(i) {
-            (i, None)
-        } else if i >= 3 && !colons(i - 3) && (matches!(t(i - 3), "self" | "super") || crate_root && t(i - 3) == "crate") {
-            (i - 3, Some(t(i - 3)))
+        let alias = if !colons(i) {
+            aliases.target(t(i), i, None).map(|target| (i, target))
+        } else if i >= 3 && !colons(i - 3) && matches!(t(i - 3), "self" | "super" | "crate") {
+            aliases.target(t(i), i, Some(t(i - 3))).map(|target| (i - 3, target))
         } else {
-            continue;
+            None
         };
-        if let Some(target) = aliases.target(t(i), i, qualifier) {
+        let standard = alias.is_some() || (!colons(i) || std_path(s, &toks, i)) && crate::lexer::is_std_macro(t(i));
+        if (!standard || matches!(t(i), "stringify" | "concat_idents" | "log_syntax")) && close[i + 2] != usize::MAX {
+            opaque_end = close[i + 2];
+        }
+        if let Some((start, target)) = alias {
+            if at == 0 {
+                out.reserve(src.len());
+            }
             out.push_str(&src[at..toks[start].1]);
             out.push_str("::");
             out.push_str(target);
@@ -4136,7 +4141,7 @@ mod env_tests {
                 }
             }
         "#;
-        let out = std_macro_aliases(src, true).unwrap();
+        let out = lower_std_macro_aliases(src, None).unwrap();
         for call in [
             "::std::assert_eq!(1, 1)", "::std::assert_ne!(1, 2)", "::std::assert_eq!(2, 2)",
             "::std::assert_ne!(3, 4)", "::std::assert_eq!(4, 4)", "::std::assert_eq!(5, 5)", "foreign::check!(5, 6)",
@@ -4144,7 +4149,8 @@ mod env_tests {
         ] {
             assert!(out.contains(call), "{out}");
         }
-        assert!(std_macro_aliases(src, false).unwrap().contains("crate::check!(4, 4)"));
+        let wrapper = format!("pub mod lib {{ {src} }}");
+        assert!(lower_std_macro_aliases(&wrapper, Some("lib")).unwrap().contains("::std::assert_eq!(4, 4)"));
     }
 
     #[test]

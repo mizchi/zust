@@ -2088,6 +2088,8 @@ impl Session {
                         Err(e) => return Err(format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e))),
                     }
                 };
+                let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                let exp = crate::macros::lower_std_macro_aliases(&exp, crate_module).unwrap_or(exp);
                 let stub = crate::stub::interface_text(&exp);
                 if !self.opts.no_cache {
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{exp}{stub}", exp.len()));
