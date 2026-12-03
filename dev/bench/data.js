@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796296326099,
+  "lastUpdate": 1796296330767,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -239797,6 +239797,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1c4dd386551827e960bc32a192d6de3d7e2b0a6b"
         },
         "date": 1796292230935,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 85.31,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2050,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 89.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1631,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 81.48,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 110,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 77.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5715,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a4f0140421c2457bd4176470db92fbca98311fd1",
+          "message": "Run minclif self-hosting in a dedicated workflow (#708)\n\n* Add a minclif self-hosting workflow\n\n* Update the full bootstrap failure location\n\n* Bundle slice index resolution for full self-hosting",
+          "timestamp": "2026-12-03T20:03:11+09:00",
+          "tree_id": "9638bc550a0f928a9496296247ce96276fb8ed33",
+          "url": "https://github.com/mizchi/zust/commit/a4f0140421c2457bd4176470db92fbca98311fd1"
+        },
+        "date": 1796296329896,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
