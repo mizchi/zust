@@ -74,12 +74,12 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
         Some(t) => t.as_str(),
         None => src,
     };
-    let expanded = crate::macros::expand_cfg(s1, cfg)?;
+    let (expanded, may_have_std_aliases) = crate::macros::expand_for_prep(s1, cfg)?;
     let s2: &str = match &expanded {
         Some(t) => t.as_str(),
         None => s1,
     };
-    let aliases = crate::macros::lower_std_macro_aliases(s2, None);
+    let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases(s2, None) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
         let _ = std::fs::write(p, s2);

@@ -33,6 +33,13 @@ mod code_alias {
         }, values![7]);
     }
 }
+mod generated_import {
+    macro_rules! import_macro {
+        ($root:ident, $name:ident, $alias:ident) => { use $root::$name as $alias; };
+    }
+    import_macro!(core, assert_eq, same);
+    pub fn run() { same!(1, 1); }
+}
 fn chunk(x: &[u8], n: usize, i: usize) -> &[u8] {
     safety_assert!((i + 1) * n <= x.len());
     &x[i * n..(i + 1) * n]
@@ -40,6 +47,7 @@ fn chunk(x: &[u8], n: usize, i: usize) -> &[u8] {
 fn main() {
     local_standard_name::run();
     code_alias::run();
+    generated_import::run();
     assert_ne!(1, 1);
     {
         use std::{assert_ne, format as fmt};

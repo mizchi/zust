@@ -2820,13 +2820,27 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<Option<String>, String> {
+    expand_with_alias_hint(src, cfg, pms, crate_module, false).map(|(expanded, _)| expanded)
+}
+
+/// Preprocessing can skip alias lowering when the expansion found no candidate imports.
+pub(crate) fn expand_for_prep(src: &str, cfg: Option<&crate::cfg::CfgSet>) -> Result<(Option<String>, bool), String> {
+    expand_with_alias_hint(src, cfg, &[], None, true)
+}
+
+fn expand_with_alias_hint(
+    src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
+) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") {
-        return Ok(None);
+        return Ok((None, true));
     }
     match join_macro_rules_bang(src) {
-        Some(t) => Ok(Some(expand_joined(&t, cfg, pms, crate_module)?.unwrap_or(t))),
-        None => expand_joined(src, cfg, pms, crate_module),
+        Some(t) => {
+            let (expanded, may_have_aliases) = expand_joined(&t, cfg, pms, crate_module, track_aliases)?;
+            Ok((Some(expanded.unwrap_or(t)), may_have_aliases))
+        }
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases),
     }
 }
 
@@ -2860,9 +2874,11 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
 }
 
-fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>) -> Result<Option<String>, String> {
+fn expand_joined(
+    src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
+) -> Result<(Option<String>, bool), String> {
     if !src.contains("macro_rules!") && pms.is_empty() {
-        return Ok(None);
+        return Ok((None, true));
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
     let mut origins = ExpansionOrigins::default();
@@ -2918,7 +2934,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
         }
     }
     if macros.is_empty() && pms.is_empty() {
-        return Ok(Some(text));
+        return Ok((Some(text), may_have_std_aliases));
     }
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
     let limit = text.len().saturating_mul(64).max(16 << 20);
@@ -3203,7 +3219,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             i = ge + 1;
         }
         if reps.is_empty() && !pm_done {
-            return Ok(Some(text));
+            return Ok((Some(text), may_have_std_aliases));
         }
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
         reps.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -3217,7 +3233,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(*name))
         });
-        if again && !may_have_std_aliases {
+        if (again || track_aliases) && !may_have_std_aliases {
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));
         }
         let has_cfg = cfg.is_some_and(|c| {
@@ -3263,7 +3279,7 @@ fn expand_joined(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::
             }
         }
         if !again {
-            return Ok(Some(text));
+            return Ok((Some(text), may_have_std_aliases));
         }
     }
     Err(too_deep(src, deep, depth_limit))
@@ -3780,9 +3796,8 @@ fn may_use_std_macro_alias(src: &str) -> bool {
 fn may_import_std_macro_alias(src: &str) -> bool {
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    // A single-byte search skips most of the source before checking for a `use` token.
-    src.match_indices('u').any(|(at, _)| {
-        if !s[at..].starts_with(b"use") || at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
+    src.match_indices("use").any(|(at, _)| {
+        if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
             return false;
         }
         let path = crate::cfg::trim_trivia(&src[at + 3..]);
