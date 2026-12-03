@@ -315,6 +315,8 @@ pub fn apply_with(src: &str, expanded: Option<&str>, wasm: bool) -> (String, usi
 
 /// The harness's child process: a test run again in `/proc/self/exe` (the host only)
 const CHILD_FN: &str = concat!(
+    "fn __zust_test_clock() -> std::time::Instant { std::time::Instant::now() } ",
+    "fn __zust_test_elapsed(start: std::time::Instant) -> String { format!(\"; finished in {:.2}s\", start.elapsed().as_secs_f64()) } ",
     "#[allow(dead_code)] fn __zust_test_child(t: &[(&str, u8, &str)], k: usize, ign: bool) -> (bool, String) { ",
     "let mut c = std::process::Command::new(\"/proc/self/exe\"); c.arg(t[k].0); c.arg(\"--exact\"); c.arg(\"--zust-raw\"); if ign { c.arg(\"--include-ignored\"); } ",
     "match c.output() { ",
@@ -327,7 +329,10 @@ const CHILD_FN: &str = concat!(
 );
 
 /// The same for a wasm32 module, which starts no process (zago runs each test in a module of its own)
-const CHILD_FN_WASM: &str = "#[allow(dead_code)] fn __zust_test_child(t: &[(&str, u8, &str)], k: usize, ign: bool) -> (bool, String) { let _ = (t, k, ign); (false, String::from(\"a wasm32 module starts no process: run each test with `<module> <name> --exact` (zago test does)\\n\")) }";
+const CHILD_FN_WASM: &str = concat!(
+    "fn __zust_test_clock() {} fn __zust_test_elapsed(_: ()) -> String { String::new() } ",
+    "#[allow(dead_code)] fn __zust_test_child(t: &[(&str, u8, &str)], k: usize, ign: bool) -> (bool, String) { let _ = (t, k, ign); (false, String::from(\"a wasm32 module starts no process: run each test with `<module> <name> --exact` (zago test does)\\n\")) }",
+);
 
 /// The harness's fixed part (one line: the lines of the source above it stay where they are)
 const HARNESS: &str = concat!(
@@ -353,18 +358,19 @@ const HARNESS: &str = concat!(
     "if list { let mut n = 0; for &k in &sel { if ignored && t[k].1 & 1 == 0 { continue; } n += 1; ",
     "if fmt == \"zust\" { println!(\"{}: test{}{}\", t[k].0, if t[k].1 & 1 != 0 { \" ignore\" } else { \"\" }, if t[k].1 & 2 != 0 { format!(\" should_panic {:?}\", t[k].2) } else { String::new() }); } ",
     "else { println!(\"{}: test\", t[k].0); } } ",
-    "if fmt != \"terse\" && fmt != \"zust\" { println!(); println!(\"{} tests, 0 benchmarks\", n); } return 0; } ",
+    "if fmt != \"terse\" && fmt != \"zust\" { println!(); println!(\"{} {}, 0 benchmarks\", n, if n == 1 { \"test\" } else { \"tests\" }); } return 0; } ",
     "if raw { for &k in &sel { __zust_test_run(k); } return 0; } ",
+    "let start = __zust_test_clock(); ",
     "if exact && sel.len() == 1 { let k = sel[0]; ",
-    "if ignored && t[k].1 & 1 == 0 { println!(\"\\nrunning 0 tests\\n\\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; {} filtered out\\n\", filtered + 1); return 0; } ",
-    "if t[k].1 & 1 != 0 && !ignored && !include { println!(\"\\nrunning 1 test\\ntest {} ... ignored\\n\\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; {} filtered out\\n\", t[k].0, filtered); return 0; } ",
+    "if ignored && t[k].1 & 1 == 0 { println!(\"\\nrunning 0 tests\\n\\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; {} filtered out{}\\n\", filtered + 1, __zust_test_elapsed(start)); return 0; } ",
+    "if t[k].1 & 1 != 0 && !ignored && !include { println!(\"\\nrunning 1 test\\ntest {} ... ignored\\n\\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; {} filtered out{}\\n\", t[k].0, filtered, __zust_test_elapsed(start)); return 0; } ",
     "if t[k].1 & 2 != 0 && CHILD { let (ok, msg) = __zust_test_child(t, k, true); if !ok { eprint!(\"{}\", msg); return 101; } return 0; } ",
-    "println!(\"\\nrunning 1 test\"); __zust_test_run(k); println!(\"test {} ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {} filtered out\\n\", t[k].0, filtered); return 0; } ",
-    "println!(\"\\nrunning {} tests\", sel.len()); let mut passed = 0; let mut failed: Vec<(usize, String)> = Vec::new(); let mut ign = 0; ",
+    "println!(\"\\nrunning 1 test\"); __zust_test_run(k); println!(\"test {} ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {} filtered out{}\\n\", t[k].0, filtered, __zust_test_elapsed(start)); return 0; } ",
+    "println!(\"\\nrunning {} {}\", sel.len(), if sel.len() == 1 { \"test\" } else { \"tests\" }); let mut passed = 0; let mut failed: Vec<(usize, String)> = Vec::new(); let mut ign = 0; ",
     "for &k in &sel { let is_ign = t[k].1 & 1 != 0; if (ignored && !is_ign) || (is_ign && !ignored && !include) { if is_ign { println!(\"test {} ... ignored\", t[k].0); ign += 1; } else { filtered += 1; } continue; } ",
     "let (ok, msg) = __zust_test_child(t, k, is_ign); if ok { passed += 1; println!(\"test {} ... ok\", t[k].0); } else { println!(\"test {} ... FAILED\", t[k].0); failed.push((k, msg)); } } ",
     "if !failed.is_empty() { println!(\"\\nfailures:\\n\"); for f in &failed { println!(\"---- {} stdout ----\\n{}\", t[f.0].0, f.1); } println!(\"\\nfailures:\"); for f in &failed { println!(\"    {}\", t[f.0].0); } } ",
-    "println!(\"\\ntest result: {}. {} passed; {} failed; {} ignored; 0 measured; {} filtered out\\n\", if failed.is_empty() { \"ok\" } else { \"FAILED\" }, passed, failed.len(), ign, filtered); ",
+    "println!(\"\\ntest result: {}. {} passed; {} failed; {} ignored; 0 measured; {} filtered out{}\\n\", if failed.is_empty() { \"ok\" } else { \"FAILED\" }, passed, failed.len(), ign, filtered, __zust_test_elapsed(start)); ",
     "if failed.is_empty() { 0 } else { 101 } }",
 );
 
