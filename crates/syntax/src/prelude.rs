@@ -2103,12 +2103,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("into_iter") {
         need.insert("copied");
     }
+    // (`io::Error` / `io::Result<T>` and grouped imports of those names need IoError. Resolve them before selecting
+    // formatting helpers, which IoError's constructors below may need even when the source never formats anything.)
+    if (sc.has("io::") && (sc.has("io::Error") || sc.has("io::Result")))
+        || ((need.contains("Result") || sc.has("Error")) && grouped_io_type_import(sc.src))
+    {
+        need.extend(["IoError", "Result"]);
+    }
     // Formatting macros: Formatter and the output functions (codegen calls them; the source never names them)
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
         .any(|n| need.contains(n))
         // (`io::Error::new` / `other`, which format their payload's Display and Debug)
-        || user_io_new && (need.contains("IoError") || sc.has("io::Error"))
+        || user_io_new && need.contains("IoError")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         || sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args)
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
@@ -2767,12 +2774,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_display_fmt", "__exr_debug_fmt"]);
     }
     // (ManuallyDrop is used through Deref: `m.0`, `*m`)
-    // (`io::Error` / `io::Result<T>` and grouped imports of those names need the prelude's IoError)
-    if (sc.has("io::") && (sc.has("io::Error") || sc.has("io::Result")))
-        || ((need.contains("Result") || sc.has("Error")) && grouped_io_type_import(sc.src))
-    {
-        need.extend(["IoError", "Result"]);
-    }
     // (`io::Bytes<R>` is the prelude's IoBytes (its `Bytes` is str's; std_adapter_args), whose name does not appear: a
     // `Bytes` beside `Read`, which names R's bound; and Read's `bytes()` makes one, which a field or a local named
     // `bytes` is no reason for: BYTES_CALL. No search of the source: this is on the way of every build)
@@ -3599,6 +3600,13 @@ mod io_import_tests {
             let items = crate::lexer::split(src).unwrap();
             assert!(super::select(src, &items).contains("pub struct IoError"), "{src}");
         }
+    }
+
+    #[test]
+    fn grouped_io_error_kind_import_selects_formatter() {
+        let src = "use std::io; pub use io::{Error, ErrorKind, Result}; fn f() -> Result<usize> { Ok(1) }";
+        let items = crate::lexer::split(src).unwrap();
+        assert!(super::select(src, &items).contains("fn __exr_formatter"));
     }
 }
 
