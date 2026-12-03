@@ -21,4 +21,8 @@ fn main() {
         struct Ready { value: u8 }
         assert_eq!(r.value, 7);
     }
+    {
+        fn Ready() -> u8 { 9 }
+        assert_eq!(Ready(), 9);
+    }
 }

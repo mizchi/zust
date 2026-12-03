@@ -5217,27 +5217,30 @@ fn renames_std(src: &str) -> bool {
             if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
                 continue;
             }
-            if !b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()) {
+            if !b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/') {
                 continue;
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
-            if !(r.starts_with("Option::") || r.starts_with("Result::")
-                || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::"))))
-            {
+            let standard_root = r.starts_with("Option::") || r.starts_with("Result::")
+                || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::")));
+            if !standard_root && !r.starts_with(['{', '/']) {
                 continue;
             }
             let stmt = &r[..r.find(';').unwrap_or(r.len())];
             let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
+                return true;
+            }
+            if !standard_root {
+                continue;
+            }
             if stmt.match_indices(" as ").any(|(j, _)| stmt[j + 4..].trim_start().starts_with(|c: char| c.is_alphabetic())) {
                 return true;
             }
             // (or brings in, under its own name, an item std_shadows names: by the words of its text, which the
             // pass then reads exactly)
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
-                return true;
-            }
-            if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
@@ -5271,13 +5274,14 @@ fn unaliased_file_copy_import_keeps_its_module() {
 #[cfg(test)]
 #[test]
 fn unaliased_future_type_imports_keep_their_module() {
-    for (import, name) in [
-        ("use std::future::{Future, Ready};", "Ready"),
-        ("use ::core::r#future::{r#Pending};", "Pending"),
+    for (import, name, path) in [
+        ("use std::future::{Future, Ready};", "Ready", "::std::future::Ready"),
+        ("use {std::future::Ready};", "Ready", "::std::future::Ready"),
+        ("use ::core::r#future::{r#Pending};", "Pending", "::core::future::Pending"),
     ] {
         let source = format!("{import}\nfn f(_: {name}<u8>) {{}}");
         let renamed = rename_module_collisions(&source).unwrap();
-        assert!(renamed.contains(&format!("future::{name}<u8>")), "{renamed}");
+        assert!(renamed.contains(&format!("fn f(_: {path}<u8>)")), "{renamed}");
     }
 }
 
@@ -5285,10 +5289,16 @@ fn unaliased_future_type_imports_keep_their_module() {
 #[test]
 fn future_type_imports_respect_block_local_structs() {
     let source = "use std::future::Ready;\nfn future() -> Ready<u8> { loop {} }\n\
-                  fn main() { let r = Ready { x: 3 }; struct Ready { x: u8 } }";
+                  fn main() { let r: Ready = Ready { x: 3 }; struct Ready { x: u8 } }\n\
+                  fn values() { fn Ready() -> u8 { 3 } let _ = Ready(); }\n\
+                  fn unit() { struct Ready; let _: Ready = Ready; }\n\
+                  fn generic<Ready>(value: Ready) -> Ready { value }";
     let renamed = rename_module_collisions(source).unwrap();
     assert!(renamed.contains("future::Ready<u8>"), "{renamed}");
-    assert!(renamed.contains("let r = Ready { x: 3 }; struct Ready { x: u8 }"), "{renamed}");
+    assert!(renamed.contains("let r: Ready = Ready { x: 3 }; struct Ready { x: u8 }"), "{renamed}");
+    assert!(renamed.contains("fn Ready() -> u8 { 3 } let _ = Ready();"), "{renamed}");
+    assert!(renamed.contains("struct Ready; let _: Ready = Ready;"), "{renamed}");
+    assert!(renamed.contains("fn generic<Ready>(value: Ready) -> Ready"), "{renamed}");
 }
 
 /// The namespaces of std's item `module::name` when, brought in by a `use` under its own name, it is another item
@@ -6577,6 +6587,11 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {
                 let mut full = vec![];
+                let future_type = matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"core")
+                    && module == b"future" && matches!(name[0].as_slice(), b"Ready" | b"Pending"));
+                if future_type {
+                    full.extend_from_slice(b"::");
+                }
                 for (i, seg) in path.iter().enumerate() {
                     if i > 0 {
                         full.extend_from_slice(b"::");
@@ -6589,7 +6604,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                     [_, sync, atomic] => sync == b"sync" && atomic == b"atomic",
                     _ => false,
                 };
-                let ns = if std_sync_module {
+                let ns = if std_sync_module || future_type {
                     NS_TYPE
                 } else if shadows {
                     shadow_ns
@@ -6887,7 +6902,10 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     {
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
         // is the local)
-        let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
+        let std_path = |nn: &[u8]| {
+            let nn = nn.strip_prefix(b"::").unwrap_or(nn);
+            [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p))
+        };
         let renamed_names: Vec<&[u8]> = renamed
             .iter()
             .map(|r| r.1.as_slice())
@@ -6905,7 +6923,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     let has_record_aliases = !record_variant_paths.is_empty();
     let future_type_imports: LSet<&[u8]> = imports.iter().map(|(_, name, path)| (name, path))
         .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
-        .filter(|(_, path)| matches!(path.as_slice(),
+        .filter(|(_, path)| matches!(path.strip_prefix(b"::").unwrap_or(path),
             b"std::future::Ready" | b"core::future::Ready" | b"std::future::Pending" | b"core::future::Pending"))
         .map(|(name, _)| bare_name(name)).collect();
     // (whether token k is directly in an impl / trait body: its innermost `{` opens one, `impl .. {` / `trait .. {`)
@@ -6925,12 +6943,13 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 let atomic_type = uses_atomic && kw == b"struct" && k + 1 < toks.len() && tok(k + 1) == b"atomic";
                 let future_type = kw == b"struct" && k + 1 < toks.len() && future_type_imports.contains(tok(k + 1));
                 let struct_type = kw == b"struct" && (has_record_aliases || has_value_aliases || atomic_type || future_type);
-                let value_item = has_value_aliases && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
+                let value_item = (has_value_aliases || !future_type_imports.is_empty())
+                    && matches!(kw, b"fn" | b"const" | b"static" | b"struct");
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
                 let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
-                let value = value_item && value_variant_aliases.contains(tok(name))
+                let value = value_item && (value_variant_aliases.contains(tok(name)) || future_type_imports.contains(tok(name)))
                     // A const generic is scoped to its own item.
                     && !(kw == b"const" && k > 0 && (is_sym(k - 1, b'<') || is_sym(k - 1, b',')))
                     && item_ns(k, name) & NS_VALUE != 0;
