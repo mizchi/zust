@@ -10,9 +10,11 @@ fn main() {
     unsafe {
         let end = base.add(5);
         let forward = end.offset_from_unsigned(base.cast_const());
+        let borrowed = &&end;
         let back = base.offset_from(end);
         assert_eq!(DISTANCE, 2);
         assert_eq!(forward, 5);
+        assert_eq!(borrowed.offset_from_unsigned(base), 5);
         assert_eq!(back, -5);
         assert_eq!(end.offset_from_unsigned(end), 0);
     }

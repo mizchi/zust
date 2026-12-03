@@ -1042,6 +1042,19 @@ impl Cx<'_> {
         self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
     }
 
+    /// Load the raw pointer after following any references used as the method receiver.
+    fn ptr_receiver(&mut self, recv: &Expr, pt: Ty) -> R<Option<Value>> {
+        let (value, mut ty) = self.expr(recv, Some(pt))?;
+        let Some(mut value) = value else { return Ok(None) };
+        while let Ty::Ref(_, inner) = ty {
+            ty = *inner;
+            if !ty.is_fat() {
+                value = self.b.ins().load(PTR, mf(), value, 0);
+            }
+        }
+        Ok(Some(value))
+    }
+
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
@@ -1062,14 +1075,7 @@ impl Cx<'_> {
                 return err(SP, format!("`{mc_name}` takes no arguments"));
             }
             self.check_unsafe_op(mc_name, span.at)?;
-            let (value, mut ty) = self.expr(mc_recv, Some(pt))?;
-            let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
-            while let Ty::Ref(_, inner) = ty {
-                ty = *inner;
-                if !ty.is_fat() {
-                    value = self.b.ins().load(PTR, mf(), value, 0);
-                }
-            }
+            let Some(value) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
             // Only the data pointer determines nullness of a pointer to a DST.
             let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
@@ -1082,8 +1088,7 @@ impl Cx<'_> {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
         }
-        let (p, _) = self.expr(&*mc_recv, Some(pt))?;
-        let p = p.unwrap();
+        let Some(p) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
