@@ -683,7 +683,21 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
     // (the type of a local `name` that a later statement fixes: an assignment of it, alone or as an operand of an
     // arithmetic or bitwise operator, to an element of a typed array local or to a typed integer local; in a `while`
     // or `if` body too)
-    fn later_type(stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<It> {
+    // (Err: an assignment of it whose destination is declared after it, so its type is not known here)
+    fn later_type(prog: &Program, stmts: &[Stmt], name: &str, env: &[(String, CVal)]) -> Option<Result<It, ()>> {
+        // (the type a `let` gives its local without running it: the written one, or a literal's suffix (`0u8`, `[0u8; N]`,
+        // `[1u8, 2]`))
+        fn let_ty(prog: &Program, ty: &Option<crate::parse::Ty>, init: Option<&Expr>) -> Option<It> {
+            let lit = |e: &Expr| match e {
+                Expr::Lit(..) => prog.eval_t(e, 0, None).ok().and_then(|r| r.1),
+                _ => None,
+            };
+            ann(ty).or_else(|| match init? {
+                Expr::Repeat(x, _) => lit(x),
+                Expr::Array(xs) => xs.first().and_then(lit),
+                x => lit(x),
+            })
+        }
         fn names(e: &Expr, name: &str) -> bool {
             match e {
                 Expr::Path(None, p) => p.segs.len() == 1 && p.segs[0].name == name,
@@ -694,26 +708,28 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                 _ => false,
             }
         }
-        // (sh: the locals declared after name's `let`, which an assignment's destination may then be: none is taken)
-        fn in_block(stmts: &[Stmt], name: &str, env: &[(String, CVal)], sh: &mut Vec<String>) -> Option<It> {
+        // (sh: the locals declared after name's `let`, which an assignment's destination may then be, each with the type
+        // its own `let` shows (let_ty): env has no such local yet, or an earlier one of the name)
+        fn in_block(prog: &Program, stmts: &[Stmt], name: &str, env: &[(String, CVal)], sh: &mut Vec<(String, Option<It>)>) -> Option<Result<It, ()>> {
             for st in stmts {
                 // (a local of the same name after this one is another)
-                if let Stmt::Let(pat, ..) = st {
+                if let Stmt::Let(pat, ty, init, ..) = st {
                     if let crate::parse::Pat::Ident(_, _, n, None) = pat {
                         if n == name {
                             return None;
                         }
-                        sh.push(n.clone());
+                        sh.push((n.clone(), let_ty(prog, ty, init.as_ref())));
                     } else {
                         // (a pattern's names are not looked into: no destination is taken after it)
-                        sh.push(String::new());
+                        sh.push((String::new(), None));
                     }
                 }
                 let Stmt::Expr(e, _) = st else { continue };
                 let t = match e {
                     // (a shift's count does not take the type of what it shifts: `x <<= n`)
                     Expr::AssignOp(op, ..) if op == "<<" || op == ">>" => None,
-                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) && !sh.iter().any(|s| s.is_empty()) => {
+                    Expr::Assign(_, rhs) | Expr::AssignOp(_, _, rhs, _) if names(rhs, name) && sh.iter().any(|s| s.0.is_empty()) => Some(Err(())),
+                    Expr::Assign(l, rhs) | Expr::AssignOp(_, l, rhs, _) if names(rhs, name) => {
                         let local = match &**l {
                             Expr::Index(a, _, _) => match &**a {
                                 Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
@@ -722,16 +738,20 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                             Expr::Path(None, p) if p.segs.len() == 1 => Some(p.segs[0].name.as_str()),
                             _ => None,
                         };
-                        local.filter(|n| !sh.iter().any(|s| s == n)).and_then(|n| match env.iter().rev().find(|(k, _)| k == n) {
-                            Some((_, CVal::Arr(_, t))) if matches!(&**l, Expr::Index(..)) => *t,
-                            Some((_, CVal::Int(_, t))) if !matches!(&**l, Expr::Index(..)) => *t,
-                            _ => None,
-                        })
+                        match local {
+                            Some(n) if sh.iter().any(|s| s.0 == n) => Some(sh.iter().rev().find(|s| s.0 == n).and_then(|s| s.1).ok_or(())),
+                            Some(n) => match env.iter().rev().find(|(k, _)| k == n) {
+                                Some((_, CVal::Arr(_, t))) if matches!(&**l, Expr::Index(..)) => t.map(Ok),
+                                Some((_, CVal::Int(_, t))) if !matches!(&**l, Expr::Index(..)) => t.map(Ok),
+                                _ => None,
+                            },
+                            None => None,
+                        }
                     }
-                    Expr::While(None, _, b) => in_block(&b.stmts, name, env, &mut sh.clone()),
-                    Expr::If(_, a, b) => in_block(&a.stmts, name, env, &mut sh.clone()).or_else(|| match b.as_deref() {
-                        Some(Expr::Block(None, false, b)) => in_block(&b.stmts, name, env, &mut sh.clone()),
-                        Some(x @ Expr::If(..)) => in_block(&[Stmt::Expr(x.clone(), false)], name, env, &mut sh.clone()),
+                    Expr::While(None, _, b) => in_block(prog, &b.stmts, name, env, &mut sh.clone()),
+                    Expr::If(_, a, b) => in_block(prog, &a.stmts, name, env, &mut sh.clone()).or_else(|| match b.as_deref() {
+                        Some(Expr::Block(None, false, b)) => in_block(prog, &b.stmts, name, env, &mut sh.clone()),
+                        Some(x @ Expr::If(..)) => in_block(prog, &[Stmt::Expr(x.clone(), false)], name, env, &mut sh.clone()),
                         _ => None,
                     }),
                     _ => None,
@@ -742,7 +762,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
             }
             None
         }
-        in_block(stmts, name, env, &mut vec![])
+        in_block(prog, stmts, name, env, &mut vec![])
     }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
     // are u8 for a `[u8; 1]`)
@@ -757,7 +777,20 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
-                    let want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None }).or_else(|| later_type(&stmts[k + 1..], name, env));
+                    let mut want = ann(ty).or(if tail == Some(name.as_str()) { eit } else { None });
+                    if want.is_none() {
+                        match later_type(prog, &stmts[k + 1..], name, env) {
+                            Some(Ok(t)) => want = Some(t),
+                            // (the later assignment's destination is declared after this `let`: an initializer with
+                            // no type of its own is not evaluated with a guessed one)
+                            Some(Err(())) => {
+                                if matches!(eval(prog, init, env, None), Ok((_, None))) {
+                                    return Err(bad());
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                     let v = match init {
                         Expr::Repeat(x, len) => {
                             let (x, t) = eval(prog, x, env, want)?;
