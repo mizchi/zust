@@ -1073,6 +1073,31 @@ fn malformed_attribute_input() {
 }
 
 #[test]
+fn crate_attribute_values() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    assert_eq!(
+        first("#![crate_name = /* name */\n   r#\"\"#]\nfn main() {}\n"),
+        Some((2, 4, "crate name must not be empty".into())),
+    );
+    assert_eq!(
+        first("#![crate_type=\"unknown\"]\nfn main() {}\n"),
+        Some((1, 15, "invalid `crate_type` value".into())),
+    );
+    for level in ["allow", "warn", "expect"] {
+        assert_eq!(
+            first(&format!("#![{level}(unknown_crate_types)]\n#![crate_type=\"unknown\"]\nfn main() {{}}\n")),
+            None,
+        );
+    }
+    assert_eq!(
+        first("#![warn(unknown_crate_types)]\n#![deny(warnings)]\n#![crate_type=\"unknown\"]\nfn main() {}\n"),
+        Some((3, 15, "invalid `crate_type` value".into())),
+    );
+    assert_eq!(first("#![crate_name=\"valid\"]\n#![crate_type=\"bin\"]\nfn main() {}\n"), None);
+}
+
+#[test]
 fn gat_arity_at_uses() {
     // (E0107 at a use of a generic associated type without its arguments or with the wrong number of lifetimes,
     // as rustc 1.100 reports them; valid uses, bindings with arguments and other traits' names are left alone)

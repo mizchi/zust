@@ -607,6 +607,7 @@ compile-fail	attributes/builtin-attribute-prefix.rs
 check-pass	attributes/cfg-attr-feature-gate-and-rustc-dummy.rs
 compile-fail	attributes/check-cfg_attr-ice.rs
 compile-fail	attributes/cold-attribute-application-54044.rs
+compile-fail	attributes/crate-name-empty.rs
 compile-fail	attributes/crate-only-as-outer.rs
 compile-fail	attributes/crate-type-delimited.rs
 compile-fail	attributes/crate-type-empty.rs
@@ -624,6 +625,7 @@ run-pass	attributes/inline-main.rs
 compile-fail	attributes/inline/attr-usage-inline.rs
 compile-fail	attributes/inline/invalid-inline.rs
 check-pass	attributes/inner-attr-metavar.rs
+compile-fail	attributes/invalid-crate-type.rs
 compile-fail	attributes/invalid-debugger-visualizer-target.rs
 compile-fail	attributes/invalid-export-name.rs
 compile-fail	attributes/invalid-link-name.rs
