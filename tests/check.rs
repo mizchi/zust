@@ -1124,6 +1124,9 @@ fn crate_only_outer_attribute_lint() {
     assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
     assert_eq!(check("#[deny(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
     assert_eq!(check("#![deny(unused_attributes)]\n#[crate_name = \"example\"]\n#[allow(unused_attributes)]\nfn main() {}"), None);
+    assert_eq!(check("#![allow(unused_attributes)]\n#[deny(warnings)]\n#[crate_name = \"example\"]\nfn main() {}"), None);
+    assert_eq!(check("#![deny(unused_attributes)]\n#[allow(warnings)]\n#[crate_name = \"example\"]\nfn main() {}"), error(3));
+    assert_eq!(check("#![deny(warnings)]\n#[warn(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(3));
     assert_eq!(check("#[crate_name = \"example\"]\nfn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#![crate_name = \"example\"]\nfn main() {}"), None);
     assert_eq!(check("#![deny(unused_attributes)]\n#[cfg(any())]\n#[crate_name = \"example\"]\nfn disabled() {}\nfn main() {}"), None);

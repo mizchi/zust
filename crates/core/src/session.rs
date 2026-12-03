@@ -6171,9 +6171,13 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
     };
     let outside_unsafe_denied = edition >= 2024 || matches!(crate_level(&["unsafe_attr_outside_unsafe", "rust_2024_compatibility"]), Some("deny" | "forbid")) && !lowered();
     // (`unused_attributes` denied at the crate, by itself or a group)
-    let unused_lints = ["unused_attributes", "unused", "warnings"];
-    let unused_attributes_level = crate_level(&unused_lints);
-    let unused_attributes_denied = matches!(unused_attributes_level, Some("deny" | "forbid"));
+    let unused_lints = ["unused_attributes", "unused"];
+    let unused_levels = [crate_level(&unused_lints), crate_level(&["warnings"])];
+    // The warnings group only changes lints at warn level, including the default.
+    let unused_denied = |[specific, warnings]: [Option<&str>; 2]| {
+        matches!(specific.filter(|&level| level != "warn").or(warnings), Some("deny" | "forbid"))
+    };
+    let unused_attributes_denied = unused_denied(unused_levels);
     // (a `macro_rules!`'s attributes, read from the file as written: expansion takes the definition out of the items.
     // Those `unused_attributes` reports there, where the crate denies it)
     if unused_attributes_denied && src0.contains("macro_rules!") {
@@ -6247,21 +6251,22 @@ fn malformed_attr(src0: &str, split: &str, items: &[SrcItem], standalone: bool, 
             continue;
         }
         let attrs = leading(text);
-        let item_unused_attributes_level = || {
-            let mut level = unused_attributes_level;
+        let item_unused_attributes_denied = || {
+            let mut levels = unused_levels;
             for &(_, n, inp) in &attrs {
-                if level == Some("forbid") {
-                    break;
+                for (level, names) in levels.iter_mut().zip([&unused_lints[..], &["warnings"]]) {
+                    if *level != Some("forbid") {
+                        *level = lint_level(n, inp, names).or(*level);
+                    }
                 }
-                level = lint_level(n, inp, &unused_lints).or(level);
             }
-            level
+            unused_denied(levels)
         };
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
             // (an outer spelling of a crate-only attribute is an unused_attributes lint)
             if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit" | "windows_subsystem" | "no_std" | "no_main" | "no_builtins")
-                && matches!(item_unused_attributes_level(), Some("deny" | "forbid"))
+                && item_unused_attributes_denied()
             {
                 return Some(format!("{}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`", line()));
             }
