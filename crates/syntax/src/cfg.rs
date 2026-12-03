@@ -936,6 +936,9 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             let head = item_head(s, &toks, rb + 1);
             if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
                 let e = thing_end(s, &toks, rb + 1, head);
+                if let Some(record) = disabled.as_deref_mut() {
+                    record(toks[rb + 1].1, toks[e].2);
+                }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
                 changed = true;
                 i = e + 1;
@@ -984,7 +987,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 let e = thing_end(s, &toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
                     let item = match t(head) {
-                        b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" => true,
+                        b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"macro_rules" => true,
                         // Weak keywords can name a field or variant. An item
                         // has a name or another declaration keyword after them.
                         b"union" | b"auto" | b"default" => toks.get(head + 1).is_some_and(|tok| tok.0 == 0),
@@ -1015,6 +1018,10 @@ fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option
 /// Place the parser's item-relative diagnostic at the original source position.
 pub(crate) fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
     let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
+    if let Some(message) = error.strip_prefix("end of input: ") {
+        let pos = crate::parse::pos_at(src, end, crate::parse::Pos { line: 1, col: 0 });
+        return Some(format!("{}:{}: {message}", pos.line, pos.col + 1));
+    }
     let mut parts = error.splitn(3, ':');
     let line: u32 = parts.next()?.parse().ok()?;
     let col: u32 = parts.next()?.parse().ok()?;
@@ -1056,11 +1063,23 @@ mod tests {
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = 1invalid; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { let _ = <T as Trait<A = u8>>::F; }",
             "fn main() {}\n#[cfg(any())] fn Hidden() { try { foo()? }; }",
+            "fn main() {}\n#[cfg(any())] type Hidden = fn(#[allow(unused)] u8);",
+            "fn main() {}\n#[cfg(any())] macro_rules! ignored { () => { let _ = ; }; }",
         ] {
             let mut err = None;
             let configured = strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).unwrap();
             assert!(!configured.contains("Hidden") && !configured.contains("const"), "{configured}");
             assert!(err.is_none(), "{err:?}");
+        }
+        for src in [
+            "fn main() {}\n#[test] #[cfg(any())] fn hidden() { let _ = ; }",
+            "fn main() {}\n#[cfg(any())] #[test] fn hidden() { let _ = ; }",
+            "fn main() {}\n#[cfg(any())] macro_rules! 123 { () => {} }",
+            "fn main() {}\n#[cfg(any())] type Hidden =",
+        ] {
+            let mut err = None;
+            assert!(strip_validating(src, &CfgSet::default(), &mut None, &mut vec![], &mut err).is_some());
+            assert!(err.as_deref().is_some_and(|e| e.starts_with("2:")), "{src}: {err:?}");
         }
     }
 

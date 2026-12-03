@@ -108,6 +108,7 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
 #[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("workspace.txt");
     let input = dir.join("main.rs");

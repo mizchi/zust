@@ -1985,6 +1985,9 @@ impl Parser {
             self.expect_open("(")?;
             let mut ps = Vec::new();
             while !self.is_close() {
+                if self.is_punct("#") {
+                    self.attrs()?;
+                }
                 // (a C variadic function pointer, `extern "C" fn(u8, ...)`)
                 if self.punct_at(0, "...") {
                     self.i += 3;
