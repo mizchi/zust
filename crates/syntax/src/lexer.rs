@@ -1302,13 +1302,25 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
 
     #[test]
     fn anon_const_items_with_observable_names_keep_their_scope() {
-        let src = r##"struct A; struct B;
+        let src = r##"struct A; struct B; struct C;
 const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
-const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u8 { FLAG } } };"##;
+const _: () = { #[unsafe(no_mangle)] static FLAG: u8 = 7; impl B { fn get() -> u8 { FLAG } } };
+const _: () = { const NAME: &str = ""; impl C { fn get() -> &'static str { let _ = NAME; core::stringify!(NAME) } } };"##;
         let flat = flatten_modules(src).unwrap_or_else(|| src.to_string());
         let out = hoist_nested_items(&flat).unwrap_or(flat);
         assert!(out.contains("const _: () = { const N: usize = 7;"), "{out}");
         assert!(out.contains("const _: () = { #[unsafe(no_mangle)] static FLAG"), "{out}");
+        assert!(out.contains("const _: () = { const NAME:"), "{out}");
+    }
+
+    #[test]
+    fn anon_const_can_quote_an_unrelated_name() {
+        let src = r#"trait PublicType { type Internal; } struct Flag(<Flag as PublicType>::Internal);
+const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = Inner; } impl Flag { fn name() -> &'static str { core::stringify!(ONE) } } };"#;
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("\nstruct Inner__h"), "{out}");
+        assert!(out.contains("\nimpl PublicType for Flag { type Internal = Inner__h"), "{out}");
+        assert!(out.contains("core::stringify!(ONE)"), "{out}");
     }
 
     #[test]
@@ -2912,9 +2924,20 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         if outer_impl && depends_on_local {
             // A trait declaration or import can introduce methods without a reference to the trait name.
             // Likewise, a linker symbol or a name observed by a macro cannot always be renamed as a Rust token.
+            let local_name = |word: &[u8]| {
+                names.contains(&word) || values.contains(&word) || (k + 1..j).any(|r| ident(r) && tok(r) == word
+                    && (matches!(tok(r - 1), b"fn" | b"static") || tok(r - 1) == b"mut" && r > k + 1 && tok(r - 2) == b"static"))
+            };
             let observes_names = scoped_traits || (k + 1..j).any(|q| {
                 if ident(q) {
-                    return matches!(tok(q), b"no_mangle" | b"stringify" | b"asm" | b"global_asm");
+                    return match tok(q) {
+                        // `stringify!(ONE)` for a flag name does not observe any of the items being moved.
+                        b"stringify" => !(q + 4 < j && is_sym(q + 1, b'!') && ident(q + 3)
+                            && matches!((tok(q + 2), tok(q + 4)), (b"(", b")") | (b"[", b"]") | (b"{", b"}"))
+                            && !local_name(tok(q + 3))),
+                        b"no_mangle" | b"asm" | b"global_asm" => true,
+                        _ => false,
+                    };
                 }
                 if toks[q].0 != 2 { return false; }
                 let lit = tok(q);
@@ -2926,9 +2949,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
                     field.split(|&c| !is_ident_cont(c)).any(|part| {
                         // A zero-padding flag can precede a width name directly, as in "{:0N$}".
                         let Some(start) = part.iter().position(|&c| is_ident_start(c)) else { return false };
-                        let word = &part[start..];
-                        names.contains(&word) || values.contains(&word) || (k + 1..j).any(|r| ident(r) && tok(r) == word
-                            && (matches!(tok(r - 1), b"fn" | b"static") || tok(r - 1) == b"mut" && r > k + 1 && tok(r - 2) == b"static"))
+                        local_name(&part[start..])
                     })
                 })
             });
