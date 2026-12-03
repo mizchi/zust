@@ -19,5 +19,8 @@ fn main() {
     assert_eq!(identify!(safety_assert!(false)), "safety_assert");
     assert_eq!(stringify!(safety_assert!(false)), "safety_assert!(false)");
     forward!(safety_assert!(true));
-    say!("{:?} {}", chunk(&[1, 2, 3, 4], 2, 1), inner::f(3));
+    say!("{:?} {}", {
+        macro_rules! value { () => { chunk(&[1, 2, 3, 4], 2, 1) } }
+        value!()
+    }, inner::f(3));
 }
