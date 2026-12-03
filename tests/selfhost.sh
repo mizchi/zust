@@ -157,25 +157,7 @@ for opt in "" -O; do
     echo "DIFF program $opt"; diff "$out/program.rustc.out" "$out/program.zustc.out" | head; fail=1
   fi
 done
-python3 tests/selfhost/build_minclif.py > "$out/minclif_main.rs"
-rustc --edition 2024 -O -Awarnings "$out/minclif_main.rs" -o "$out/minclif_rustc" || exit 1
-"$out/minclif_rustc" "$out/minclif.rustc.o" "$out/minclif2.rustc.o" > "$out/minclif2.want"
-printf 'long mc_ext(void);\nint main(){return (int)mc_ext();}\n' > "$out/minclif2_c_main.c"
-printf '#include <stdio.h>\nlong mc_sum(long);\nint mc_fib(int);\nlong mc_misc(long,long,long,long,long,long,long,long);\nint main(){printf("%%ld %%d %%ld\\n", mc_sum(10), mc_fib(20), mc_misc(1,2,3,4,5,6,7,8));return 0;}\n' > "$out/minclif_c_main.c"
-for opt in "" -O; do
-  if ! zustc_cmd "$out/minclif_main.rs" -o "$out/minclif_zustc" $opt; then
-    echo "FAIL minclif $opt (zustc)"; fail=1; continue
-  fi
-  "$out/minclif_zustc" "$out/minclif.zustc.o" "$out/minclif2.zustc.o" > "$out/minclif2.zustc.want"
-  if cmp -s "$out/minclif.rustc.o" "$out/minclif.zustc.o" && cmp -s "$out/minclif2.rustc.o" "$out/minclif2.zustc.o" \
-     && cmp -s "$out/minclif2.want" "$out/minclif2.zustc.want" \
-     && cc "$out/minclif_c_main.c" "$out/minclif.zustc.o" -o "$out/minclif_run" && [ "$("$out/minclif_run")" = "45 6765 -1005" ] \
-     && cc "$out/minclif2_c_main.c" "$out/minclif2.zustc.o" -o "$out/minclif2_run" && "$out/minclif2_run" | cmp -s - "$out/minclif2.want"; then
-    echo "ok   minclif $opt ($(wc -c < "$out/minclif.rustc.o") + $(wc -c < "$out/minclif2.rustc.o") bytes, $(wc -l < "$out/minclif2.want") checks run)"
-  else
-    echo "DIFF minclif $opt"; fail=1
-  fi
-done
+"tests/selfhost_minclif.sh" || fail=1
 python3 tests/selfhost/build_enc.py > "$out/enc_main.rs"
 rustc --edition 2024 -O -Awarnings "$out/enc_main.rs" -o "$out/enc_rustc" || exit 1
 for opt in "" -O; do
