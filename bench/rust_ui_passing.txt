@@ -217,6 +217,7 @@ run-pass	associated-type-bounds/union-bounds.rs
 compile-fail	associated-types/ambiguous-associated-type-error-78622.rs
 run-pass	associated-types/assoc-type-add-output-via-operator-syntax.rs
 compile-fail	associated-types/assoc-type-element-mismatch-in-hrtb.rs
+run-pass	associated-types/assoc-type-in-extern-fn-signature.rs
 check-pass	associated-types/assoc-type-in-generic-struct-bound.rs
 build-pass	associated-types/assoc-type-in-strategy-pattern-iterator.rs
 run-pass	associated-types/assoc-type-in-struct-constructor.rs
@@ -9329,6 +9330,7 @@ compile-fail	unsized/unsized6.rs
 compile-fail	unsized/unsized7.rs
 compile-fail	unsized/vec-of-unsized-type.rs
 compile-fail	unstable-feature-bound/unstable_feature_bound_staged_api.rs
+build-pass	unwind-abis/ffi-unwind-calls-lint.rs
 compile-fail	use/unused-trait-with-method-err.rs
 compile-fail	use/use-after-move-based-on-type.rs
 compile-fail	use/use-after-move-self-based-on-type.rs
