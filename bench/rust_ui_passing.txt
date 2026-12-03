@@ -2010,6 +2010,7 @@ compile-fail	consts/const-eval/const-eval-overflow-3b.rs
 compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs
+compile-fail	consts/const-eval/const-eval-span.rs
 compile-fail	consts/const-eval/const_panic-normalize-tabs-115498.rs
 check-pass	consts/const-eval/const_prop_errors.rs
 check-pass	consts/const-eval/const_signed_pat.rs
@@ -2042,6 +2043,7 @@ compile-fail	consts/const-eval/promoted_const_fn_fail.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
 check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
@@ -2149,6 +2151,7 @@ build-pass	consts/enclosing-scope-rule.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
 compile-fail	consts/erroneous_type_in_promoted.rs
 compile-fail	consts/error-is-freeze.rs
+compile-fail	consts/eval-enum.rs
 compile-fail	consts/gate-do-not-const-check.rs
 run-pass	consts/ice-48279.rs
 compile-fail	consts/ice-extra-args-fn-abi-issue-127423.rs
@@ -2180,6 +2183,7 @@ run-pass	consts/issue-29927.rs
 run-pass	consts/issue-33537.rs
 check-pass	consts/issue-33903.rs
 compile-fail	consts/issue-3521.rs
+compile-fail	consts/issue-36163.rs
 run-pass	consts/issue-37222.rs
 check-pass	consts/issue-37550-1.rs
 run-pass	consts/issue-37550.rs
@@ -2190,6 +2194,7 @@ check-pass	consts/issue-47789.rs
 check-pass	consts/issue-54387.rs
 run-pass	consts/issue-54582.rs
 check-pass	consts/issue-62045.rs
+compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
 compile-fail	consts/issue-66693-panic-in-array-len.rs
 compile-fail	consts/issue-68542-closure-in-array-len.rs
@@ -2651,6 +2656,7 @@ run-pass	enum-discriminant/enum-discriminant-const-eval-truncation-9837.rs
 compile-fail	enum-discriminant/eval-error.rs
 run-pass	enum-discriminant/get_discr.rs
 run-pass	enum-discriminant/issue-104519.rs
+compile-fail	enum-discriminant/issue-41394.rs
 run-pass	enum-discriminant/issue-61696.rs
 compile-fail	enum-discriminant/issue-72554.rs
 run-pass	enum-discriminant/issue-90038.rs
@@ -2665,6 +2671,7 @@ run-pass	enum/enum-discrim-manual-sizing.rs
 check-pass	enum/enum-discrim-range-overflow.rs
 compile-fail	enum/enum-discrim-too-small2.rs
 run-pass	enum/enum-discrim-width-stuff.rs
+compile-fail	enum/enum-discriminant-missing-variant.rs
 compile-fail	enum/enum-discriminant-type-mismatch-8761.rs
 run-pass	enum/enum-disr-val-pretty.rs
 check-pass	enum/enum-inside-enum-issue-40350.rs
@@ -2740,6 +2747,7 @@ compile-fail	error-codes/E0067.rs
 compile-fail	error-codes/E0069.rs
 compile-fail	error-codes/E0070.rs
 compile-fail	error-codes/E0071.rs
+compile-fail	error-codes/E0080.rs
 compile-fail	error-codes/E0081.rs
 compile-fail	error-codes/E0084.rs
 compile-fail	error-codes/E0091.rs
@@ -2941,6 +2949,7 @@ compile-fail	expr/if/if-without-else-result.rs
 compile-fail	expr/if/issue-4201.rs
 check-pass	expr/if/mut-borrow-in-else-if-after-if-let.rs
 check-pass	expr/issue-22933-1.rs
+compile-fail	expr/issue-22933-2.rs
 compile-fail	expr/malformed_closure/block_instead_of_closure_in_arg.rs
 compile-fail	expr/malformed_closure/missing-braces-before-close-brace.rs
 compile-fail	expr/malformed_closure/missing_block_in_fn_call.rs
@@ -6935,6 +6944,8 @@ compile-fail	reachable/unreachable-ret-after-panic.rs
 compile-fail	reachable/unwarned-match-on-never.rs
 run-pass	reborrow/reborrow-mutable-reference.rs
 run-pass	recursion/instantiable.rs
+compile-fail	recursion/issue-23302-1.rs
+compile-fail	recursion/issue-23302-2.rs
 compile-fail	recursion/issue-23302-3.rs
 build-pass	recursion/issue-86784.rs
 run-pass	recursion/recursion-tail-call-no-arg-leak.rs

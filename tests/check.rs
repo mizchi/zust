@@ -3567,6 +3567,8 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     };
     let e = |l: usize, c: usize, m: &str| (l, c, format!("{m} (E0080)"));
     let over = |l: usize, c: usize, op: &str| e(l, c, &format!("attempt to compute `{op}`, which would overflow"));
+    let src = "enum E {\n    OK = 1,\n    BAD = 1 << 99,\n}\nfn main() {}\n";
+    assert_eq!(all(src), vec![e(3, 11, "attempt to shift left by `99_i32`, which would overflow")]);
     // (rustc 1.97's errors and places)
     assert_eq!(all("const A: u8 = u8::MAX + 1;\nconst B: i32 = 1 / 0;\nfn main() { let _ = (A, B); }\n"), vec![over(1, 15, "u8::MAX + 1_u8"), e(2, 16, "attempt to divide `1_i32` by zero")], "the issue's");
     let src = "const C: u8 = 200 + 100;\nconst D: i32 = i32::MIN / -1;\nconst E: u32 = 5 % 0;\nconst F: i8 = 0 - 1 - 127 - 1;\nfn main() { let _ = (C, D, E, F); }\n";
