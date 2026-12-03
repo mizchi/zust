@@ -605,6 +605,7 @@ compile-fail	async-await/unresolved_type_param.rs
 compile-fail	async-await/unsized-across-await.rs
 compile-fail	async-await/unused-lifetime.rs
 compile-fail	attributes/attr-bad-crate-attr.rs
+compile-fail	attributes/attr-order-deprecated.rs
 compile-fail	attributes/attr-order-must-use.rs
 compile-fail	attributes/attrs-on-params.rs
 compile-fail	attributes/attrs-with-no-formal-in-generics-3.rs
@@ -632,6 +633,7 @@ compile-fail	attributes/inline/attr-usage-inline.rs
 compile-fail	attributes/inline/invalid-inline.rs
 check-pass	attributes/inner-attr-metavar.rs
 compile-fail	attributes/invalid-crate-type.rs
+compile-fail	attributes/invalid-debugger-visualizer-option.rs
 compile-fail	attributes/invalid-debugger-visualizer-target.rs
 compile-fail	attributes/invalid-export-name.rs
 compile-fail	attributes/invalid-link-name.rs
@@ -672,6 +674,7 @@ compile-fail	attributes/unsafe/unsafe-nonexistent-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute_diagnostic.rs
 check-pass	attributes/used/used-not-dead-code-lint.rs
+compile-fail	attributes/validation-on-associated-items-issue-121537.rs
 run-pass	auto-traits/auto-is-contextual.rs
 check-pass	auto-traits/auto-trait-projection-recursion.rs
 run-pass	auto-traits/auto-traits-type-parameter.rs

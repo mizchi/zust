@@ -6174,6 +6174,14 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             // (each hint a name, or a name with its list: `repr(C, align(8))`, not `repr("C")`)
             "repr" => form == '(' && !inner.is_empty() && !inner.contains('=') && attr_entries(inner).iter().all(|e| e.starts_with(|c: char| c.is_alphabetic() || c == '_')),
             "deprecated" => form == ' ' || (form == '=' && str_lit(inner)) || (form == '(' && keyed(inner, &["since", "note", "suggestion"], &|_, x| str_lit(x))),
+            "debugger_visualizer" => form == '(' && match attr_entries(inner).as_slice() {
+                [entry] => entry.split_once('=').is_some_and(|(key, value)| {
+                    let key = key.trim();
+                    matches!(key.strip_prefix("r#").unwrap_or(key), "natvis_file" | "gdb_script_file")
+                        && str_lit(value.trim())
+                }),
+                _ => false,
+            },
             // (the value's text, not its spelling: `r"console"` is `"console"`)
             "windows_subsystem" => form == '=' && str_value(inner).is_some_and(|v| matches!(v.as_str(), "console" | "windows")),
             // (`link(name = "m", kind = "static")`: a kind rustc knows)
@@ -6203,6 +6211,20 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             i = close + 1;
         }
         out
+    }
+    fn doc_value_error(text: &str, base_line: usize, name: &str, input: &str) -> Option<String> {
+        if name != "doc" {
+            return None;
+        }
+        let value = crate::cfg::trim_trivia(crate::cfg::trim_trivia(input).strip_prefix('=')?);
+        // Macro expansion can wrap a forwarded expression in parentheses.
+        // Diagnose a path only when it is the entire attribute value.
+        if !matches!(crate::parse::parse_expr(value).ok()?, Expr::Path(..)) {
+            return None;
+        }
+        let at = value.as_ptr().addr() - text.as_ptr().addr();
+        let line = base_line + text[..at].matches('\n').count();
+        Some(format!("{line}:1: attribute value must be a literal"))
     }
     // (a `deprecated` value that is no literal (`note = test`, `note = concat!(..)`): rustc's parse message; any other
     // wrong shape: malformed input)
@@ -6244,6 +6266,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         .map(|(at, name, input)| (at + shebang_end, name, input))
         .take_while(|&(at, _, _)| attribute_open(head.as_bytes(), at).is_some_and(|(_, inner)| inner))
         .collect();
+    let mut deprecated = false;
     for &(at, name, input) in &inner_at {
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -6252,6 +6275,13 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         }
         if !check(name, input) {
             return Some(report(head, 1, at, name, input));
+        }
+        if name == "deprecated" && std::mem::replace(&mut deprecated, true) {
+            let line = head[..at].matches('\n').count() + 1;
+            return Some(format!("{line}:1: multiple `deprecated` attributes"));
+        }
+        if let Some(err) = doc_value_error(head, 1, name, input) {
+            return Some(err);
         }
         // (a limit's value is read as a usize: `#![recursion_limit = "-100"]`, `""` and one too large are errors)
         if matches!(name, "recursion_limit" | "type_length_limit" | "move_size_limit" | "pattern_complexity_limit") {
@@ -6413,6 +6443,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             continue;
         }
         let attrs = leading(text);
+        let mut deprecated = false;
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
             // An outer spelling of a crate-only attribute is an unused_attributes lint.
@@ -6537,6 +6568,12 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             };
             if !check(name, input) {
                 return Some(report(text, it.line, at, name, input));
+            }
+            if name == "deprecated" && std::mem::replace(&mut deprecated, true) {
+                return Some(format!("{}:1: multiple `deprecated` attributes", line()));
+            }
+            if let Some(err) = doc_value_error(text, it.line, name, input) {
+                return Some(err);
             }
             // Check trivia-spelled unknown attributes in the written source, where macro
             // arguments can be distinguished from the attributes they expand into.
