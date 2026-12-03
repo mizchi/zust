@@ -1,0 +1,14 @@
+["a", "b", "c"]
+[1, 2, 3]
+clone 2
+clone 3
+[C(1), C(12), C(13)]
+drop 2
+drop 3
+clone n2
+[N(1), N(102)]
+[(1, "x"), (2, "y")]
+[[1], [2, 3]]
+drop 1
+drop 12
+drop 13

@@ -2378,7 +2378,7 @@ impl Cx<'_> {
         // alignment, as std's. Of `ptr` (or imported); the pointee from the turbofish or the use)
         let provenance = matches!(name.as_str(), "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")
             && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "ptr");
-        if !provenance && !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_int_kind" | "zeroed") {
+        if !provenance && !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_is_copy" | "__exr_int_kind" | "zeroed") {
             return Ok(None);
         }
         // If the user defined a function of the same name, that one
@@ -2463,6 +2463,15 @@ impl Cx<'_> {
                     return err(SP, "`needs_drop` needs a type: `needs_drop::<T>()`");
                 };
                 let v = self.needs_drop(t) as i64;
+                (Some(self.b.ins().iconst(types::I8, v)), Ty::Bool)
+            }
+            // `__exr_is_copy::<T>()`: whether T is `Copy` (a constant; `Vec::extend_from_slice` copies the bytes of
+            // such elements, as std's specialization does, and clones the others)
+            "__exr_is_copy" => {
+                let Some(t) = targ else {
+                    return err(SP, "`__exr_is_copy` needs a type");
+                };
+                let v = super::borrowck::is_copy(self.prog, t, 0) as i64;
                 (Some(self.b.ins().iconst(types::I8, v)), Ty::Bool)
             }
             _ => {

@@ -24,6 +24,11 @@ impl Gauge {
 #[derive(Debug)]
 pub struct Handle(pub u32);
 pub fn handle(x: Option<u32>) -> Option<Handle> { x.map(Handle) }
+// (and `.map(Self)` in a crate's impl of a tuple struct: the impl's type is the crate's name too, `util__Handle`
+// (smallvec's `ConstNonNull::new`))
+impl Handle {
+    pub fn of(x: Option<u32>) -> Option<Self> { x.map(Self) }
+}
 #[derive(Debug)]
 pub struct Wrap<E>(pub E);
 impl<E> std::fmt::Display for Wrap<E> {

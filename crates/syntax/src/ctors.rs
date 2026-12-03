@@ -361,7 +361,13 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
                     match tok(m) {
                         b"for" => name = None,
                         b"where" => break,
-                        t if name.is_none() && t.first().is_some_and(u8::is_ascii_uppercase) => name = Some(m),
+                        // (a crate's item, flattened, is `a__Handle`: its own part is the name)
+                        t if name.is_none()
+                            && (t.first().is_some_and(u8::is_ascii_uppercase)
+                                || t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))) =>
+                        {
+                            name = Some(m)
+                        }
                         _ => {}
                     }
                 }

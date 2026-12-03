@@ -282,6 +282,52 @@ impl Option<String> {
     }
 }
 
+// (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
+// (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
+// kind of Ok value, as an Option's above)
+impl<E> Result<String, E> {
+    pub fn as_deref<G>(&self) -> Result<&str, &E> {
+        match self {
+            Ok(x) => Ok(x.as_str()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut str, &mut E> {
+        match self {
+            Ok(x) => Ok(x.as_mut_str()),
+            Err(e) => Err(e),
+        }
+    }
+}
+impl<T, E> Result<Vec<T>, E> {
+    pub fn as_deref<G>(&self) -> Result<&[T], &E> {
+        match self {
+            Ok(v) => Ok(v.as_slice()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut [T], &mut E> {
+        match self {
+            Ok(v) => Ok(v.as_mut_slice()),
+            Err(e) => Err(e),
+        }
+    }
+}
+impl<T: ?Sized, E> Result<Box<T>, E> {
+    pub fn as_deref<G>(&self) -> Result<&T, &E> {
+        match self {
+            Ok(b) => Ok(&**b),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn as_deref_mut<G>(&mut self) -> Result<&mut T, &mut E> {
+        match self {
+            Ok(b) => Ok(&mut **b),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
@@ -1381,17 +1427,29 @@ impl<T> Vec<T> {
     }
 }
 
-impl<T: Copy> Vec<T> {
+impl<T: Clone> Vec<T> {
     pub fn extend_from_slice(&mut self, xs: &[T]) {
         let n = xs.len();
         self.reserve(n);
-        // (T: Copy なのでバイト列として写す)
-        if n > 0 {
-            unsafe {
-                __exr_memcpy(self.ptr.add(self.len) as *mut u8, xs.as_ptr() as *const u8, n * core::mem::size_of::<T>());
+        // (`Copy` elements are copied as bytes, as std's specialization does; the others are cloned one by one, the
+        // length kept up so that a panicking `clone` leaves the ones made so far to be dropped)
+        if __exr_is_copy::<T>() {
+            if n > 0 {
+                unsafe {
+                    __exr_memcpy(self.ptr.add(self.len) as *mut u8, xs.as_ptr() as *const u8, n * core::mem::size_of::<T>());
+                }
+            }
+            self.len += n;
+        } else {
+            let mut i = 0;
+            while i < n {
+                unsafe {
+                    core::ptr::write(self.ptr.add(self.len), xs[i].clone());
+                }
+                self.len += 1;
+                i += 1;
             }
         }
-        self.len += n;
     }
 }
 
@@ -12983,6 +13041,67 @@ impl<T> Bound<T> {
             Bound::Unbounded => Bound::Unbounded,
         }
     }
+}
+
+/// `std::slice::SliceIndex`: what indexes a slice or a str, and the type it gives (`impl<I: SliceIndex<[T]>> Index<I>
+/// for SmallVec<..> { type Output = I::Output; .. }`). Sealed in std, so a program only names it in bounds and
+/// reads its `Output`; the indexing itself is the builtin one, of the instance's index type
+/// (`__slice_ix`: the member the prelude's selection picks the trait and its impls by)
+pub trait SliceIndex<T: ?Sized> {
+    type Output: ?Sized;
+    fn __slice_ix(&self);
+}
+impl<T> SliceIndex<[T]> for usize {
+    type Output = T;
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for Range<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeFrom<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeTo<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl<T> SliceIndex<[T]> for RangeFull {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for Range<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeInclusive<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeFrom<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeTo<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeToInclusive<usize> {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+impl SliceIndex<str> for RangeFull {
+    type Output = str;
+    fn __slice_ix(&self) {}
 }
 
 /// `std::ops::RangeBounds`: where a range starts and ends (`fn subspan<R: RangeBounds<usize>>(&self, range: R)`)

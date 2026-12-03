@@ -2197,6 +2197,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    // (`I: SliceIndex<[T]>`: the index types its impls are for, which a program may never name)
+    if sc.has("SliceIndex") {
+        need.extend(["SliceIndex", "__slice_ix", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"]);
+    }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
@@ -3744,4 +3748,17 @@ fn map_on_array(src: &str) -> bool {
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
         st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn slice_index_bound_selects_the_trait_and_its_impls() {
+    let src = "use std::slice::SliceIndex; struct S<T>(Vec<T>); impl<T, I: SliceIndex<[T]>> std::ops::Index<I> for S<T> { type Output = I::Output; fn index(&self, i: I) -> &I::Output { &self.0[i] } }";
+    let selected = select(src, &crate::lexer::split(src).unwrap());
+    for l in selected.lines().filter(|l| l.contains("SliceIndex")) {
+        eprintln!("SEL {l}");
+    }
+    assert!(selected.contains("pub trait SliceIndex<T: ?Sized> {"));
+    assert!(selected.contains("impl<T> SliceIndex<[T]> for usize {"));
+    assert!(selected.contains("impl<T> SliceIndex<[T]> for RangeFull {"));
 }
