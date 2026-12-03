@@ -382,6 +382,7 @@ compile-fail	associated-types/missing-associated-types.rs
 compile-fail	associated-types/nested-assoc-type-projection-ice-109864.rs
 build-pass	associated-types/normalization-debruijn-1.rs
 build-pass	associated-types/normalization-debruijn-2.rs
+build-pass	associated-types/normalization-debruijn-3.rs
 check-pass	associated-types/normalization-probe-cycle.rs
 run-pass	associated-types/normalize-assoc-types.rs
 check-pass	associated-types/normalize-cycle-in-eval-no-region.rs

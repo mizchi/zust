@@ -5924,7 +5924,7 @@ impl Program {
     /// The fn trait tr runs for `m` with Self = st, when st implements tr: the impl's for st itself (`impl Tr for u8`,
     /// `impl Tr for &str`), one for references to a type parameter (`impl<T: B> Tr for &T`), a blanket impl's
     /// (`impl<T> Tr for T`), or the trait's default the impl leaves out. None when st does not implement tr
-    fn trait_fn_for(&self, tr: &str, m: &str, st: Ty) -> Option<u32> {
+    pub fn trait_fn_for(&self, tr: &str, m: &str, st: Ty) -> Option<u32> {
         let of_tr = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr);
         let fits = |i: u32| self.self_fits(i, st, 0);
         // (an impl for st itself: its fns are `X::m`, `X::__ref_m` for `&X`, `__slice::m` for `[T]`)
@@ -5934,6 +5934,7 @@ impl Program {
             b = *i;
         }
         let base = match b {
+            Ty::Unit => Some("#tuple0".to_string()),
             Ty::Slice(_) => Some("__slice".to_string()),
             Ty::Array(..) => Some("__array".to_string()),
             Ty::Struct(sid) => Some(self.structs[self.base_of(sid) as usize].name.clone()),
