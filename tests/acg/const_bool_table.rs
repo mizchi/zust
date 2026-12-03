@@ -39,6 +39,24 @@ static INTERMEDIATE_BOOL: [u8; 3] = {
     let values = [(annotated[0] == true) as u8, (named[0] == true) as u8, (bits[0] == true) as u8];
     values
 };
+type Flag = bool;
+static NEGATED_CASTS: [u8; 7] = {
+    let flags: [bool; 1] = [!(true as bool); 1];
+    let mut bytes = [(!flags[0]) as u8, 0, 0, 0, 0, 0, 0];
+    let mut local: bool = !(true as bool);
+    bytes[1] = (!local) as u8;
+    local = !(true as bool);
+    if !local {
+        bytes[2] = 1;
+    }
+    if !(true as bool) || false {
+        bytes[3] = 1;
+    }
+    bytes[4] = match !(true as Flag) { false => 1, _ => 0 };
+    bytes[5] = matches!(!(true as bool), false) as u8;
+    bytes[6] = (!(true as bool) == false) as u8;
+    bytes
+};
 
 fn main() {
     for i in 0..ALLOWED.len() {
@@ -47,4 +65,5 @@ fn main() {
     assert_eq!(ANNOTATED, [true]);
     assert_eq!(EXPECTED_BOOL, [true]);
     assert_eq!(INTERMEDIATE_BOOL, [1, 1, 1]);
+    assert_eq!(NEGATED_CASTS, [1, 1, 1, 0, 1, 1, 1]);
 }
