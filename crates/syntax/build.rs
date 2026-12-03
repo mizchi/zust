@@ -10,6 +10,10 @@ use std::fmt::Write;
 #[allow(dead_code)]
 mod lexer;
 
+#[path = "src/macro_spans.rs"]
+#[allow(dead_code)]
+mod macro_spans;
+
 #[path = "../base/src/key.rs"]
 #[allow(dead_code)]
 mod key;
@@ -17,6 +21,7 @@ mod key;
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
     println!("cargo:rerun-if-changed=src/lexer.rs");
+    println!("cargo:rerun-if-changed=src/macro_spans.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../base/src/key.rs");
     let mut src = std::fs::read_to_string("src/prelude_lib.rs.in").unwrap();

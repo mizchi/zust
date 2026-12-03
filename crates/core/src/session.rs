@@ -14,7 +14,7 @@ use crate::key::{Key, KeyHasher};
 use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{self, ItemKind, SrcItem};
 use crate::parse::{Block, Expr, Pat, Stmt};
-use crate::front::{FrontMemo, with_prelude_in};
+use crate::front::{FrontMemo, with_prelude_with_spans};
 use crate::prof::{Timer, now_ns};
 use crate::program::{Insts, Program, TyEnv};
 use crate::types::{Summary, Ty};
@@ -63,6 +63,8 @@ pub struct Analysis {
     /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印)
     pub iface_fp: u64,
     pub src: String,
+    macro_spans: Option<crate::macro_spans::MacroSpans>,
+    macro_spans_key: Key,
     pub items: Vec<SrcItem>,
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
@@ -875,6 +877,7 @@ impl Options {
             cfgs: self.cfgs.iter().chain(cfgs).cloned().chain(self.test.then(|| ("test".to_string(), None))).collect(),
             env: env.to_vec(),
             edition: self.edition,
+            macro_editions: Vec::new(),
         }
     }
 }
@@ -890,6 +893,8 @@ fn own_line(marks: &[(usize, usize)], ol: usize, line: usize) -> bool {
 /// そのクレートの .o にあるので、ここではコンパイルせずシンボルで参照する
 #[derive(Clone, Debug, Default)]
 pub struct CrateCtx {
+    /// The workspace crate's explicit edition, if supplied.
+    pub edition: Option<u16>,
     /// ライブラリをコンパイルするときはその名前 (総称でない関数と static を外に見せる)
     pub lib: Option<String>,
     /// このクレートのコードの行数 (0 なら全部)
@@ -911,6 +916,8 @@ pub struct CrateCtx {
     pub test_harness: bool,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
+    /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
+    pub dep_editions: Vec<u16>,
 }
 
 /// ビルドの結果
@@ -1137,6 +1144,10 @@ impl Session {
         self.fresh.push(k);
     }
 
+    fn edition(&self) -> u16 {
+        self.ctx.edition.unwrap_or(self.opts.edition)
+    }
+
     /// Where the items moved out of fn bodies came from, for src as analyze prepares it (Prep::moved)
     fn moved_lines(&self, src0: &str) -> Option<Vec<(usize, usize)>> {
         let stripped = if self.ctx.map.inputs.is_empty() {
@@ -1151,6 +1162,7 @@ impl Session {
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
         let mut cfg = self.opts.cfg_with(self.ctx.features.as_ref().unwrap_or(&self.opts.features));
+        cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
         let renamed = crate::prep::std_renames(src0);
         crate::prep::moved_lines(renamed.as_deref().unwrap_or(src0), &crates, Some(&cfg))
@@ -1159,7 +1171,7 @@ impl Session {
     /// 要約はアイテムのハッシュで引く
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
-        crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.opts.edition >= 2021));
+        crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
         let mut externs = std::mem::take(&mut self.externs);
         // (a `cfg` predicate rustc cannot read, in the source as written: `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!(..)`
         // are taken away before the items are read; reported where the attributes are, after a parse error)
@@ -1197,16 +1209,27 @@ impl Session {
         crates.extend(self.ctx.externs.iter().cloned());
         let mut fix = vec![];
         let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());
         crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
-        crate::macros::PAT_WITH_OR.with(|c| c.set(self.opts.edition >= 2021));
         crate::macros::UNBOUND.with(|c| c.borrow_mut().take());
         crate::macros::DUP_EXPORT.with(|c| c.borrow_mut().take());
-        let (mut src, mut items, mut user, prelude_line0) = with_prelude_in(src0, &crates, &mut fix, Some(&cfg), &mut self.sel)?;
+        let mut macro_spans = self.ctx.map.macro_spans.clone();
+        let (mut src, mut items, mut user, prelude_line0) =
+            with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut())?;
+        let macro_spans_key = macro_spans.as_ref().map_or(0, |spans| {
+            let mut h = KeyHasher::new();
+            h.add(spans);
+            h.finish()
+        });
         self.ctx.map.colfix = fix;
+        let edition = self.edition();
+        let source_editions: Vec<_> = self.ctx.dep_ranges.iter().zip(&self.ctx.dep_editions)
+            .filter_map(|(&(start, end, _, _), &dep)| (dep != edition).then_some((start, end, dep)))
+            .collect();
         // (`zustc check`: each constant of the program is checked where it is defined, used or not, as rustc does: a
         // fn of the program that reads them, on lines past every other (check maps its errors back to them))
         // (the program's own items, before the constants' fns: what the source's own scans read)
@@ -1248,7 +1271,7 @@ impl Session {
         }
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
-        let modules = src0.contains("mod ") || self.opts.edition < 2018 && src0.contains("use ") || src0.contains("::*");
+        let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*");
         let src0_toks = (self.ctx.map.inputs.is_empty() && modules && src0.contains("::")).then(|| crate::lexer::tokenize(src0.as_bytes()));
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
@@ -1284,7 +1307,7 @@ impl Session {
                     (owner == self.ctx.lib.as_deref().unwrap_or("") && alias.as_bytes() == name).then_some(actual.as_bytes())
                 }).or_else(|| self.ctx.deps.iter().find(|d| d.as_bytes() == name).map(|d| d.as_bytes()))
             };
-            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.opts.edition, &[], &dep_name) {
+            if let Some(e) = export_beside_std_reexport(src0, expanded.as_deref().unwrap_or(src0), self.edition(), &[], &dep_name) {
                 return Err(e);
             }
         }
@@ -1297,13 +1320,13 @@ impl Session {
             }
             // (E0428 of an inline module and an item: a whole-text pass, so not on each build of a crate loaded from
             // files, whose incremental builds would pay it every time)
-            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.opts.edition < 2018) {
+            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.edition() < 2018) {
                 return Err(e);
             }
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.opts.edition)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition())) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -1362,13 +1385,34 @@ impl Session {
             self.sum_keep = Some(FxMap::default());
         }
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
-        // (the keys' common prefix, hashed once: a closure's captures depend on the edition (WILD_FAKE_READS))
-        let seed = {
+        let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
+            let marks = crate::prep::hoist_marks(&src);
+            items.iter().map(|it| {
+                let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
+                source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
+                    .map_or(edition, |&(_, _, edition)| edition)
+            }).collect()
+        };
+        let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
+        let summarize = |i: usize, owner: Option<&crate::types::Owner>| {
+            if !item_editions.is_empty() {
+                crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(item_edition(i) >= 2021));
+            }
+            crate::ast_summary::parse_and_summarize(&src, &items[i], owner)
+        };
+        // What a closure captures depends on its edition. Seed both keys once when editions are mixed.
+        let modern_captures = edition >= 2021;
+        let (seed, other_seed) = {
             let mut h = KeyHasher::new();
             h.add(&cid);
             h.add(&0u8);
-            h.add(&(self.opts.edition >= 2021));
-            h
+            let other = (!item_editions.is_empty()).then(|| {
+                let mut h = h.clone();
+                h.add(&!modern_captures);
+                h
+            });
+            h.add(&modern_captures);
+            (h, other)
         };
         for pass in 0..2 {
             // (キャッシュにないもの: (番号, キー))
@@ -1378,7 +1422,10 @@ impl Session {
                 if header != (pass == 0) {
                     continue;
                 }
-                let mut h = seed.clone();
+                let mut h = other_seed.as_ref()
+                    .filter(|_| (item_edition(i) >= 2021) != modern_captures)
+                    .unwrap_or(&seed)
+                    .clone();
                 h.add(&it.hash);
                 let k = h.finish();
                 if let Some(keep) = &mut keep {
@@ -1417,7 +1464,7 @@ impl Session {
                             let it = &items[miss[j].0];
                             let ow = if pass == 1 { crate::ast_summary::owner_of(it, &sums) } else { None };
                             // (失敗したものは送らない: 親が作り直してエラーを出す)
-                            if let Ok(sm) = crate::ast_summary::parse_and_summarize(&src, it, ow.as_ref()) {
+                            if let Ok(sm) = summarize(miss[j].0, ow.as_ref()) {
                                 let mut e = vec![];
                                 sm.encode(&mut e);
                                 crate::build_cache::put_uv(&mut buf, j as u64);
@@ -1458,7 +1505,7 @@ impl Session {
                     Some(sm) => sm,
                     None => {
                         let ow = if pass == 1 { crate::ast_summary::owner_of(it, &sums) } else { None };
-                        crate::ast_summary::parse_and_summarize(&src, it, ow.as_ref()).map_err(|e| {
+                        summarize(i, ow.as_ref()).map_err(|e| {
                             // (a validation error rustc reports after parsing: a later item's syntax error first)
                             if let Some(d) = e.strip_prefix('\u{7}') {
                                 return deferred_after_parse(relocate(d.to_string(), it, &src), &src, &items[i + 1..user_src]);
@@ -1492,12 +1539,15 @@ impl Session {
                 self.put(k, b);
             }
         }
+        if !item_editions.is_empty() {
+            crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(edition >= 2021));
+        }
         // (E0603: a path through the program's own modules to an item it may not see; resolved after the items parse,
         // as rustc reports a syntax error first. And the fields modules may not read, for the type check's E0616)
         let mut fpriv: Option<Box<crate::program::FieldPriv>> = None;
         let mut late_err: Option<String> = None;
         if let Some(toks) = &src0_toks {
-            if let Some(e) = private_path(src0, toks, &externs, self.opts.edition < 2018, &mut fpriv, &mut late_err) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err) {
                 return Err(e);
             }
         }
@@ -1559,9 +1609,13 @@ impl Session {
         let iface_fp = {
             let mut h = KeyHasher::new();
             if binding_key != 0 { h.add(&binding_key); }
+            if macro_spans_key != 0 { h.add(&macro_spans_key); }
             h.add(&self.ctx.dep_ranges.len());
             // (the edition changes what a body's check finds: tail temporaries)
-            h.add(&self.opts.edition);
+            h.add(&edition);
+            if !item_editions.is_empty() {
+                h.add(&item_editions);
+            }
             let mut new_fp: FxMap<Key, u64> = FxMap::default();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
@@ -2505,14 +2559,15 @@ impl Session {
         unsafe_impls(&src, &items[..user_src])?;
         let need_main = self.ctx.lib.is_none() && !lib_attr && !archive;
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.opts.edition, deny_bare));
+        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), deny_bare));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_with_edition(&items, &mut sums, need_main, user, self.opts.edition, deny_bare).map_err(|e| name_line(&e, &src, &items))?,
+            None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, deny_bare, item_editions)
+                .map_err(|e| name_line(&e, &src, &items))?,
         };
         if let (Some(k), Some(f)) = (&mut self.prog_keep, prog_fp) {
             if k.last == f && k.prog.as_ref().is_none_or(|(fp, _)| *fp != f) {
@@ -2610,7 +2665,7 @@ impl Session {
         prog.field_priv = fpriv.take();
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
-        prog.edition = self.opts.edition;
+        prog.edition = self.edition();
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.deny_unused_alloc = deny_unused_alloc;
         // (not where an item or a statement may allow it: any `allow` / `warn` / `expect` of unused_mut, unused or
@@ -3584,7 +3639,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { archive, late_err, iface_fp, src, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11011,8 +11066,15 @@ fn binds_ref_mut_of_place(p: &Pat) -> bool {
 }
 
 pub fn parse_fn(src: &str, it: &SrcItem) -> R<Option<ItemFn>> {
+    parse_fn_with_spans(src, it, None)
+}
+
+fn parse_fn_with_spans(src: &str, it: &SrcItem, spans: Option<&crate::macro_spans::MacroSpans>) -> R<Option<ItemFn>> {
     let text = &src[it.start..it.end];
-    let f = crate::parse::parse_file(text).map_err(|e| relocate(e, it, src))?;
+    let f = match spans {
+        Some(spans) => crate::parse::parse_file_with_macro_spans(text, spans, it.start),
+        None => crate::parse::parse_file(text),
+    }.map_err(|e| relocate(e, it, src))?;
     let Some(item) = f.items.into_iter().next() else { return Ok(None) };
     let crate::parse::ItemKind::Fn(mut sig, Some(mut block)) = item.kind else { return Ok(None) };
     let mut lets = vec![];
@@ -11250,7 +11312,7 @@ fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
     if let Some(cd) = a.prog.closures.get(&body) {
         let mut encl = a.encl.lock().unwrap();
         if !encl.contains_key(&ii) {
-            let f = parse_fn(&a.src, it)?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
+            let f = parse_fn_with_spans(&a.src, it, a.macro_spans.as_ref())?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
             let u = crate::ast_closure::closures_in_unsafe(&f.block);
             encl.insert(ii, crate::ast_closure::closures_of(&f.block).into_iter().zip(u).collect());
         }
@@ -11260,7 +11322,7 @@ fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
         let in_unsafe = *in_unsafe || a.prog.sigs.get(cd.parent as usize).is_some_and(|s| s.is_unsafe);
         return Ok(synth_closure(c, in_unsafe));
     }
-    let f = parse_fn(&a.src, it)?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
+    let f = parse_fn_with_spans(&a.src, it, a.macro_spans.as_ref())?.ok_or_else(|| format!("`{}` has no body", a.prog.names[body as usize]))?;
     Ok(f)
 }
 
@@ -11381,6 +11443,7 @@ impl Session {
         };
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
         let fmt_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains(".fmt")).then_some(a.prog.fmt_imports);
@@ -11395,8 +11458,9 @@ impl Session {
             h.add(&self.cid);
             h.add(&3u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint_bits(&a.prog));
+            h.add(&lint);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+            if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -11471,7 +11535,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint_bits(&a.prog));
+            h.add(&lint);
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -11488,8 +11552,9 @@ impl Session {
         h.add(&self.cid);
         h.add(&1u8);
         h.add(&(self.opts.opt as u8));
-        h.add(&lint_bits(&a.prog));
+        h.add(&lint);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+        if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
         h.add(&(self.opts.backend_id()));
         h.add(&a.items[ii].hash);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
@@ -12281,7 +12346,7 @@ impl Session {
         if e.contains("found `") && src.contains("macro_rules!") {
             let d = Diagnostic::parse(&e);
             let found = d.msg.strip_prefix("expected ").and_then(|m| m.rsplit_once("found `")).and_then(|(_, r)| r.split_once('`'));
-            if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t, self.opts.edition)) {
+            if let Some((l, c)) = found.and_then(|(t, _)| macro_body_at(src, d.line, d.col, t, self.edition())) {
                 return format!("{l}:{c}: {}", d.msg);
             }
         }
@@ -12298,6 +12363,7 @@ impl Session {
         }
         // (the analysis's configuration: the crate's features, cfgs and env when it has them)
         let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
+        cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
         let stripped = crate::cfg::strip(src0, &cfg);
         let s = stripped.as_deref().unwrap_or(src0);
@@ -17659,7 +17725,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if has_impl || prog.has_param(t) {
                 return None;
             }
-            let tt = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+            let tt = crate::parse::path_text(&crate::parse::Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
             return Some(format!("the trait bound `{text}: {tt}` is not satisfied (E0277)"));
         };
         if s.name == "Self" {
@@ -17758,7 +17824,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         if bounds.iter().any(gives) {
             return None;
         }
-        let t = crate::parse::path_text(&crate::parse::Path { global: false, segs: vec![tr.clone()], pos: Pos::default() });
+        let t = crate::parse::path_text(&crate::parse::Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: Pos::default() });
         Some(format!("the trait bound `{}: {t}` is not satisfied (E0277)", s.name))
     }
     fn has_fnptr(t: &crate::types::TySyn) -> bool {
@@ -18011,7 +18077,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     if let Expr::Path(None, p) = e {
                         if let [ty @ .., last] = p.segs.as_slice() {
                             if !ty.is_empty() && ty.last().is_some_and(|s| !s.args.is_empty()) {
-                                let q = PTy::Path(None, crate::parse::Path { global: false, segs: ty.to_vec(), pos: p.pos });
+                                let q = PTy::Path(None, crate::parse::Path { call_origin: None, global: false, segs: ty.to_vec(), pos: p.pos });
                                 found = adt_fnptr_item_error(prog, sums, src, items, user, &q, &last.name, &lts).map(|m| (p.pos, m));
                             }
                         }
@@ -20672,9 +20738,13 @@ fn first_accidentally_stable(src: &str, items: &[SrcItem]) -> Option<String> {
 /// The lint levels codegen checks (`#![deny(unused_must_use)]`, `trivial_casts` ..) as one byte for the cache keys: a
 /// function compiled before such a `#![deny]` was added is not reused without its check
 fn lint_bits(p: &Program) -> u16 {
-    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((p.edition >= 2024) as u8) << 5
+    lint_bits_for_edition(p, p.edition)
+}
+
+fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
+    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
-        | ((p.edition >= 2021) as u8) << 6
+        | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9

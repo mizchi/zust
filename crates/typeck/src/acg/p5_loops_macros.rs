@@ -170,7 +170,7 @@ fn unsupported_path<T>(q: Option<&crate::parse::Ty>, p: &Path) -> R<T> {
     let path = match (q, p.segs.split_last()) {
         (Some(q), Some((last, []))) => format!("<{}>::{}", crate::parse::ty_text(q), last.name),
         (Some(q), Some((last, tr))) => {
-            let tr = Path { global: p.global, segs: tr.to_vec(), pos: p.pos };
+            let tr = Path { call_origin: None, global: p.global, segs: tr.to_vec(), pos: p.pos };
             format!("<{} as {}>::{}", crate::parse::ty_text(q), crate::parse::path_text(&tr), last.name)
         }
         _ => crate::parse::path_text(p),
@@ -1318,14 +1318,14 @@ impl Cx<'_> {
     }
 
     /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
-    pub(crate) fn vec_macro(&mut self, p: &Path, g: &str, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn vec_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
         let span = SP;
         let mut elem = match expected {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
             _ => None,
         };
         let body = self.macro_args_of(g).and_then(|args| args.first().copied())
-            .or_else(|| crate::ast_closure::vec_body_at(g, self.mbase).map(|e| &*self.keep_expr(e)));
+            .or_else(|| crate::ast_closure::vec_body_in(g, self.mbase).map(|e| &*self.keep_expr(e)));
         if let Some(Expr::Repeat(x, n)) = body {
             let (xv, xt) = self.expr(x, elem)?;
             let (nv, nt) = self.expr(n, Some(Ty::Usize))?;
@@ -1476,8 +1476,8 @@ impl Cx<'_> {
         Ok((Some(v), vt))
     }
 
-    pub(crate) fn macro_args(&self, p: &Path, g: &str) -> R<Vec<Expr>> {
-        match crate::ast_closure::macro_args_at(g, self.mbase) {
+    pub(crate) fn macro_args(&self, p: &Path, g: &crate::parse::MacroArguments) -> R<Vec<Expr>> {
+        match crate::ast_closure::macro_args_in(g, self.mbase) {
             Some(v) => Ok(v),
             None => {
                 // (the parser's own error for an argument that is no expression: `assert!({one! two})`)
@@ -1498,7 +1498,7 @@ impl Cx<'_> {
 
     /// Supported macros: panic! / unreachable! / todo! / unimplemented! / assert! / assert_eq! /
     /// assert_ne! (and the debug_ forms) / matches!. Messages are not formatted
-    pub(crate) fn macro_(&mut self, p: &Path, g: &str, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn macro_(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
         let name = p.segs.last().map(|s| s.name.clone()).unwrap_or_default();
         match name.as_str() {
             "vec" => self.vec_macro(p, g, expected),
@@ -1509,7 +1509,7 @@ impl Cx<'_> {
                 let (sl, sc) = self.loc(self.mstart);
                 // (`dbg!()`: only the place)
                 if args.is_empty() {
-                    let ex = Expr::Macro(path_of("eprintln"), format!("(\"[src/main.rs:{sl}:{sc}]\")"), crate::parse::Span::default());
+                    let ex = Expr::Macro(path_of("eprintln"), format!("(\"[src/main.rs:{sl}:{sc}]\")").into(), crate::parse::Span::default());
                     let ex: &Expr = self.keep_expr(ex);
                     return self.expr(ex, expected);
                 }
@@ -1524,7 +1524,7 @@ impl Cx<'_> {
                         PBlock {
                             stmts: vec![
                                 let_stmt("__exr_dbg", e.clone()),
-                                Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, __exr_dbg)"), crate::parse::Span::default()), true),
+                                Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, __exr_dbg)").into(), crate::parse::Span::default()), true),
                                 Stmt::Expr(path_expr("__exr_dbg"), false),
                             ],
                             spos: Default::default(),
@@ -1564,7 +1564,7 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default()));
+                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span::default()));
                             let (s, st) = self.expr(e, None)?;
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
@@ -1611,7 +1611,9 @@ impl Cx<'_> {
                 };
                 if fmt && texts.len() >= 2 {
                     let sp = crate::parse::Span { start: self.mstart, at: self.mbase };
-                    let pm = Expr::Macro(path_of("panic"), format!("({})", texts[1..].join(",")), sp);
+                    let message = crate::ast_closure::macro_tail_in(g)
+                        .unwrap_or_else(|| format!("({})", texts[1..].join(",")).into());
+                    let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
                     let e: &Expr = self.keep_expr(Expr::If(Box::new(not), body, None));
@@ -1700,7 +1702,7 @@ impl Cx<'_> {
                 Ok((None, Ty::Unit))
             }
             "matches" => {
-                let (e, pat, guard) = crate::ast_closure::matches_parts(g, self.mbase).ok_or("matches!: cannot parse `(expr, pattern)`")?;
+                let (e, pat, guard) = crate::ast_closure::matches_parts_in(g, self.mbase).ok_or("matches!: cannot parse `(expr, pattern)`")?;
                 // (use the same expression type inference read, if there is one: its type records are looked up by address)
                 let e: &Expr = match self.macro_args_of(g) {
                     Some(v) if !v.is_empty() => v[0],
@@ -1810,13 +1812,13 @@ impl Cx<'_> {
             }
             // `assert_matches!(e, pat)`: `assert!(matches!(e, pat))`; `format_args!(..)`: the formatted String
             "assert_matches" | "debug_assert_matches" => {
-                let e: &Expr = self.keep_expr(Expr::Macro(path_of("assert"), format!("(matches!{g})"), crate::parse::Span::default()));
+                let e: &Expr = self.keep_expr(Expr::Macro(path_of("assert"), g.rewrap(0, g.len(), "(matches!", ")"), crate::parse::Span::default()));
                 self.expr(e, expected)
             }
             // (an `Arguments` that holds the text, where the prelude has it: its Debug is the text as Display gives it,
             // as std's (proc-macro2's `debug.field("lit", &format_args!("{}", self.repr))` prints no quotes))
             "format_args" => {
-                let fmt = Expr::Macro(path_of("format"), g.to_string(), crate::parse::Span::default());
+                let fmt = Expr::Macro(path_of("format"), g.clone(), crate::parse::Span::default());
                 let e: &Expr = if self.prog.index.contains_key("__exr_fmt_arguments") {
                     self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path_of("__exr_fmt_arguments"))), vec![fmt]))
                 } else {
@@ -2168,7 +2170,7 @@ impl Cx<'_> {
                         h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
                     }
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-                    Expr::Struct(crate::parse::Path { global: false, segs: vec![seg("TypeId")], pos: Default::default() }, vec![("t".into(), Expr::Lit(format!("{h}u64"), Default::default()))], None)
+                    Expr::Struct(crate::parse::Path { call_origin: None, global: false, segs: vec![seg("TypeId")], pos: Default::default() }, vec![("t".into(), Expr::Lit(format!("{h}u64"), Default::default()))], None)
                 };
                 let e = self.keep_expr(e);
                 return self.expr(e, expected).map(Some);
@@ -2231,7 +2233,7 @@ impl Cx<'_> {
             if arg.is_some_and(owned) && !(user_from && matches!(arg, Some(Ty::Struct(_) | Ty::Box(_)))) {
                 // (the `Box` segment as written, with its arguments: `Box::<u64>::from(1)`)
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-                let bn = crate::parse::Path { global: false, segs: vec![p.segs[n - 2].clone(), seg("new")], pos: p.pos };
+                let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone(), seg("new")], pos: p.pos };
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, bn)), cargs.to_vec()));
                 return self.expr(ne, expected).map(Some);
             }
@@ -2763,7 +2765,7 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn prim_module_path(&mut self, p: &crate::parse::Path, expected: Option<Ty>) -> R<V> {
-        let np = crate::parse::Path { global: false, segs: p.segs[1..].to_vec(), pos: p.pos };
+        let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[1..].to_vec(), pos: p.pos };
         let ne: &Expr = self.keep_expr(Expr::Path(None, np));
         self.expr(ne, expected)
     }
@@ -2864,7 +2866,7 @@ impl Cx<'_> {
                 }
                 if self.prog.const_index.contains_key(&format!("{tn}::{}", last.name)) {
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-                    let np = crate::parse::Path { global: false, segs: vec![seg(&tn), seg(&last.name)], pos: p.pos };
+                    let np = crate::parse::Path { call_origin: None, global: false, segs: vec![seg(&tn), seg(&last.name)], pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.expr(ne, _expected);
                 }
@@ -3070,7 +3072,7 @@ impl Cx<'_> {
         // unit structs' reading above, which maps std's own names (`std::fmt::Error`, the prelude's __FmtError)
         if q.is_none() && segs.len() >= 2 && matches!(segs[0].as_str(), "std" | "core" | "alloc") {
             let k = (1..segs.len()).find(|&k| segs[k].starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(segs.len() - 1);
-            let np = Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+            let np = Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
             // (a constant by its own name, `std::time::UNIX_EPOCH`: the prelude's, never a local of that name, which
             // the shorter path alone would read)
             if let [one] = &np.segs[..] {
@@ -3121,7 +3123,7 @@ impl Cx<'_> {
         // (`V::Mask::first_offset` as a value, V a type parameter: the method of the associated type's trait impl, as
         // `<V::Mask as MoveMask>::first_offset`)
         if q.is_none() && segs.len() == 3 && p.segs.iter().all(|s| s.args.is_empty()) {
-            let syn = crate::parse::Ty::Path(None, crate::parse::Path { global: false, segs: p.segs[..2].to_vec(), pos: p.pos });
+            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..2].to_vec(), pos: p.pos });
             if let Some(t) = self.parse_ty(&syn).ok().filter(|&t| !self.prog.has_param(t)) {
                 let key = format!("{}::{}", self.ty_key(t), segs[2]);
                 let mut trs: Vec<&String> = self.prog.traits.keys().filter(|tr| self.trait_candidate(&key, tr).is_some()).collect();
@@ -3160,7 +3162,7 @@ impl Cx<'_> {
     fn strip_mods_path(&self, p: &Path) -> Option<Path> {
         let q = self.prog.strip_mods_p(&PPath::of(p))?;
         let k = p.segs.len() - q.segs.len();
-        Some(Path { global: false, segs: p.segs[k..].to_vec(), pos: Default::default() })
+        Some(Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: Default::default() })
     }
 
     /// If a one-segment path is a const (not a local variable), its index
@@ -3505,7 +3507,7 @@ impl Cx<'_> {
         let a = self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?;
         let rest: Vec<String> = p.segs[2..].iter().map(|s| s.text.clone()).collect();
         let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{}::{}", self.prog.tn(a), rest.join("::"))) else { return None };
-        Some(Path { pos: p.pos, ..np })
+        Some(Path { call_origin: None, pos: p.pos, ..np })
     }
 
     /// Adds anonymous data and returns its address (the same contents give the same data)

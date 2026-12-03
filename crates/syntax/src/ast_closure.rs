@@ -3,7 +3,8 @@
 //! and whether a capture is used by value. tests/ast_closure.rs checks that the results match the syn version.
 //! It depends on no external crate, so zustc itself can compile it.
 
-use crate::parse::{Block, Expr, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr, parse_expr_at, pos_at, tokenize};
+use crate::macro_spans::MacroSpans;
+use crate::parse::{Block, Expr, MacroArguments, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr, parse_expr_at_with_macro_spans, pos_at, tokenize};
 
 /// Reads a macro's arguments (the text `( a , b )`) as `,`-separated expressions. None if they do not parse
 pub fn macro_args(g: &str) -> Option<Vec<Expr>> {
@@ -12,6 +13,14 @@ pub fn macro_args(g: &str) -> Option<Vec<Expr>> {
 
 /// As macro_args; base is the source position of g (its opening bracket), so expressions get source positions
 pub fn macro_args_at(g: &str, base: Pos) -> Option<Vec<Expr>> {
+    macro_args_with_spans(g, base, None)
+}
+
+pub fn macro_args_in(g: &MacroArguments, base: Pos) -> Option<Vec<Expr>> {
+    macro_args_with_spans(g, base, g.spans.as_deref())
+}
+
+fn macro_args_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Option<Vec<Expr>> {
     let inner = strip_delims(g)?;
     // (inner starts after g's first character (the opening bracket))
     let ioff = g.find(inner).unwrap_or(1);
@@ -28,7 +37,9 @@ pub fn macro_args_at(g: &str, base: Pos) -> Option<Vec<Expr>> {
         if part.trim().is_empty() {
             continue;
         }
-        match parse_expr_at(part, pos_at(g, ioff + off, base)) {
+        let offset = ioff + off;
+        let start = pos_at(g, offset, base);
+        match parse_expr_at_with_macro_spans(part, start, spans.map(|s| (s, offset))) {
             Ok(e) => out.push(e),
             // (a `,` inside `<..>` (`f::<A, B>()`): join the parts that follow until they read as one expression)
             Err(_) => {
@@ -38,7 +49,7 @@ pub fn macro_args_at(g: &str, base: Pos) -> Option<Vec<Expr>> {
                     joined.push(',');
                     joined.push_str(&parts[i].1);
                     i += 1;
-                    if let Ok(e) = parse_expr_at(&joined, pos_at(g, ioff + off, base)) {
+                    if let Ok(e) = parse_expr_at_with_macro_spans(&joined, start, spans.map(|s| (s, offset))) {
                         got = Some(e);
                         break;
                     }
@@ -48,6 +59,14 @@ pub fn macro_args_at(g: &str, base: Pos) -> Option<Vec<Expr>> {
         }
     }
     Some(out)
+}
+
+pub fn macro_tail_in(g: &MacroArguments) -> Option<MacroArguments> {
+    let inner = strip_delims(g)?;
+    let offset = g.find(inner)?;
+    let parts = split_top_commas_at(inner)?;
+    let rest = parts.get(1)?.0;
+    Some(g.rewrap(offset + rest, offset + inner.len(), "(", ")"))
 }
 
 fn strip_delims(g: &str) -> Option<&str> {
@@ -109,41 +128,68 @@ pub fn macro_exprs(g: &str) -> Vec<Expr> {
 
 /// As macro_exprs. base is g's position in the source
 pub fn macro_exprs_at(g: &str, base: Pos) -> Vec<Expr> {
+    macro_exprs_with_spans(g, base, None)
+}
+
+pub fn macro_exprs_in(g: &MacroArguments, base: Pos) -> Vec<Expr> {
+    macro_exprs_with_spans(g, base, g.spans.as_deref())
+}
+
+fn macro_exprs_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Vec<Expr> {
     let Ok(toks) = tokenize(g) else { return Vec::new() };
     if !toks.iter().any(|t| t.kind == TokKind::Punct && t.text == "|") {
         return Vec::new();
     }
-    if let Some(es) = macro_args_at(g, base) {
+    if let Some(es) = macro_args_with_spans(g, base, spans) {
         return es;
     }
     // (`matches!(e, PAT if guard)`: the closures in the expression and the guard)
-    if let Some((e, _, guard)) = matches_parts(g, base) {
+    if let Some((e, _, guard)) = matches_parts_with_spans(g, base, spans) {
         let mut out = vec![e];
         out.extend(guard);
         return out;
     }
     // (`vec![x; n]`: parsed as an array expression, at the original position)
-    vec_body_at(g, base).into_iter().collect()
+    vec_body_with_spans(g, base, spans).into_iter().collect()
 }
 
 /// (e, PAT, guard) of `matches!(e, PAT if guard)`: one reading for type inference and codegen (same positions)
 pub fn matches_parts(g: &str, base: Pos) -> Option<(Expr, Pat, Option<Expr>)> {
+    matches_parts_with_spans(g, base, None)
+}
+
+pub fn matches_parts_in(g: &MacroArguments, base: Pos) -> Option<(Expr, Pat, Option<Expr>)> {
+    matches_parts_with_spans(g, base, g.spans.as_deref())
+}
+
+fn matches_parts_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Option<(Expr, Pat, Option<Expr>)> {
     let inner = strip_delims(g)?;
     let ioff = g.find(inner).unwrap_or(1);
     let parts = split_top_commas_at(inner)?;
     if parts.len() < 2 {
         return None;
     }
-    let e = parse_expr_at(&parts[0].1, pos_at(g, ioff + parts[0].0, base)).ok()?;
+    let first = ioff + parts[0].0;
+    let e = parse_expr_at_with_macro_spans(&parts[0].1, pos_at(g, first, base), spans.map(|s| (s, first))).ok()?;
     let roff = parts[1].0;
-    let (p, guard) = crate::parse::parse_pat_guard_at(&inner[roff..], pos_at(g, ioff + roff, base))?;
+    let offset = ioff + roff;
+    let (p, guard) = crate::parse::parse_pat_guard_at_with_spans(&inner[roff..], pos_at(g, offset, base), spans.map(|s| (s, offset)))?;
     Some((e, p, guard))
 }
 
 /// A vec! argument list or repetition as an array expression, at the original positions.
 pub fn vec_body_at(g: &str, base: Pos) -> Option<Expr> {
+    vec_body_with_spans(g, base, None)
+}
+
+pub fn vec_body_in(g: &MacroArguments, base: Pos) -> Option<Expr> {
+    vec_body_with_spans(g, base, g.spans.as_deref())
+}
+
+fn vec_body_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Option<Expr> {
     let inner = strip_delims(g)?;
-    parse_expr_at(&format!("[{inner}]"), base).ok()
+    let offset = g.len() - g.trim_start().len();
+    parse_expr_at_with_macro_spans(&format!("[{inner}]"), base, spans.map(|s| (s, offset))).ok()
 }
 
 /// The element and count of a `vec![x; n]` repetition.
@@ -261,7 +307,7 @@ fn collect_closures(e: &Expr, out: &mut Vec<Expr>) {
         out.push(e.clone());
     }
     if let Expr::Macro(_, g, sp) = e {
-        for x in macro_exprs_at(g, sp.at) {
+        for x in macro_exprs_in(g, sp.at) {
             collect_closures(&x, out);
         }
         return;
@@ -282,7 +328,7 @@ fn collect_in_unsafe(e: &Expr, u: bool, out: &mut Vec<bool>) {
         out.push(u);
     }
     if let Expr::Macro(_, g, sp) = e {
-        for x in macro_exprs_at(g, sp.at) {
+        for x in macro_exprs_in(g, sp.at) {
             collect_in_unsafe(&x, u, out);
         }
         return;
@@ -310,7 +356,7 @@ fn collect_slots(e: &Expr, out: &mut Vec<(Option<usize>, String)>) {
     }
     if let Expr::Macro(_, g, sp) = e {
         let mut v = Vec::new();
-        for x in macro_exprs_at(g, sp.at) {
+        for x in macro_exprs_in(g, sp.at) {
             collect_closures(&x, &mut v);
         }
         for c in v {
@@ -514,7 +560,7 @@ impl Free<'_> {
             Expr::Macro(mp, g, sp) if self.captures.is_some() => {
                 // Use the same macro argument expressions as closures_of. A matches! guard has its own bindings.
                 if mp.segs.last().is_some_and(|s| s.name == "matches") {
-                    if let Some((arg, pat, Some(guard))) = matches_parts(g, sp.at) {
+                    if let Some((arg, pat, Some(guard))) = matches_parts_in(g, sp.at) {
                         self.expr(&arg);
                         self.scopes.push(vec![]);
                         self.bind(&pat);
@@ -523,14 +569,14 @@ impl Free<'_> {
                         return;
                     }
                 }
-                for arg in macro_exprs_at(g, sp.at) {
+                for arg in macro_exprs_in(g, sp.at) {
                     self.expr(&arg);
                 }
             }
             Expr::Macro(mp, g, sp) if mp.segs.last().is_some_and(|s| s.name == "matches") => {
                 // `matches!(e, pat if guard)`: walk e and guard (the pattern binds only within the guard), with positions
                 // from the macro arguments' position (matches_parts: read as type inference reads it)
-                let Some((e, pat, guard)) = matches_parts(g, sp.at) else { return };
+                let Some((e, pat, guard)) = matches_parts_in(g, sp.at) else { return };
                 self.expr(&e);
                 if let Some(gd) = guard {
                     self.scopes.push(vec![]);
@@ -542,7 +588,7 @@ impl Free<'_> {
             // (`stringify!(self)`: its tokens are text, no use of a variable)
             Expr::Macro(mp, ..) if mp.segs.last().is_some_and(|s| s.name == "stringify") => {}
             Expr::Macro(_, g, sp) => {
-                if let Some(es) = macro_args_at(g, sp.at) {
+                if let Some(es) = macro_args_in(g, sp.at) {
                     for x in &es {
                         self.expr(x);
                         if let Expr::Lit(t, at) = x {
@@ -732,7 +778,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
         Expr::Struct(_, fs, _) if fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
         Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln" | "assert" | "assert_eq" | "assert_ne")) => {
-            return macro_args_at(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
+            return macro_args_in(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
         }
         Expr::Return(Some(v), _) if takes(v, caps, None) => return true,
         _ => {}

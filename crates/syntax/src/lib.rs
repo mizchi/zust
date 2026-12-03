@@ -16,6 +16,7 @@ pub mod enc;
 pub mod front;
 pub mod lexer;
 pub mod macros;
+pub mod macro_spans;
 pub mod parse;
 pub mod pm;
 pub mod prelude;

@@ -4086,7 +4086,7 @@ fn std_function_and_macro_reexports_in_check_and_build() {
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("main.rs");
     let crates = [zustc::session::CrateSpec {
-        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, exe: Some("app".into()),
+        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, edition: None, exe: Some("app".into()),
         deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
     }];
     for (path, name, conflict) in [
@@ -4117,7 +4117,7 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_dep_import");
     std::fs::create_dir_all(&dir).unwrap();
     let spec = |name: &str, lib| zustc::session::CrateSpec {
-        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib,
+        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib, edition: None,
         exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
     };
     let helper = spec("helper", true);

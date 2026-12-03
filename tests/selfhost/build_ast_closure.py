@@ -7,6 +7,9 @@ parse = open("crates/syntax/src/parse.rs").read()
 clo = open("crates/syntax/src/ast_closure.rs").read()
 fx = open("crates/base/src/fxhash.rs").read()
 print("""// 自動生成: tests/selfhost/build_ast_closure.py (zustc の crates/syntax/src/parse.rs と crates/syntax/src/ast_closure.rs をそのまま含む)
+mod macro_spans {
+""" + open("crates/syntax/src/macro_spans.rs").read() + """}
+
 mod parse {
 """ + parse + """}
 

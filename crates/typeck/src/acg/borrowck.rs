@@ -4076,21 +4076,19 @@ impl Cx<'_> {
         }
     }
 
-/// Whether the result of calling id may borrow from its argument i (self is 0)
-    /// init is a call of a fn whose result `impl Trait` may borrow from some argument (SigSyn::ret_from with OPAQUE_FROM, by the
-    /// edition)
+    /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
         let Expr::Call(f, _) = strip_paren(init) else { return false };
-        let Some((_, sig)) = self.callee(f) else { return false };
-        self.bk_opaque_mask(sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
+        let Some((id, sig)) = self.callee(f) else { return false };
+        self.bk_opaque_mask(id, sig.ret_from).is_some_and(|m| m & !(1 << 63) != 0)
     }
 
-    /// A result `impl Trait`'s ret_from (SigSyn::ret_from, OPAQUE_FROM) by the edition's rules, as a known ret_from
-    fn bk_opaque_mask(&self, rf: u64) -> Option<u64> {
+    /// Decode a result `impl Trait`'s capture mask using the defining function's edition.
+    fn bk_opaque_mask(&self, id: u32, rf: u64) -> Option<u64> {
         if rf >> 63 & 1 == 1 || rf & crate::types::OPAQUE_FROM == 0 {
             return None;
         }
-        let m = if self.prog.edition >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
+        let m = if self.prog.edition_of_fn(id) >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
         Some(1 << 63 | m)
     }
 
@@ -4124,6 +4122,7 @@ impl Cx<'_> {
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
     }
 
+    /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         // (a method of a prelude view (`chunks.remainder()`): the result borrows what the view borrows, which the view's
@@ -4173,7 +4172,7 @@ impl Cx<'_> {
         }
         // (a result `impl Trait`: what it captures, by the edition's rules (`fn f(x: &Vec<T>) -> impl Display` holds
         //  the borrow of x from 2024))
-        let m = self.bk_opaque_mask(sig.ret_from).unwrap_or(sig.ret_from);
+        let m = self.bk_opaque_mask(id, sig.ret_from).unwrap_or(sig.ret_from);
         // (not known: say no, so that a borrow is never kept alive by a guess)
         m != 0 && i < 63 && m >> i & 1 == 1
     }
@@ -4295,20 +4294,24 @@ impl Cx<'_> {
         // borrows `self`, which conflicts with `self.thing.bar(..)`'s `&mut` (nll/issue-51268.rs). A unique borrow
         // through a `&mut` variable (`|| self.n += 1`) stays of `*self`: it needs no `mut self`. In a closure's body,
         // a variable the closure holds by reference is `*x` of its reference (nll/issue-40510-4.rs))
-        if self.prog.edition < 2021 {
+        if self.edition() < 2021 {
             let base = self.bk.locals[l as usize].via_ref as usize;
+            // Merge reads into a unique reborrow when the closure also writes through the reference.
+            // Otherwise a shorter read of the binding takes precedence and is mistaken for a mutable borrow of it.
+            let reborrow = matches!(t, Ty::Ref(true, _))
+                && paths.iter().any(|(p, _, mode, _)| p.local == l && *mode == CapMode::RefMut && p.proj.get(base) == Some(&Proj::Deref(false)))
+                && !muts.iter().chain(&calls).any(|p| p.local == l && p.proj.len() <= base);
             for (p, pt, mode, _) in &mut paths {
                 if p.local != l || p.proj.len() < base || (base == 1 && p.proj[0] != Proj::Deref(false)) {
                     continue;
                 }
-                let uniq = (*mode == CapMode::RefMut && p.proj.get(base) == Some(&Proj::Deref(false))) as usize;
-                if p.proj.len() > base + uniq {
-                    p.proj.truncate(base + uniq);
-                    *pt = match (uniq, t) {
-                        (0, _) => Some(t),
-                        (_, Ty::Ref(_, i)) => Some(*i),
-                        _ => None,
-                    };
+                if reborrow && matches!(*mode, CapMode::Ref | CapMode::RefMut) {
+                    p.proj.truncate(base);
+                    p.proj.push(Proj::Deref(false));
+                    *pt = if let Ty::Ref(_, inner) = t { Some(*inner) } else { None };
+                } else if p.proj.len() > base {
+                    p.proj.truncate(base);
+                    *pt = Some(t);
                 }
             }
         }

@@ -386,12 +386,32 @@ impl std::fmt::Debug for Span {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Path {
     pub global: bool,
+    /// The expansion context of a call that uses this path as its callee.
+    pub call_origin: Option<crate::macro_spans::CallOrigin>,
     pub segs: Vec<Seg>,
     /// The source position of the start of the path (for error locations)
     pub pos: Pos,
+}
+
+impl std::fmt::Debug for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.call_origin {
+            Some(origin) => f.debug_struct("Path")
+                .field("global", &self.global)
+                .field("call_origin", &origin)
+                .field("segs", &self.segs)
+                .field("pos", &self.pos)
+                .finish(),
+            None => f.debug_struct("Path")
+                .field("global", &self.global)
+                .field("segs", &self.segs)
+                .field("pos", &self.pos)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -469,6 +489,51 @@ pub enum Pat {
     Macro(String),
 }
 
+/// The text of an opaque macro group and the origins of tokens reproduced in it.
+#[derive(Clone)]
+pub struct MacroArguments {
+    pub text: String,
+    pub spans: Option<Box<crate::macro_spans::MacroSpans>>,
+}
+
+impl MacroArguments {
+    /// Embed an unchanged fragment of the group in synthesized macro arguments.
+    pub fn rewrap(&self, start: usize, end: usize, before: &str, after: &str) -> Self {
+        let text = format!("{before}{}{after}", &self.text[start..end]);
+        let spans = self.spans.as_deref().map(|source| {
+            let mut mapped = source.reconstructed(0, Vec::new());
+            mapped.copy_into_tail(before.len(), source, start, end - start);
+            Box::new(mapped)
+        });
+        Self { text, spans }
+    }
+}
+
+impl From<String> for MacroArguments {
+    fn from(text: String) -> Self {
+        Self { text, spans: None }
+    }
+}
+
+impl std::ops::Deref for MacroArguments {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for MacroArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::fmt::Debug for MacroArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.text, f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     Lit(String, Pos),
@@ -504,7 +569,7 @@ pub enum Expr {
     Array(Vec<Expr>),
     Repeat(Box<Expr>, Box<Expr>),
     Struct(Path, Vec<(String, Expr)>, Option<Box<Expr>>),
-    Macro(Path, String, Span),
+    Macro(Path, MacroArguments, Span),
     Try(Box<Expr>),
     Paren(Box<Expr>),
 }
@@ -826,7 +891,7 @@ fn destructure_assign(l: &Expr, r: &Expr, at: Pos) -> Option<Expr> {
     let p = pat(l, &mut n, &mut assigns, at.line as u32)?;
     let mut stmts = vec![Stmt::Let(p, None, Some(r.clone()), None, at)];
     for (place, t) in assigns {
-        let v = Expr::Path(None, Path { global: false, segs: vec![Seg { name: t.clone(), args: Vec::new(), fn_args: None, text: t }], pos: at });
+        let v = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: t.clone(), args: Vec::new(), fn_args: None, text: t }], pos: at });
         stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v)), true));
     }
     Some(Expr::Block(None, false, Block { stmts, spos: Default::default() }))
@@ -947,8 +1012,9 @@ pub struct ParsedParens {
     pub patterns: Vec<usize>,
 }
 
-pub struct Parser {
+pub struct Parser<'a> {
     parens: Option<Box<ParsedParens>>,
+    macro_spans: Option<(&'a crate::macro_spans::MacroSpans, usize)>,
     /// A macro may capture syntax and discard it. Name resolution, type checks and
     /// contextual diagnostics only apply when the transcriber emits that syntax.
     fragment: bool,
@@ -1057,21 +1123,29 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
-    parse_file_recording(src, None, false).map(|(f, _)| f)
+    parse_file_recording(src, None, false, None).map(|(f, _)| f)
+}
+
+/// Parse a slice of a source with macro span provenance in the full source.
+pub fn parse_file_with_macro_spans(src: &str, spans: &crate::macro_spans::MacroSpans, offset: usize) -> R<File> {
+    parse_file_recording(src, None, false, Some((spans, offset))).map(|(f, _)| f)
 }
 
 pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
-    let (f, parens) = parse_file_recording(src, Some(Box::default()), false)?;
+    let (f, parens) = parse_file_recording(src, Some(Box::default()), false, None)?;
     Ok((f, *parens.unwrap()))
 }
 
 pub(crate) fn validate_disabled_item(src: &str) -> R<()> {
-    parse_file_recording(src, None, true).map(|_| ())
+    parse_file_recording(src, None, true, None).map(|_| ())
 }
 
-fn parse_file_recording(src: &str, parens: Option<Box<ParsedParens>>, fragment: bool) -> R<(File, Option<Box<ParsedParens>>)> {
+fn parse_file_recording(
+    src: &str, parens: Option<Box<ParsedParens>>, fragment: bool,
+    macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>,
+) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1092,7 +1166,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1123,16 +1197,20 @@ pub fn parse_expr(src: &str) -> R<Expr> {
 
 /// Parses an expression. Positions are made relative to base (the source position of the start of src)
 pub fn parse_expr_at(src: &str, base: Pos) -> R<Expr> {
-    parse_expression(src, base, false)
+    parse_expr_at_with_macro_spans(src, base, None)
+}
+
+pub(crate) fn parse_expr_at_with_macro_spans(src: &str, base: Pos, spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
+    parse_expression(src, base, false, spans)
 }
 
 pub(crate) fn valid_expr_fragment(src: &str) -> bool {
-    parse_expression(src, Pos::default(), true).is_ok()
+    parse_expression(src, Pos::default(), true, None).is_ok()
 }
 
-fn parse_expression(src: &str, base: Pos, fragment: bool) -> R<Expr> {
+fn parse_expression(src: &str, base: Pos, fragment: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1146,8 +1224,12 @@ pub fn parse_pat_guard(src: &str) -> Option<(Pat, Option<Expr>)> {
 }
 
 pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
+    parse_pat_guard_at_with_spans(src, base, None)
+}
+
+pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -1173,7 +1255,7 @@ fn fut_output(p: &Path) -> Option<Ty> {
     }
 }
 
-impl Parser {
+impl Parser<'_> {
     /// E0582: a lifetime a binder (`for<'a>`) declares that the bound's result (`-> T`) or an associated type's binding
     /// (`Item = T`) names, but not its inputs (`Fn(..)`'s parameters, the trait's arguments): no type can be it
     fn hr_output_check(&self, binder: &[GArg], p: &Path, at: usize, self_ty: Option<&Ty>) -> R<()> {
@@ -1366,9 +1448,10 @@ impl Parser {
 
     /// Turns a bracket pair (we are at the opening one) into text keeping the original line / column layout, and skips it (for expression macros).
     /// The opening bracket comes first: when re-reading, shifting positions from the opening bracket's position gives the original positions
-    fn group_text_laid_out(&mut self) -> R<String> {
+    fn group_text_laid_out(&mut self) -> R<MacroArguments> {
         let mut depth = 0;
         let mut s = String::new();
+        let mut origins = Vec::new();
         let (mut line, mut col) = match self.tok(0) {
             Some(t) => (t.line, t.col),
             None => return Err(self.err("unclosed delimiter")),
@@ -1409,6 +1492,9 @@ impl Parser {
                 }
             }
             first = false;
+            if let Some((spans, offset)) = self.macro_spans {
+                origins.push((s.len(), spans.at(offset + t.lo as usize)));
+            }
             if t.is_raw() {
                 s.push_str("r#");
                 col += 2;
@@ -1427,7 +1513,9 @@ impl Parser {
                 break;
             }
         }
-        Ok(s)
+        let spans = self.macro_spans.map(|(spans, _)| spans.reconstructed(s.len(), origins))
+            .filter(crate::macro_spans::MacroSpans::has_macro_context).map(Box::new);
+        Ok(MacroArguments { text: s, spans })
     }
 
     fn group_text(&mut self) -> R<String> {
@@ -1671,7 +1759,7 @@ impl Parser {
             if !global && segs.len() >= 3 && segs[0].name == "crate" && segs[0].args.is_empty() && matches!(segs[1].name.as_str(), "std" | "core" | "alloc") {
                 segs.remove(0);
             }
-            return Ok(Path { global: global, segs: segs, pos });
+            return Ok(Path { call_origin: None, global: global, segs: segs, pos });
         }
     }
 
@@ -2032,7 +2120,7 @@ impl Parser {
                 _ => None,
             });
             if let Some(t) = out {
-                return Ok(Ty::Path(None, Path { global: false, segs: vec![Seg { name: "__exr_fut".into(), args: vec![GArg::Ty(t)], fn_args: None, text: String::new() }], pos: self.pos() }));
+                return Ok(Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "__exr_fut".into(), args: vec![GArg::Ty(t)], fn_args: None, text: String::new() }], pos: self.pos() }));
             }
             return Ok(Ty::Dyn(bs));
         }
@@ -2081,7 +2169,7 @@ impl Parser {
             // `<T as Trait>::Name`
             self.i += 1;
             let q = self.ty()?;
-            let mut path = Path { global: false, segs: Vec::new(), pos: self.pos() };
+            let mut path = Path { call_origin: None, global: false, segs: Vec::new(), pos: self.pos() };
             if self.eat_ident("as") {
                 let st = self.i;
                 path = self.path(true)?;
@@ -2235,7 +2323,7 @@ impl Parser {
             let lo = match p {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
-                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
+                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
                 _ => return Err(self.err("bad range pattern")),
             };
             self.i += 3;
@@ -2249,7 +2337,7 @@ impl Parser {
             let lo = match p {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
-                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
+                Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
                 _ => return Ok(p),
             };
             self.i += 2;
@@ -2669,12 +2757,14 @@ impl Parser {
     }
 
     fn postfix_expr(&mut self, ss: bool) -> R<Expr> {
-        let start = self.pos();
+        let first = self.i;
         let e = self.primary_expr(ss)?;
-        self.postfix_rest(e, start)
+        self.postfix_rest(e, first)
     }
 
-    fn postfix_rest(&mut self, e: Expr, start: Pos) -> R<Expr> {
+    fn postfix_rest(&mut self, e: Expr, first: usize) -> R<Expr> {
+        let tok = &self.toks[first];
+        let start = self.shift(tok.line, tok.col);
         let mut e = e;
         loop {
             if self.is_punct("?") {
@@ -2725,6 +2815,18 @@ impl Parser {
                 }
             } else if self.is_open("(") {
                 let args = self.call_args()?;
+                if let Some((spans, offset)) = self.macro_spans {
+                    let mut callee = &mut e;
+                    while let Expr::Paren(inner) = callee {
+                        callee = inner;
+                    }
+                    if let Expr::Path(_, path) = callee {
+                        let start = spans.at(offset + self.toks[first].lo as usize);
+                        let close = spans.at(offset + self.toks[self.i - 1].lo as usize);
+                        let context = start.joined(close);
+                        path.call_origin = Some(crate::macro_spans::CallOrigin { edition: context.edition, external: context.external });
+                    }
+                }
                 e = Expr::Call(Box::new(e), args);
             } else if self.is_open("[") {
                 let at = self.pos();
@@ -3045,7 +3147,7 @@ impl Parser {
                     // `<T>::f` / `<T as Tr>::f`
                     self.i += 1;
                     let q = self.ty()?;
-                    let mut path = Path { global: false, segs: Vec::new(), pos: self.pos() };
+                    let mut path = Path { call_origin: None, global: false, segs: Vec::new(), pos: self.pos() };
                     let mut had_as = None;
                     if self.eat_ident("as") {
                         let st = self.i;
@@ -3091,7 +3193,7 @@ impl Parser {
                         if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty() {
                             let mut segs = qp.segs.clone();
                             segs.extend(path.segs);
-                            return Ok(Expr::Path(None, Path { global: false, segs, pos: qp.pos }));
+                            return Ok(Expr::Path(None, Path { call_origin: None, global: false, segs, pos: qp.pos }));
                         }
                     }
                     return Ok(Expr::Path(Some(Box::new(q)), path));
@@ -3127,9 +3229,9 @@ impl Parser {
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     self.expect_punct("=>")?;
                     let body = if self.blocky_start() {
-                        let start = self.pos();
+                        let first = self.i;
                         let e = self.primary_expr(true)?;
-                        if self.is_punct(".") || self.is_punct("?") { self.postfix_rest(e, start)? } else { e }
+                        if self.is_punct(".") || self.is_punct("?") { self.postfix_rest(e, first)? } else { e }
                     } else {
                         self.expr(true)?
                     };
@@ -3281,7 +3383,7 @@ impl Parser {
                     fs.push((field_name(n), self.expr(true)?));
                 } else {
                     // (shorthand `S { t }`: the local `t`, at the field's name)
-                    let e = Expr::Path(None, Path { global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: String::new() }], pos: at });
+                    let e = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: String::new() }], pos: at });
                     fs.push((field_name(n), e));
                 }
                 if !self.eat_punct(",") {
@@ -3462,13 +3564,14 @@ impl Parser {
         }
         // (a statement starting with `if .. {}` / `match .. {}` / `{ .. }` etc. ends there: the next `*p = 1;` is not made a multiplication)
         if self.blocky_start() {
+            let first = self.i;
             let start = self.pos();
             let e = self.primary_expr(true)?;
             if !(self.is_punct(".") || self.is_punct("?")) {
                 let semi = self.eat_punct(";");
                 return Ok(Stmt::Expr(e, semi));
             }
-            let e = self.postfix_rest(e, start)?;
+            let e = self.postfix_rest(e, first)?;
             // (after the postfix part it is no longer block-like: `unsafe { a.get_unchecked(i) }.shr(n) & 1 != 0`
             //  goes on through casts and binary operators, as in rustc)
             let e = self.bin_continue(e, start)?;
@@ -3528,7 +3631,7 @@ impl Parser {
                 if self.eat_punct(":") {
                     // (`'a: 'b` as the where clause has it)
                     let bs = self.bounds()?;
-                    g.preds.push((Ty::Path(None, Path { global: false, segs: vec![Seg { name: l.clone(), args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
+                    g.preds.push((Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: l.clone(), args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
                 }
                 g.params.push(GParam::Lifetime(l));
             } else if self.eat_ident("const") {
@@ -3647,7 +3750,7 @@ impl Parser {
             if let Some(l) = self.lifetime() {
                 self.expect_punct(":")?;
                 let bs = self.bounds()?;
-                g.preds.push((Ty::Path(None, Path { global: false, segs: vec![Seg { name: l, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
+                g.preds.push((Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: l, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
             } else {
                 let mut binder = vec![];
                 if self.eat_ident("for") {
@@ -3796,7 +3899,7 @@ impl Parser {
                 }
                 if self.eat_ident("self") {
                     r.push_str("self");
-                    let self_path = Ty::Path(None, Path { global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
+                    let self_path = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
                     let mut rt = match by_ref {
                         Some(l) => Ty::Ref(l, m, Box::new(self_path)),
                         None => self_path,
@@ -4318,7 +4421,7 @@ impl Parser {
                 if self.eat_punct(";") {
                     self.init_text = EXTERN_STATIC.to_string();
                     let seg = Seg { name: EXTERN_STATIC.to_string(), args: vec![], fn_args: None, text: EXTERN_STATIC.to_string() };
-                    return Ok(ItemKind::Static(m, n, t, Expr::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() })));
+                    return Ok(ItemKind::Static(m, n, t, Expr::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() })));
                 }
                 self.expect_punct("=")?;
                 let st = self.i;
@@ -4523,7 +4626,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
                 // bounds an associated type of that name too (`T: A<Item: Copy> + B<Item: Clone>`), `<T as Tr>::Item`)
                 let q = match subject {
                     Ty::Path(None, sp) if !sp.global && sp.segs.len() == 1 && sp.segs[0].args.is_empty() && !qualified => {
-                        Ty::Path(None, Path { global: false, segs: vec![sp.segs[0].clone(), assoc], pos: Default::default() })
+                        Ty::Path(None, Path { call_origin: None, global: false, segs: vec![sp.segs[0].clone(), assoc], pos: Default::default() })
                     }
                     _ => {
                         let mut qp = p.clone();
@@ -4541,7 +4644,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
     let mut extra = vec![];
     for gp in g.params.iter_mut() {
         if let GParam::Ty(n, bs, _) = gp {
-            let subject = Ty::Path(None, Path { global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
+            let subject = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
             split(&subject, bs, &mut extra, 0);
         }
     }

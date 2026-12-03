@@ -180,7 +180,7 @@ fn ident(p: &Path) -> Option<&str> {
 }
 
 fn path1(name: &str) -> Path {
-    Path { global: false, segs: vec![seg(name)], pos: Default::default() }
+    Path { call_origin: None, global: false, segs: vec![seg(name)], pos: Default::default() }
 }
 
 fn seg(name: &str) -> crate::parse::Seg {
@@ -208,7 +208,7 @@ pub fn ufcs_ref_recv(a0: &Expr, kind: Option<bool>) -> Expr {
 pub fn flatten_into_iter(recv: &Expr, s: &str) -> Expr {
     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
     let segs = vec![seg(s), seg("into_iter")];
-    let f = Expr::Path(None, crate::parse::Path { global: false, segs, pos: Default::default() });
+    let f = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs, pos: Default::default() });
     mcall(mcall(recv.clone(), "map", vec![f]), "flatten", vec![])
 }
 
@@ -253,6 +253,7 @@ enum ExpectedSite {
 }
 
 struct Inf<'p> {
+    edition: u16,
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
@@ -404,6 +405,7 @@ fn infer_block(
     ordered_arguments: bool,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
+    let edition = root.map_or(prog.edition, |(id, _)| prog.edition_of_fn(id));
     // (the targets of the `AsRef<X>` / `AsMut<X>` bounds; a bound is squeezed of white space only when it is one)
     let (mut asref, mut asmut): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut as_targets = |g: &[(String, Vec<String>)]| {
@@ -435,6 +437,7 @@ fn infer_block(
         .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
         .map(|r| r.0);
     let mut s = Inf {
+        edition,
         s: Solver::new(prog, env),
         pending: vec![],
         keep: vec![],
@@ -525,7 +528,7 @@ fn infer_block(
                 let f = crate::parse::parse_file(&format!("type __B = {x};")).ok()?;
                 let Some(crate::parse::ItemKind::Type(_, _, _, Some(t))) = f.items.first().map(|i| &i.kind) else { return None };
                 let ts = crate::ast_types::tysyn(t, None).ok()?;
-                prog.resolve_env(&ts, env).ok().filter(|t| !prog.has_param(*t))
+                prog.resolve_env_edition(&ts, env, edition).ok().filter(|t| !prog.has_param(*t))
             })
             .collect();
         if let ([t], Some(&v)) = (&targets[..], pvars.get(k + recv as usize)) {
@@ -628,7 +631,7 @@ impl Inf<'_> {
     /// 書かれた型 (`Self` は env から)
     fn parse_ty(&self, t: &PTy) -> Option<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?;
-        self.prog.resolve_env(&ts, self.env).ok()
+        self.prog.resolve_env_edition(&ts, self.env, self.edition).ok()
     }
 
     fn strip_refs_ty(mut t: Ty) -> Ty {
@@ -798,7 +801,7 @@ impl Inf<'_> {
                 // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
                 GArg::Const(e) => {
                     let syn = crate::ast_types::const_arg_syn(e).ok()?;
-                    ts.push(self.prog.resolve_env(&syn, self.env).ok()?);
+                    ts.push(self.prog.resolve_env_edition(&syn, self.env, self.edition).ok()?);
                 }
                 _ => {}
             }
@@ -893,12 +896,12 @@ impl Inf<'_> {
     }
 
     /// マクロの引数を読む (同じマクロは 1 回だけ。読んだ構文木はコード生成にも渡す)
-    fn macro_args_kept(&mut self, g: &str) -> Option<usize> {
+    fn macro_args_kept(&mut self, g: &crate::parse::MacroArguments) -> Option<usize> {
         let k = g.as_ptr() as usize;
         if let Some(&ki) = self.margs.get(&k) {
             return Some(ki);
         }
-        let args = ast_closure::macro_args_at(g, self.mbase)?;
+        let args = ast_closure::macro_args_in(g, self.mbase)?;
         let ki = self.keep.len();
         self.keep.push(args);
         self.margs.insert(k, ki);
@@ -907,7 +910,7 @@ impl Inf<'_> {
 
     /// Infer each supplied formatting argument once. A named width or precision constrains
     /// its supplied expression to usize, or the captured local when no expression was supplied.
-    fn fmt_width_vars(&mut self, g: &str) {
+    fn fmt_width_vars(&mut self, g: &crate::parse::MacroArguments) {
         let Some(ki) = self.macro_args_kept(g) else { return };
         let mut widths = Vec::new();
         if g.contains(['$', '\\']) {
@@ -2476,7 +2479,7 @@ impl Inf<'_> {
         }
     }
 
-    fn macro_expr(&mut self, p: &Path, g: &str) -> u32 {
+    fn macro_expr(&mut self, p: &Path, g: &crate::parse::MacroArguments) -> u32 {
         // (std's macros by their paths too, `alloc::vec![]` / `std::vec![]` (regex-automata's determinize state))
         let name = match &p.segs[..] {
             [s] => s.name.as_str(),
@@ -2504,7 +2507,7 @@ impl Inf<'_> {
             }
         }
         if name == "dbg" {
-            let Some(xs) = ast_closure::macro_args_at(g, self.mbase) else { return self.var() };
+            let Some(xs) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
             // (`dbg!(a, b)`: the tuple of them)
             if xs.len() > 1 {
                 let base = self.prog.tuple_base(xs.len());
@@ -2523,7 +2526,7 @@ impl Inf<'_> {
         // `for e in try!(path.read_dir().map_err(..))`: vcpkg), recorded by position for the code generator, which
         // lowers it as `e?`)
         if matches!(name, "try" | "r#try") {
-            let Some(x) = ast_closure::macro_args_at(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
+            let Some(x) = ast_closure::macro_args_in(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
             self.pos_record += 1;
             let v = self.expr_kept(Expr::Try(Box::new(x)), false);
             self.pos_record -= 1;
@@ -2533,7 +2536,7 @@ impl Inf<'_> {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
             if !self.margs.contains_key(&k) {
-                if let Some((x, _, _)) = ast_closure::matches_parts(g, self.mbase) {
+                if let Some((x, _, _)) = ast_closure::matches_parts_in(g, self.mbase) {
                     let ki = self.keep.len();
                     self.keep.push(vec![x]);
                     self.margs.insert(k, ki);
@@ -2595,7 +2598,7 @@ impl Inf<'_> {
             let el = self.var();
             let key = g.as_ptr() as usize;
             if !self.margs.contains_key(&key) {
-                if let Some(body) = ast_closure::vec_body_at(g, self.mbase) {
+                if let Some(body) = ast_closure::vec_body_in(g, self.mbase) {
                     self.margs.insert(key, self.keep.len());
                     self.keep.push(vec![body]);
                 }
@@ -2945,7 +2948,7 @@ impl Inf<'_> {
         // make, `Clone::clone(&x)` (#153))
         if let Expr::Path(None, p) = f {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 // (kept to the end of the inference: the call records its callee's address, read after it)
                 let ki = self.keep.len();
                 self.keep.push(vec![tail]);
@@ -3097,7 +3100,7 @@ impl Inf<'_> {
                 let ty: Option<PTy> = match q {
                     Some(t) => Some((**t).clone()),
                     None if rest.len() == 2 && rest[0].name != "Default" => {
-                        Some(PTy::Path(None, Path { global: false, segs: vec![rest[0].clone()], pos: Default::default() }))
+                        Some(PTy::Path(None, Path { call_origin: None, global: false, segs: vec![rest[0].clone()], pos: Default::default() }))
                     }
                     None => None,
                 };

@@ -149,16 +149,23 @@ fn split_diff(old: &str, items: &[SrcItem], new: &str) -> Option<Vec<SrcItem>> {
 /// cfg: the settings for evaluating `#[cfg(..)]` in the macro expansions
 /// The fourth return value is the first line of the prelude (line in the prelude = line of the joined source - this)
 pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, cache: &mut FrontMemo) -> R<(String, Vec<SrcItem>, usize, usize)> {
+    with_prelude_with_spans(src, crates, fix, cfg, cache, None)
+}
+
+pub fn with_prelude_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, cache: &mut FrontMemo,
+    mut spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> R<(String, Vec<SrcItem>, usize, usize)> {
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
     let renamed = crate::prep::std_renames(src);
     let src: &str = renamed.as_deref().unwrap_or(src);
     // (the source before prep flattens its modules: their names)
     let orig = src;
-    let pre = crate::prep::prep(src, crates, fix, cfg, &mut cache.prep)?;
+    let pre = crate::prep::prep_with_spans(src, crates, fix, cfg, &mut cache.prep, spans.as_deref_mut())?;
     tm.lap("prep", String::new());
     let mut items = split_inc(&pre, &mut cache.split)?;
     // (the program's types named as the prelude's: renamed, and split again)
-    let pre = match crate::prelude::rename_user_collisions(&pre, &items, orig, crates) {
+    let pre = match crate::prelude::rename_user_collisions_with_spans(&pre, &items, orig, crates, spans.as_deref_mut()) {
         Some(r) => {
             items = split_inc(&r, &mut cache.split)?;
             r
@@ -168,7 +175,7 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
     let defined = crate::prelude::shadowed_defs(&pre, &items);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed(&pre, &defined, orig, crates);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed_with_spans(&pre, &defined, orig, crates, spans);
     if let Some(r) = &to_shadowed {
         items = split_inc(r, &mut cache.split)?;
     }

@@ -112,6 +112,10 @@ const PRIM_UNARY: &[&str] = &[
 ];
 
 pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
+    rewrite_ctor_values_with_spans(src, has_paths, None)
+}
+
+pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
     let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct");
@@ -329,6 +333,9 @@ pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     }
     if repl.is_empty() {
         return None;
+    }
+    if let Some(spans) = spans {
+        spans.rewrite(repl.iter().map(|(start, end, text)| (*start, *end, text.len())));
     }
     let mut out = String::with_capacity(src.len() + repl.len() * 16);
     let mut at = 0;

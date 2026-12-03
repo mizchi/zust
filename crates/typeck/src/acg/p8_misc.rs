@@ -807,7 +807,7 @@ impl Cx<'_> {
         let mut path = path.clone();
         if let Some(q) = stripped {
             let k = path.segs.len() - q.segs.len();
-            path = crate::parse::Path { global: false, segs: path.segs[k..].to_vec(), pos: Default::default() };
+            path = crate::parse::Path { call_origin: None, global: false, segs: path.segs[k..].to_vec(), pos: Default::default() };
         }
         let path = &path;
         let t = if let Some(q) = qself {
@@ -820,7 +820,7 @@ impl Cx<'_> {
                     // (with its arguments: `B::<5>::default()` of `struct B<const N: usize = 3>` is a B<5>. One with
                     // holes, `Vec::<_>::default()`, is the expected type)
                     let seg = &path.segs[0];
-                    let ty = crate::parse::Ty::Path(None, crate::parse::Path { global: false, segs: vec![seg.clone()], pos: Default::default() });
+                    let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg.clone()], pos: Default::default() });
                     // Just the name of a generic type (`Vec::default()`): from the expected type
                     // (also generic aliases `FxMap::default()`)
                     let from_exp = || {
