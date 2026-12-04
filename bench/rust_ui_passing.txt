@@ -2080,6 +2080,7 @@ check-pass	consts/const-eval/simple_with_undef.rs
 compile-fail	consts/const-eval/size-of-t.rs
 check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
+compile-fail	consts/const-eval/union_promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs
 run-pass	consts/const-eval/variance-const-eval-cycle.rs
 run-pass	consts/const-eval/write-to-uninhabited-enum-variant.rs

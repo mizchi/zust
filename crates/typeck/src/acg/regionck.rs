@@ -3230,10 +3230,17 @@ impl Cx<'_> {
                 Expr::Path(_, p) => p.segs.last().is_none_or(|s| !matches!(s.name.as_str(), "null" | "null_mut" | "size_of" | "align_of" | "max_value" | "min_value" | "new" | "from_secs" | "from_millis" | "from_micros" | "from_nanos")),
                 _ => true,
             },
-            Expr::Binary(op, a, b, _) => self.not_const(a) || self.not_const(b) || (matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && (ptr_cast(a) || ptr_cast(b))),
+            Expr::Binary(op, a, b, _) => self.not_const(a) || self.not_const(b)
+                || (matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && (ptr_cast(a) || ptr_cast(b)))
+                || (super::promotable_int_op(op) && [a, b].iter().any(|x| {
+                    self.peek(x).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Struct(_)))
+                })),
             Expr::Unary(op, x, _) => op == "*" || self.not_const(x),
             Expr::Cast(x, to) => self.not_const(x) || (matches!(**to, crate::parse::Ty::Path(..)) && ptr_cast(x)),
-            Expr::Field(x, _, _) => self.not_const(x),
+            Expr::Field(x, _, _) => self.not_const(x) || self.peek(x).is_some_and(|ty| {
+                matches!(self.strip_refs(ty), Ty::Struct(sid)
+                    if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name))
+            }),
             Expr::Block(None, _, b) if b.stmts.len() == 1 => matches!(&b.stmts[0], Stmt::Expr(t, false) if self.not_const(t)),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(|x| self.not_const(x)),
             // (`[x; 2]` of a local x: a temporary, `&[x; 2]` returned is E0515. Not `[x; 0]`, an empty array rustc

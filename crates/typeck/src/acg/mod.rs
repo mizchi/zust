@@ -1701,7 +1701,9 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         // (a string literal too: its data and the pointer to it are both static data, `&["a", "b"]`)
         Expr::Lit(..) => true,
         Expr::Paren(p) => is_promotable(cx, p),
-        Expr::Unary(op, x, _) => op == "-" && is_promotable(cx, x),
+        Expr::Unary(op, x, _) => matches!(op.as_str(), "-" | "!") && is_promotable(cx, x),
+        Expr::Binary(op, a, b, _) if promotable_int_op(op) => is_promotable(cx, a) && is_promotable(cx, b),
+        Expr::Cast(x, t) if promotable_int_cast(t) => is_promotable(cx, x),
         Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| is_promotable(cx, &f.1)),
         Expr::Tuple(t) => t.iter().all(|x| is_promotable(cx, x)),
         Expr::Array(a) => a.iter().all(|x| is_promotable(cx, x)),
@@ -1721,11 +1723,31 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         // (a fn by its name too, where no local has it: `Vtable { clone: static_clone }`, a table of fn pointers)
         Expr::Path(q, p) => {
             cx.const_of(e).is_some()
+                || (q.is_none() && promotable_int_const(p).is_some())
                 || ((cx.prog.variant_by_p(&PPath::of(p), cx.self_sid).is_some() || (q.is_none() && cx.prog.fn_by_p(&PPath::of(p), cx.self_sid).is_some()))
                     && ident_of(p).is_none_or(|i| cx.lookup(i).is_none()))
         }
         _ => false,
     }
+}
+
+fn promotable_int_op(op: &str) -> bool {
+    matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
+}
+
+fn promotable_int_cast(t: &crate::parse::Ty) -> bool {
+    matches!(t, crate::parse::Ty::Path(None, p)
+        if ident_of(p).and_then(Ty::prim).is_some_and(Ty::is_int) && !p.global && p.segs[0].args.is_empty())
+}
+
+fn promotable_int_const(p: &Path) -> Option<Ty> {
+    let [owner, name] = p.segs.as_slice() else { return None; };
+    if p.global || !owner.args.is_empty() || !name.args.is_empty() {
+        return None;
+    }
+    let ty = Ty::prim(&owner.name).filter(|t| t.is_int())?;
+    crate::program::prim_assoc_const(ty, &name.name)?;
+    Some(if name.name == "BITS" { Ty::U32 } else { ty })
 }
 
 /// A repeat expression's length that is a constant: a literal or a constant's name (`[0; 16]`, `[0; Group::WIDTH]`)

@@ -2872,6 +2872,19 @@ impl Cx<'_> {
                 Expr::Lit(l, _) => self.lit_mismatch(l, true, t) || self.promote_blocked(t),
                 x => self.promote_blocked_at(x, t, depth + 1, in_const),
             },
+            (Expr::Unary(op, x, _), t) if op == "!" && (t.is_int() || t == Ty::Bool) => {
+                self.promote_scalar_operand_blocked(x, t, depth, in_const)
+            }
+            (Expr::Binary(op, a, b, _), t) if t.is_int() && promotable_int_op(op) => {
+                let right = self.own_ty(b).filter(|ty| ty.is_int()).unwrap_or(t);
+                let right = if matches!(op.as_str(), "<<" | ">>") { right } else { t };
+                self.promote_scalar_operand_blocked(a, t, depth, in_const)
+                    || self.promote_scalar_operand_blocked(b, right, depth, in_const)
+            }
+            (Expr::Cast(x, to), t) if t.is_int() && promotable_int_cast(to) => {
+                let from = self.own_ty(x).unwrap_or(Ty::I32);
+                self.promote_scalar_operand_blocked(x, from, depth, in_const)
+            }
             (Expr::Array(xs), Ty::Array(et, n)) => xs.len() != n as usize || xs.iter().any(|x| self.promote_blocked_at(x, *et, depth + 1, in_const)),
             (Expr::Array(xs), Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_at(x, *et, depth + 1, in_const)),
             (Expr::Array(_), _) => true,
@@ -2958,6 +2971,28 @@ impl Cx<'_> {
             },
             _ => self.promote_blocked(t),
         }
+    }
+
+    /// A primitive operand whose value the constant evaluator can read without consulting this frame.
+    fn promote_scalar_operand_blocked(&self, e: &Expr, t: Ty, depth: u32, in_const: bool) -> bool {
+        let e = strip_paren(e);
+        if !(t.is_int() || matches!(t, Ty::Bool | Ty::Char))
+            || self.own_ty(e).is_some_and(|actual| actual != t && !has_hole(self.prog, actual))
+        {
+            return true;
+        }
+        if let Expr::Path(None, p) = e {
+            return !matches!(promotable_int_const(p), Some(ty) if ty == t)
+                && (ident_of(p).is_some_and(|name| self.lookup(name).is_some())
+                    || self.const_of(e).is_none_or(|ci| {
+                        let c = &self.prog.consts[ci as usize];
+                        c.stat.is_some() || c.ty != t
+                    }));
+        }
+        if !matches!(e, Expr::Lit(..) | Expr::Cast(..) | Expr::Unary(..) | Expr::Binary(..)) {
+            return true;
+        }
+        self.promote_blocked_at(e, t, depth + 1, in_const)
     }
 
     /// The literal l (negated when neg) is not of type t, or is past it: the lowering's mismatch or its
@@ -3055,7 +3090,9 @@ impl Cx<'_> {
         match e {
             Expr::Lit(..) => is_promotable(self, e),
             Expr::Paren(x) => self.const_pure(x, depth),
-            Expr::Unary(op, x, _) => op == "-" && self.const_pure(x, depth),
+            Expr::Unary(op, x, _) => matches!(op.as_str(), "-" | "!") && self.const_pure(x, depth),
+            Expr::Binary(op, a, b, _) if promotable_int_op(op) => self.const_pure(a, depth) && self.const_pure(b, depth),
+            Expr::Cast(x, t) if promotable_int_cast(t) => self.const_pure(x, depth),
             Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| self.const_pure(&f.1, depth)),
             Expr::Tuple(t) | Expr::Array(t) => t.iter().all(|x| self.const_pure(x, depth)),
             // (`[Tag::EMPTY; 16]`, hashbrown's `static_empty` (`&ALIGNED_TAGS.tags`, borrowed out of the constant): a
@@ -3347,6 +3384,12 @@ impl Cx<'_> {
             if let Some(re) = re {
                 let ne = self.keep_expr(Expr::Ref(false, Box::new(re)));
                 return self.expr(ne, expected);
+            }
+            if let Expr::Path(None, p) = strip_paren(rexpr)
+                && let Some(ty) = promotable_int_const(p)
+                && let Some(reference) = self.promote(rexpr, Some(ty))
+            {
+                return Ok(reference);
             }
         }
         // `&*x` / `&mut *x` with x a fat pointer (`&[T]`, `&str`, `Box<dyn Tr>` ..): the reborrow is x's value itself
