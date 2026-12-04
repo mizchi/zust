@@ -12147,6 +12147,37 @@ impl<T> Debug for RangeInclusive<T> {
     }
 }
 
+impl<T: Debug> Debug for RangeFrom<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.start, f);
+        f.buf.push_str("..");
+        Ok(())
+    }
+}
+
+impl Debug for RangeFull {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("..");
+        Ok(())
+    }
+}
+
+impl<T: Debug> Debug for RangeTo<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("..");
+        __exr_debug(&self.end, f);
+        Ok(())
+    }
+}
+
+impl<T: Debug> Debug for RangeToInclusive<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("..=");
+        __exr_debug(&self.end, f);
+        Ok(())
+    }
+}
+
 impl<T: ?Sized> Debug for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.as_ref(), f);
