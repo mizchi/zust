@@ -12174,8 +12174,11 @@ impl<T> __RcWeak<T> {
     pub fn new() -> __RcWeak<T> {
         __RcWeak { p: 18446744073709551615usize as *mut T }
     }
-    pub fn default() -> __RcWeak<T> {
-        __RcWeak { p: 18446744073709551615usize as *mut T }
+}
+
+impl<T> Default for __RcWeak<T> {
+    fn default() -> __RcWeak<T> {
+        __RcWeak::new()
     }
 }
 
@@ -12273,8 +12276,11 @@ impl<T> __ArcWeak<T> {
     pub fn new() -> __ArcWeak<T> {
         __ArcWeak { p: 18446744073709551615usize as *mut T }
     }
-    pub fn default() -> __ArcWeak<T> {
-        __ArcWeak { p: 18446744073709551615usize as *mut T }
+}
+
+impl<T> Default for __ArcWeak<T> {
+    fn default() -> __ArcWeak<T> {
+        __ArcWeak::new()
     }
 }
 

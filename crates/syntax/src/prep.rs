@@ -1352,9 +1352,8 @@ pub fn std_renames(src: &str) -> Option<String> {
         // holds for every one the scans below take): those read the whole source several times, for a program that
         // has the name only otherwise (`Write` a variant, and `fmt` a module). A macro's expansion writes the path
         // spaced, `core :: fmt :: Write`: a crate's (build_workspace) is expanded before this rename (#264))
-        let (m_path, m_spaced) = (format!("{m}::"), format!("{m} :: "));
         let has_imports = imports_from(src, m, name);
-        if !src.contains(&format!("{m_path}{name}")) && !src.contains(&format!("{m_spaced}{name}")) && !has_imports {
+        if !crate::lexer::may_have_module_function(src, m, name) && !has_imports {
             continue;
         }
         let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
@@ -1375,7 +1374,6 @@ pub fn std_renames(src: &str) -> Option<String> {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
-            let after_m = cur[..at].ends_with(&m_path) || cur[..at].ends_with(&m_spaced);
             out.push_str(&cur[i..at]);
             // All replacements preserve byte offsets. The lexer excludes comments and literal contents.
             let token = || {
@@ -1385,7 +1383,14 @@ pub fn std_renames(src: &str) -> Option<String> {
             };
             let rename = word && scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
                 .unwrap_or_else(|| {
-                    if after_m {
+                    let follows_module = token().is_some_and(|(t, k)| {
+                        if k < 3 || t[k - 3].0 != 0 || &src[t[k - 2].1..t[k - 1].2] != "::" {
+                            return false;
+                        }
+                        let spelled = &src[t[k - 3].1..t[k - 3].2];
+                        spelled.strip_prefix("r#").unwrap_or(spelled) == m
+                    });
+                    if follows_module {
                         token().is_some_and(|(t, k)| {
                             let (start, absolute) = qualified_path_start(src, t, k);
                             absolute || scoped.as_ref().is_none_or(|sc| {

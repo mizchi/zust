@@ -45,7 +45,26 @@ fn inner() -> u8 {
     w.0
 }
 fn main() {
+    spaced::check();
     let mut u = Up(String::new());
     write!(u, "ab{}", 1).unwrap();
     println!("{} {} {} {} {}", u.0, a::mk().0, b::Write::write(&4u8), b::local(), inner());
+}
+
+
+mod spaced {
+    struct Sink(String);
+
+    impl std::fmt ::Write for Sink {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            self.0.push_str(value);
+            Ok(())
+        }
+    }
+
+    pub fn check() {
+        let mut sink = Sink(String::new());
+        std::fmt ::Write::write_str(&mut sink, "text").unwrap();
+        assert_eq!(sink.0, "text");
+    }
 }
