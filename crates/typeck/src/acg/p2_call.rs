@@ -1979,12 +1979,19 @@ impl Cx<'_> {
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
         // (not where Program::prim_probe found the number's own method first, #360)
         if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| !prim_own) {
-            let pt = self.peek(recv);
+            let pt = self.peek(recv).or_else(|| {
+                let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
+                (!sig.is_generic() && !sig.is_unsafe && !sig.is_extern).then(|| {
+                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }))
+                })
+            });
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
+            let scalar = |t: Ty| prim(t) || matches!(t, Ty::Fn(_));
             // (or the reference's own impl, `impl Tr for &u8` (`u8::__ref_m`): rustc's probe takes the receiver's type
             // as it is first)
             let own = match pt.map(|t| self.strip_refs(t)) {
                 Some(Ty::Struct(sid)) => self.prog.self_method(sid, method).is_some(),
+                Some(t @ Ty::Fn(_)) => self.prog.prim_method(t, method).is_some_and(|id| id != bid),
                 _ => false,
             } || matches!(pt, Some(Ty::Ref(_, i)) if (prim(*i) || *i == Ty::Str) && self.prog.index.contains_key(&format!("{}::__ref_{method}", self.prog.tn(*i))))
                 // (and a number's own impl, `impl MaybeIntoWasmAbi for u32` beside `impl<T: OptionIntoWasmAbi> .. for T`)
@@ -2001,19 +2008,23 @@ impl Cx<'_> {
             let str_self = matches!(bsig.params.first(), Some(Ty::Ref(m, Ty::Param(k)))
                 if (!m || matches!(pt, Some(Ty::Ref(true, _))))
                     && prog.fn_maybe_unsized.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize))));
-            let extra = |t: Ty| (prim(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self)) && holds(t);
+            let extra = |t: Ty| (scalar(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self)) && holds(t);
             let to_prim = matches!(pt, Some(Ty::Ref(_, i)) if extra(*i));
             // (not a `&str` / `&mut str` the impl's bounds do not hold of when str has an impl of its own, zeroize's
             // `impl Zeroize for str` beside `impl<Z: DefaultIsZeroes> Zeroize for Z`: rustc's probe goes on to the str)
             let str_own = |t: Ty| !holds(t) && prog.index.get(&format!("str::{method}")).is_some_and(|&i| i != bid);
             // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value)
-            if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| prim(t) && holds(t)) {
+            if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| scalar(t) && holds(t)) {
                 let by_mut = paren(Expr::Ref(true, Box::new(Expr::clone(recv))));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_mut), method.to_string(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
             // (a number's only when the blanket impl's bounds hold of it)
-            if !own && pt.is_some_and(|t| (prim(t) && holds(t)) || (matches!(t, Ty::Ref(_, Ty::Str)) && !str_own(t)) || (t == Ty::Unit && holds(t))) || (!own && to_prim) {
+            if !own && pt.is_some_and(|t| (scalar(t) && holds(t)) || (matches!(t, Ty::Ref(_, Ty::Str)) && !str_own(t)) || (t == Ty::Unit && holds(t))) || (!own && to_prim) {
+                // A blanket method can still require a trait implemented by function pointers only.
+                if let Some(ft @ Ty::Fn(_)) = pt && self.fn_item(strip_paren(recv)).is_some() {
+                    self.fn_item_method_error(bid, ft, method)?;
+                }
                 // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for any method)
                 self.check_unsafe_call(bid, msp.start)?;
                 let (v, t) = self.expr(recv, None)?;
@@ -2499,7 +2510,13 @@ impl Cx<'_> {
         // (`f.m()` with f a fn pointer and `impl Tr for fn(..)`: the `__fnptr` method whose self type is f's)
         // (or with f a `&[T; N]` / `&[T]` and `impl<T> Tr for &[T; N]`: the method of that impl)
         let ref_seq = |t: Ty| matches!(t, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_)) | Ty::Array(..));
-        if let Some(ft) = local_ty.filter(|&t| ref_seq(t)).or_else(|| self.peek(recv)).filter(|&t| matches!(t, Ty::Fn(_) | Ty::Ptr(..)) || ref_seq(t)) {
+        if let Some(recv_ty) = local_ty.filter(|&t| ref_seq(t)).or_else(|| self.peek(recv)).filter(|&t| {
+            matches!(self.strip_refs(t), Ty::Fn(_)) || matches!(t, Ty::Ptr(..)) || ref_seq(t)
+        }) {
+            let ft = match self.strip_refs(recv_ty) {
+                t @ Ty::Fn(_) => t,
+                _ => recv_ty,
+            };
             let id = self.prog.prim_method(ft, method).filter(|&id| match ft {
                 Ty::Ref(..) if ref_seq(ft) => matches!(self.prog.sigs[id as usize].self_ty, Some(Ty::Ref(..))),
                 // (a by-value impl for arrays: `impl<T> Tr for [T; 3]`, whose method takes self)
@@ -2511,6 +2528,24 @@ impl Cx<'_> {
                 // trait, is not its, nor one whose where clause asks a trait only such impls give (rustc's E0599, E0277))
                 if matches!(ft, Ty::Fn(_)) && self.fn_item(strip_paren(recv)).is_some() {
                     self.fn_item_method_error(id, ft, method)?;
+                }
+                if matches!(ft, Ty::Fn(_)) {
+                    let mut value = recv.clone();
+                    let mut ty = recv_ty;
+                    while let Ty::Ref(_, i) = ty {
+                        value = Expr::Unary("*".into(), Box::new(value), msp);
+                        ty = *i;
+                    }
+                    if let Some(Ty::Ref(m, _)) = self.prog.sigs[id as usize].params.first() {
+                        value = Expr::Ref(*m, Box::new(value));
+                        ty = Ty::Ref(*m, intern(ft));
+                    }
+                    let receiver = self.keep_expr(value);
+                    self.check_unsafe_call(id, msp.start)?;
+                    let (v, t) = self.expr(receiver, Some(ty))?;
+                    let Some(v) = v else { return Ok((None, Ty::Never)); };
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    return self.call_fn(id, Some((v, t)), &args, tf, expected, msp.at);
                 }
                 let (v, t) = self.expr(recv, Some(ft))?;
                 let v = v.ok_or("internal: fn pointer without a value")?;
