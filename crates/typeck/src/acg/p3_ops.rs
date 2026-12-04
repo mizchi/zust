@@ -204,7 +204,7 @@ impl Cx<'_> {
     }
 
     /// `a op b` (Expr::Binary) and the compound assignment `a op= b` (Expr::AssignOp)
-    pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>, receiver_first: bool) -> R<V> {
         let (op, left, right, assign) = match e {
             Expr::Binary(op, l, r, _) => (op.as_str(), &**l, &**r, false),
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
@@ -223,7 +223,7 @@ impl Cx<'_> {
                     _ => unreachable!(),
                 };
                 let ne: &Expr = self.keep_expr(ne);
-                return self.binary(ne, expected);
+                return self.binary(ne, expected, receiver_first);
             }
         }
         // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`)
@@ -490,7 +490,7 @@ impl Cx<'_> {
             let generic = lt0.is_some_and(|t| self.env.params.iter().any(|(_, pt)| *pt == t));
             let mut lhs = None;
             let simple = matches!(root, Expr::Path(..) | Expr::Block(..));
-            if plain || generic || lt0.is_none() || !simple {
+            if receiver_first || plain || generic || lt0.is_none() || !simple {
                 let pm = std::mem::replace(&mut self.bk.place_mut, true);
                 let p = self.place(left);
                 self.bk.place_mut = pm;
@@ -498,9 +498,22 @@ impl Cx<'_> {
             }
             let lt1 = lhs.map(|p| p.ty()).or(lt0);
             let rhint = if matches!(op, "<<" | ">>") { self.peek(right) } else { lt1 };
+            let temps = self.bk.call_temps.len();
+            if receiver_first && self.bk_on() {
+                // Reserve the receiver while evaluating the argument. Reads such as `x.add_assign(x)` are allowed.
+                let ev = self.bk_recv_ev(left, Ty::Ref(false, intern(Ty::Unit)), false);
+                if let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev {
+                    self.bk_call_temp(&[borrowck::Src::Loan(*loan)], true);
+                }
+                self.bk_push(ev);
+            }
             // (a literal takes the place's type, whatever type inference recorded for it: `c[0] *= 10` with c a
             // chunk whose element type inference did not reach)
-            let (r, rt) = self.expr(right, rhint.or(lt1)).map_err(|m| self.int_float_op(e, right, m))?;
+            let r = self.expr(right, rhint.or(lt1));
+            if receiver_first {
+                self.bk_call_temps_end(temps);
+            }
+            let (r, rt) = r.map_err(|m| self.int_float_op(e, right, m))?;
             let p = match lhs {
                 Some(p) => p,
                 None => {
@@ -593,6 +606,11 @@ impl Cx<'_> {
         };
         // (string / byte string literals keep their own type (`v == b"crate"`: v's Vec<u8> is not the expected type))
         let lit_str = matches!(strip_paren(right), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::ByteStr(_) | Lit::Str(_))));
+        let rhint = match (op, lt) {
+            ("==" | "!=", Ty::Ref(_, Ty::Array(element, _))) => self.peek(right)
+                .filter(|t| matches!(t, Ty::Ref(_, Ty::Slice(rhs)) if element == rhs)).or(rhint),
+            _ => rhint,
+        };
         let rhint = if lit_str && matches!(self.strip_refs(lt), Ty::Struct(_)) { None } else { rhint.or(Some(lt)) };
         let (r, rt) = self.operand(right, rhint, cmp).map_err(|m| self.int_float_op(e, right, m))?;
         let Some(r) = r else {
@@ -822,6 +840,23 @@ impl Cx<'_> {
             // not called)
             if self.ph_cmp_bound(lt, rt, "PartialEq") {
                 return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
+            }
+            // An array reference and a slice reference compare the lengths and elements.
+            let slice = match (lt, rt) {
+                (Ty::Ref(_, Ty::Array(a, n)), Ty::Ref(_, Ty::Slice(b))) if a == b => {
+                    l = self.make_fat(l, *n as i64);
+                    Some(Ty::Ref(false, intern(Ty::Slice(a))))
+                }
+                (Ty::Ref(_, Ty::Slice(a)), Ty::Ref(_, Ty::Array(b, n))) if a == b => {
+                    r = self.make_fat(r, *n as i64);
+                    Some(Ty::Ref(false, intern(Ty::Slice(a))))
+                }
+                _ => None,
+            };
+            if let Some(t) = slice {
+                let equal = self.eq_at(l, r, t, SP)?;
+                let v = if op == "!=" { self.b.ins().bxor_imm_u(equal, 1) } else { equal };
+                return Ok((Some(v), Ty::Bool));
             }
         }
         // `&a == &b` (a, b structs and so on): peel the references and compare the contents

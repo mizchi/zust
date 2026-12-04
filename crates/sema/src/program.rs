@@ -645,6 +645,14 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
     })
 }
 
+pub fn op_assign_trait_bit(name: &str) -> u16 {
+    const TRAITS: [&str; 10] = [
+        "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
+        "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
+    ];
+    TRAITS.iter().position(|&trait_name| trait_name == name).map_or(0, |index| 1 << index)
+}
+
 /// The methods of a slice (and of a str / number, `make_ascii_*`) that take `&mut self`
 pub const MUT_SLICE_METHODS: &[&str] = &[
     "sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "sort_by_cached_key", "swap", "reverse",
@@ -799,6 +807,8 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
+    /// Standard compound assignment traits imported by the program.
+    pub op_assign_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
@@ -2220,6 +2230,7 @@ impl Program {
             use_names: FxSet::default(),
             std_fn_imports: vec![],
             fmt_imports: 0,
+            op_assign_imports: 0,
             borrow_imported: false,
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
@@ -4265,15 +4276,13 @@ impl Program {
         }
         // (and a blanket impl's `&mut self` method, which a number takes as `(&mut x).zeroize()`: zeroize's `impl<Z:
         // DefaultIsZeroes> Zeroize for Z`)
-        let blanket_mut: Vec<String> = p
-            .blanket
-            .iter()
-            .map(|(n, id)| (n, std::slice::from_ref(id)))
-            .chain(p.blanket_all.iter().map(|(n, ids)| (n, ids.as_slice())))
-            .filter(|(_, ids)| ids.iter().any(|&id| matches!(p.sigs[id as usize].params.first(), Some(Ty::Ref(true, Ty::Param(_))))))
-            .map(|(n, _)| n.clone())
-            .collect();
-        p.prim_mut_methods.extend(blanket_mut);
+        let blankets = p.blanket.iter().map(|(name, id)| (name, std::slice::from_ref(id)));
+        let overloads = p.blanket_all.iter().map(|(name, ids)| (name, ids.as_slice()));
+        for (name, ids) in blankets.chain(overloads) {
+            if ids.iter().any(|&id| matches!(p.sigs[id as usize].params.first(), Some(Ty::Ref(true, Ty::Param(_))))) {
+                p.prim_mut_methods.insert(name.clone());
+            }
+        }
         // (`n.clone_from(&m)` of a number: Clone's default through the prelude's `__exr_clone_from(&mut n, &m)`, which
         // takes the local's address)
         if p.index.contains_key("__exr_clone_from") {
@@ -12336,7 +12345,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
                     let vars = if *s2 { &gs } else { &g };
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
-                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_syn(b, c, sums, user)))
+                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_at(b, c, sums, user, 0, vars)))
                 })
         })
     };
@@ -12348,12 +12357,12 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
 /// program defines with no `impl From<c> for X` (nor an `Into<X>` that could be c's), or a trait the program
 /// declares with no impl that could be c's. Only for c `()`, a number, a tuple or a named type
 fn bound_unmet_syn(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
-    bound_unmet_at(b, c, sums, user, 0)
+    bound_unmet_at(b, c, sums, user, 0, &[])
 }
 
 /// bound_unmet_syn, d impls deep: an impl of the bound's trait for a parameter, `impl<T: CustomToken> Token for T`
 /// (syn), is one for c only when its own bounds can hold for c
-fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> bool {
+fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, vars: &[String]) -> bool {
     // (a type alias is the type it names, `impl Tr for W<Alias>` with `type Alias = S;`: S's impls decide. A generic
     // one, or a chain that does not end, decides nothing)
     let mut c = c;
@@ -12372,7 +12381,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     // it. Not a number, a tuple, a struct or enum of the program's, nor a `Box<dyn Tr>` of a trait of the program's
     // with no supertrait: winnow's `impl Parser for Box<dyn Parser + '_>` beside `impl<F: FnMut(..)> Parser for F`)
     if is_closure_bound(b) {
-        return never_a_closure(c, sums, user.min(sums.len()));
+        return never_a_closure(c, sums, user.min(sums.len()), vars);
     }
     // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
     // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
@@ -12386,7 +12395,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
         syn_unify(st, &gs, c, &[], &mut sub)
             && (d >= 3
                 || !sub.iter().any(|((side, n), (_, t))| {
-                    !*side && s.impl_generics.iter().find(|g| g.0 == *n).is_some_and(|g| g.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, d + 1)))
+                    !*side && s.impl_generics.iter().find(|g| g.0 == *n).is_some_and(|g| g.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, d + 1, vars)))
                 }))
     };
     // (the bound as written, `Into < JsValue >`)
@@ -12432,15 +12441,21 @@ fn is_closure_bound(b: &str) -> bool {
 /// c can meet no `Fn` / `FnMut` / `FnOnce` bound (bound_unmet_at): no closure, fn, reference or pointer, and a `Box`
 /// only of such a type or of a trait object of the program's trait that has no supertrait. Nothing is said when the
 /// program implements the Fn traits itself (`#![feature(fn_traits)]`)
-fn never_a_closure(c: &TySyn, sums: &[Summary], user: usize) -> bool {
+fn never_a_closure(mut c: &TySyn, sums: &[Summary], user: usize, vars: &[String]) -> bool {
     if sums.iter().any(|s| matches!(s.impl_trait.as_deref(), Some("Fn" | "FnMut" | "FnOnce"))) {
         return false;
     }
     let local = |n: &str| sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == n) || s.enums.iter().any(|d| d.0 == n));
+    while let TySyn::App(n, args) = c {
+        if n != "Box" || local(n) {
+            break;
+        }
+        let [inner] = args.as_slice() else { return false };
+        c = inner;
+    }
     match c {
         TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Str | TySyn::Slice(_) | TySyn::Array(..) => true,
-        TySyn::Named(n) => local(n),
-        TySyn::App(n, args) if n == "Box" && !local(n) => args.first().is_some_and(|a| never_a_closure(a, sums, user)),
+        TySyn::Named(n) => !vars.iter().any(|param| param.strip_prefix('?').unwrap_or(param) == n) && local(n),
         TySyn::App(n, _) => local(n),
         TySyn::Dyn(bounds) => {
             let name = bounds.trim_start().split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).next().unwrap_or("");

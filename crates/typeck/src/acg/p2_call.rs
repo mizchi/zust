@@ -2383,20 +2383,20 @@ impl Cx<'_> {
         }
         // (`n.bitand_assign(mask)` with `use core::ops::BitAndAssign`, fixedbitset's: `n &= mask`, the same way)
         if margs.len() == 1 && gargs.is_empty() && method.ends_with("_assign") {
-            let op = match &method[..] {
-                "add_assign" => "+",
-                "sub_assign" => "-",
-                "mul_assign" => "*",
-                "div_assign" => "/",
-                "rem_assign" => "%",
-                "bitand_assign" => "&",
-                "bitor_assign" => "|",
-                "bitxor_assign" => "^",
-                "shl_assign" => "<<",
-                "shr_assign" => ">>",
-                _ => "",
+            let (op, tr) = match &method[..] {
+                "add_assign" => ("+", "AddAssign"),
+                "sub_assign" => ("-", "SubAssign"),
+                "mul_assign" => ("*", "MulAssign"),
+                "div_assign" => ("/", "DivAssign"),
+                "rem_assign" => ("%", "RemAssign"),
+                "bitand_assign" => ("&", "BitAndAssign"),
+                "bitor_assign" => ("|", "BitOrAssign"),
+                "bitxor_assign" => ("^", "BitXorAssign"),
+                "shl_assign" => ("<<", "ShlAssign"),
+                "shr_assign" => (">>", "ShrAssign"),
+                _ => ("", ""),
             };
-            if !op.is_empty() {
+            if self.prog.op_assign_imports & crate::program::op_assign_trait_bit(tr) != 0 {
                 let place = match self.peek(recv) {
                     Some(t) if t.is_int() || t.is_float() => Some((t, (*recv).clone())),
                     Some(Ty::Ref(true, t)) if t.is_int() || t.is_float() => Some((*t, Expr::Unary("*".into(), Box::new(paren((*recv).clone())), crate::parse::Span::default()))),
@@ -2406,7 +2406,8 @@ impl Cx<'_> {
                     if self.prog.prim_self_method(t, method).is_none() {
                         let a = Expr::AssignOp(op.to_string(), Box::new(place), Box::new(paren(margs[0].clone())), msp);
                         let a: &Expr = self.keep_expr(a);
-                        return self.expr(a, expected);
+                        let Expr::AssignOp(_, left, _, _) = a else { unreachable!() };
+                        return self.assign_op(a, left, expected, true);
                     }
                 }
             }
@@ -4154,11 +4155,15 @@ impl Cx<'_> {
     #[inline(never)]
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(rt) = self.peek(recv) else { return Ok(None) };
+        let referent = self.strip_refs(rt);
+        if !matches!(referent, Ty::Struct(_) | Ty::Slice(_) | Ty::Array(..)) {
+            return Ok(None);
+        }
         let want = if matches!(method, "eq" | "ne") { "PartialEq" } else { "PartialOrd" };
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr));
         if named.is_some_and(|tr| tr != want) { return Ok(None); }
         let seq = |t: Ty| matches!(t, Ty::Slice(_) | Ty::Array(..));
-        let sid = match self.strip_refs(rt) {
+        let sid = match referent {
             Ty::Struct(sid) => sid,
             // (a slice or an array with a reference to another: `a.as_slice().eq(b.as_slice())`, fixedbitset's. The
             // comparison checks the elements' PartialEq)

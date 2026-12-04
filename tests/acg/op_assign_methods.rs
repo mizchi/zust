@@ -27,4 +27,9 @@ fn main() {
     f.add_assign(2.0);
     f.mul_assign(2.0);
     println!("{f}");
+
+    let mut words = [7u32, 15];
+    let mut i = 0;
+    words[i].bitand_assign({ i = 1; 5 });
+    println!("{words:?} {i}");
 }

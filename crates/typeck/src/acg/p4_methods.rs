@@ -332,6 +332,9 @@ impl Cx<'_> {
                 let (v, t) = self.expr(&e, None)?;
                 let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
                 let id = self.prog.index[f];
+                if self.prog.sigs[id as usize].is_unsafe {
+                    self.check_unsafe_op(&name, expr_start(mc))?;
+                }
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 return self.call_fn(id, Some((v, t)), &args, None, None, SP).map(Some);
             }
@@ -429,6 +432,9 @@ impl Cx<'_> {
         let vec_slice = matches!(rt, Ty::Struct(sid) if self.vec_fields(sid).is_some() && self.prog.self_method(sid, &name).is_none());
         if let (Some((f, m)), true) = (slice_fn, vec_slice || matches!(rt, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)))) {
             if let Some(&id) = self.prog.index.get(f) {
+                if self.prog.sigs[id as usize].is_unsafe {
+                    self.check_unsafe_op(&name, expr_start(mc))?;
+                }
                 // (E0596: a `&mut self` method of a slice through a `&[T]`, `s.split_at_mut_checked(1)` / `s.sort()`, as
                 // `get_mut`'s)
                 if m && matches!(rt, Ty::Ref(false, Ty::Slice(_))) {
