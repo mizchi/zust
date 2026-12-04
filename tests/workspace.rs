@@ -1308,18 +1308,19 @@ fn items_nested_in_library_fns_have_one_name_in_every_build() {
 
 /// A library's statics that its own compiled code does not name: `pub static` read by its dependents, a private one
 /// and one written in a generic fn's body, which only the instances the dependents make read. They are in the
-/// library's object, once (the counter two crates add to is one)
+/// library's object, once (the counter two crates add to is one). And a format string's capture of a const and a
+/// static written in a fn's body, which take the names the hoisting gives them
 #[test]
 fn library_statics_only_its_dependents_name() {
     let (got, want) = zustc_and_rustc(
         "lib_statics",
         &[
-            ("first.rs", "use std::sync::atomic::{AtomicU32, Ordering};\nstatic BASE: u64 = 3000;\nstatic TABLE: &[u64] = &[1, 20, 300];\npub static PUB: u64 = 11;\npub static NAMES: [&str; 2] = [\"left\", \"right\"];\npub static COUNT: AtomicU32 = AtomicU32::new(5);\npub static UNUSED: AtomicU32 = AtomicU32::new(0);\npub fn g<T: Into<u64>>(x: T) -> u64 {\n    static STEP: u64 = 7;\n    x.into() + BASE + TABLE[1] + STEP\n}\npub fn bump() -> u32 {\n    COUNT.fetch_add(1, Ordering::Relaxed)\n}\n"),
+            ("first.rs", "use std::sync::atomic::{AtomicU32, Ordering};\nstatic BASE: u64 = 3000;\nstatic TABLE: &[u64] = &[1, 20, 300];\npub static PUB: u64 = 11;\npub static NAMES: [&str; 2] = [\"left\", \"right\"];\npub static COUNT: AtomicU32 = AtomicU32::new(5);\npub static UNUSED: AtomicU32 = AtomicU32::new(0);\npub fn g<T: Into<u64>>(x: T) -> u64 {\n    static STEP: u64 = 7;\n    x.into() + BASE + TABLE[1] + STEP\n}\npub fn bump() -> u32 {\n    COUNT.fetch_add(1, Ordering::Relaxed)\n}\npub fn label() -> String {\n    const NAME: &str = \"lib\";\n    static WIDTH: usize = 5;\n    format!(\"{NAME}:{NAME:>WIDTH$}\")\n}\n"),
             ("mid.rs", "pub fn via(x: u8) -> u64 {\n    first::COUNT.fetch_add(10, std::sync::atomic::Ordering::Relaxed);\n    first::g(x) + first::PUB\n}\n"),
-            ("app.rs", "use std::sync::atomic::Ordering;\nfn main() {\n    println!(\"{} {} {} {}\", first::g(2u8), first::PUB, first::NAMES[1], mid::via(1));\n    println!(\"{} {}\", first::bump(), first::COUNT.load(Ordering::Relaxed));\n    println!(\"{}\", std::ptr::eq(&first::PUB, &first::PUB));\n}\n"),
+            ("app.rs", "use std::sync::atomic::Ordering;\nfn main() {\n    println!(\"{} {} {} {}\", first::g(2u8), first::PUB, first::NAMES[1], mid::via(1));\n    println!(\"{} {}\", first::bump(), first::COUNT.load(Ordering::Relaxed));\n    println!(\"{}\", std::ptr::eq(&first::PUB, &first::PUB));\n    println!(\"{}\", first::label());\n}\n"),
             ("ws.txt", "lib first first.rs\nlib mid mid.rs first\nbin app app.rs first mid\n"),
         ],
     );
-    assert_eq!(want, "3029 11 right 3039\n15 16\ntrue\n");
+    assert_eq!(want, "3029 11 right 3039\n15 16\ntrue\nlib:  lib\n");
     assert_eq!(got, want);
 }

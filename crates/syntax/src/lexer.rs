@@ -4905,11 +4905,74 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             Some(st)
         };
+        // (a format string's inline capture of a renamed const or static, `format!("{NAME}")` beside a nested `const
+        // NAME`: it names the item as a path would. Only a name in upper case, as the modules' flattening reads one:
+        // a lower-case capture is far more often a local, which is not seen inside the string. The innermost block's
+        // item, as for a token)
+        let mut captures: Vec<(usize, usize, usize)> = vec![]; // (the name's bytes in the source, renames の番号)
+        for (ri, r) in renames.iter().enumerate() {
+            if rename_ns[ri] == HOIST_NS_TYPE || !r.2.first().is_some_and(u8::is_ascii_uppercase) {
+                continue;
+            }
+            for k in r.0 + 1..r.1 {
+                if toks[k].0 != 2 || s[toks[k].1] != b'"' {
+                    continue;
+                }
+                let lit = tok(k);
+                if lit.len() < r.2.len() + 4 || !format_string_arg(&toks, s, k) {
+                    continue;
+                }
+                let mut i = 0;
+                while i < lit.len() {
+                    if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                        i += 2;
+                        continue;
+                    }
+                    if lit[i] != b'{' {
+                        i += 1;
+                        continue;
+                    }
+                    // (one placeholder: its argument, `{NAME}` / `{NAME:>8}`, and its width and precision by name,
+                    // `{x:>WIDTH$.PREC$}`)
+                    let end = lit[i..].iter().position(|&c| c == b'}').map_or(lit.len(), |e| i + e);
+                    let n = r.2.len();
+                    if lit[i + 1..end].starts_with(&r.2) && (i + 1 + n == end || lit[i + 1 + n] == b':') {
+                        captures.push((toks[k].1 + i + 1, toks[k].1 + i + 1 + n, ri));
+                    }
+                    if let Some(colon) = lit[i..end].iter().position(|&c| c == b':').map(|c| i + c) {
+                        let mut j = colon + 1;
+                        while j + n < end {
+                            if lit[j..].starts_with(&r.2) && lit[j + n] == b'$' && !is_ident_cont(lit[j - 1]) {
+                                captures.push((toks[k].1 + j, toks[k].1 + j + n, ri));
+                                j += n;
+                            }
+                            j += 1;
+                        }
+                    }
+                    i = end;
+                }
+            }
+        }
+        captures.sort_by(|x, y| x.0.cmp(&y.0).then(renames[y.2].0.cmp(&renames[x.2].0)));
+        captures.dedup_by_key(|x| x.0);
+        let mut next_capture = 0;
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::new();
         for &(k, ri) in &at {
             let t = toks[k];
+            while let Some(&(a, b, cri)) = captures.get(next_capture).filter(|c| c.0 < t.1) {
+                next_capture += 1;
+                if a < last {
+                    continue;
+                }
+                out.extend_from_slice(&s[last..a]);
+                out.extend_from_slice(&renames[cri].3);
+                last = b;
+                if spans.is_some() {
+                    edits.push((a, b, renames[cri].3.len()));
+                }
+            }
             if let Some(st) = foreign_decl(k) {
                 out.extend_from_slice(&s[last..toks[st].1]);
                 let attr = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2));
@@ -4935,6 +4998,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             last = t.2;
             if spans.is_some() {
                 edits.push((t.1, t.2, renames[ri].3.len()));
+            }
+        }
+        for &(a, b, cri) in captures.get(next_capture..).unwrap_or(&[]) {
+            if a < last {
+                continue;
+            }
+            out.extend_from_slice(&s[last..a]);
+            out.extend_from_slice(&renames[cri].3);
+            last = b;
+            if spans.is_some() {
+                edits.push((a, b, renames[cri].3.len()));
             }
         }
         out.extend_from_slice(&s[last..]);
