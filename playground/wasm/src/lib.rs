@@ -3,6 +3,8 @@ use std::cell::RefCell;
 use zust_core::session::{Options, Session};
 use zust_ide::navigate::{self, FileIndex};
 
+mod std_completion;
+
 thread_local! {
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -77,7 +79,10 @@ pub extern "C" fn complete(offset: usize) -> i32 {
             return Err("Invalid completion offset".into());
         }
         let index = FileIndex::new(src.to_owned(), vec![]);
-        let (items, incomplete) = PRELUDE_INDEX.with(|prelude| navigate::complete(&[&index, prelude], 0, offset));
+        let (items, incomplete) = PRELUDE_INDEX.with(|prelude| {
+            std_completion::complete(&index, offset, prelude)
+                .unwrap_or_else(|| navigate::complete(&[&index, prelude], 0, offset))
+        });
         let items: Vec<_> = items.into_iter().map(|item| {
             let kind = if item.local {
                 "Variable".into()

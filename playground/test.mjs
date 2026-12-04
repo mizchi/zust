@@ -51,6 +51,23 @@ const member = "struct Counter; impl Counter { fn increment(&self) {} } fn main(
 assert.ok(complete(instance, member, member.length).items.some((item) => item.label === "increment" && item.kind === "Method"));
 const vec = "fn main() { let v: Vec<u32> = Vec::new(); v.pu";
 assert.ok(complete(instance, vec, vec.length).items.some((item) => item.label === "push" && item.kind === "Method"));
+for (const [source, label, kind] of [
+  ["use std::|;\nfn main() {}", "collections", "Module"],
+  ["use std::coll|", "collections", "Module"],
+  ["use std::collections::BinaryH|eap;", "BinaryHeap", "Struct"],
+  ["use std::collections::{HashMap,\n    VecD|", "VecDeque", "Struct"],
+  ["use std::{cmp::{Rev|}};", "Reverse", "Struct"],
+  ["use std::cmp::Ordering::Le|", "Less", "Variant"],
+  ["use std::collections::binary_heap::Pee|", "PeekMut", "Struct"],
+  ["use std::io::Wri|", "Write", "Trait"],
+  ["mod std { pub struct Local; }\nuse std::Loc|", "Local", "Struct"],
+]) {
+  const cursor = source.indexOf("|");
+  const { items } = complete(instance, source.replace("|", ""), cursor);
+  assert.ok(items.some((item) => item.label === label && item.kind === kind), source);
+}
+const collection = "use std::collections::";
+assert.ok(!complete(instance, collection, collection.length).items.some((item) => item.label === "Reverse"));
 
 assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
   maxOutput: 1,
