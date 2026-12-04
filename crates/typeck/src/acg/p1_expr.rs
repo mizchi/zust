@@ -2896,13 +2896,11 @@ impl Cx<'_> {
                 match *i {
                     // (a trait object of a constant value, `&7u8` as a `&dyn Debug`: the value at its own type, the
                     // evaluator writing its vtable beside it)
-                    Ty::Dyn(_) => {
-                        of_static(None)
-                            || match crate::ast_infer::const_pointee(self.prog, x) {
-                                Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
-                                _ => true,
-                            }
-                    }
+                    Ty::Dyn(_) if of_static(None) => false,
+                    Ty::Dyn(_) => match crate::ast_infer::const_pointee(self.prog, x) {
+                        Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
+                        _ => true,
+                    },
                     i => !of_static(Some(i)) && self.promote_blocked_at(x, i, depth + 1, in_const),
                 }
             }

@@ -31,6 +31,7 @@ fn twice(x: u32) -> u32 { x * 2 }
 const CP: P = P { p: &X, n: 1 };
 const CW: W = W { words: &WORDS, first: &WORDS, name: &NAME };
 const CQ: Q = Q { d: &7u8, n: 2 };
+const Q_FROM_STATIC: Q = Q { d: &X, n: 4 };
 const CS: Shapes = Shapes { a: &Sq(3), b: &Rect(2, 5), show: &"text" };
 const CM: Mixed = Mixed { f: twice, x: &X, d: &(1u8, "t"), s: "s" };
 const NEST: (&P, &Q) = (&CP, &CQ);
@@ -38,6 +39,7 @@ const NEST: (&P, &Q) = (&CP, &CQ);
 fn p() -> &'static P { &CP }
 fn w() -> &'static W { &CW }
 fn q() -> &'static Q { &CQ }
+fn q_from_static() -> &'static Q { &Q_FROM_STATIC }
 fn q_local() -> &'static Q { &Q { d: &[1u16, 2], n: 3 } }
 fn shapes() -> &'static Shapes { &CS }
 fn mixed() -> &'static Mixed { &CM }
@@ -51,7 +53,10 @@ fn clobber() -> u64 {
 
 fn main() {
     let (p, w, q, ql, s, m, n) = (p(), w(), q(), q_local(), shapes(), mixed(), nest());
+    let from_static = q_from_static();
     let c = clobber();
+    assert_eq!(format!("{:?}", from_static.d), "5");
+    assert_eq!(from_static.n, 4);
     println!("{} {} {}", p.p, p.n, std::ptr::eq(p.p, &X));
     println!("{:?} {:?} {} {}", w.words, w.first, w.name, std::ptr::eq(w.words.as_ptr(), WORDS.as_ptr()));
     println!("{:?} {} {:?} {}", q.d, q.n, ql.d, ql.n);
