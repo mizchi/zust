@@ -3589,6 +3589,10 @@ impl Session {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 let tr = tr.rsplit("::").next().unwrap_or(tr).to_string();
                 let Some(bounds) = prog.assoc_bounds.get(&(tr.clone(), n.clone())).cloned() else { continue };
+                // A known sized type satisfies its only bound without instantiating the impl.
+                if bounds.as_slice() == ["Sized"] && !prog.has_param(v) && !prog.maybe_unsized(v) {
+                    continue;
+                }
                 // (nor an impl whose where clause is on another type: the definition may hold its bounds through it,
                 // as the one wasm-bindgen's `#[wasm_bindgen]` writes, `impl<T> IntoJsGeneric for JsOption<T> where
                 // JsOption<T>: JsGeneric { type JsCanon = JsOption<T>; }`, which the placeholders do not assume)
@@ -20710,6 +20714,15 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                         Some(at) => format!("{}:{}", src[..at].matches('\n').count() + 1, at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1),
                         None => format!("{}:1", it.line),
                     };
+                    if let Ty::Param(index) = b {
+                        if let Some((name, bounds)) = sig.generics.get(index as usize) {
+                            if name.starts_with("__impl") && sig.own_unsized.contains(name) {
+                                let mut bounds: Vec<_> = bounds.iter().map(|bound| crate::traits::bound_text(bound)).collect();
+                                bounds.push("?Sized".to_owned());
+                                return Some(format!("{pos}: the size for values of type `impl {}` cannot be known at compilation time (E0277)", bounds.join(" + ")));
+                            }
+                        }
+                    }
                     return Some(format!("{pos}: {}", size_msg(b, &gn)));
                 }
             }

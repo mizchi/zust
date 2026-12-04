@@ -1,0 +1,18 @@
+[package]
+name = "zust-ncspike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+build = "build.rs"
+
+# (not a member of the zust workspace: built by formal/nocompiler/run.sh)
+[workspace]
+
+[dependencies]
+zustc = { path = "../../.." }
+minclif = { path = "../../../crates/minclif" }
+zust-clif = { path = "../../../crates/clif" }
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "riscv64", "arm64"] }
+cranelift-frontend = "0.137"
+object = { version = "0.36", default-features = false, features = ["std", "read_core", "elf", "write"] }

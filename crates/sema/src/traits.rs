@@ -301,6 +301,7 @@ pub fn not_held(t: &str, tr: &str) -> String {
         "Send" => format!("`{t}` cannot be sent between threads safely"),
         "Sync" => format!("`{t}` cannot be shared between threads safely"),
         "Iterator" => format!("`{t}` is not an iterator"),
+        "Sized" => format!("the size for values of type `{t}` cannot be known at compilation time"),
         "Display" | "Debug" => format!("`{t}` doesn't implement `{tr}`"),
         _ => format!("the trait bound `{t}: {}` is not satisfied", bound_text(tr)),
     }
@@ -505,6 +506,14 @@ impl TraitDb {
     /// Bar2<Ok = Self::Ok>` with `type Sibling = Foo2`): `Self` in b is the impl's self type, and its associated types
     /// are normalized by the solver. Some((projection, it, asked)) when a binding is another type (E0271)
     pub fn assoc_bound(&self, p: &Program, t: Ty, b: &str, self_ty: Ty) -> (Ans, Option<(String, Ty, Ty)>) {
+        if b == "Sized" {
+            if p.maybe_unsized(t) {
+                return (Ans::No, None);
+            }
+            if !p.has_param(t) {
+                return (Ans::Yes, None);
+            }
+        }
         let Some(pr) = pred_of(p, t, b, &["Self"]) else { return (Ans::Overflow, None) };
         let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
         let sol = [Some(self_ty)];

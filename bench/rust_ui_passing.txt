@@ -2636,6 +2636,7 @@ check-pass	duplicate/inherent-impls-overlap-check/disjoint-ref-mut-method.rs
 compile-fail	duplicate/multiple-types-with-same-name-and-derive.rs
 compile-fail	dyn-compatibility/almost-supertrait-associated-type.rs
 compile-fail	dyn-compatibility/assoc_type_bounds.rs
+compile-fail	dyn-compatibility/assoc_type_bounds_implicit_sized.rs
 check-pass	dyn-compatibility/assoc_type_bounds_sized.rs
 compile-fail	dyn-compatibility/assoc_type_bounds_sized_others.rs
 check-pass	dyn-compatibility/assoc_type_bounds_sized_unnecessary.rs
@@ -8518,6 +8519,7 @@ compile-fail	tool-attributes/tool-attributes-shadowing.rs
 run-pass	tool-attributes/tool_lints-rpass.rs
 compile-fail	tool-attributes/unknown-tool-name.rs
 check-pass	trait-bounds/anonymous-parameters-13775.rs
+compile-fail	trait-bounds/apit-unsized.rs
 compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
 compile-fail	trait-bounds/false-span-in-trait-bound-label.rs

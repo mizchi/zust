@@ -434,16 +434,20 @@ fn where_types(item: &Item, owner: Option<&Owner>, out: &mut Vec<String>) {
 }
 
 /// The plain trait bounds (one-segment paths without arguments, not `?Sized`) on a struct / enum's parameters
+fn relaxes_sized(bounds: &[Bound]) -> bool {
+    bounds.iter().any(|bound| matches!(bound, Bound::Trait(true, path)
+        if path.segs.last().is_some_and(|seg| seg.name == "Sized")))
+}
+
 /// The type parameters declared `?Sized` (in the parameter list or a where clause)
 fn adt_unsized(g: &Generics) -> Vec<String> {
-    let maybe = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(true, p) if p.segs.last().is_some_and(|s| s.name == "Sized")));
     let mut v: Vec<String> = g.params.iter().filter_map(|p| match p {
-        GParam::Ty(n, bs, _) if maybe(bs) => Some(n.clone()),
+        GParam::Ty(n, bs, _) if relaxes_sized(bs) => Some(n.clone()),
         _ => None,
     }).collect();
     for (t, bs) in &g.preds {
         if let PTy::Path(None, tp) = t {
-            if tp.segs.len() == 1 && maybe(bs) && !v.contains(&tp.segs[0].name) {
+            if tp.segs.len() == 1 && relaxes_sized(bs) && !v.contains(&tp.segs[0].name) {
                 v.push(tp.segs[0].name.clone());
             }
         }
@@ -966,6 +970,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     if let Some(u) = sig.params.iter().map(|(_, t)| t).chain(sig.ret.as_ref()).find_map(|t| unsized_elem_hidden(t, false, false, 0)) {
         return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
     }
+    let mut own_unsized = adt_unsized(&sig.generics);
     let mut lifted_params: Vec<(usize, PTy)> = vec![];
     for (k, (_, t)) in sig.params.iter().enumerate() {
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
@@ -981,6 +986,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         };
         if let PTy::Impl(bs) = inner {
             let g = fresh_impl_name(&generics);
+            if relaxes_sized(bs) {
+                own_unsized.push(g.clone());
+            }
             impl_lts.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((g.clone(), l.clone())) } else { None }));
             generics.push((g.clone(), bound_names(bs)?));
             let n = TySyn::Named(g);
@@ -990,7 +998,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             });
         } else if nested_impl(t) {
             // (`Option<&[impl AsRef<str>]>`: each `impl Trait` inside is a type parameter without a name, too)
-            let lifted = lift_impls(t, &mut generics, &mut impl_lts)?;
+            let lifted = lift_impls(t, &mut generics, &mut impl_lts, &mut own_unsized)?;
             params.push(tysyn(&lifted, self_ty)?);
             lifted_params.push((k, lifted));
         } else {
@@ -1118,7 +1126,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_const,
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
-        own_unsized: adt_unsized(&sig.generics),
+        own_unsized,
         hr_outlives: if HRTB_TEXT.get() { hr_outlives_preds(&sig.generics, owner.and_then(|o| o.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[])) } else { vec![] },
     })
 }
@@ -3021,11 +3029,14 @@ fn fresh_impl_name(generics: &[(String, Vec<String>)]) -> String {
 
 /// t with each `impl Trait` in it replaced by a new type parameter `__implN` (added to generics with its bounds; its
 /// lifetime bounds to lts, `impl Debug + 'static`: (`__implN`, `'static`))
-fn lift_impls(t: &PTy, generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<(String, String)>) -> R<PTy> {
+fn lift_impls(t: &PTy, generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<(String, String)>, unsized_names: &mut Vec<String>) -> R<PTy> {
     use crate::parse::{GArg, Seg};
     Ok(match t {
         PTy::Impl(bs) => {
             let g = fresh_impl_name(generics);
+            if relaxes_sized(bs) {
+                unsized_names.push(g.clone());
+            }
             lts.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((g.clone(), l.clone())) } else { None }));
             generics.push((g.clone(), bound_names(bs)?));
             PTy::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: g.clone(), args: vec![], fn_args: None, text: g }], pos: Default::default() })
@@ -3035,17 +3046,17 @@ fn lift_impls(t: &PTy, generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<
             for s in &mut p.segs {
                 for a in &mut s.args {
                     if let GArg::Ty(x) | GArg::Bind(_, x) = a {
-                        *x = lift_impls(x, generics, lts)?;
+                        *x = lift_impls(x, generics, lts, unsized_names)?;
                     }
                 }
             }
             PTy::Path(q.clone(), p)
         }
-        PTy::Ref(l, m, i) => PTy::Ref(l.clone(), *m, Box::new(lift_impls(i, generics, lts)?)),
-        PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(lift_impls(i, generics, lts)?)),
-        PTy::Slice(i) => PTy::Slice(Box::new(lift_impls(i, generics, lts)?)),
-        PTy::Array(i, n) => PTy::Array(Box::new(lift_impls(i, generics, lts)?), n.clone()),
-        PTy::Tuple(v) => PTy::Tuple(v.iter().map(|x| lift_impls(x, generics, lts)).collect::<R<Vec<_>>>()?),
+        PTy::Ref(l, m, i) => PTy::Ref(l.clone(), *m, Box::new(lift_impls(i, generics, lts, unsized_names)?)),
+        PTy::Ptr(m, i) => PTy::Ptr(*m, Box::new(lift_impls(i, generics, lts, unsized_names)?)),
+        PTy::Slice(i) => PTy::Slice(Box::new(lift_impls(i, generics, lts, unsized_names)?)),
+        PTy::Array(i, n) => PTy::Array(Box::new(lift_impls(i, generics, lts, unsized_names)?), n.clone()),
+        PTy::Tuple(v) => PTy::Tuple(v.iter().map(|x| lift_impls(x, generics, lts, unsized_names)).collect::<R<Vec<_>>>()?),
         t => t.clone(),
     })
 }
@@ -4872,7 +4883,10 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
             // (one without bounds too: a `dyn Tr` must bind every associated type the trait leaves without a
             // default (E0191))
             ItemKind::Type(n, _, bs, None) => {
-                let mut names = if bs.is_empty() { vec![] } else { bound_names(bs)? };
+                let mut names = bound_names(bs)?;
+                if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
+                    names.push("Sized".to_owned());
+                }
                 // (and its lifetime bounds (`type Output: 'a;`): `'static`, or the trait's lifetime parameter by its
                 // place, `'0` for the first (a placeholder's associated type outlives it, regionck))
                 for b in bs {
