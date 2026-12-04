@@ -17,5 +17,8 @@
  {"time": "2026-11-27T11:07:43Z", "commit": "fe0226cc", "label": "OS threads", "detail": "std::thread on pthreads, atomic instructions and futex locks"},
  {"time": "2026-11-28T07:40:17Z", "commit": "ec7f25b4", "label": "KPI ceilings", "detail": "a ceiling per KPI that a pull request may not pass"},
  {"time": "2026-11-29T09:22:52Z", "commit": "c77bcd38", "label": "Crate-level diagnostics", "detail": "zust-analyzer checks a document with its crate, as zago check does"},
- {"time": "2026-11-29T13:02:35Z", "commit": "eb64f044", "label": "Checked types in hover", "detail": "zust-analyzer shows the types zustc's check infers"}
+ {"time": "2026-11-29T13:02:35Z", "commit": "eb64f044", "label": "Checked types in hover", "detail": "zust-analyzer shows the types zustc's check infers"},
+ {"time": "2026-12-03T00:16:09Z", "commit": "05a43d92", "label": "serde and syn check", "detail": "zago check of serde and syn is clean: the first of the named crates (serde, tokio, anyhow, syn, regex)"},
+ {"time": "2026-12-03T20:56:09Z", "commit": "d22e5334", "label": "Playground", "detail": "zustc in the browser, on GitHub Pages"},
+ {"time": "2026-12-04T19:05:24Z", "commit": "70d02d84", "label": "tokio's bodies", "detail": "with std::sync::Weak, zago check of tokio (full) passes its items and reaches its fn bodies"}
 ]
