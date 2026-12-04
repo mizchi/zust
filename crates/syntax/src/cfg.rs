@@ -706,7 +706,7 @@ pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usiz
 
 fn has_extern_crate(src: &str) -> bool {
     let bytes = src.as_bytes();
-    src.contains("crate") && src.match_indices("extern").any(|(at, _)| {
+    src.contains("crate") && src.contains("extern") && src.match_indices("extern").any(|(at, _)| {
         let end = at + "extern".len();
         let next = skip_trivia(bytes, end);
         next > end && bytes[next..].starts_with(b"crate")

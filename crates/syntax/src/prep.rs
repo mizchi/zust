@@ -1353,21 +1353,9 @@ pub fn std_renames(src: &str) -> Option<String> {
         // has the name only otherwise (`Write` a variant, and `fmt` a module). A macro's expansion writes the path
         // spaced, `core :: fmt :: Write`: a crate's (build_workspace) is expanded before this rename (#264))
         let (m_path, m_spaced) = (format!("{m}::"), format!("{m} :: "));
-        if !src.contains(&format!("{m_path}{name}")) && !src.contains(&format!("{m_spaced}{name}")) && !imports_from(src, m, name) {
+        let has_imports = imports_from(src, m, name);
+        if !src.contains(&format!("{m_path}{name}")) && !src.contains(&format!("{m_spaced}{name}")) && !has_imports {
             continue;
-        }
-        let (mut imported, mut other) = (false, false);
-        for st in src.split(';') {
-            // (skip the comment lines and attributes in front: the first `use` follows the file's header)
-            let mut t = st.trim_start();
-            while t.starts_with("//") || t.starts_with("#") {
-                let Some(nl) = t.find('\n') else { break };
-                t = t[nl + 1..].trim_start();
-            }
-            let Some(u) = t.strip_prefix("use ").or_else(|| t.strip_prefix("pub use ")) else { continue };
-            let (from_m, elsewhere) = classify_use(u, m, name, |_| {});
-            imported |= from_m;
-            other |= elsewhere;
         }
         let defined = ["struct", "enum", "trait", "type", "union"].iter().any(|k| {
             let pat = format!("{k} {name}");
@@ -1376,12 +1364,17 @@ pub fn std_renames(src: &str) -> Option<String> {
                 e == b.len() || !is_id(b[e])
             })
         });
-        let bare = imported && !other && !defined;
-        // (when some `use` imports the name from that module, each block's own `use`s decide for it: a fn's
-        // `use std::fmt::Write;` is that fn's, and a module's are that module's (a crate's files, loaded as
-        // `mod name { .. }`). The scan above is the answer only without one: it reads every statement that starts with
-        // `use` alike, wherever it is, and misses one right after `mod name {`)
-        let scoped = (!defined && imports_from(src, m, name)).then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
+        let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
+            let end = at + keyword.len();
+            if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
+                return false;
+            }
+            let tail = src[end..].trim_start();
+            tail.starts_with("/*") || tail.starts_with("//")
+                || tail.strip_prefix(m).is_some_and(|rest| rest.bytes().next().is_none_or(|c| !is_id(c)))
+        }));
+        let scoped = (has_imports || local_module)
+            .then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
         let cur = std::mem::take(&mut out);
         let cb = cur.as_bytes();
         let mut i = 0;
@@ -1390,23 +1383,29 @@ pub fn std_renames(src: &str) -> Option<String> {
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
             let after_m = cur[..at].ends_with(&m_path) || cur[..at].ends_with(&m_spaced);
-            let qualified = cur[..at].ends_with("::") || cur[..at].ends_with(":: ");
             out.push_str(&cur[i..at]);
-            let bare = match &scoped {
-                Some(sc) => sc.bare_at(at),
-                None => bare,
-            };
-            // (only an identifier of the code: not text inside a literal (`"fmt :: Write"`, `r#"fmt::Write"#`,
-            // `b"Write"`) or a comment, which the lexer has no token in, with an import or without one. The source is
-            // tokenized once, for the first name to rename: a rename keeps every length, so src's tokens are cur's)
-            let code = || {
+            // All replacements preserve byte offsets. The lexer excludes comments and literal contents.
+            let token = || {
                 let t = toks.get_or_init(|| crate::lexer::tokenize(b));
                 let k = t.partition_point(|x| x.1 < at);
-                t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at)
+                t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at).then_some((t.as_slice(), k))
             };
-            let rename = scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
-                .unwrap_or_else(|| after_m || bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::") || cur[..at].ends_with("btree_map::")));
-            if word && rename && code() {
+            let rename = word && scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
+                .unwrap_or_else(|| {
+                    if after_m {
+                        token().is_some_and(|(t, k)| {
+                            let (start, absolute) = qualified_path_start(src, t, k);
+                            absolute || scoped.as_ref().is_none_or(|sc| {
+                                let path = t[start..k].iter().step_by(3).map(|&(_, a, b)| &src[a..b]);
+                                !matches!(sc.module_path_at(at, path), Some(ModuleTarget::Local(_)))
+                            })
+                        })
+                    } else {
+                        !defined && !cur[..at].trim_end().ends_with("::")
+                            && scoped.as_ref().is_some_and(|sc| sc.bare_at(at))
+                    }
+                });
+            if rename && token().is_some() {
                 out.push_str(to);
                 changed = true;
             } else {
@@ -1419,9 +1418,25 @@ pub fn std_renames(src: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// The brace blocks of a source and, for each (the root first), whether its own `use`s import a name from module m
-/// and whether they import it from elsewhere
-struct UseScopes {
+/// The first token of an identifier path and whether it starts with `::`.
+fn qualified_path_start(src: &str, toks: &[(u8, usize, usize)], mut k: usize) -> (usize, bool) {
+    while k >= 2 && &src[toks[k - 2].1..toks[k - 1].2] == "::" {
+        if k < 3 || toks[k - 3].0 != 0 {
+            return (k, true);
+        }
+        k -= 3;
+    }
+    (k, false)
+}
+
+#[derive(Clone, Copy)]
+enum ModuleTarget {
+    Local(Option<usize>),
+    Standard,
+}
+
+/// The brace blocks of a source and the module and type bindings visible in each.
+struct UseScopes<'a> {
     /// (start, end, a module's body) of each block, in the order they open
     blocks: Vec<(usize, usize, bool)>,
     /// (from m, from elsewhere), by block: 0 the root, k + 1 the block k
@@ -1430,9 +1445,10 @@ struct UseScopes {
     super_globs: Vec<bool>,
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
+    modules: Vec<(usize, &'a str, ModuleTarget)>,
 }
 
-impl UseScopes {
+impl UseScopes<'_> {
     /// Inside an import, resolve a path segment from its own use-tree path.
     fn rename_in_import(&self, i: usize) -> Option<bool> {
         self.imports.iter().any(|&(start, end)| start <= i && i < end)
@@ -1450,17 +1466,74 @@ impl UseScopes {
         best.map_or(0, |k| k + 1)
     }
 
-    /// The name at byte i is the one module m's: the nearest block around it whose `use`s import the name decides,
-    /// up to the module it is in (a module's body does not see its parent's imports)
+    fn enclosing_blocks(&self, i: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.blocks.iter().enumerate().rev()
+            .filter(move |(_, t)| t.0 < i && i < t.1)
+            .map(|(k, &(_, _, module))| (k + 1, module))
+    }
+
+    fn module_at(&self, slot: usize, name: &str) -> Option<ModuleTarget> {
+        self.modules.iter().find_map(|&(scope, module, target)| {
+            (scope == slot && module == name).then_some(target)
+        })
+    }
+
+    fn relative_module_at(&self, i: usize, name: &str) -> Option<ModuleTarget> {
+        if !self.modules.iter().any(|&(_, module, _)| module == name) {
+            return None;
+        }
+        for (slot, module) in self.enclosing_blocks(i).chain(std::iter::once((0, false))) {
+            if let Some(target) = self.module_at(slot, name) {
+                return Some(target);
+            }
+            if module && !self.super_globs[slot] {
+                break;
+            }
+        }
+        None
+    }
+
+    fn module_path_at<'a>(&self, i: usize, path: impl Iterator<Item = &'a str>) -> Option<ModuleTarget> {
+        let mut path = path.peekable();
+        let root = path.next()?;
+        let mut target = match root {
+            "::" => ModuleTarget::Standard,
+            "crate" => ModuleTarget::Local(Some(0)),
+            "self" | "super" => {
+                let mut modules = self.enclosing_blocks(i).filter_map(|(slot, module)| module.then_some(slot));
+                let current = modules.next().unwrap_or(0);
+                let slot = if root == "self" {
+                    current
+                } else {
+                    let mut parent = modules.next().unwrap_or(0);
+                    while path.next_if_eq(&"super").is_some() {
+                        parent = modules.next().unwrap_or(0);
+                    }
+                    parent
+                };
+                ModuleTarget::Local(Some(slot))
+            }
+            "Self" => ModuleTarget::Local(None),
+            first => self.relative_module_at(i, first)
+                .or_else(|| matches!(first, "std" | "core" | "alloc").then_some(ModuleTarget::Standard))?,
+        };
+        for segment in path {
+            target = match target {
+                ModuleTarget::Local(Some(slot)) => self.module_at(slot, segment)?,
+                _ => return Some(target),
+            };
+        }
+        Some(target)
+    }
+
+    /// Resolve a bare name against the closest block that imports it.
     fn bare_at(&self, i: usize) -> bool {
-        let mut chain: Vec<usize> = self.blocks.iter().enumerate().filter(|(_, t)| t.0 < i && i < t.1).map(|(k, _)| k).collect();
-        chain.sort_by_key(|&k| std::cmp::Reverse(self.blocks[k].0));
-        for k in chain {
-            let (from_m, other) = self.uses[k + 1];
+        for (slot, module) in self.enclosing_blocks(i) {
+            let (from_m, other) = self.uses[slot];
             if from_m || other {
                 return from_m && !other;
             }
-            if self.blocks[k].2 && !self.super_globs[k + 1] {
+            if module && !self.super_globs[slot] {
                 return false;
             }
         }
@@ -1469,10 +1542,8 @@ impl UseScopes {
     }
 }
 
-/// What a `use` tree (the text after `use`, to its `;`) imports of a name: (from module m, from elsewhere), by each leaf's
-/// own path: `std::{fmt, io::Write}` imports io's `Write`; `fmt::*` counts as m's; `Write as W` binds W, not the name,
-/// and `IoWrite as Write` binds the name to another item
-fn classify_use<'a>(u: &'a str, m: &str, name: &str, mut from_module: impl FnMut(&'a str)) -> (bool, bool) {
+/// Expand a `use` tree into the complete path and optional alias for each leaf.
+fn use_leaves(u: &str) -> Vec<(Vec<&str>, Option<&str>)> {
     // (the tokens: identifiers, `::`, `{`, `}`, `,`, `*`)
     let mut toks: Vec<&str> = vec![];
     let b = u.as_bytes();
@@ -1531,7 +1602,7 @@ fn classify_use<'a>(u: &'a str, m: &str, name: &str, mut from_module: impl FnMut
                 if toks[k] == "as" {
                     break;
                 }
-                if toks[k] != "::" {
+                if toks[k] != "::" || path.is_empty() {
                     path.push(toks[k]);
                 }
                 k += 1;
@@ -1564,17 +1635,28 @@ fn classify_use<'a>(u: &'a str, m: &str, name: &str, mut from_module: impl FnMut
         }
     }
     trees(&toks, 0, &[], &mut leaves);
+    leaves
+}
+
+/// What a use tree imports of a name, from the standard module and from elsewhere.
+fn classify_use<'a>(
+    leaves: &[(Vec<&'a str>, Option<&'a str>)],
+    m: &str,
+    name: &str,
+    mut std_path: impl FnMut(&[&str]) -> bool,
+    mut from_module: impl FnMut(&'a str),
+) -> (bool, bool) {
     let (mut from_m, mut other) = (false, false);
-    for (p, alias) in &leaves {
-        for (previous, segment) in p.iter().zip(p.iter().skip(1)) {
-            if *previous == m && *segment == name {
+    for (p, alias) in leaves {
+        for (idx, (previous, segment)) in p.iter().zip(p.iter().skip(1)).enumerate() {
+            if *previous == m && *segment == name && std_path(&p[..=idx]) {
                 from_module(segment);
             }
         }
         // (`Write::{self}` imports `Write`)
         let p = if p.len() > 1 && p.last() == Some(&"self") { &p[..p.len() - 1] } else { &p[..] };
         let Some((&last, pre)) = p.split_last() else { continue };
-        let from = pre.last() == Some(&m);
+        let from = pre.last() == Some(&m) && std_path(pre);
         if last == "*" {
             from_m |= from;
             continue;
@@ -1610,7 +1692,7 @@ fn imports_from(src: &str, m: &str, name: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> UseScopes {
+fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> UseScopes<'a> {
     let b = src.as_bytes();
     let tk = |k: usize| &src[toks[k].1..toks[k].2];
     let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
@@ -1634,7 +1716,9 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
         blocks,
         imports: vec![],
         from_module: vec![],
+        modules: vec![],
     };
+    let mut imports = vec![];
     let mut k = 0;
     while k < toks.len() {
         if toks[k].0 == 0 && tk(k) == "use" {
@@ -1645,21 +1729,49 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
             }
             let end = toks.get(j).map_or(b.len(), |t| t.1);
             let tree = &src[start..end];
+            let at = toks[k].1;
+            let slot = sc.block_at(at);
             sc.imports.push((start, end));
-            let (from_m, elsewhere) = classify_use(tree, m, name, |segment| {
-                sc.from_module.push(segment.as_ptr().addr() - src.as_ptr().addr());
-            });
-            let slot = sc.block_at(toks[k].1);
-            sc.uses[slot].0 |= from_m;
-            sc.uses[slot].1 |= elsewhere;
+            imports.push((at, slot, use_leaves(tree)));
             // (`use super::*;`: the module's parent's imports are its own too)
             let flat: String = tree.chars().filter(|c| !c.is_whitespace()).collect();
             if flat == "super::*" {
                 sc.super_globs[slot] = true;
             }
             k = j;
+        } else if toks[k].0 == 0 && tk(k) == "mod" && toks.get(k + 2).is_some()
+            && toks[k + 1].0 == 0 && (sym(k + 2, "{") || sym(k + 2, ";"))
+        {
+            let body = sc.blocks.binary_search_by_key(&toks[k + 2].1, |t| t.0).ok().map(|index| index + 1);
+            sc.modules.push((sc.block_at(toks[k].1), tk(k + 1), ModuleTarget::Local(body)));
         }
         k += 1;
+    }
+    // Declare direct standard imports first so a re-export may refer to one declared in a later module.
+    for direct in [true, false] {
+        for (at, slot, leaves) in &imports {
+            for (path, alias) in leaves {
+                let Some((&last, parent)) = path.split_last() else { continue };
+                let path = if last == "self" { parent } else { path.as_slice() };
+                let Some(&last) = path.last() else { continue };
+                let direct_path = matches!(path.first(), Some(&("::" | "std" | "core" | "alloc")));
+                let binding = alias.unwrap_or(last);
+                if binding == m && direct == direct_path
+                    && let Some(target) = sc.module_path_at(*at, path.iter().copied())
+                {
+                    sc.modules.push((*slot, binding, target));
+                }
+            }
+        }
+    }
+    for (at, slot, leaves) in imports {
+        let mut segments = vec![];
+        let (from_m, elsewhere) = classify_use(&leaves, m, name,
+            |path| !matches!(sc.module_path_at(at, path.iter().copied()), Some(ModuleTarget::Local(_))),
+            |segment| segments.push(segment.as_ptr().addr() - src.as_ptr().addr()));
+        sc.from_module.extend(segments);
+        sc.uses[slot].0 |= from_m;
+        sc.uses[slot].1 |= elsewhere;
     }
     sc
 }
@@ -1963,5 +2075,22 @@ mod tests {
             assert_eq!(got.as_deref(), Some(format!("{head_to}{want}{text}").as_str()), "{head:?}");
         }
         assert_eq!(super::std_renames(text), None);
+    }
+
+    #[test]
+    fn std_renames_module_aliases() {
+        let head = "mod model { pub mod tree { pub struct Entry; } }\nuse crate::model::tree as btree_map;\nmod std {}\n";
+        let code = "use ::std::collections::btree_map::Entry as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
+        let want = "use ::std::collections::btree_map::__BtE as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
+        assert_eq!(super::std_renames(&format!("{head}{code}")), Some(format!("{head}{want}")));
+    }
+
+    #[test]
+    fn std_renames_standard_module_reexports() {
+        let code = "mod format { use crate::lib::fmt::{self, Write}; impl Write for Buf {} }\n";
+        let want = "mod format { use crate::lib::fmt::{self, __FWr}; impl __FWr for Buf {} }\n";
+        let lib = "mod lib { pub use std::fmt::{self, Write as FmtWrite}; pub use std::io::Write; }\n";
+        let lib_want = "mod lib { pub use std::fmt::{self, __FWr as FmtWrite}; pub use std::io::Write; }\n";
+        assert_eq!(super::std_renames(&format!("{code}{lib}")), Some(format!("{want}{lib_want}")));
     }
 }

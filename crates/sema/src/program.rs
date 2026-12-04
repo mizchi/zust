@@ -249,6 +249,52 @@ thread_local! {
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The type aliases whose bodies are being resolved, one inside another: how many, and the names of those past
+    /// ALIAS_UNNAMED
+    static ALIAS_EXPANDING: std::cell::RefCell<(u32, Vec<(String, AliasExpansionStage)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
+/// a count and no more
+const ALIAS_UNNAMED: u32 = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasExpansionStage {
+    DefaultArguments(usize),
+    Body,
+}
+
+/// One type alias's defaults or body being resolved (resolve_with_edition). An alias whose body comes back to it (`type A = B;
+/// type B = A;`, `type A<T> = Vec<A<T>>;`) is rustc's E0391, and was a resolution without an end
+struct AliasExpansion;
+
+impl AliasExpansion {
+    fn enter(n: &str, stage: AliasExpansionStage) -> R<AliasExpansion> {
+        ALIAS_EXPANDING.with_borrow_mut(|(depth, names)| {
+            if *depth >= ALIAS_UNNAMED {
+                if names.iter().any(|(name, previous)| name == n && *previous == stage) {
+                    return Err(format!("cycle detected when expanding type alias `{n}`"));
+                }
+                names.push((n.to_string(), stage));
+            }
+            *depth += 1;
+            Ok(AliasExpansion)
+        })
+    }
+}
+
+impl Drop for AliasExpansion {
+    fn drop(&mut self) {
+        ALIAS_EXPANDING.with_borrow_mut(|(depth, names)| {
+            *depth -= 1;
+            if *depth >= ALIAS_UNNAMED {
+                names.pop();
+            }
+        });
+    }
+}
+
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
 /// Elements are boxed and never removed or moved, so a reference to an element can be returned from `&self`
 pub struct AdtTable {
@@ -6900,6 +6946,7 @@ impl Program {
                 if let Some((g, t)) = self.aliases.get(n) {
                     if g.is_empty() {
                         let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                        let _expanding = AliasExpansion::enter(n, AliasExpansionStage::Body)?;
                         return self.resolve_with_edition(t, names, alias_edition);
                     }
                     // (every parameter with a default: `Bytes` for `type Bytes<T = u8>`, as `Bytes<>`)
@@ -6960,8 +7007,12 @@ impl Program {
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
+                    // A default can name the same alias with more arguments supplied. Only another expansion
+                    // with the same number of explicit arguments needs to fill the same defaults.
+                    let _defaults = AliasExpansion::enter(n, AliasExpansionStage::DefaultArguments(vals.len()))?;
                     self.fill_defaults(&g, &self.alias_defaults[n], &mut vals, alias_edition)?;
                 }
+                let _expanding = AliasExpansion::enter(n, AliasExpansionStage::Body)?;
                 let sub = |x: &str| match g.iter().position(|y| y == x) {
                     Some(i) => Some(vals[i]),
                     None => names(x),

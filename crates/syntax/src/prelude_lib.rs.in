@@ -16775,32 +16775,63 @@ pub struct VacantEntry<K, V> {
     idx: usize,
 }
 
+// (`or_insert` writes the slot itself, and the other `or_*` go through it: a program that only calls them takes no
+// method of the two kinds, which come with a match on the entry (prelude's select_with))
 impl<K, V> Entry<K, V> {
     pub fn or_insert(self, v: V) -> &mut V {
         match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(v),
+            Entry::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.add(i) }
+            }
+            Entry::Vacant(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe {
+                    if *m.st.add(i) == 0 {
+                        m.used += 1;
+                    }
+                    m.st.add(i).write(1);
+                    m.ks.add(i).write(e.key);
+                    m.vs.add(i).write(v);
+                }
+                m.len += 1;
+                unsafe { &mut *m.vs.add(i) }
+            }
         }
     }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V {
         match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(f()),
+            Entry::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.add(i) }
+            }
+            Entry::Vacant(e) => Entry::Vacant(e).or_insert(f()),
         }
     }
     pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V {
         match self {
-            Entry::Occupied(e) => e.into_mut(),
+            Entry::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.add(i) }
+            }
             Entry::Vacant(e) => {
                 let v = f(&e.key);
-                e.insert(v)
+                Entry::Vacant(e).or_insert(v)
             }
         }
     }
     pub fn or_default(self) -> &mut V {
         match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(__exr_default::<V>()),
+            Entry::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.add(i) }
+            }
+            Entry::Vacant(e) => Entry::Vacant(e).or_insert(__exr_default::<V>()),
         }
     }
     pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Entry<K, V> {
@@ -16868,18 +16899,7 @@ impl<K, V> VacantEntry<K, V> {
         self.key
     }
     pub fn insert(self, v: V) -> &mut V {
-        let m = self.map;
-        let i = self.idx;
-        unsafe {
-            if *m.st.add(i) == 0 {
-                m.used += 1;
-            }
-            m.st.add(i).write(1);
-            m.ks.add(i).write(self.key);
-            m.vs.add(i).write(v);
-        }
-        m.len += 1;
-        unsafe { &mut *m.vs.add(i) }
+        Entry::Vacant(self).or_insert(v)
     }
 }
 
@@ -17361,32 +17381,55 @@ pub struct __BtVacantE<K, V> {
     idx: usize,
 }
 
+// (as a HashMap's Entry: `or_insert` writes the place itself, the other `or_*` go through it)
 impl<K, V> __BtE<K, V> {
     pub fn or_insert(self, v: V) -> &mut V {
         match self {
-            __BtE::Occupied(e) => e.into_mut(),
-            __BtE::Vacant(e) => e.insert(v),
+            __BtE::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.ptr.add(i) }
+            }
+            __BtE::Vacant(e) => {
+                let m = e.map;
+                let i = e.idx;
+                m.ks.insert(i, e.key);
+                m.vs.insert(i, v);
+                unsafe { &mut *m.vs.ptr.add(i) }
+            }
         }
     }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V {
         match self {
-            __BtE::Occupied(e) => e.into_mut(),
-            __BtE::Vacant(e) => e.insert(f()),
+            __BtE::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.ptr.add(i) }
+            }
+            __BtE::Vacant(e) => __BtE::Vacant(e).or_insert(f()),
         }
     }
     pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V {
         match self {
-            __BtE::Occupied(e) => e.into_mut(),
+            __BtE::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.ptr.add(i) }
+            }
             __BtE::Vacant(e) => {
                 let v = f(&e.key);
-                e.insert(v)
+                __BtE::Vacant(e).or_insert(v)
             }
         }
     }
     pub fn or_default(self) -> &mut V {
         match self {
-            __BtE::Occupied(e) => e.into_mut(),
-            __BtE::Vacant(e) => e.insert(__exr_default::<V>()),
+            __BtE::Occupied(e) => {
+                let m = e.map;
+                let i = e.idx;
+                unsafe { &mut *m.vs.ptr.add(i) }
+            }
+            __BtE::Vacant(e) => __BtE::Vacant(e).or_insert(__exr_default::<V>()),
         }
     }
     pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> __BtE<K, V> {
@@ -17448,11 +17491,7 @@ impl<K, V> __BtVacantE<K, V> {
         self.key
     }
     pub fn insert(self, v: V) -> &mut V {
-        let m = self.map;
-        let i = self.idx;
-        m.ks.insert(i, self.key);
-        m.vs.insert(i, v);
-        unsafe { &mut *m.vs.ptr.add(i) }
+        __BtE::Vacant(self).or_insert(v)
     }
 }
 
@@ -17528,6 +17567,17 @@ impl<K, V> ExactSizeIterator for BtIntoIter<K, V> {
     fn len(&self) -> usize { self.k.len() }
 }
 
+// (the last pair: the keys' last and the values' last, which are of one pair as long as both are taken together.
+// An inherent method, as the other collections' iterators have theirs: `Rev` calls it by its name)
+impl<K, V> BtIntoIter<K, V> {
+    pub fn next_back(&mut self) -> Option<(K, V)> {
+        match self.k.next_back() {
+            Some(k) => Some((k, self.v.next_back().unwrap())),
+            None => None,
+        }
+    }
+}
+
 impl<K, V> Drop for BtIntoIter<K, V> {
     fn drop(&mut self) {
         while let Some((key, value)) = self.next() {
@@ -17559,6 +17609,15 @@ impl<K, V> ExactSizeIterator for __BtIntoKeys<K, V> {
     fn len(&self) -> usize { self.it.k.len() }
 }
 
+impl<K, V> __BtIntoKeys<K, V> {
+    pub fn next_back(&mut self) -> Option<K> {
+        match self.it.next_back() {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+}
+
 pub struct __BtIntoValues<K, V> {
     it: BtIntoIter<K, V>,
 }
@@ -17579,6 +17638,15 @@ impl<K, V> Iterator for __BtIntoValues<K, V> {
 
 impl<K, V> ExactSizeIterator for __BtIntoValues<K, V> {
     fn len(&self) -> usize { self.it.k.len() }
+}
+
+impl<K, V> __BtIntoValues<K, V> {
+    pub fn next_back(&mut self) -> Option<V> {
+        match self.it.next_back() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
 }
 
 impl<K, V> __FromIter for BTreeMap<K, V> {

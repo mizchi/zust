@@ -2719,12 +2719,14 @@ impl Session {
         // With no attributes in the user items, search only the generated tail for lint attributes.
         let lint_start = if item_attrs { 0 } else { own_end };
         let lint_src = &src[lint_start..];
-        prog.allow_overflowing_literals = lint_src.match_indices("overflowing_literals").any(|(i, _)| {
+        // (`contains` first: it is the quick search, and a source that names neither lint, as most do, is read by it
+        // alone; this runs on every build)
+        prog.allow_overflowing_literals = lint_src.contains("overflowing_literals") && lint_src.match_indices("overflowing_literals").any(|(i, _)| {
             let i = lint_start + i;
             let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
-        prog.allow_implicit_autorefs = lint_src.match_indices("dangerous_implicit_autorefs").any(|(i, _)| {
+        prog.allow_implicit_autorefs = lint_src.contains("dangerous_implicit_autorefs") && lint_src.match_indices("dangerous_implicit_autorefs").any(|(i, _)| {
             let i = lint_start + i;
             let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)

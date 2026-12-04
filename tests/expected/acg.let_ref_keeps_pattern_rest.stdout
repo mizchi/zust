@@ -1,0 +1,27 @@
+a b
+in x y
+drop x
+end of block
+drop y
+in a b
+end of block 2
+drop a
+drop b
+more 1 2 9
+drop n9
+drop n1
+drop n2
+drop n3
+drop n1
+drop n2
+drop n3
+3
+early 5 6
+drop n6
+drop n4
+drop n5
+drop n1
+drop n2
+drop n3
+1
+done

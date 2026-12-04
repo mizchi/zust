@@ -5673,3 +5673,38 @@ fn shallow_generic_aliases_do_not_share_an_expansion_limit() {
     let errors = Session::new(Options::default()).check(&source);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// A type alias whose body comes back to it is rustc's E0391 (`type A = B; type B = A;`), reported where the alias is
+/// used; resolving it had no end. A long chain of aliases that ends is not one
+#[test]
+fn type_alias_cycles_are_errors() {
+    let first = |src: &str| Session::new(Options::default()).check(src).first().map(|d| (d.line, d.msg.clone()));
+    let cycle = |name: &str| format!("cycle detected when expanding type alias `{name}`");
+    for (src, line, name) in [
+        ("type A = B;\ntype B = A;\nfn main() {\n    let _x: A;\n}\n", 4, "A"),
+        ("type A<T> = B<T>;\ntype B<T> = A<T>;\nstruct S {\n    x: A<u8>,\n}\nfn main() {}\n", 3, "A"),
+        ("type A<T> = A<T>;\nstruct S {\n    x: A<u8>,\n}\nfn main() {}\n", 2, "A"),
+        ("type A = Vec<B>;\ntype B = Option<A>;\nfn f(_: &B) {}\nfn main() {}\n", 3, "B"),
+    ] {
+        assert_eq!(first(src), Some((line, cycle(name))), "{src}");
+    }
+    let recursive_default = "type Defaulted<T = Defaulted> = Option<T>;\nfn use_alias(_: &Defaulted) {}\nfn main() {}";
+    assert_eq!(first(recursive_default), Some((2, cycle("Defaulted"))));
+    let finite_default = "type Defaulted<T = Defaulted<u8>> = Option<T>;\nfn main() { let _: Defaulted = Some(Some(7)); }";
+    assert_eq!(first(finite_default), None);
+    // (each alias inside the one before: 200 deep, past the count after which the names are kept)
+    let mut chain = String::from("type A0 = u8;\n");
+    for i in 1..200 {
+        chain.push_str(&format!("type A{i} = Option<A{}>;\n", i - 1));
+    }
+    chain.push_str("fn f(_: &A199) {}\nfn main() {\n    let _x: Option<A0> = Some(1u8);\n    let _y: A1 = _x;\n}\n");
+    assert_eq!(first(&chain), None);
+    let mut defaults = String::from("type Defaulted<T = Defaulted<u8>, U = u16> = (T, U);\ntype D0 = Defaulted;\n");
+    for i in 1..70 {
+        defaults.push_str(&format!("type D{i} = D{};\n", i - 1));
+    }
+    defaults.push_str("fn f(_: &D69) {}\nfn main() { f(&((1u8, 2u16), 3u16)); }\n");
+    assert_eq!(first(&defaults), None);
+    // (an alias of a std type of its own name is that type, not the alias again)
+    assert_eq!(first("use std::fmt;\ntype Error = Box<fmt::Error>;\ntype Result<T> = Option<std::result::Result<T, Error>>;\nfn f() -> Result<u8> {\n    Some(Err(Box::new(fmt::Error)))\n}\nfn main() {\n    println!(\"{:?}\", f());\n}\n"), None);
+}
