@@ -1413,6 +1413,88 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
         assert!(!out.contains("dep__Table::SHIFT__h"), "{out}");
     }
 
+    /// The names the hoisting gave `name` in a text, in the order of their first use
+    fn hoisted_names_of(out: &str, name: &str) -> Vec<String> {
+        let pre = format!("{name}__h");
+        let mut names: Vec<String> = vec![];
+        let mut rest = out;
+        while let Some(i) = rest.find(&pre) {
+            let before_ident = rest[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let n: String = rest[i..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            rest = &rest[i + n.len()..];
+            if !before_ident && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        names
+    }
+
+    fn hoisted_in(src: &str, crates: &[&str]) -> String {
+        let crates: Vec<String> = crates.iter().map(|c| c.to_string()).collect();
+        // (as prep does: the moved items after the text, and again for what is written in them)
+        let (mut body, mut moved) = hoist_nested_items_parts_in(src, &crates, None).unwrap();
+        loop {
+            for m in std::mem::take(&mut moved) {
+                body.push('\n');
+                body.push_str(&m.1);
+            }
+            match hoist_nested_items_parts_in(&body, &crates, None) {
+                Some((b, m)) => {
+                    body = b;
+                    if m.is_empty() {
+                        break;
+                    }
+                    moved = m;
+                }
+                None => break,
+            }
+        }
+        body
+    }
+
+    /// An item of a crate's item has one name in the crate's own text and in a dependent's, where other crates'
+    /// items of its name stand before it (#847); two crates' items of one name and place differ by the crate
+    #[test]
+    fn a_crates_nested_items_are_named_from_their_place() {
+        let dep = "fn dep__g<T>(x: T) -> u32 { fn imp() -> u32 { 1 } struct Local; imp() }\n";
+        let own = hoisted_in(dep, &["dep"]);
+        let other = "fn app__main() { fn imp() -> u32 { 2 } struct Local; imp(); }\nfn oth__g<T>(x: T) -> u32 { fn imp() -> u32 { 3 } imp() }\n";
+        let all = hoisted_in(&format!("{other}{dep}"), &["app", "oth", "dep"]);
+        let (own_names, all_names) = (hoisted_names_of(&own, "imp"), hoisted_names_of(&all, "imp"));
+        assert_eq!(own_names.len(), 1, "{own}");
+        assert_eq!(all_names.len(), 3, "{all}");
+        assert!(all_names.contains(&own_names[0]), "{own}\n{all}");
+        assert!(all.contains(&format!("fn {}() -> u32 {{ 1 }}", own_names[0])), "{all}");
+        assert_eq!(hoisted_names_of(&own, "Local"), hoisted_names_of(&all, "Local")[1..], "{own}\n{all}");
+        // (a text of no crate: numbered by position, as before)
+        let plain = hoist_nested_items("fn a() -> u32 { fn imp() -> u32 { 1 } imp() }\nfn b() -> u32 { fn imp() -> u32 { 2 } imp() }\n").unwrap();
+        assert_eq!(hoisted_names_of(&plain, "imp"), ["imp__h0", "imp__h1"], "{plain}");
+    }
+
+    /// Two blocks of one fn, a method of an impl and of a trait, and a fn in a nested fn of its name: a name each, the
+    /// same whatever stands before the crate
+    #[test]
+    fn a_crates_nested_items_differ_by_block_and_owner() {
+        let dep = "struct dep__S; trait dep__Tr { fn d<T>(&self) -> u32 { fn imp() -> u32 { 1 } imp() } }\n\
+impl dep__S { fn m<T>(&self) -> u32 { let a = { fn imp() -> u32 { 2 } imp() }; let b = { fn imp() -> u32 { 3 } imp() }; a + b } }\n\
+impl dep__Tr for dep__S { fn d<T>(&self) -> u32 { fn imp() -> u32 { 4 } imp() } }\n\
+fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp::<T>() }\n";
+        let own = hoisted_in(dep, &["dep"]);
+        let all = hoisted_in(&format!("fn app__f() {{ fn imp() {{}} {{ fn imp() {{}} }} imp() }}\n{dep}"), &["app", "dep"]);
+        let own_names = hoisted_names_of(&own, "imp");
+        assert_eq!(own_names.len(), 6, "{own}");
+        let all_names = hoisted_names_of(&all, "imp");
+        assert_eq!(all_names.len(), 8, "{all}");
+        for n in &own_names {
+            assert!(all_names.contains(n), "{n}\n{own}\n{all}");
+            // (no part of a name is a position's number)
+            assert!(n.split("__h").skip(1).all(|d| d.len() == STABLE_HOIST_DIGITS), "{n}");
+        }
+        for v in 1..=5 {
+            assert_eq!(own_names.iter().filter(|n| own.contains(&format!("fn {n}() -> u32 {{ {v} }}"))).count(), 1, "{v}\n{own}");
+        }
+    }
+
     #[test]
     fn hoisted_names_leave_existing_identifiers_in_scope() {
         let src = "const N__h0: u8 = 10; const N__h0_: u8 = 5; struct A; const _: () = { const N: u8 = 7; impl A { fn get() -> u8 { N + N__h0 + N__h0_ } } };";
@@ -2879,7 +2961,165 @@ pub fn hoist_nested_items_parts(src: &str) -> Option<(String, Vec<(usize, String
 }
 
 pub(crate) fn hoist_nested_items_parts_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None, spans)
+    hoist_parts_at(src, 0, None, &[], spans)
+}
+
+/// hoist_nested_items_parts_with_spans for a text of crates (their names; the items are `name__item` after the
+/// modules' flattening): an item moved out of a crate's item is named from where it is written (stable_hoist_names)
+pub(crate) fn hoist_nested_items_parts_in(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+    hoist_parts_at(src, 0, None, crates, spans)
+}
+
+/// The digits of a stable hoisted name's suffix, `NAME__h<16 digits>` (the position-numbered ones are shorter)
+const STABLE_HOIST_DIGITS: usize = 16;
+
+/// name ends in a stable hoisted name's suffix
+fn stable_hoisted(name: &[u8]) -> bool {
+    let n = name.len();
+    n > STABLE_HOIST_DIGITS + 3 && name[n - STABLE_HOIST_DIGITS..].iter().all(u8::is_ascii_digit) && &name[n - STABLE_HOIST_DIGITS - 3..n - STABLE_HOIST_DIGITS] == b"__h"
+}
+
+/// The names of the items moved out of a crate's items (#847). A moved item goes to the top of the text, which is
+/// the crate's own with its dependencies' in the crate's build, and a dependent's with this crate's among others in
+/// the dependent's: a name numbered by the item's place in that text, or left as written where nothing else has it
+/// there, is another name in each build, and two crates' `fn imp` are one symbol. So where the item is written in a
+/// crate's item, its name is made from that place alone: the heads of the items and blocks around it, outermost
+/// first (`impl a__Tr for a__Ty`, `fn get`, `if x`), and its number among the blocks of that same path that hold an
+/// item of its name. The outermost head names the crate (`a__` before its names, as the flattening wrote them), so
+/// two crates' items differ; a body is whole or absent in every build (a dependency's interface drops whole bodies),
+/// so the number inside it is the same in each.
+struct StableHoist<'a> {
+    s: &'a [u8],
+    toks: &'a [(u8, usize, usize)],
+    /// `name__` for each crate
+    prefixes: Vec<Vec<u8>>,
+    /// For each `{` token, the `{` around it (u32::MAX at the top): filled at the first use
+    parent: Vec<u32>,
+    /// A block's path: its hash, or None where no crate's item is around it
+    paths: LMap<usize, Option<u64>>,
+}
+
+impl<'a> StableHoist<'a> {
+    fn new(s: &'a [u8], toks: &'a [(u8, usize, usize)], crates: &[String]) -> Self {
+        let prefixes = crates.iter().map(|c| format!("{c}__").into_bytes()).collect();
+        StableHoist { s, toks, prefixes, parent: vec![], paths: LMap::default() }
+    }
+
+    fn sym(&self, k: usize) -> u8 {
+        if self.toks[k].0 == 1 { self.s[self.toks[k].1] } else { 0 }
+    }
+
+    /// The hash of the path of the block whose `{` is the token b, None where it is in no crate's item
+    fn path(&mut self, b: usize) -> Option<u64> {
+        if self.prefixes.is_empty() {
+            return None;
+        }
+        if let Some(&h) = self.paths.get(&b) {
+            return h;
+        }
+        if self.parent.is_empty() {
+            self.parent = vec![u32::MAX; self.toks.len()];
+            let mut open: Vec<u32> = vec![];
+            for k in 0..self.toks.len() {
+                match self.sym(k) {
+                    b'{' => {
+                        self.parent[k] = open.last().copied().unwrap_or(u32::MAX);
+                        open.push(k as u32);
+                    }
+                    b'}' => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut around = vec![b];
+        while let Some(&p) = self.parent.get(*around.last().unwrap()).filter(|&&p| p != u32::MAX) {
+            around.push(p as usize);
+        }
+        let (mut h, mut of_crate) = (0xcbf2_9ce4_8422_2325u64, false);
+        let mut feed = |bytes: &[u8]| {
+            for &c in bytes.iter().chain(&[0u8]) {
+                h = (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let (mut top_head, mut anon_const) = (0, false);
+        for (depth, &o) in around.iter().rev().enumerate() {
+            // (the head: back to the `;` / `{` / `}` before it, outside the parentheses and brackets of its own)
+            let (mut j, mut d) = (o, 0i32);
+            while j > 0 {
+                match self.sym(j - 1) {
+                    b')' | b']' => d += 1,
+                    b'(' | b'[' => d -= 1,
+                    b';' | b'{' | b'}' if d <= 0 => break,
+                    _ => {}
+                }
+                j -= 1;
+            }
+            for k in j..o {
+                let t = &self.s[self.toks[k].1..self.toks[k].2];
+                feed(t);
+                of_crate |= self.toks[k].0 == 0 && (self.prefixes.iter().any(|p| t.starts_with(p)) || stable_hoisted(t));
+                if depth == 0 && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
+                    anon_const = true;
+                }
+            }
+            feed(&[0xFF]);
+            if depth == 0 {
+                top_head = o;
+            }
+        }
+        // (an anonymous const's head names nothing, `const _: () = { fn check() { .. } };`: what its block holds
+        // outside the blocks in it does, the heads of its items)
+        if !of_crate && anon_const {
+            let mut d = 0i32;
+            for k in top_head..self.toks.len() {
+                match self.sym(k) {
+                    b'{' => d += 1,
+                    b'}' => {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    _ if d == 1 => {
+                        let t = &self.s[self.toks[k].1..self.toks[k].2];
+                        feed(t);
+                        of_crate |= self.toks[k].0 == 0 && (self.prefixes.iter().any(|p| t.starts_with(p)) || stable_hoisted(t));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let r = of_crate.then_some(h);
+        self.paths.insert(b, r);
+        r
+    }
+
+    /// The suffix of the i-th nested name, None where it keeps the position's. dup: another item has its name. A name
+    /// that has a suffix takes no second one, but where it is another's too: `fn imp` in a nested `fn imp`, which
+    /// the outer one's rename gave the outer one's name
+    fn suffix(&mut self, nested: &[(Vec<u8>, usize, u8)], i: usize, dup: bool) -> Option<Vec<u8>> {
+        let (n, b, _) = &nested[i];
+        if stable_hoisted(n) && !dup {
+            return None;
+        }
+        let h = self.path(*b)?;
+        // (its number among the blocks of this path with an item of this name, `{ struct Bar; } { struct Bar; }`)
+        let mut seen: Vec<usize> = vec![];
+        for (m, c, _) in &nested[..i] {
+            if m == n && c != b && !seen.contains(c) && self.path(*c) == Some(h) {
+                seen.push(*c);
+            }
+        }
+        let mut v = h;
+        for &c in &(seen.len() as u32).to_le_bytes() {
+            v = (v ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // (the first digit is never 0: sixteen digits whatever the hash)
+        let digits = 1_000_000_000_000_000u64 + v % 9_000_000_000_000_000;
+        Some(format!("__h{digits}").into_bytes())
+    }
 }
 
 /// (namespaces of a hoisted item's name, for its renames)
@@ -3887,7 +4127,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
-fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crates: &[String], mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
     let kws = hoist_kws;
@@ -3936,6 +4176,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
+    let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
     // (an item's scope is its innermost block, `{ struct Bar; } { struct Bar; }` two: the `{` before its statement,
@@ -4232,6 +4473,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
                         if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
                             pattern_items.push((tok(nk), block));
                         }
+                        if matches!(t, b"const" | b"static") {
+                            format_values.push((tok(nk), block));
+                        }
                         nested_names.push((tok(nk).to_vec(), block, ns));
                     }
                 }
@@ -4344,10 +4588,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
     let mut renames: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut rename_ns: Vec<u8> = vec![];
     let mut existing_names: Option<LSet<&[u8]>> = None;
+    let mut stable_names = StableHoist::new(s, &toks, if owner_names.is_none() { crates } else { &[] });
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
+        // (an item of a crate's item: named from its place, whether or not another has its name here)
         let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        if owner_names.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
+        let stable = stable_names.suffix(&nested_names, i, dup);
+        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -4374,7 +4621,10 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
             // Items with the same original name in one scope can occupy separate namespaces.
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
             let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
-            nn.extend_from_slice(format!("__h{first}").as_bytes());
+            match &stable {
+                Some(suffix) => nn.extend_from_slice(suffix),
+                None => nn.extend_from_slice(format!("__h{first}").as_bytes()),
+            }
             // Avoid capturing any identifier already present in a declaration or a use.
             let existing = existing_names.get_or_insert_with(|| toks.iter().filter(|t| t.0 == 0)
                 .map(|&(_, a, b)| &s[a..b]).collect());
@@ -4659,11 +4909,76 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
             }
             Some(st)
         };
+        // Inline captures of hoisted constants and statics resolve to the innermost item of the name.
+        // Ignore literal tokens protected from name resolution, including stringify! input.
+        let mut captures: Vec<(usize, usize, usize)> = vec![]; // (the name's bytes in the source, renames の番号)
+        for (ri, r) in renames.iter().enumerate() {
+            if !format_values.contains(&(r.2.as_slice(), r.0)) {
+                continue;
+            }
+            for k in r.0 + 1..r.1 {
+                if toks[k].0 != 2 || no_item[k] {
+                    continue;
+                }
+                let lit = tok(k);
+                if !(lit.starts_with(b"\"") || lit.starts_with(b"r\"") || lit.starts_with(b"r#"))
+                    || lit.len() < r.2.len() + 4 || !format_string_arg(&toks, s, k)
+                {
+                    continue;
+                }
+                let mut i = 0;
+                while i < lit.len() {
+                    if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                        i += 2;
+                        continue;
+                    }
+                    if lit[i] != b'{' {
+                        i += 1;
+                        continue;
+                    }
+                    // (one placeholder: its argument, `{NAME}` / `{NAME:>8}`, and its width and precision by name,
+                    // `{x:>WIDTH$.PREC$}`)
+                    let end = lit[i..].iter().position(|&c| c == b'}').map_or(lit.len(), |e| i + e);
+                    let n = r.2.len();
+                    if let Some(after_name) = lit[i + 1..end].strip_prefix(r.2.as_slice())
+                        && (after_name.starts_with(b":") || after_name.iter().all(u8::is_ascii_whitespace))
+                    {
+                        captures.push((toks[k].1 + i + 1, toks[k].1 + i + 1 + n, ri));
+                    }
+                    if let Some(colon) = lit[i..end].iter().position(|&c| c == b':').map(|c| i + c) {
+                        let mut j = colon + 1;
+                        while j + n < end {
+                            if lit[j..].starts_with(&r.2) && lit[j + n] == b'$' && !is_ident_cont(lit[j - 1]) {
+                                captures.push((toks[k].1 + j, toks[k].1 + j + n, ri));
+                                j += n;
+                            }
+                            j += 1;
+                        }
+                    }
+                    i = end;
+                }
+            }
+        }
+        captures.sort_by(|x, y| x.0.cmp(&y.0).then(renames[y.2].0.cmp(&renames[x.2].0)));
+        captures.dedup_by_key(|x| x.0);
+        let mut next_capture = 0;
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::new();
         for &(k, ri) in &at {
             let t = toks[k];
+            while let Some(&(a, b, cri)) = captures.get(next_capture).filter(|c| c.0 < t.1) {
+                next_capture += 1;
+                if a < last {
+                    continue;
+                }
+                out.extend_from_slice(&s[last..a]);
+                out.extend_from_slice(&renames[cri].3);
+                last = b;
+                if spans.is_some() {
+                    edits.push((a, b, renames[cri].3.len()));
+                }
+            }
             if let Some(st) = foreign_decl(k) {
                 out.extend_from_slice(&s[last..toks[st].1]);
                 let attr = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2));
@@ -4691,6 +5006,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
                 edits.push((t.1, t.2, renames[ri].3.len()));
             }
         }
+        for &(a, b, cri) in captures.get(next_capture..).unwrap_or(&[]) {
+            if a < last {
+                continue;
+            }
+            out.extend_from_slice(&s[last..a]);
+            out.extend_from_slice(&renames[cri].3);
+            last = b;
+            if spans.is_some() {
+                edits.push((a, b, renames[cri].3.len()));
+            }
+        }
         out.extend_from_slice(&s[last..]);
         let renamed = String::from_utf8(out).ok()?;
         if owner_names.is_some() && renamed == src {
@@ -4706,7 +5032,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
         if owner_names.is_some() {
             return Some((renamed, vec![]));
         }
-        return match hoist_parts_at(&renamed, redo + 1, None, spans) {
+        return match hoist_parts_at(&renamed, redo + 1, None, crates, spans) {
             Some(r) => Some(r),
             None => Some((renamed, vec![])),
         };
@@ -6211,7 +6537,7 @@ fn rename_module_collisions_pass(
             matches!(path.as_slice(), [name] if name == b"atomic")
                 && !use_lead(*at) && local_atomic_type(scope_of(*at), *at, b"atomic").is_some()
         })
-        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), spans.as_deref_mut())
+        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), &[], spans.as_deref_mut())
     {
         return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
     }
@@ -6929,7 +7255,7 @@ fn rename_module_collisions_pass(
                 .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
                 .map(|(_, name)| name.as_slice()).collect();
             if rename_local_owners && !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
-                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), spans.as_deref_mut())
+                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), &[], spans.as_deref_mut())
             {
                 return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
             }
