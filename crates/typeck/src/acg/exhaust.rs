@@ -123,8 +123,8 @@ impl Cx<'_> {
             }
             N::Wild => {
                 if rs.iter().any(|r| matches!(r[0], N::Int(..))) {
-                    let (_, max) = int_domain(Self::strip_ref(t)).ok_or(Unknown)?;
-                    return self.useful_int_query(&rs, &q[1..], &tys[1..], (0, max), work);
+                    let domain = int_domain(Self::strip_ref(t)).ok_or(Unknown)?;
+                    return self.useful_int_query(&rs, &q[1..], &tys[1..], (0, domain.last), work);
                 }
                 let ctors = self.ctors(t);
                 let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
@@ -179,6 +179,10 @@ impl Cx<'_> {
     /// Some(Some(witness)): not covered; Some(None): covered; None: a pattern the algorithm does not model (a slice
     /// pattern, ..), where the caller must test at run time instead
     pub(crate) fn coverage(&self, pats: &[&crate::parse::Pat], ty: Ty) -> Option<Option<String>> {
+        // A reference still needs an arm when the referred-to type is empty.
+        if pats.is_empty() && matches!(ty, Ty::Ref(..)) {
+            return Some(Some("&_".into()));
+        }
         let mut rows = vec![];
         for p in pats {
             rows.push(vec![self.norm(p, ty, 0).ok()?]);
@@ -260,9 +264,9 @@ impl Cx<'_> {
             return Err(Unknown);
         }
         let t0 = Self::strip_ref(t);
-        if let Some((sign, max)) = int_domain(t0) {
+        if let Some(domain) = int_domain(t0) {
             let point = |e: &crate::parse::Expr| {
-                let value = self.integer_pattern_bound(e, t0, sign, max)?;
+                let value = self.integer_pattern_bound(e, t0, domain)?;
                 Ok(integer_point(value))
             };
             if let Some(name) = const_ident_pat(self.prog, p) {
@@ -272,12 +276,13 @@ impl Cx<'_> {
                 Pat::Lit(e) => return point(e),
                 Pat::Path(path) => return point(&crate::parse::Expr::Path(None, path.clone())),
                 Pat::Range(lo, hi, inclusive) => {
-                    let bound = |e| self.integer_pattern_bound(e, t0, sign, max);
+                    let bound = |e| self.integer_pattern_bound(e, t0, domain);
                     let start = lo.as_deref().map(bound).transpose()?.unwrap_or(0);
                     let end = match hi.as_deref().map(bound).transpose()? {
-                        Some(n) if !inclusive => n.checked_sub(1).ok_or(Unknown)?,
+                        Some(n) if !inclusive && n == domain.first => return Err(Unknown),
+                        Some(n) if !inclusive => n - 1,
                         Some(n) => n,
-                        None => max,
+                        None => domain.last,
                     };
                     if start > end {
                         return Err(Unknown);
@@ -421,8 +426,8 @@ impl Cx<'_> {
         let elem_base = Self::strip_ref(elem);
         let elements = values.iter().map(|value| {
             let value = strip_paren(value);
-            if let Some((sign, max)) = int_domain(elem_base) {
-                self.integer_pattern_bound(value, elem_base, sign, max).map(integer_point)
+            if let Some(domain) = int_domain(elem_base) {
+                self.integer_pattern_bound(value, elem_base, domain).map(integer_point)
             } else {
                 self.norm_literal(value, elem, elem_base)
             }
@@ -442,7 +447,7 @@ impl Cx<'_> {
         }
     }
 
-    fn integer_pattern_bound(&self, e: &crate::parse::Expr, t: Ty, sign: u128, max: u128) -> Result<u128, Unknown> {
+    fn integer_pattern_bound(&self, e: &crate::parse::Expr, t: Ty, domain: IntegerDomain) -> Result<u128, Unknown> {
         use crate::parse::Expr;
         let lit = match e {
             Expr::Unary(op, inner, _) if op == "-" => &**inner,
@@ -470,7 +475,7 @@ impl Cx<'_> {
             _ => return Err(Unknown),
         }
         let value = self.prog.eval_const_as(e, t).map_err(|_| Unknown)? as u128;
-        Ok((value & max) ^ sign)
+        Ok(domain.encode(value))
     }
 
     /// `(a, .., z)` / `V(a, b)`: positional sub-patterns, `..` filled with wildcards
@@ -520,17 +525,11 @@ impl Cx<'_> {
         let t = tys[0];
         if rs.iter().any(|r| matches!(r[0], N::Int(..))) {
             let t = Self::strip_ref(t);
-            let (sign, max) = int_domain(t).ok_or(Unknown)?;
-            for value in integer_partitions(&rs, (0, max))? {
+            let domain = int_domain(t).ok_or(Unknown)?;
+            for value in integer_partitions(&rs, (0, domain.last))? {
                 let spec = specialize_integer(&rs, value, work)?;
                 if let Some(rest) = self.useful(&spec, &tys[1..], work)? {
-                    let raw = value ^ sign;
-                    let head = if t.signed() {
-                        let extended = if value < sign { raw | !max } else { raw };
-                        (extended as i128).to_string()
-                    } else {
-                        raw.to_string()
-                    };
+                    let head = domain.witness(t, value);
                     let mut witness = vec![head];
                     witness.extend(rest);
                     return Ok(Some(witness));
@@ -604,14 +603,49 @@ fn integer_point(value: u128) -> N {
     N::Int(Box::new((value, value)))
 }
 
-fn int_domain(t: Ty) -> Option<(u128, u128)> {
-    if !t.is_int() || matches!(t, Ty::Isize | Ty::Usize) {
+#[derive(Clone, Copy)]
+struct IntegerDomain {
+    sign: u128,
+    mask: u128,
+    first: u128,
+    last: u128,
+}
+
+impl IntegerDomain {
+    fn encode(self, raw: u128) -> u128 {
+        ((raw & self.mask) ^ self.sign) + self.first
+    }
+
+    fn witness(self, ty: Ty, value: u128) -> String {
+        if value < self.first {
+            return "..isize::MIN".into();
+        }
+        let value = value - self.first;
+        if value > self.mask {
+            return if ty == Ty::Isize { "isize::MAX.." } else { "usize::MAX.." }.into();
+        }
+        let raw = value ^ self.sign;
+        if ty.signed() {
+            let extended = if value < self.sign { raw | !self.mask } else { raw };
+            (extended as i128).to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+}
+
+fn int_domain(t: Ty) -> Option<IntegerDomain> {
+    if !t.is_int() {
         return None;
     }
     let width = t.bits();
-    let max = u128::MAX >> (128 - width);
+    let mask = u128::MAX >> (128 - width);
     let sign = if t.signed() { 1u128 << (width - 1) } else { 0 };
-    Some((sign, max))
+    // Reserve one representative past isize::MIN and the pointer-sized maximums.
+    // An open end is required to cover each of those representatives.
+    let first = u128::from(t == Ty::Isize);
+    let last = mask + first + u128::from(matches!(t, Ty::Usize | Ty::Isize));
+    Some(IntegerDomain { sign, mask, first, last })
 }
 
 /// Each endpoint is one representative of a partition where the same rows
