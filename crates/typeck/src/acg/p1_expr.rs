@@ -6499,6 +6499,27 @@ impl Cx<'_> {
         //  prelude with type arguments are left out, as without them (libc 0.2's offset_of!))
         if let Expr::Path(None, p) = strip_paren(func) {
             let n = p.segs.len();
+            if n >= 3 && p.segs[n - 2].name == "Weak" && !p.segs[n - 2].args.is_empty() {
+                let module = &p.segs[n - 3];
+                let std_module = match n {
+                    3 => !p.global && !self.prog.struct_index.contains_key(&format!("{}__Weak", module.name)),
+                    4 => p.segs[0].args.is_empty() && matches!(p.segs[0].name.as_str(), "std" | "alloc"),
+                    _ => false,
+                };
+                if std_module && module.args.is_empty() {
+                    let name = match module.name.as_str() {
+                        "rc" => "__RcWeak",
+                        "sync" => "__ArcWeak",
+                        _ => "",
+                    };
+                    if self.prog.struct_index.contains_key(name) {
+                        let ty = crate::parse::Seg { name: name.to_owned(), ..p.segs[n - 2].clone() };
+                        let path = Path { global: false, segs: vec![ty, p.segs[n - 1].clone()], ..p.clone() };
+                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                        return self.expr(call, expected);
+                    }
+                }
+            }
             if n >= 4 && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
                 let k = (1..n - 1).find(|&k| !p.segs[k].args.is_empty());
                 if let Some(k) = k.filter(|&k| {

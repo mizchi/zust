@@ -20388,7 +20388,7 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
             TySyn::Slice(i) | TySyn::Array(i, _) => unsized_ty(i) || may(i),
             // (`X::Ty<dyn A, dyn B>`: a generic associated type's arguments are no tuple's elements, though kept in
             // one; its parameters say `?Sized` or not in the trait, which is not looked at here)
-            TySyn::Assoc(i, n) if n.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
+            TySyn::Assoc(i, n) if crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
                 TySyn::Tuple(ts) => ts.iter().any(may),
                 i => may(i),
             },
@@ -20465,7 +20465,7 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
         match t {
             TySyn::App(n, a) => a.iter().enumerate().find_map(|(k, x)| if unsized_ty(x) && needs(n, k) { Some((Some(n.as_str()), x)) } else { find(x, needs) }),
             TySyn::Slice(i) | TySyn::Array(i, _) => if unsized_ty(i) { Some((None, &**i)) } else { find(i, needs) },
-            TySyn::Assoc(i, n) if n.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
+            TySyn::Assoc(i, n) if crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
                 TySyn::Tuple(ts) => ts.iter().find_map(|x| find(x, needs)),
                 i => find(i, needs),
             },

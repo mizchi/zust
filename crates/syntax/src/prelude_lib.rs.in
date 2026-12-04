@@ -12187,7 +12187,7 @@ impl<T: ?Sized> __RcWeak<T> {
     fn __bx(&self) -> *mut __RcHead {
         // (the box's start by the value's alignment, a trait object's from its vtable: read of the pointer, not of
         // the value, which may be gone)
-        let a = core::mem::align_of_val(unsafe { &*self.p });
+        let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
         unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn upgrade(&self) -> Option<Rc<T>> {
@@ -12284,7 +12284,7 @@ impl<T: ?Sized> __ArcWeak<T> {
         a == 0 || a == 18446744073709551615
     }
     fn __bx(&self) -> *mut __RcHead {
-        let a = core::mem::align_of_val(unsafe { &*self.p });
+        let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
         unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
     }
     // (one more strong count unless it is 0: never from 0, where the value is being or has been dropped)

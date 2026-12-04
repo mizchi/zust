@@ -412,12 +412,6 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
             if tr.is_none() && concrete && p.segs.len() == 1 {
                 return Err(format!("ambiguous associated type `{name}`: use fully-qualified syntax, `<{} as Trait>::{name}` (E0223)", crate::parse::ty_text(q)));
             }
-            // (`<S as Tr>::Out<u8>` / `<S as RotatorSelect>::Rotator<3>`: a generic associated type's application, as
-            // `S::Out<u8>` is, the impl found by the self type and the name)
-            let last = p.segs.last().unwrap();
-            if tr.is_some() && last.fn_args.is_none() && last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))) {
-                return gat_app(tysyn(q, self_ty)?, last, self_ty);
-            }
             let std_tr = matches!(
                 tr,
                 Some("Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut")
@@ -440,6 +434,18 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     _ => None,
                 })
                 .collect();
+            // A qualified GAT is selected by the self type, the trait, and the trait's arguments.
+            let last = p.segs.last().unwrap();
+            if let Some(tr) = tr.filter(|_| last.fn_args.is_none()
+                && last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))))
+            {
+                let trait_args = lowered.ok_or("unsupported trait argument of a generic associated type")?;
+                let TySyn::Assoc(base, gat) = gat_app(tysyn(q, self_ty)?, last, self_ty)? else { unreachable!() };
+                let TySyn::Tuple(mut parts) = *base else { unreachable!() };
+                let count = trait_args.len();
+                parts.splice(1..1, trait_args);
+                return Ok(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{TRAIT_ASSOC}{tr}:{gat}:{count}")));
+            }
             // (an operator trait's too: Program::resolve leaves its arguments out again unless an impl of the program's
             // gives the type by them, `impl<U> Add<U> for UTerm { type Output = U; }`)
             if let (Some(tr), false, Some(lowered)) = (tr, targs.is_empty(), lowered) {
@@ -481,6 +487,15 @@ pub fn split_trait_assoc(n: &str) -> (&str, Option<&str>) {
     match n.strip_prefix(TRAIT_ASSOC).and_then(|r| r.split_once(':')) {
         Some((t, rest)) => (rest, Some(t)),
         None => (n, None),
+    }
+}
+
+/// The GAT's member name and the number of trait arguments before its own arguments.
+pub fn gat_name(name: &str) -> Option<(&str, usize)> {
+    let name = name.strip_prefix(GAT_PREFIX)?;
+    match name.rsplit_once(':') {
+        Some((name, count)) => Some((name, count.parse().ok()?)),
+        None => Some((name, 0)),
     }
 }
 

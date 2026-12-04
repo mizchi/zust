@@ -36,6 +36,7 @@ fn take_clone<T: Clone>(t: &T) -> T {
 }
 
 fn main() {
+    assert!(std::sync::Weak::<u8>::new().upgrade().is_none());
     let a = Arc::new(5);
     println!("{} {}", Arc::strong_count(&a), Arc::weak_count(&a));
     let w = Arc::downgrade(&a);

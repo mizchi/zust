@@ -32,6 +32,7 @@ impl Speak for Loud {
 }
 
 fn main() {
+    assert!(std::rc::Weak::<u8>::new().upgrade().is_none());
     // counts
     let a = Rc::new(5);
     println!("{} {}", Rc::strong_count(&a), Rc::weak_count(&a));
