@@ -1,0 +1,9 @@
+my error 3 InvalidData Custom { kind: InvalidData, error: MyErr(3) }
+text UnexpectedEof
+false
+{"a": 1, "b": 2, "c": 30, "d": 4} {} 0
+{"a": 1, "b": 2, "c": 30, "d": 4} true true
+7 yy
+Some(5)
+Err("bad 3")
+None Some(4)

@@ -1812,7 +1812,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
-            "copy_from_slice", "clone_from_slice", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
+            "copy_from_slice", "clone_from_slice", "clone_from", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked",
             "cast_mut", "cast_const",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
@@ -2467,6 +2467,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if ["default", "Default", "unwrap_or_default", "take"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_default");
+    }
+    // (`a.clone_from(&b)` of a type with no `clone_from` of its own: Clone's default, `*a = b.clone()`, a prelude
+    // function, so the program calls `clone` though it may not name it)
+    if need.contains("clone_from") {
+        need.extend(["__exr_clone_from", "clone"]);
     }
     // Codegen turns `x.clone()` into __exr_clone::<T> (also inside the prelude's Vec::clone / cloned / to_vec, and a
     // slice's to_owned, which is its to_vec)

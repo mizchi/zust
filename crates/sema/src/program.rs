@@ -2004,6 +2004,17 @@ pub fn written_lifetimes(bound: &str) -> Vec<&str> {
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
+/// The prelude's types that std gives Clone and the prelude leaves to the code generator's field-by-field clone
+/// (implements_std): collections over a Vec or a HashMap, ranges, cells and the iterators that hold only their source
+fn fieldwise_clone(name: &str) -> bool {
+    matches!(
+        name,
+        "BTreeMap" | "BTreeSet" | "HashSet" | "BinaryHeap" | "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive" | "Cell" | "Poll" | "__FmtError"
+            | "BtIter" | "HmIter" | "Windows" | "Chunks" | "Rev" | "Skip" | "Take" | "Enumerate" | "Zip" | "Chain" | "StepBy" | "Cloned" | "Copied" | "Map" | "Filter"
+            | "FilterMap" | "TakeWhile" | "SkipWhile" | "Fuse" | "Cycle" | "Peekable" | "__IterRepeat" | "__IterOnce"
+    )
+}
+
 impl Program {
     /// The type an alias names, as an impl's self type: `type A = Foo<'static>` -> `Foo`, `type T = u32` -> `u32`
     fn alias_base(&self, n: &str) -> Option<String> {
@@ -4243,6 +4254,11 @@ impl Program {
                 }
             }
         }
+        // (`n.clone_from(&m)` of a number: Clone's default through the prelude's `__exr_clone_from(&mut n, &m)`, which
+        // takes the local's address)
+        if p.index.contains_key("__exr_clone_from") {
+            p.prim_mut_methods.insert("clone_from".to_string());
+        }
         p.any_immutable_static = p.consts.iter().any(|c| c.stat == Some(false) && (c.item as usize) < user);
         // (a body, whatever the trait's name: the prelude's `Clone::clone` has none, a program's own `trait Clone` may)
         p.trait_clone_fns = p.blanket.contains_key("clone") || p.traits.values().flatten().any(|&d| p.sigs[d as usize].has_body && p.names.get(d as usize).is_some_and(|n| n.rsplit("::").next() == Some("clone")));
@@ -4469,6 +4485,20 @@ impl Program {
                     "Rc" | "Arc" | "Ref" | "CString" | "RwLockReadGuard" | "Cow" | "__CowStr" if tr == "Deref" => Some(true),
                     _ => None,
                 }
+            }
+            // (std's Clone of the prelude's types that have no `clone` of their own and no impl of it: their clone is
+            // their fields' (clone_call's `__exr_clone`), so they are Clone when each field is, as a derive's impl
+            // asks; `Cell<T>` when T is Copy. Only the types std gives the trait: a `Mutex<T>` has clonable fields)
+            (Ty::Struct(sid), "Clone")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "clone").is_none()
+                    && base_name(t).is_some_and(fieldwise_clone) =>
+            {
+                let need = if base_name(t) == Some("Cell") { "Copy" } else { tr };
+                let definition = &self.structs[sid as usize];
+                Some(definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields))
+                    .all(|f| self.implements(f.1, need)))
             }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
@@ -6749,6 +6779,11 @@ impl Program {
         r.or_else(|| self.blanket_method(name).filter(|&b| self.sigs[b as usize].has_self))
     }
 
+    /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
+    pub fn impl_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.default_method_inner(sid, name, true)
+    }
+
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool) -> Option<u32> {
         let sid = self.base_of(sid);
         let mut found = None;
@@ -6769,6 +6804,19 @@ impl Program {
             }
         }
         found
+    }
+
+    /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
+    /// Result<&T>` of a `SliceRead<'a>` method takes a `&SliceRead` (serde_json's parse_str_bytes)
+    pub fn resolve_bound_g(&self, t: &TySyn, generics: &[&str], self_ty: Option<Ty>) -> R<Ty> {
+        let r = self.resolve_g(t, generics);
+        let (Err(_), Some(st)) = (&r, self_ty.filter(|_| generics.len() < 255 && !generics.contains(&"Self"))) else { return r };
+        let mut names = generics.to_vec();
+        names.push("Self");
+        let Ok(with_self) = self.resolve_g(t, &names) else { return r };
+        let mut args: Vec<Ty> = (0..generics.len()).map(|i| Ty::Param(i as u8)).collect();
+        args.push(st);
+        Ok(self.subst(with_self, &args))
     }
 
     /// TySyn → Ty. Names in generics become type parameters
@@ -9200,6 +9248,43 @@ impl Program {
         })
     }
 
+    /// The default method m of a trait implemented for the reference type t itself and not for what it refers to,
+    /// which the impl leaves out: `collect_seq` of serde's Serializer for a `&mut Ser<W>` (`impl<W: io::Write>
+    /// Serializer for &mut Ser<W>`). Of the trait `named`, when the call names one
+    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Result<Option<u32>, ()> {
+        if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
+            return Ok(None);
+        }
+        let exact = self.ref_impls.iter().filter(|(rt, _)| *rt == t).map(|(_, tr)| tr);
+        let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
+        let candidates = exact
+            .chain(by_pat)
+            .filter(|tr| named.is_none_or(|n| n == tr.as_str()))
+            .filter_map(|tr| {
+                let d = self.traits.get(tr)?.iter().copied().find(|&d| {
+                    let sg = &self.sigs[d as usize];
+                    sg.has_body && sg.has_self && self.names[d as usize].rsplit("::").next() == Some(m)
+                })?;
+                (self.ref_impls.contains(&(t, tr.clone())) || self.ref_impl_pat_holds(t, tr)).then_some(d)
+            });
+        let (mut selected, mut ambiguous) = (None, false);
+        for d in candidates {
+            let rank = match self.sigs[d as usize].params.first() {
+                Some(Ty::Ref(false, _)) => 1,
+                Some(Ty::Ref(true, _)) => 2,
+                _ => 0,
+            };
+            match selected {
+                Some((first_rank, first)) if first_rank <= rank => ambiguous |= first_rank == rank && first != d,
+                _ => {
+                    selected = Some((rank, d));
+                    ambiguous = false;
+                }
+            }
+        }
+        if ambiguous { Err(()) } else { Ok(selected.map(|(_, d)| d)) }
+    }
+
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for
     /// &W<T>`): t is its self type as it is, not
     /// through a coercion (`&mut W<u8>` is not `&W<T>`), and its parameters' bounds hold of what they matched
@@ -10205,6 +10290,11 @@ impl Program {
         let blanket = |a: &&AssocDef| matches!(a.self_ty, Ty::Param(_));
         let exact = self.assocs.iter().filter(|a| !blanket(a)).map(|a| (a, true));
         let rest = self.assocs.iter().filter(blanket).chain(self.assocs.iter().filter(|a| !blanket(a))).map(|a| (a, false));
+        // (an impl that fits the type but whose bounds it does not meet gives a projection with nothing behind it:
+        // serde's `impl<A: SeqAccess> SeqAccess for &mut A { type Error = A::Error; }` asked the `Error` of a `&mut
+        // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
+        // ser::Serializer for &mut Serializer<W, F>`), and that projection only where there is none)
+        let mut unresolved = None;
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
@@ -10245,8 +10335,16 @@ impl Program {
                     continue;
                 };
                 args.extend(std::iter::repeat_n(Ty::Unit, if a.ngat > 0 { a.ngat + 1 } else { 0 }));
-                return Some(self.subst(a.value, &args));
+                let v = self.subst(a.value, &args);
+                if matches!((a.value, v), (Ty::Assoc(_), Ty::Assoc(_))) && !args.iter().any(|&x| self.has_param(x)) {
+                    unresolved.get_or_insert(v);
+                    continue;
+                }
+                return Some(v);
             }
+        }
+        if unresolved.is_some() {
+            return unresolved;
         }
         // (a placeholder's associated type its bounds' traits declare: a placeholder of its own)
         // (or one a bound binds, `I: Iterator<Item = u8>`, `type EdgesIter: Iterator<Item = Self::Edge>`: the binding's

@@ -5299,8 +5299,8 @@ impl Cx<'_> {
         let (_, bounds) = sig.generics.get(g as usize)?;
         let (text, (_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|x| (b.as_str(), x)))?;
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        let ps = ps.iter().map(|t| self.prog.resolve_g(t, &names).ok()).collect::<Option<Vec<Ty>>>()?;
-        Some((ps, self.prog.resolve_g(&r, &names).ok()?, text))
+        let ps = ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig.self_ty).ok()).collect::<Option<Vec<Ty>>>()?;
+        Some((ps, self.prog.resolve_bound_g(&r, &names, sig.self_ty).ok()?, text))
     }
 
     /// The fn pointer type that expressions es all coerce to when they are two or more distinct closures with no

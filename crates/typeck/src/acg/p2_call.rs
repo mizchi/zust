@@ -673,7 +673,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         if let Ty::Struct(sid) = base {
-            if self.prog.structs[sid as usize].placeholder.is_some() || self.prog.self_method(sid, "fmt").is_some() || self.prog.self_default_method(sid, "fmt").is_some() {
+            // (a default `fmt` of a trait the type has an impl of; a blanket impl's is judged below, by its bounds)
+            if self.prog.structs[sid as usize].placeholder.is_some() || self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some() {
                 return Ok(None);
             }
         }
@@ -725,7 +726,21 @@ impl Cx<'_> {
         // prelude's `impl LowerHex for u32` gives the number)
         let named_std = (base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Str))
             && self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == "fmt" && matches!(tr.as_str(), "Display" | "Debug"));
-        if !named_std && (self.prog.prim_method(base, "fmt").is_some() || self.prog.blanket.contains_key("fmt") || self.prog.user_traits.iter().any(user_fmt)) {
+        // (a blanket impl's `fmt` only where its bounds hold of the type: serde's `impl<'de, T: Visitor<'de>> Expected
+        // for T` is not a BTreeMap's, whose `self.map.fmt(f)` is Debug's)
+        let blanket_fmt = || {
+            let one = self.prog.blanket.get("fmt").copied();
+            let all = self.prog.blanket_all.get("fmt").map(|v| v.as_slice()).unwrap_or(&[]);
+            one.iter().chain(all).any(|&id| {
+                let sg = &self.prog.sigs[id as usize];
+                let bounds = sg.trait_of.as_deref().or(sg.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
+                bounds.is_none_or(|bs| blanket_impls_hold(self.prog, base, bs, &mut vec![], &mut vec![]))
+            })
+        };
+        // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
+        let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
+        let prim_fmt = self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
+        if !named_std && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
         let tr = match self.explicit_trait.as_ref().filter(|(m, _)| m == "fmt") {
@@ -777,6 +792,76 @@ impl Cx<'_> {
         let call = Expr::Call(Box::new(path_expr(h)), vec![Expr::Ref(false, Box::new(paren(recv.clone()))), f.clone()]);
         let call: &Expr = self.keep_expr(call);
         self.expr(call, expected).map(Some)
+    }
+
+    /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
+    /// Clone's default through a prelude helper, with the normal two-phase borrow of a method receiver.
+    #[cold]
+    #[inline(never)]
+    fn clone_from_method(&mut self, recv: &Expr, src: &Expr, expected: Option<Ty>, span: crate::parse::Span) -> R<Option<V>> {
+        let Some(t) = self.peek(recv) else { return Ok(None) };
+        let mut refs = 0;
+        let mut base = t;
+        while let Ty::Ref(true, i) = base {
+            refs += 1;
+            base = *i;
+        }
+        let Some(&helper) = self.prog.index.get("__exr_clone_from") else { return Ok(None) };
+        if self.prog.has_param(base) || matches!(base, Ty::Dyn(..) | Ty::Slice(_) | Ty::Str) {
+            return Ok(None);
+        }
+        let own = match base {
+            Ty::Struct(sid) => self.prog.method(sid, "clone_from").is_some() || self.prog.self_default_method(sid, "clone_from").is_some(),
+            _ => self.prog.prim_method(base, "clone_from").is_some(),
+        };
+        let user = |tr: &String| self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some("clone_from"))) && self.prog.implements(base, tr);
+        if own || self.prog.blanket.contains_key("clone_from") || self.prog.user_traits.iter().any(user) {
+            return Ok(None);
+        }
+        // (the place itself, in no parentheses: `&mut (n)` of a local that lives in a register is a copy's address)
+        let mut place = recv.clone();
+        while let Expr::Paren(i) = place {
+            place = *i;
+        }
+        for _ in 0..refs {
+            place = Expr::Unary("*".to_string(), Box::new(place), Default::default());
+        }
+        // Evaluate the receiver's address before the source. The borrow activates at the call.
+        let raw: &Expr = self.keep_expr(Expr::RawRef(true, Box::new(place.clone())));
+        let (address, ty) = self.expr(raw, None)?;
+        let Some(address) = address else { return Ok(Some((None, ty))) };
+        let Ty::Ptr(true, target) = ty else { return err(span.at, "invalid clone_from receiver") };
+        let receiver = Ty::Ref(true, target);
+        let temps = self.bk.call_temps.len();
+        if self.bk_on() {
+            // The receiver's dereferences are already explicit in the place.
+            let deref = std::mem::replace(&mut self.bk.recv_deref, false);
+            let loan = self.bk_loan_only(&place, true);
+            self.bk.recv_deref = deref;
+            if let Some(id) = loan {
+                let loan = &mut self.bk.loans[id as usize];
+                loan.quiet = false;
+                let ev = borrowck::Ev::Acc(loan.place.clone(), borrowck::Acc::Borrow(id), loan.sp);
+                if let Some(temp) = self.reserve_method_receiver(&ev) {
+                    self.bk.activate = Some((ev, temp));
+                }
+            }
+        }
+        let result = self.call_fn(helper, Some((address, receiver)), &[src], None, expected, span.at);
+        self.bk_call_temps_end(temps);
+        result.map(Some)
+    }
+
+    fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
+        let borrowck::Ev::Acc(place, borrowck::Acc::Borrow(loan), pos) = ev else { return None };
+        let original = &self.bk.loans[*loan as usize];
+        let reservation = borrowck::Loan { place: original.place.clone(), mutable: false, sp: original.sp, at: original.at, quiet: original.quiet, capture: original.capture };
+        let id = self.bk.loans.len() as u32;
+        self.bk.loans.push(reservation);
+        self.bk.reserved.push(id);
+        self.bk_push(Some(borrowck::Ev::Acc(place.clone(), borrowck::Acc::Borrow(id), *pos)));
+        self.bk_call_temp(&[borrowck::Src::Loan(id)], true);
+        self.bk.call_temps.last().copied()
     }
 
     /// `fmt::Pointer::fmt(p, f)` of a reference / raw pointer / Box: written as `{:p}` writes it, with the formatter's
@@ -1103,6 +1188,11 @@ impl Cx<'_> {
         }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
             if let Some(r) = self.fmt_method(recv, &margs[0], expected)? {
+                return Ok(r);
+            }
+        }
+        if method == "clone_from" && margs.len() == 1 && gargs.is_empty() {
+            if let Some(r) = self.clone_from_method(recv, &margs[0], expected, msp)? {
                 return Ok(r);
             }
         }
@@ -2807,6 +2897,50 @@ impl Cx<'_> {
                 self.copy(tmp, src, t);
                 return Ok((Some(tmp), t));
             }
+            // (the probe's autoref to an impl for the reference, where the type has no method of the name: `ser.req(1)`,
+            // or `Tr::dflt(&mut ser, 7)` lowered as `(ser).dflt(7)`, with only `impl Tr for &mut Ser`; `&Ser`'s before
+            // `&mut Ser`'s. Of a variable or a field of one: the receiver is read again as the reference's referent)
+            fn pure_place(e: &Expr) -> bool {
+                match e {
+                    Expr::Path(None, p) => ident_of(p).is_some(),
+                    Expr::Field(b, ..) => pure_place(b),
+                    Expr::Paren(i) => pure_place(i),
+                    _ => false,
+                }
+            }
+            if derefs == 0 && !via_deref && pure_place(recv) {
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
+                let st = Ty::Struct(sid);
+                let key = format!("{}::__ref_{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+                let own: Vec<u32> = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).collect();
+                let mut pick = None;
+                for m in [false, true] {
+                    let rt = Ty::Ref(m, intern(st));
+                    let takes = |c: &u32| {
+                        let sig = &self.prog.sigs[*c as usize];
+                        let self_t = match sig.params.first() {
+                            Some(Ty::Ref(_, i)) if matches!(**i, Ty::Ref(..)) => **i,
+                            Some(&f) => f,
+                            None => return false,
+                        };
+                        self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
+                    };
+                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref())
+                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?.is_some()
+                    {
+                        pick = Some(m);
+                        break;
+                    }
+                }
+                if let Some(m) = pick {
+                    let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(recv.clone()))), name.clone(), gargs.clone(), margs.clone(), msp);
+                    let ne: &Expr = self.keep_expr(ne);
+                    if let Some(tr) = named {
+                        self.explicit_traits.insert(ne as *const Expr as usize, tr);
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
             let sname = self.prog.structs[sid as usize].name.clone();
             // (only an associated function of the name, or a trait's default one: rustc's note)
             if self.prog.method(sid, &name).or_else(|| self.prog.default_method(sid, &name)).is_some_and(|d| !self.prog.sigs[d as usize].has_self) {
@@ -3065,7 +3199,7 @@ impl Cx<'_> {
             } else if matches!(bk_recv_ty, Ty::Ref(true, _)) && self.bk.op_call != e as *const Expr as usize {
                 // (an argument that names the receiver (`v.push(v.pop().unwrap())`): the two-phase borrow's
                 // reservation, a shared loan of the place, lasts while the arguments are evaluated)
-                if let (Some(borrowck::Ev::Acc(place, borrowck::Acc::Borrow(ln), sp)), Some(n)) = (&ev, borrowck::root_local(recv)) {
+                if let (Some(ev @ borrowck::Ev::Acc(_, borrowck::Acc::Borrow(_), _)), Some(n)) = (&ev, borrowck::root_local(recv)) {
                     // (or a local that may hold a loan of it (`let w = &v; v.ext(w)`): what it holds is held until the
                     // `&mut` is taken)
                     let mut holds = false;
@@ -3085,15 +3219,8 @@ impl Cx<'_> {
                         }
                     }
                     if holds || margs.iter().any(|a| borrowck::mentions(a, n)) {
-                        let l = &self.bk.loans[*ln as usize];
-                        let res = borrowck::Loan { place: l.place.clone(), mutable: false, sp: l.sp, at: l.at, quiet: l.quiet, capture: l.capture };
-                        let rs = self.bk.loans.len() as u32;
-                        self.bk.loans.push(res);
-                        self.bk.reserved.push(rs);
-                        self.bk_push(Some(borrowck::Ev::Acc(place.clone(), borrowck::Acc::Borrow(rs), *sp)));
-                        self.bk_call_temp(&[borrowck::Src::Loan(rs)], true);
+                        res_tid = self.reserve_method_receiver(ev);
                         bk_op_temp = true;
-                        res_tid = self.bk.call_temps.last().copied();
                     }
                 }
                 // (the `&mut` loan is taken at the call, while the arguments' values are live (call_fn): one that
@@ -4341,6 +4468,33 @@ impl Cx<'_> {
                     let r = self.expr(&c, expected).map(Some);
                     self.keep_overload.set(None);
                     return r;
+                }
+            } else if let Ty::Struct(sid) = *inner {
+                // The reference impl's default uses the reference as Self. A referent method takes precedence
+                // when its receiver already matches this reference, unless the call names the trait.
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.clone());
+                let wrap = match t { Ty::Ref(m, _) => Some(m), _ => None };
+                let same_receiver = self.prog.self_method_at(sid, method, wrap)
+                    .or_else(|| self.prog.impl_default_method(sid, method))
+                    .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(),
+                        Some(Ty::Ref(m, inner)) if Some(*m) == wrap && !matches!(**inner, Ty::Ref(..))));
+                let default = if named.is_some() || !same_receiver {
+                    self.prog.ref_self_default(t, method, named.as_deref())
+                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?
+                } else {
+                    None
+                };
+                if let Some(d) = default {
+                    self.check_unsafe_call(d, msp.start)?;
+                    let a0 = match self.prog.sigs[d as usize].params.first() {
+                        Some(Ty::Ref(m, _)) => Expr::Ref(*m, Box::new(recv.clone())),
+                        _ => recv.clone(),
+                    };
+                    let a0: &Expr = self.keep_expr(a0);
+                    let (v, vt) = self.expr(a0, None)?;
+                    let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    return self.call_fn(d, Some((v, vt)), &args, tf, expected, SP).map(Some);
                 }
             }
         }
@@ -6879,7 +7033,7 @@ impl Cx<'_> {
                         // (one closure-trait bound at most: nothing to compare)
                     } else {
                     let names: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
-                    let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_g(t, &names).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
+                    let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig0.self_ty).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
                     fn shape(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
                         match (a, b) {
                             (Ty::Ref(m1, x), Ty::Ref(m2, y)) => m1 != m2 || shape(p, *x, *y),

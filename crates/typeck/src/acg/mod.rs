@@ -4843,6 +4843,7 @@ impl Cx<'_> {
                         .or_else(|| self.prog.prim_method(t, m))
                         .or_else(|| self.ref_blanket_fn(t, m, None))
                         .or_else(|| self.prog.ref_impl_default(t, m))
+                        .or_else(|| self.prog.ref_self_default(t, m, None).ok().flatten())
                 }
                 Ty::Struct(sid) => self.prog.method(sid, m).or_else(|| self.prog.default_method(sid, m)),
                 // (else a default fn of a trait t implements: a blanket `impl<T> Tr for T {}`)

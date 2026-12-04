@@ -848,7 +848,7 @@ impl Inf<'_> {
         // (a closure's parameter type through the bound, `F: FnMut(&T) -> bool`: `[1, 0, 2].splitn(2, |x: &u8| ..)`
         // makes the elements u8, as apply_recv does)
         let prog = self.prog;
-        self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
         self.int_lit_by_preds(id, &pv);
         self.known_g(ret, &mut pv)
     }
@@ -884,7 +884,7 @@ impl Inf<'_> {
             }
         }
         let prog = self.prog;
-        self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
         self.int_lit_by_preds(id, &pv);
         self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
         let r = self.known_g(ret, &mut pv);
