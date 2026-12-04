@@ -1730,6 +1730,19 @@ fn __exr_slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) 
     unsafe { (core::slice::from_raw_parts_mut(p, mid), core::slice::from_raw_parts_mut(p.add(mid), n - mid)) }
 }
 
+// (`s.split_at_unchecked(mid)` / `split_at_mut_unchecked`: the two halves with no check of mid)
+unsafe fn __exr_slice_split_at_unchecked<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
+    let n = s.len();
+    let p = s.as_ptr();
+    unsafe { (core::slice::from_raw_parts(p, mid), core::slice::from_raw_parts(p.add(mid), n - mid)) }
+}
+
+unsafe fn __exr_slice_split_at_mut_unchecked<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {
+    let n = s.len();
+    let p = s.as_mut_ptr();
+    unsafe { (core::slice::from_raw_parts_mut(p, mid), core::slice::from_raw_parts_mut(p.add(mid), n - mid)) }
+}
+
 fn __exr_slice_split_at_checked<T>(s: &[T], mid: usize) -> Option<(&[T], &[T])> {
     if mid <= s.len() {
         Some(__exr_slice_split_at(s, mid))
@@ -15503,6 +15516,11 @@ pub trait Borrow {
 }
 pub trait BorrowMut {
     fn borrow_mut(&mut self) -> &mut Self;
+}
+// (`impl ToOwned for BStr` (winnow): a program's own; `to_owned` of a str, a slice and a Clone type is the compiler's)
+pub trait ToOwned {
+    type Owned;
+    fn to_owned(&self) -> Self::Owned;
 }
 pub trait FromIterator {
     fn from_iter<I>(iter: I) -> Self;

@@ -6128,7 +6128,14 @@ impl Cx<'_> {
                     let Some((_, args)) = crate::ast_summary::bound_args(b) else { return false };
                     let [a] = args.as_slice() else { return false };
                     let Ok(t) = self.prog.resolve_env(a, &self.env) else { return false };
-                    if int_lit { t.is_int() } else { xt == Some(t) }
+                    // (an unsuffixed literal takes a bound written with an integer type, `From<u8>`: not the
+                    // bounded type or another parameter, `From<Self>`, which is an integer only in this instance)
+                    let opaque = match a {
+                        crate::types::TySyn::Named(n) => *n == qty || param(n).is_some(),
+                        crate::types::TySyn::Assoc(..) => true,
+                        _ => false,
+                    };
+                    if int_lit { t.is_int() && !opaque } else { xt == Some(t) }
                 };
                 let mut of = many.iter().filter(fits);
                 let b = *of.next()?;

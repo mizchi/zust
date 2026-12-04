@@ -649,10 +649,10 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
 pub const MUT_SLICE_METHODS: &[&str] = &[
     "sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "sort_by_cached_key", "swap", "reverse",
     "fill", "fill_with", "rotate_left", "rotate_right", "copy_from_slice", "clone_from_slice", "copy_within", "swap_with_slice", "iter_mut",
-    "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut", "split_at_mut_checked",
+    "as_mut_slice", "as_mut_ptr", "as_mut_ptr_range", "get_mut", "get_unchecked_mut", "first_mut", "last_mut", "split_at_mut", "split_at_mut_checked", "split_at_mut_unchecked",
     "split_first_mut", "split_last_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "rchunks_exact_mut", "split_mut", "splitn_mut",
     "rsplit_mut", "rsplitn_mut", "select_nth_unstable", "select_nth_unstable_by", "select_nth_unstable_by_key", "each_mut",
-    "make_ascii_uppercase", "make_ascii_lowercase", "partition_dedup",
+    "make_ascii_uppercase", "make_ascii_lowercase", "partition_dedup", "as_bytes_mut",
 ];
 
 /// A method of an impl of trait `tr` for a reference to a type parameter, `impl<T: B> Tr for &T` / `&mut T`, that a
@@ -3485,7 +3485,7 @@ impl Program {
             r
         };
         // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
-        let mut box_impls: Vec<(String, usize, Option<TySyn>)> = vec![];
+        let mut box_impls: Vec<(String, usize, Option<TySyn>, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
         let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
@@ -3698,7 +3698,10 @@ impl Program {
                         let generics: Vec<_> = sm.impl_generics.iter().map(|g| g.0.clone()).collect();
                         Some(subst_tysyn(t, &generics, &vec![TySyn::Infer; generics.len()]))
                     });
-                    box_impls.push((tr.clone(), it.line as usize, st));
+                    // (a generic one for a Box of a trait object, `impl<I, O, E> Parser<I, O, E> for Box<dyn
+                    // Parser<I, O, E> + '_>`: no single type either, but one that meets no closure bound (box_meets))
+                    let of_dyn = sm.impl_self_ty.as_ref().filter(|t| st.is_none() && matches!(t, TySyn::App(_, args) if matches!(args.as_slice(), [TySyn::Dyn(_)])));
+                    box_impls.push((tr.clone(), it.line as usize, st, of_dyn.cloned()));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
                     p.prim_impls.insert((t, tr.clone()));
@@ -3840,11 +3843,17 @@ impl Program {
         // (not one for `&T` / `&mut T`: a Box is no reference)
         // (not when each blanket has a bound that Box type cannot meet: syn's `impl<T: Parse> ParseQuote for T` beside
         // `impl ParseQuote for Box<Pat>`, with Pat no Parse)
-        let box_meets = |tr: &String, st: &Option<TySyn>| {
-            let Some(st) = st else { return true };
-            blanket_bounds.get(tr).is_none_or(|bl| bl.iter().any(|bs| !bs.iter().any(|b| bound_unmet_syn(b, st, sums, user))))
+        let box_meets = |tr: &String, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
+            let unmet = |b: &String| match (st, of_dyn) {
+                (Some(st), _) => bound_unmet_syn(b, st, sums, user),
+                // (the generic impl for a Box of a trait object: only a closure bound, which says nothing of the
+                // impl's own parameters)
+                (None, Some(d)) => is_closure_bound(b) && bound_unmet_syn(b, d, sums, user),
+                (None, None) => false,
+            };
+            blanket_bounds.get(tr).is_none_or(|bl| bl.iter().any(|bs| !bs.iter().any(unmet)))
         };
-        if let Some((tr, line, _)) = box_impls.iter().find(|(tr, _, st)| bare_blankets.contains(tr) && box_meets(tr, st)) {
+        if let Some((tr, line, ..)) = box_impls.iter().find(|(tr, _, st, of_dyn)| bare_blankets.contains(tr) && box_meets(tr, st, of_dyn)) {
             return Err(format!("{line}:1: conflicting implementations of trait `{tr}` for type `Box<_>`"));
         }
         // (and `impl Tr for &Box<S>` when the reference meets the blanket impl's bounds, or may: `impl<T: Marker> Tr for
@@ -4254,6 +4263,17 @@ impl Program {
                 }
             }
         }
+        // (and a blanket impl's `&mut self` method, which a number takes as `(&mut x).zeroize()`: zeroize's `impl<Z:
+        // DefaultIsZeroes> Zeroize for Z`)
+        let blanket_mut: Vec<String> = p
+            .blanket
+            .iter()
+            .map(|(n, id)| (n, std::slice::from_ref(id)))
+            .chain(p.blanket_all.iter().map(|(n, ids)| (n, ids.as_slice())))
+            .filter(|(_, ids)| ids.iter().any(|&id| matches!(p.sigs[id as usize].params.first(), Some(Ty::Ref(true, Ty::Param(_))))))
+            .map(|(n, _)| n.clone())
+            .collect();
+        p.prim_mut_methods.extend(blanket_mut);
         // (`n.clone_from(&m)` of a number: Clone's default through the prelude's `__exr_clone_from(&mut n, &m)`, which
         // takes the local's address)
         if p.index.contains_key("__exr_clone_from") {
@@ -6520,7 +6540,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -6531,7 +6551,7 @@ impl Program {
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
                 zust_syntax::prelude::str_method_name(name),
-                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes"
+                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes"
                     | "split_whitespace" | "split_ascii_whitespace" | "lines" | "contains" | "starts_with" | "ends_with" | "find"
                     | "rfind" | "split" | "split_inclusive" | "rsplit" | "split_terminator" | "splitn" | "rsplitn" | "split_once"
                     | "rsplit_once" | "matches" | "match_indices" | "trim" | "trim_start" | "trim_end" | "trim_matches"
@@ -6588,7 +6608,7 @@ impl Program {
         matches!(
             name,
             "first_mut" | "last_mut" | "split_first_mut" | "split_last_mut" | "get_mut" | "get_unchecked_mut" | "as_mut_ptr" | "swap"
-                | "reverse" | "iter_mut" | "chunks_mut" | "chunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_mut" | "sort" | "sort_by"
+                | "reverse" | "iter_mut" | "chunks_mut" | "chunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
                 | "swap_with_slice"
@@ -12335,6 +12355,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
+    // (a closure bound, `F: FnMut(&mut I) -> Result<O, E>`: closures, fns, and references to and boxes of them meet
+    // it. Not a number, a tuple, a struct or enum of the program's, nor a `Box<dyn Tr>` of a trait of the program's
+    // with no supertrait: winnow's `impl Parser for Box<dyn Parser + '_>` beside `impl<F: FnMut(..)> Parser for F`)
+    if is_closure_bound(b) {
+        return never_a_closure(c, sums, user.min(sums.len()));
+    }
     // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
     // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
     if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_)) {
@@ -12381,6 +12407,36 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32) -> 
             });
     }
     false
+}
+
+/// A bound written `Fn(..)`, `FnMut(..)` or `FnOnce(..)`
+fn is_closure_bound(b: &str) -> bool {
+    // (as the summary writes it, its tokens apart: `FnMut (& mut I) -> Result < O , E >`)
+    let b = b.trim_start();
+    ["Fn", "FnMut", "FnOnce"].iter().any(|f| b.strip_prefix(f).is_some_and(|r| r.trim_start().starts_with('(')))
+}
+
+/// c can meet no `Fn` / `FnMut` / `FnOnce` bound (bound_unmet_at): no closure, fn, reference or pointer, and a `Box`
+/// only of such a type or of a trait object of the program's trait that has no supertrait. Nothing is said when the
+/// program implements the Fn traits itself (`#![feature(fn_traits)]`)
+fn never_a_closure(c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    if sums.iter().any(|s| matches!(s.impl_trait.as_deref(), Some("Fn" | "FnMut" | "FnOnce"))) {
+        return false;
+    }
+    let local = |n: &str| sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == n) || s.enums.iter().any(|d| d.0 == n));
+    match c {
+        TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Str | TySyn::Slice(_) | TySyn::Array(..) => true,
+        TySyn::Named(n) => local(n),
+        TySyn::App(n, args) if n == "Box" && !local(n) => args.first().is_some_and(|a| never_a_closure(a, sums, user)),
+        TySyn::App(n, _) => local(n),
+        TySyn::Dyn(bounds) => {
+            let name = bounds.trim_start().split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).next().unwrap_or("");
+            let mut decls = sums[..user].iter().filter(|s| s.trait_decl.as_deref() == Some(name));
+            let no_supers = |s: &Summary| s.trait_generics.iter().all(|g| g.0 != "#supers" || g.1.is_empty());
+            !name.is_empty() && decls.next().is_some_and(no_supers) && decls.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 /// The self types of two impls can be the same type: a and b unify, with the names in ga / gb (the impls' parameters)

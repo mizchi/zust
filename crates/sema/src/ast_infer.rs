@@ -4119,6 +4119,10 @@ impl Inf<'_> {
                 }
             }
         }
+        // (std's `AsRef<T>` / `AsMut<T>` of a `Box<T>`: the str in the box)
+        if args.is_empty() && matches!(n, "as_ref" | "as_mut") && self.box_str_of(r).is_some() {
+            return self.known(Ty::Ref(n == "as_mut", intern(Ty::Str)));
+        }
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
         // other methods)
@@ -4760,7 +4764,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -4962,7 +4966,7 @@ impl Inf<'_> {
                 name.to_string()
             };
             if let Some(&id) = self.prog.index.get(&format!("{pre}{h}")) {
-                let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr");
+                let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_bytes_mut" | "as_ptr");
                 if !builtin {
                     // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
                     // bounds the lowering computes)
@@ -5030,6 +5034,7 @@ impl Inf<'_> {
                 "len" => self.known(Ty::Usize),
                 "is_empty" => self.known(Ty::Bool),
                 "as_bytes" => self.known(Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))))),
+                "as_bytes_mut" => self.known(Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8))))),
                 "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),

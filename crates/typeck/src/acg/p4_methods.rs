@@ -153,6 +153,8 @@ impl Cx<'_> {
             "split_at_mut" => Some(("__exr_slice_split_at_mut", true)),
             "split_at_checked" => Some(("__exr_slice_split_at_checked", false)),
             "split_at_mut_checked" => Some(("__exr_slice_split_at_mut_checked", true)),
+            "split_at_unchecked" => Some(("__exr_slice_split_at_unchecked", false)),
+            "split_at_mut_unchecked" => Some(("__exr_slice_split_at_mut_unchecked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -815,7 +817,7 @@ impl Cx<'_> {
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
-        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase");
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
         // `&&&str` etc.: follow down to the fat reference (the address of where it is stored)
         while let Ty::Ref(m, i) = t {
             if mutable && !m {
@@ -862,6 +864,11 @@ impl Cx<'_> {
                 return self.call_named(&name, vec![Ty::Unit], &[(fat, t)], SP).map(Some);
             }
             "as_bytes" => (Some(fat), u8s),
+            // (`unsafe { s.as_bytes_mut() }`: the same bytes, to write)
+            "as_bytes_mut" if mc_args.is_empty() && mc_tf.is_empty() => {
+                self.check_unsafe_op("as_bytes_mut", expr_start(mc))?;
+                (Some(fat), Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8)))))
+            }
             "as_ptr" => (
                 Some(self.b.ins().load(PTR, mf(), fat, 0)),
                 Ty::Ptr(false, intern(Ty::U8)),
