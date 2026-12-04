@@ -2044,7 +2044,7 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        if let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
+        if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
             return Err(e);
         }
         for it in &items[..user_src] {
@@ -21160,7 +21160,7 @@ fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos>
 /// Check attributes on declarations that preprocessing removes.
 #[cold]
 fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<String> {
-    if !has_byte(src.as_bytes(), b'#') || !(src.contains("export_stable") || src.contains("allow_internal_")) {
+    if !(src.contains("export_stable") || src.contains("allow_internal_")) {
         return None;
     }
     let mut feats = None;
