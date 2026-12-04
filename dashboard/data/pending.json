@@ -1,1 +1,1 @@
-[{"pr": 822, "title": "Support floating-point literal patterns", "head": "compat/float-literal-patterns", "base": "main", "draft": false, "commit": "c87fe7c2", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 825, "title": "Reject associated constants with a mismatched trait type", "head": "compat/associated-constant-types", "base": "main", "draft": false, "commit": "bbf8acbe", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
