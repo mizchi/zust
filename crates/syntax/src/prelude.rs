@@ -434,8 +434,15 @@ fn open_range(src: &str) -> bool {
 fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     for (i, _) in src.match_indices("..") {
-        let before = src[..i].trim_end();
-        let after = src[i + 2..].trim_start();
+        let left = &src[..i];
+        let mut before = left.trim_end();
+        if before.ends_with("*/") || left[before.len()..].contains('\n')
+            && before.rsplit('\n').next().is_some_and(|line| line.contains("//"))
+        {
+            let tokens = crate::lexer::tokenize(before.as_bytes());
+            before = &before[..tokens.last().map_or(0, |&(_, _, end)| end)];
+        }
+        let after = crate::cfg::trim_trivia(&src[i + 2..]);
         if after.starts_with('.') {
             continue;
         }
@@ -471,8 +478,8 @@ fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
         } else {
             before
         };
-        if prefix.is_empty() || prefix.ends_with(['(', '[', ',', '=', '{', ';', ':', '|', '!'])
-            || matches!(prefix.rsplit(|c| !ident(c)).next().unwrap_or(""), "return" | "break" | "yield" | "in")
+        if prefix.is_empty() || prefix.ends_with(['(', '[', ',', '=', '{', ';', ':', '|', '!', '&'])
+            || matches!(prefix.rsplit(|c| !ident(c)).next().unwrap_or(""), "return" | "break" | "yield" | "in" | "mut")
         {
             names.push(name);
         }
@@ -2071,6 +2078,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || ((need.contains("Result") || sc.has("Error")) && grouped_io_type_import(sc.src))
     {
         need.extend(["IoError", "Result"]);
+    }
+    if ["RangeFull", "RangeTo", "RangeToInclusive", "RangeFrom", "Range", "RangeInclusive"].iter().any(|range| need.contains(range))
+        && sc.has("Debug")
+    {
+        need.extend(["__range_debug", "fmt"]);
     }
     // Formatting macros: Formatter and the output functions (codegen calls them; the source never names them)
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
@@ -3687,11 +3699,18 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
         let items = crate::lexer::split(&src).unwrap();
         assert!(!select(&src, &items).contains("struct RangeFull"), "{bounded}");
     }
-    for (expr, name) in [("..end", "RangeTo"), ("..=10", "RangeToInclusive"), ("[..end]", "RangeTo")] {
+    for (expr, name) in [
+        ("..end", "RangeTo"), ("..=10", "RangeToInclusive"), ("[..end]", "RangeTo"),
+        ("&..end", "RangeTo"), ("&mut ..=end", "RangeToInclusive"),
+        ("/* comment */ ..end", "RangeTo"), ("// comment\n ..=end", "RangeToInclusive"),
+    ] {
         let src = format!("fn f() {{ let r = {expr}; }}");
         let items = crate::lexer::split(&src).unwrap();
         assert!(select(&src, &items).contains(&format!("struct {name}<")), "{expr}");
     }
+    let src = "fn accept(_: impl std::fmt::Debug) {} fn f() { accept(..); }";
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("impl Debug for RangeFull"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
