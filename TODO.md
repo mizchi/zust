@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-04 20:51 UTC on `cc068bc`: 130 of 273 crates build (52.1% of their downloads); 1557 errors in 106 packages.
+Survey of 2026-12-04 21:08 UTC on `6623315`: 130 of 273 crates build (52.1% of their downloads); 1558 errors in 106 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 4 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 3 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 |
 | 3 | build: in `…`: `…` cannot be formatted | none yet | 2.3% | 5 |
 | 4 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 3 |
@@ -39,7 +39,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 5.8% | 23 | prelude: type `DefaultFormatter` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 1 | mismatched types (to sort by cause) |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 1 | parser: syntax zustc does not parse |
 | T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
