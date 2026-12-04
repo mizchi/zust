@@ -673,7 +673,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         if let Ty::Struct(sid) = base {
-            if self.prog.structs[sid as usize].placeholder.is_some() || self.prog.self_method(sid, "fmt").is_some() || self.prog.self_default_method(sid, "fmt").is_some() {
+            // (a default `fmt` of a trait the type has an impl of; a blanket impl's is judged below, by its bounds)
+            if self.prog.structs[sid as usize].placeholder.is_some() || self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some() {
                 return Ok(None);
             }
         }
@@ -725,7 +726,21 @@ impl Cx<'_> {
         // prelude's `impl LowerHex for u32` gives the number)
         let named_std = (base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Str))
             && self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == "fmt" && matches!(tr.as_str(), "Display" | "Debug"));
-        if !named_std && (self.prog.prim_method(base, "fmt").is_some() || self.prog.blanket.contains_key("fmt") || self.prog.user_traits.iter().any(user_fmt)) {
+        // (a blanket impl's `fmt` only where its bounds hold of the type: serde's `impl<'de, T: Visitor<'de>> Expected
+        // for T` is not a BTreeMap's, whose `self.map.fmt(f)` is Debug's)
+        let blanket_fmt = || {
+            let one = self.prog.blanket.get("fmt").copied();
+            let all = self.prog.blanket_all.get("fmt").map(|v| v.as_slice()).unwrap_or(&[]);
+            one.iter().chain(all).any(|&id| {
+                let sg = &self.prog.sigs[id as usize];
+                let bounds = sg.trait_of.as_deref().or(sg.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
+                bounds.is_none_or(|bs| blanket_impls_hold(self.prog, base, bs, &mut vec![], &mut vec![]))
+            })
+        };
+        // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
+        let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
+        let prim_fmt = self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
+        if !named_std && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
         let tr = match self.explicit_trait.as_ref().filter(|(m, _)| m == "fmt") {
@@ -775,6 +790,43 @@ impl Cx<'_> {
             return Ok(None);
         }
         let call = Expr::Call(Box::new(path_expr(h)), vec![Expr::Ref(false, Box::new(paren(recv.clone()))), f.clone()]);
+        let call: &Expr = self.keep_expr(call);
+        self.expr(call, expected).map(Some)
+    }
+
+    /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
+    /// Clone's default, `*a = b.clone()`, as the prelude's `__exr_clone_from(&mut a, &b)`. None: the ordinary lookup
+    /// (the type's own `clone_from`, a trait's of the program's, a type parameter)
+    #[cold]
+    #[inline(never)]
+    fn clone_from_method(&mut self, recv: &Expr, src: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+        let Some(t) = self.peek(recv) else { return Ok(None) };
+        let mut refs = 0;
+        let mut base = t;
+        while let Ty::Ref(_, i) = base {
+            refs += 1;
+            base = *i;
+        }
+        if self.prog.has_param(base) || matches!(base, Ty::Dyn(..) | Ty::Slice(_) | Ty::Str) || !self.prog.index.contains_key("__exr_clone_from") {
+            return Ok(None);
+        }
+        let own = match base {
+            Ty::Struct(sid) => self.prog.method(sid, "clone_from").is_some() || self.prog.self_default_method(sid, "clone_from").is_some(),
+            _ => self.prog.prim_method(base, "clone_from").is_some(),
+        };
+        let user = |tr: &String| self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some("clone_from"))) && self.prog.implements(base, tr);
+        if own || self.prog.blanket.contains_key("clone_from") || self.prog.user_traits.iter().any(user) {
+            return Ok(None);
+        }
+        // (the place itself, in no parentheses: `&mut (n)` of a local that lives in a register is a copy's address)
+        let mut place = recv.clone();
+        while let Expr::Paren(i) = place {
+            place = *i;
+        }
+        for _ in 0..refs {
+            place = Expr::Unary("*".to_string(), Box::new(place), Default::default());
+        }
+        let call = Expr::Call(Box::new(path_expr("__exr_clone_from")), vec![Expr::Ref(true, Box::new(place)), src.clone()]);
         let call: &Expr = self.keep_expr(call);
         self.expr(call, expected).map(Some)
     }
@@ -1103,6 +1155,11 @@ impl Cx<'_> {
         }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
             if let Some(r) = self.fmt_method(recv, &margs[0], expected)? {
+                return Ok(r);
+            }
+        }
+        if method == "clone_from" && margs.len() == 1 && gargs.is_empty() {
+            if let Some(r) = self.clone_from_method(recv, &margs[0], expected)? {
                 return Ok(r);
             }
         }

@@ -1920,6 +1920,10 @@ fn __exr_slice_copy_from<T: Copy>(d: &mut [T], s: &[T]) {
     }
 }
 
+// (`a.clone_from(&b)` of a type with no `clone_from` of its own: Clone's default, a clone put in a's place)
+fn __exr_clone_from<T: Clone>(d: &mut T, s: &T) {
+    *d = s.clone();
+}
 fn __exr_slice_clone_from<T: Clone>(d: &mut [T], s: &[T]) {
     if d.len() != s.len() {
         panic!("destination and source slices have different lengths");
@@ -3309,6 +3313,29 @@ pub trait Iterator {
             acc = f(acc, x);
         }
         acc
+    }
+    // (as fold, until the closure's result says stop (`None`, `Err(e)`, `Break(b)`): that result then, else the last
+    // value in the kind of result the closure gives. The iterator keeps what is left)
+    fn try_fold<B, R: __TryStep<B>, F: FnMut(B, Self::Item) -> R>(&mut self, init: B, f: F) -> R {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next() {
+            match f(acc, x).__step() {
+                Ok(b) => acc = b,
+                Err(r) => return r,
+            }
+        }
+        R::__done(acc)
+    }
+    fn try_for_each<R: __TryStep<()>, F: FnMut(Self::Item) -> R>(&mut self, f: F) -> R {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            match f(x).__step() {
+                Ok(_) => {}
+                Err(r) => return r,
+            }
+        }
+        R::__done(())
     }
     fn for_each<F: FnMut(Self::Item)>(self, f: F) {
         let mut it = self;
@@ -13081,6 +13108,46 @@ impl<'a> Debug for Arguments<'a> {
     }
 }
 
+/// What the closure of `try_fold` / `try_for_each` gives (std's `Try`, of the three types that are one): go on with
+/// a B (Ok), or stop with the whole result (Err)
+pub trait __TryStep<B> {
+    fn __step(self) -> Result<B, Self>;
+    fn __done(b: B) -> Self;
+}
+impl<B> __TryStep<B> for Option<B> {
+    fn __step(self) -> Result<B, Option<B>> {
+        match self {
+            Some(b) => Ok(b),
+            None => Err(None),
+        }
+    }
+    fn __done(b: B) -> Option<B> {
+        Some(b)
+    }
+}
+impl<B, E> __TryStep<B> for Result<B, E> {
+    fn __step(self) -> Result<B, Result<B, E>> {
+        match self {
+            Ok(b) => Ok(b),
+            Err(e) => Err(Err(e)),
+        }
+    }
+    fn __done(b: B) -> Result<B, E> {
+        Ok(b)
+    }
+}
+impl<X, B> __TryStep<B> for ControlFlow<X, B> {
+    fn __step(self) -> Result<B, ControlFlow<X, B>> {
+        match self {
+            ControlFlow::Continue(b) => Ok(b),
+            ControlFlow::Break(x) => Err(ControlFlow::Break(x)),
+        }
+    }
+    fn __done(b: B) -> ControlFlow<X, B> {
+        ControlFlow::Continue(b)
+    }
+}
+
 /// `std::ops::ControlFlow`: go on with a C, or stop early with a B
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlFlow<B, C = ()> {
@@ -14372,6 +14439,17 @@ impl Display for BorrowMutError {
 impl<T> RefCell<T> {
     pub const fn new(v: T) -> RefCell<T> {
         RefCell { flag: 0, val: v }
+    }
+    // (std's `impl<T: Clone> Clone for RefCell<T>`: a cell of its own, borrowed by no one; panics while mutably
+    // borrowed, as std's `self.borrow().clone()` does)
+    pub fn clone(&self) -> RefCell<T>
+    where
+        T: Clone,
+    {
+        if unsafe { *self.__flag() } < 0 {
+            panic!("RefCell already mutably borrowed");
+        }
+        RefCell { flag: 0, val: self.val.clone() }
     }
     fn __flag(&self) -> *mut isize {
         &self.flag as *const isize as *mut isize
@@ -17504,6 +17582,10 @@ pub struct BtIter<K, V> {
 
 impl<K, V> Iterator for BtIter<K, V> {
     type Item = (&K, &V);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len - self.i;
+        (n, Some(n))
+    }
     fn next(&mut self) -> Option<(&K, &V)> {
         if self.i < self.len {
             self.i += 1;
@@ -17512,6 +17594,10 @@ impl<K, V> Iterator for BtIter<K, V> {
             None
         }
     }
+}
+
+impl<K, V> ExactSizeIterator for BtIter<K, V> {
+    fn len(&self) -> usize { self.len - self.i }
 }
 
 impl<K, V> BtIter<K, V> {
@@ -17534,10 +17620,29 @@ pub struct BtIterMut<K, V> {
 
 impl<K, V> Iterator for BtIterMut<K, V> {
     type Item = (&K, &mut V);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len - self.i;
+        (n, Some(n))
+    }
     fn next(&mut self) -> Option<(&K, &mut V)> {
         if self.i < self.len {
             self.i += 1;
             Some(unsafe { (&*self.ks.add(self.i - 1), &mut *self.vs.add(self.i - 1)) })
+        } else {
+            None
+        }
+    }
+}
+
+impl<K, V> ExactSizeIterator for BtIterMut<K, V> {
+    fn len(&self) -> usize { self.len - self.i }
+}
+
+impl<K, V> BtIterMut<K, V> {
+    pub fn next_back(&mut self) -> Option<(&K, &mut V)> {
+        if self.i < self.len {
+            self.len -= 1;
+            Some(unsafe { (&*self.ks.add(self.len), &mut *self.vs.add(self.len)) })
         } else {
             None
         }
@@ -17671,6 +17776,54 @@ impl<K, V> __FromIter for BTreeMap<K, V> {
             }
         }
         m
+    }
+}
+
+// (`a.eq(&b)` / `a.ne(&b)`, PartialEq's as methods: the pairs in order, each key and then its value)
+impl<K: PartialEq, V: PartialEq> BTreeMap<K, V> {
+    pub fn eq(&self, other: &BTreeMap<K, V>) -> bool {
+        if self.ks.len != other.ks.len {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.ks.len {
+            if unsafe { *self.ks.ptr.add(i) != *other.ks.ptr.add(i) || *self.vs.ptr.add(i) != *other.vs.ptr.add(i) } {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    pub fn ne(&self, other: &BTreeMap<K, V>) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<K, V> BTreeMap<K, V> {
+    // (every pair of `other` moves here and leaves it empty; a key both have keeps other's key and value, as std's
+    // merge of the two does)
+    pub fn append(&mut self, other: &mut BTreeMap<K, V>) {
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        ks.append(&mut other.ks);
+        vs.append(&mut other.vs);
+        let mut it = BtIntoIter { k: ks.into_iter(), v: vs.into_iter() };
+        while let Some((k, v)) = it.next() {
+            let (i, found) = self.bt_find(&k);
+            if found {
+                unsafe {
+                    let pk = self.ks.ptr.add(i);
+                    let pv = self.vs.ptr.add(i);
+                    let _x = pk.read();
+                    let _y = pv.read();
+                    pk.write(k);
+                    pv.write(v);
+                }
+            } else {
+                self.ks.insert(i, k);
+                self.vs.insert(i, v);
+            }
+        }
     }
 }
 

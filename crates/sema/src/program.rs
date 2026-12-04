@@ -1995,6 +1995,17 @@ pub fn written_lifetimes(bound: &str) -> Vec<&str> {
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
+/// The prelude's types that std gives Clone and the prelude leaves to the code generator's field-by-field clone
+/// (implements_std): collections over a Vec or a HashMap, ranges, cells and the iterators that hold only their source
+fn fieldwise_clone(name: &str) -> bool {
+    matches!(
+        name,
+        "BTreeMap" | "BTreeSet" | "HashSet" | "BinaryHeap" | "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive" | "Cell" | "Poll" | "__FmtError"
+            | "BtIter" | "HmIter" | "Windows" | "Chunks" | "Rev" | "Skip" | "Take" | "Enumerate" | "Zip" | "Chain" | "StepBy" | "Cloned" | "Copied" | "Map" | "Filter"
+            | "FilterMap" | "TakeWhile" | "SkipWhile" | "Fuse" | "Cycle" | "Peekable" | "__IterRepeat" | "__IterOnce"
+    )
+}
+
 impl Program {
     /// The type an alias names, as an impl's self type: `type A = Foo<'static>` -> `Foo`, `type T = u32` -> `u32`
     fn alias_base(&self, n: &str) -> Option<String> {
@@ -4232,6 +4243,11 @@ impl Program {
                 }
             }
         }
+        // (`n.clone_from(&m)` of a number: Clone's default through the prelude's `__exr_clone_from(&mut n, &m)`, which
+        // takes the local's address)
+        if p.index.contains_key("__exr_clone_from") {
+            p.prim_mut_methods.insert("clone_from".to_string());
+        }
         p.any_immutable_static = p.consts.iter().any(|c| c.stat == Some(false) && (c.item as usize) < user);
         // (a body, whatever the trait's name: the prelude's `Clone::clone` has none, a program's own `trait Clone` may)
         p.trait_clone_fns = p.blanket.contains_key("clone") || p.traits.values().flatten().any(|&d| p.sigs[d as usize].has_body && p.names.get(d as usize).is_some_and(|n| n.rsplit("::").next() == Some("clone")));
@@ -4458,6 +4474,18 @@ impl Program {
                     "Rc" | "Arc" | "Ref" | "CString" | "RwLockReadGuard" | "Cow" | "__CowStr" if tr == "Deref" => Some(true),
                     _ => None,
                 }
+            }
+            // (std's Clone of the prelude's types that have no `clone` of their own and no impl of it: their clone is
+            // their fields' (clone_call's `__exr_clone`), so they are Clone when each field is, as a derive's impl
+            // asks; `Cell<T>` when T is Copy. Only the types std gives the trait: a `Mutex<T>` has clonable fields)
+            (Ty::Struct(sid), "Clone")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "clone").is_none()
+                    && base_name(t).is_some_and(fieldwise_clone) =>
+            {
+                let need = if base_name(t) == Some("Cell") { "Copy" } else { tr };
+                Some(self.structs[sid as usize].fields.iter().all(|f| self.implements(f.1, need)))
             }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
@@ -6735,6 +6763,11 @@ impl Program {
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
         let r = self.default_method_inner(sid, name, true);
         r.or_else(|| self.blanket_method(name).filter(|&b| self.sigs[b as usize].has_self))
+    }
+
+    /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
+    pub fn impl_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.default_method_inner(sid, name, true)
     }
 
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool) -> Option<u32> {
