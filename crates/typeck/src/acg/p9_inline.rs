@@ -70,7 +70,7 @@ impl<'p> Cx<'p> {
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };
         // (a fn does not expand itself)
-        if body_id == self.root {
+        if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
         }
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)

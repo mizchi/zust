@@ -4312,6 +4312,9 @@ impl Program {
         if need_main && !p.index.contains_key("main") && !p.index.contains_key(TEST_ENTRY) {
             return Err("no `main` function".into());
         }
+        if !p.track_caller.is_empty() {
+            p.inherit_trait_caller_locations();
+        }
         p.deref_to_seq = p
             .names
             .iter()
@@ -11948,6 +11951,31 @@ impl Program {
     pub fn has_deref(&self, sid: u32) -> bool {
         let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
         set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
+    }
+
+    /// An implementation inherits `track_caller` from the corresponding trait method.
+    #[cold]
+    fn inherit_trait_caller_locations(&mut self) {
+        fn method_name(name: &str) -> &str {
+            let tail = name.rsplit("::").next().unwrap_or(name);
+            tail.split('#').next().unwrap_or(tail)
+        }
+        let mut tracked: FxMap<&str, FxSet<&str>> = Default::default();
+        for &function in &self.track_caller {
+            if let Some(trait_name) = self.sigs[function as usize].trait_of.as_deref() {
+                tracked.entry(trait_name).or_default().insert(method_name(&self.names[function as usize]));
+            }
+        }
+        if tracked.is_empty() {
+            return;
+        }
+        for (index, sig) in self.sigs.iter().enumerate() {
+            let Some(trait_name) = sig.impl_trait.as_deref() else { continue };
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim_end();
+            if tracked.get(trait_name).is_some_and(|methods| methods.contains(method_name(&self.names[index]))) {
+                self.track_caller.insert(index as u32);
+            }
+        }
     }
 
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
