@@ -1859,7 +1859,7 @@ pub fn const_lit_pat(prog: &Program, p: &Pat) -> Option<Pat> {
 /// An identifier pattern naming a `const` (any value, not only a literal): the pattern compares with it
 pub fn const_ident_pat<'a>(prog: &Program, p: &'a Pat) -> Option<&'a str> {
     let Pat::Ident(false, false, n, None) = p else { return None };
-    if !n.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if !prog.lower_consts && !n.trim_start_matches('_').starts_with(|c: char| c.is_ascii_uppercase()) {
         return None;
     }
     let &ci = prog.const_index.get(n)?;

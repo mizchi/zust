@@ -789,7 +789,17 @@ impl Cx<'_> {
         Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
     }
 
-    fn validate_const_pattern(&self, ty: Ty, name: &str) -> R<()> {
+    fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
+        // An empty slice contains no values to match. Its element still needs PartialEq.
+        if let Ty::Ref(_, Ty::Slice(element)) = ty
+            && let Some(initializer) = initializer
+            && let Ok(expression) = crate::parse::parse_expr(initializer)
+            && let Expr::Ref(false, inner) = strip_paren(&expression)
+            && matches!(strip_paren(inner), Expr::Array(values) if values.is_empty())
+            && self.prog.implements(**element, "PartialEq")
+        {
+            return Ok(());
+        }
         if let Ty::Struct(sid) = self.strip_refs(ty) {
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
@@ -1318,11 +1328,26 @@ impl Cx<'_> {
                 let base = self.prog.base_of(sid);
                 let sd = &self.prog.structs[sid as usize];
                 // (std's types that derive PartialEq there, whatever the prelude's version does)
+                let name = self.prog.structs[base as usize].name.as_str();
                 let std_structural = matches!(
-                    self.prog.structs[base as usize].name.as_str(),
-                    "Option" | "Result" | "ManuallyDrop" | "Wrapping" | "Saturating" | "PhantomData" | "Reverse" | "Ordering" | "Bound" | "Range" | "RangeInclusive"
+                    name, "Option" | "Result" | "ManuallyDrop" | "Wrapping" | "Saturating" | "PhantomData" | "Reverse" | "Ordering" | "Bound" | "Range" | "RangeInclusive"
                 );
-                if !self.prog.is_tuple(base) && !std_structural && !self.prog.derived_peq.contains(&base) {
+                let derived = self.prog.derived_peq.contains(&base);
+                if !self.prog.is_tuple(base) && !std_structural && !derived {
+                    return Some(t);
+                }
+                // A derived comparison needs PartialEq for its type parameters even when an enum holds a unit variant.
+                let phantom = name == "PhantomData"
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                if (derived || std_structural) && !phantom
+                    && sd.args.iter().any(|&arg| {
+                        let Ty::Struct(arg) = arg else { return false };
+                        let base = self.prog.base_of(arg);
+                        self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                            && !self.prog.has_param(Ty::Struct(arg))
+                            && matches!(self.prog.evaluate(Ty::Struct(arg), "PartialEq"), crate::program::Certainty::No)
+                    })
+                {
                     return Some(t);
                 }
                 // (an enum's variants are not looked into: only the variant the constant holds counts, which is not
@@ -1405,6 +1430,13 @@ impl Cx<'_> {
             // `None` のように unit バリアントに解決される識別子は、束縛ではなくパスのパターン
             Pat::Ident(..) if unit_variant_ident(self.prog, pat).is_some() => {
                 let path = unit_variant_ident(self.prog, pat).unwrap();
+                if let Pat::Ident(_, _, name, None) = pat
+                    && self.prog.variant_by_name(name).is_none()
+                    && let Some(&ci) = self.prog.const_index.get(name)
+                {
+                    let constant = &self.prog.consts[ci as usize];
+                    self.validate_const_pattern(constant.ty, name, Some(&constant.expr))?;
+                }
                 let (p, _) = self.pat_deref(p, BindMode::Move);
                 let Some((sid, vi)) = self.variant_on(&path, p.ty()) else {
                     unreachable!()
@@ -1433,7 +1465,8 @@ impl Cx<'_> {
                 let ce = self.keep_expr(Expr::Path(None, path.clone()));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
-                self.validate_const_pattern(ct, &path.segs.last().unwrap().name)?;
+                let initializer = self.const_of(ce).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                self.validate_const_pattern(ct, &path.segs.last().unwrap().name, initializer)?;
                 if let (Some(v), Some(c)) = (self.read(p).0, c) {
                     let cond = self.eq_at(v, c, t, SP)?;
                     self.require(cond, fail);
@@ -1464,7 +1497,7 @@ impl Cx<'_> {
                     return err(SP, format!("match bindings cannot shadow statics (E0530): `{n}`"));
                 }
                 let ct = c.ty;
-                self.validate_const_pattern(ct, n)?;
+                self.validate_const_pattern(ct, n, Some(&c.expr))?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
                 // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
