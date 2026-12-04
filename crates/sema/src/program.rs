@@ -1017,6 +1017,13 @@ pub struct Program {
     pub impl_selfs: FxMap<(u32, String), Vec<(Ty, usize, Vec<(usize, String)>)>>,
     /// the traits the program declares (not the prelude's): a bound of one is checked by its impls
     pub user_traits: FxSet<String>,
+    /// The traits with an impl whose associated type is of a parameter that only the trait's arguments give, `impl<R>
+    /// Acc<R> for Z { type Output = R; }` (typenum's PrivateInvert): `<T as Acc<X>>::Output` of a parameter T keeps X
+    /// until T is known (resolve_with), and is never another trait's `Output` of the type (assoc_of_qualified)
+    pub targ_traits: FxSet<String>,
+    /// A key of targ_traits (0 when empty), for the cache keys of the fns: an impl added elsewhere changes how a
+    /// projection in a fn is read, its text the same
+    pub targ_traits_key: u64,
     /// The program's impls of its own traits as clauses, for the trait solver (crate::traits)
     pub tdb: crate::traits::TraitDb,
     /// Every trait the program and the prelude declare, known before the structs' fields are resolved (bare_dyn)
@@ -2234,6 +2241,8 @@ impl Program {
             borrow_imported: false,
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
+            targ_traits: FxSet::default(),
+            targ_traits_key: 0,
             tdb: Default::default(),
             trait_decls: FxSet::default(),
             lower_consts: false,
@@ -2664,6 +2673,42 @@ impl Program {
             if let Some(tr) = &sm.trait_decl {
                 p.user_traits.insert(tr.clone());
             }
+        }
+        // (and those with an associated type that the trait's arguments alone give, also known before: a projection
+        // of a parameter keeps the arguments for them)
+        for (ii, sm) in sums.iter().enumerate().take(user.min(sums.len())) {
+            let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
+            let hd = &sums[h as usize];
+            let Some(tr) = hd.impl_trait.as_deref().filter(|_| !hd.impl_trait_args.is_empty()) else { continue };
+            let by_args = |g: &String| {
+                hd.impl_generics.iter().any(|x| x.0 == *g) && hd.impl_trait_args.iter().any(|a| syn_names(a, g)) && !hd.impl_self_ty.as_ref().is_some_and(|t| syn_names(t, g))
+            };
+            if sm.assocs.iter().any(|a| a.generics.iter().any(|g| by_args(g) && syn_names(&a.value, g))) {
+                let tr = tr.split('<').next().unwrap_or(tr).trim();
+                p.targ_traits.insert(tr.rsplit("::").next().unwrap_or(tr).to_string());
+            }
+        }
+        // (or with two impls for one type, `impl Mul<u8> for S` beside `impl Mul<S> for S`: the arguments choose)
+        let mut heads: FxMap<&str, Vec<(&TySyn, &[TySyn])>> = FxMap::default();
+        for sm in &sums[..user.min(sums.len())] {
+            let (Some(tr), Some(st)) = (sm.impl_trait.as_deref().filter(|_| !sm.impl_trait_args.is_empty()), sm.impl_self_ty.as_ref()) else { continue };
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            if p.targ_traits.contains(tr) {
+                continue;
+            }
+            let of = heads.entry(tr).or_default();
+            if of.iter().any(|(t, a)| *t == st && *a != sm.impl_trait_args.as_slice()) {
+                p.targ_traits.insert(tr.to_string());
+            } else {
+                of.push((st, &sm.impl_trait_args));
+            }
+        }
+        if !p.targ_traits.is_empty() {
+            let mut names: Vec<&str> = p.targ_traits.iter().map(|n| n.as_str()).collect();
+            names.sort_unstable();
+            // (FNV-1a over the names in order)
+            p.targ_traits_key = names.iter().flat_map(|n| n.bytes().chain([0])).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) | 1;
         }
         let mut early = vec![];
         // (the values that name other associated types, `type Prim1 = <WasmWord as WasmAbi>::Prim1;`: read again once
@@ -6906,6 +6951,23 @@ impl Program {
                 let TySyn::Tuple(parts) = &**b else { unreachable!() };
                 let rest = &n[crate::ast_types::TARGS_PREFIX.len()..];
                 let (tr, name) = rest.split_once('#').unwrap_or(("", rest));
+                // (an operator trait's or Deref's, whose impls for std's types are not written out: by the self type
+                // and the trait, unless an impl of the program's gives the type by the trait's arguments, `impl<U>
+                // Add<U> for UTerm { type Output = U; }` (typenum))
+                let std_tr = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut");
+                let by_trait = || TySyn::Assoc(Box::new(parts[0].clone()), format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC));
+                if std_tr && !self.targ_traits.contains(tr) {
+                    // (but the impl of the program's that the arguments choose among several for the type, `impl Mul<u8>
+                    // for S` beside `impl Mul<S> for S`)
+                    if let (Ok(bt), Some(args)) = (r(&parts[0]), parts[1..].iter().map(|a| r(a).ok()).collect::<Option<Vec<Ty>>>()) {
+                        if !self.has_param(bt) && !args.iter().any(|&a| self.has_param(a)) {
+                            if let Some(t) = self.assoc_of_targs(bt, tr, &args, name) {
+                                return Ok(t);
+                            }
+                        }
+                    }
+                    return r(&by_trait());
+                }
                 let bt = r(&parts[0])?;
                 // (a const argument zustc cannot evaluate: one value for all the impls whose other arguments match,
                 // or an error; never the first impl by self type alone)
@@ -6958,8 +7020,24 @@ impl Program {
                 if tr.rsplit("::").next() == Some("SliceIndex") && name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name) == "Output" && self.has_param(bt) && args.len() == 1 {
                     return Ok(self.slice_index_output(bt, args[0]));
                 }
+                // (a parameter's, of a trait whose impls give the type by the trait's arguments, `impl<R> Acc<R> for Z {
+                // type Output = R; }` (typenum's PrivateInvert): the self type alone, once known, does not say which)
+                // (and a known type's with an argument that is not: among its several impls of the trait, `impl PA<A> for
+                // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
+                if self.targ_traits.contains(tr.rsplit("::").next().unwrap_or(tr)) {
+                    let nm = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
+                    let trn = tr.rsplit("::").next().unwrap_or(tr);
+                    let several = || {
+                        let fits = |a: &&AssocDef| a.name == nm && a.trait_name == trn && a.ngat == 0 && self.match_ty(a.self_ty, bt, &mut vec![None; a.ngen]);
+                        self.assocs.iter().filter(fits).nth(1).is_some()
+                    };
+                    if self.has_param(bt) || (args.iter().any(|&a| self.has_param(a)) && several()) {
+                        let tup = r(&TySyn::Tuple(parts.clone()))?;
+                        return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
+                    }
+                }
                 // (as before the arguments were kept: by the self type alone)
-                let by_self = r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string()));
+                let by_self = if std_tr { r(&by_trait()) } else { r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string())) };
                 // (a self type that is no parameter, of trait arguments that are, which the self type alone does not
                 //  choose an impl by: typenum's `<() as PrivateDiv<N, D, Q, R, I>>::Quotient`. The projection keeps them,
                 //  `#targs:Tr#Assoc` of the tuple (self type, arguments..), which subst normalizes once they are known
@@ -10085,7 +10163,7 @@ impl Program {
     }
 
     /// t has a projection (`Ty::Assoc`) in it
-    fn mentions_assoc(&self, t: Ty) -> bool {
+    pub fn mentions_assoc(&self, t: Ty) -> bool {
         match t {
             Ty::Assoc(_) => true,
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.mentions_assoc(*i),
@@ -10329,6 +10407,19 @@ impl Program {
         if name == "Owned" && tr.is_some() {
             return qualified;
         }
+        // (an impl of the trait fits the type and leaves a parameter to the trait's arguments, which are not known
+        // here: not another trait's associated type of the name)
+        if qualified.is_none() && !self.targ_traits.is_empty() {
+            if let Some(tr) = tr.map(|tr| tr.rsplit("::").next().unwrap_or(tr)).filter(|tr| self.targ_traits.contains(*tr)) {
+                let open = |a: &AssocDef| {
+                    let mut sol = vec![None; a.ngen];
+                    self.match_ty(a.self_ty, t, &mut sol) && sol.iter().any(|x| x.is_none())
+                };
+                if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr && a.ngat == 0 && open(a)) {
+                    return None;
+                }
+            }
+        }
         qualified.or_else(|| self.assoc_of0(t, name, std_impls))
     }
 
@@ -10343,7 +10434,11 @@ impl Program {
             let parts = self.structs[sid as usize].args.clone();
             let (&base, args) = parts.split_first()?;
             let (tr, nm) = rest.split_once('#')?;
-            return self.assoc_of_targs(base, tr, args, nm.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(nm));
+            let by_args = self.assoc_of_targs(base, tr, args, nm.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(nm));
+            // (an operator trait's, kept with its arguments beside the program's impls that give the type by them
+            // (targ_traits): std's impls, `<i32 as Add<i32>>::Output`, are not written out, and are by the self type)
+            let std_tr = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut");
+            return by_args.or_else(|| if std_tr { self.assoc_of_with(base, &format!("{}{tr}:{nm}", crate::ast_types::TRAIT_ASSOC), std_impls) } else { None });
         }
         // (`P::Pointer<String>`: the associated type `#gat:Pointer` of `(P, String)`, the impl's for P with its own
         // parameters String)
@@ -12740,6 +12835,16 @@ pub fn syn_long_len(t: &TySyn) -> bool {
         TySyn::Array(i, len) => matches!(len, ArrLen::Lit(n) if *n >= crate::types::CONST_LEN_BASE as u64) || syn_long_len(i),
         TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(syn_long_len),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Assoc(i, _) => syn_long_len(i),
+        _ => false,
+    }
+}
+
+/// t names n: the type parameter, a path's first segment or an associated type's base
+fn syn_names(t: &TySyn, n: &str) -> bool {
+    match t {
+        TySyn::Named(m) => m == n || m.strip_prefix('?').is_some_and(|m| m == n),
+        TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a) => a.iter().any(|x| syn_names(x, n)),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) | TySyn::Assoc(i, _) => syn_names(i, n),
         _ => false,
     }
 }

@@ -2965,6 +2965,9 @@ impl Session {
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = trait_proj_where_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
             return Err(e);
         }
@@ -11612,6 +11615,8 @@ impl Session {
             h.add(&(self.opts.opt as u8));
             h.add(&lint);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+            // (and the traits whose projections keep their arguments, Program::targ_traits)
+            if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
             if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
             h.add(&(self.opts.backend_id()));
             h.add(&a.items[ii].hash);
@@ -11709,6 +11714,8 @@ impl Session {
         h.add(&(self.opts.opt as u8));
         h.add(&lint);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
+        // (and the traits whose projections keep their arguments, Program::targ_traits)
+        if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
         if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
         h.add(&(self.opts.backend_id()));
         h.add(&a.items[ii].hash);
@@ -19192,6 +19199,20 @@ fn names_any_word(text: &str, names: &crate::fxhash::FxMap<&str, usize>) -> bool
     false
 }
 
+/// A type's text with its words replaced (`Self` by the parameter, the trait's parameters by the bound's arguments),
+/// before the spaces go: `&'a mut Self`
+fn subst_words(t: &str, map: &[(&str, String)]) -> String {
+    t.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+        .map(|w| {
+            let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(w.len()));
+            match map.iter().find(|(k, _)| *k == word) {
+                Some((_, v)) => format!("{v}{rest}"),
+                None => w.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// E0277 of a bound `T: Foo` of a fn's or an impl's whose trait's where clause asks something of a type that names
 /// `Self` other than `Self` itself (`trait Foo where for<'a> &'a Self: Bar`): rustc does not take such a clause as the
 /// bound's consequence but as its requirement, which the item's own where clauses must give (`where for<'a> &'a T:
@@ -19238,19 +19259,6 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     }
     if clauses.is_empty() {
         return None;
-    }
-    // (a type's text with its words replaced (`Self` by the parameter, the trait's parameters by the bound's
-    // arguments), before the spaces go: `&'a mut Self`)
-    fn subst_words(t: &str, map: &[(&str, String)]) -> String {
-        t.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
-            .map(|w| {
-                let (word, rest) = w.split_at(w.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(w.len()));
-                match map.iter().find(|(k, _)| *k == word) {
-                    Some((_, v)) => format!("{v}{rest}"),
-                    None => w.to_string(),
-                }
-            })
-            .collect()
     }
     // (a type's text with no spaces, and its lifetimes as what they are: `'static`, one the item declares (`'p`),
     // or one a binder declares (`'_`): `&'static T` does not give `for<'a> &'a T`)
@@ -19345,6 +19353,151 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     }
                 }
             }
+        }
+    }
+    None
+}
+
+/// E0277 of an impl whose trait's where clause asks a bound of a projection through a trait (`trait X<T: Y> where
+/// <T as Y>::U: Clone`) that the impl's own types do not meet: `impl X<i32> for u8` with `<i32 as Y>::U` a `str`.
+/// rustc reports it at the impl's trait, or, where the projection is through the impl's own trait, at the impl's
+/// associated type of that name (associated-types/hr-associated-type-bound-param-5.rs). Only where the projection
+/// is a type with no parameter left in it and the bound is one implements answers for sure: a trait of the
+/// program's, or `Clone` / `Copy` of a `str`, a slice or a type of the program's
+fn trait_proj_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Ty as PTy};
+    let user_items = &items[..user.min(items.len())];
+    // (a segment's type arguments as written; none when it has a const or a binding among them)
+    let type_args = |args: &[GArg]| -> Option<Vec<String>> {
+        let mut out = vec![];
+        for a in args {
+            match a {
+                GArg::Ty(t) => out.push(crate::parse::ty_text(t)),
+                GArg::Lifetime(_) => {}
+                _ => return None,
+            }
+        }
+        Some(out)
+    };
+    struct Clause {
+        tr: String,
+        tparams: Vec<String>,
+        qself: String,
+        ptr: String,
+        pargs: Vec<String>,
+        name: String,
+        bound: String,
+    }
+    let mut clauses: Vec<Clause> = vec![];
+    for (it, sm) in user_items.iter().zip(sums) {
+        let Some(tn) = sm.trait_decl.as_deref() else { continue };
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        if !head.contains("where") || !head.contains(" as ") {
+            continue;
+        }
+        let Ok(file) = crate::parse::parse_file(&format!("{head} {{}}")) else { continue };
+        let Some(ItemKind::Trait(_, g, _, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        if g.params.iter().any(|p| matches!(p, GParam::Const(..))) {
+            continue;
+        }
+        let tparams: Vec<String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect();
+        for (t, bs) in &g.preds {
+            let PTy::Path(Some(q), p) = t else { continue };
+            let [trseg, last] = p.segs.as_slice() else { continue };
+            let Some(pargs) = type_args(&trseg.args) else { continue };
+            if !last.args.is_empty() {
+                continue;
+            }
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let [only] = bp.segs.as_slice() else { continue };
+                if only.args.is_empty() {
+                    clauses.push(Clause {
+                        tr: tn.to_string(),
+                        tparams: tparams.clone(),
+                        qself: crate::parse::ty_text(q),
+                        ptr: trseg.name.clone(),
+                        pargs: pargs.clone(),
+                        name: last.name.clone(),
+                        bound: only.name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    for (ii, (it, sm)) in user_items.iter().zip(sums).enumerate() {
+        let Some(itr) = sm.impl_trait.as_deref() else { continue };
+        let base = itr.split('<').next().unwrap_or(itr).trim();
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if !clauses.iter().any(|c| c.tr == base) {
+            continue;
+        }
+        let text = src.get(it.start..it.end).unwrap_or("");
+        let head = text.split('{').next().unwrap_or(text);
+        let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end())) else { continue };
+        let Some(ItemKind::Impl(g, Some((false, tp)), self_ty, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        if g.params.iter().any(|p| matches!(p, GParam::Const(..))) {
+            continue;
+        }
+        let Some(targs) = tp.segs.last().and_then(|s| type_args(&s.args)) else { continue };
+        // (the impl's parameters after any an impl has, so that none is taken for the parameter of the impl a
+        // projection is matched against: `Vec<T>` of this impl against `Vec<T>` of that one)
+        let pad = prog.assocs.iter().map(|a| a.ngen).max().unwrap_or(0);
+        let gnames: Vec<&str> = std::iter::repeat_n("", pad).chain(g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None })).collect();
+        if gnames.len() > u8::MAX as usize {
+            continue;
+        }
+        for c in clauses.iter().filter(|c| c.tr == base && c.tparams.len() == targs.len()) {
+            // (`Self` the impl's type, the trait's parameters the impl's arguments for them)
+            let mut map: Vec<(&str, String)> = vec![("Self", crate::parse::ty_text(self_ty))];
+            map.extend(c.tparams.iter().map(String::as_str).zip(targs.iter().cloned()));
+            let resolve = |text: &str| -> Option<Ty> {
+                let file = crate::parse::parse_file(&format!("type X = {};", subst_words(text, &map))).ok()?;
+                let Some(ItemKind::Type(_, _, _, Some(t))) = file.items.first().map(|i| &i.kind) else { return None };
+                prog.resolve_g(&crate::ast_types::tysyn(t, None).ok()?, &gnames).ok()
+            };
+            // (the projection: by the impl its self type and trait arguments choose, the impl's parameters as they
+            // are; one of a trait with no argument as the resolver has it)
+            let value = if c.pargs.is_empty() {
+                resolve(&format!("<{} as {}>::{}", c.qself, c.ptr, c.name))
+            } else {
+                let Some(q) = resolve(&c.qself) else { continue };
+                let Some(pargs) = c.pargs.iter().map(|a| resolve(a)).collect::<Option<Vec<Ty>>>() else { continue };
+                prog.assoc_of_targs(q, &c.ptr, &pargs, &c.name)
+            };
+            let Some(v) = value else { continue };
+            if prog.has_param(v) || prog.mentions_assoc(v) || prog.holds_placeholder(v, 0) {
+                continue;
+            }
+            // (a `str` or a slice is neither `Clone` nor `Copy`, whatever the program has. Otherwise a type
+            // implements sees the program's impls for: a trait of the program's, or `Clone` / `Copy` of a struct or
+            // an enum of the program's, which its derives and impls say)
+            let std_bound = matches!(c.bound.as_str(), "Clone" | "Copy");
+            let unsized_std = std_bound && matches!(v, Ty::Str | Ty::Slice(_));
+            let own = matches!(v, Ty::Struct(sid) if prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from));
+            let sure = unsized_std || !prog.opaque_to_impls(v) && (prog.user_traits.contains(&c.bound) || std_bound && own);
+            if !sure || !unsized_std && prog.implements(v, &c.bound) {
+                continue;
+            }
+            let msg = format!("the trait bound `{}: {}` is not satisfied (E0277)", prog.tn(v), c.bound);
+            // (through the impl's own trait: at the impl's associated type of that name, its value)
+            if c.ptr == base {
+                for m in user_items.iter().filter(|m| m.kind == crate::lexer::ItemKind::ImplMember(ii as u32)) {
+                    let mt = src.get(m.start..m.end).unwrap_or("");
+                    let Some(rest) = mt.trim_start().strip_prefix("type") else { continue };
+                    let Some(val) = rest.trim_start().strip_prefix(c.name.as_str()).map(str::trim_start).and_then(|r| r.strip_prefix('=')).map(str::trim_start) else { continue };
+                    let off = m.end - val.len();
+                    let line = m.line + src[m.start..off].matches('\n').count();
+                    let col = off - src[..off].rfind('\n').map_or(0, |n| n + 1) + 1;
+                    return Some(format!("{line}:{col}: {msg}"));
+                }
+            }
+            let line = it.line + (tp.pos.line as usize).max(1) - 1;
+            return Some(format!("{line}:{}: {msg}", tp.pos.col + 1));
         }
     }
     None
