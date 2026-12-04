@@ -8,7 +8,7 @@ const stop = document.querySelector("#stop");
 const status = document.querySelector("#status");
 const stdout = document.querySelector("#stdout");
 const stderr = document.querySelector("#stderr");
-const editor = createRustEditor(source, examples.routes, document.querySelector("#diagnostics"), runProgram);
+const editor = createRustEditor(source, examples[example.value], document.querySelector("#diagnostics"), runProgram);
 
 let compiler;
 let runner;
@@ -68,11 +68,8 @@ function runProgram() {
 }
 
 example.addEventListener("change", () => {
-  if (example.value) {
-    editor.setValue(examples[example.value]);
-    editor.focus();
-  }
-  example.value = "";
+  editor.setValue(examples[example.value]);
+  editor.focus();
 });
 run.addEventListener("click", runProgram);
 stop.addEventListener("click", () => cancel("Stopped"));
