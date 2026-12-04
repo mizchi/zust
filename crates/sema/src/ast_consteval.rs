@@ -204,6 +204,18 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
     match e {
         Expr::Lit(text, _) => str_lit(text).map(|(byte, contents)| (if byte { ByteArray } else { Str }, contents)),
         Expr::Paren(e) => const_string_bytes(prog, e, depth + 1),
+        Expr::Ref(false, e) => {
+            let mut initializer = e.as_ref();
+            while let Expr::Paren(inner) = initializer {
+                initializer = inner;
+            }
+            let Expr::Array(values) = initializer else { return None };
+            let contents = values.iter().map(|value| {
+                let (value, _) = prog.eval_t(value, depth + 1, It::of_ty(Ty::U8)).ok()?;
+                u8::try_from(value).ok()
+            }).collect::<Option<Vec<_>>>()?;
+            Some((ByteArray, contents))
+        }
         Expr::Path(None, path) => {
             let id = ident(path).and_then(|name| prog.const_index.get(name).copied())
                 .or_else(|| assoc_const(prog, path).map(|(id, _)| id))?;
