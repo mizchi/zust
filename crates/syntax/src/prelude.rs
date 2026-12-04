@@ -3402,7 +3402,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE");
                     if kind || (matches!(o, "Entry" | "__BtE") && name.as_deref() == Some("key")) {
                         let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
-                        if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| sc.has("key(") || sc.has("key ("))) {
+                        if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| {
+                            sc.has("key(") || sc.has("key (") || sc.has("::key") || sc.has(":: key")
+                        })) {
                             continue;
                         }
                     }

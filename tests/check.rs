@@ -5693,6 +5693,12 @@ fn type_alias_cycles_are_errors() {
     }
     chain.push_str("fn f(_: &A199) {}\nfn main() {\n    let _x: Option<A0> = Some(1u8);\n    let _y: A1 = _x;\n}\n");
     assert_eq!(first(&chain), None);
+    let mut defaults = String::from("type Defaulted<T = Defaulted<u8>, U = u16> = (T, U);\ntype D0 = Defaulted;\n");
+    for i in 1..70 {
+        defaults.push_str(&format!("type D{i} = D{};\n", i - 1));
+    }
+    defaults.push_str("fn f(_: &D69) {}\nfn main() { f(&((1u8, 2u16), 3u16)); }\n");
+    assert_eq!(first(&defaults), None);
     // (an alias of a std type of its own name is that type, not the alias again)
     assert_eq!(first("use std::fmt;\ntype Error = Box<fmt::Error>;\ntype Result<T> = Option<std::result::Result<T, Error>>;\nfn f() -> Result<u8> {\n    Some(Err(Box::new(fmt::Error)))\n}\nfn main() {\n    println!(\"{:?}\", f());\n}\n"), None);
 }

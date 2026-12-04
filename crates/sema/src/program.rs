@@ -261,7 +261,7 @@ const ALIAS_UNNAMED: u32 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AliasExpansionStage {
-    DefaultArguments,
+    DefaultArguments(usize),
     Body,
 }
 
@@ -7002,9 +7002,9 @@ impl Program {
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
-                    // A default can name the same alias with explicit arguments. Keep that body expansion
-                    // separate from a recursive attempt to fill the same defaults.
-                    let _defaults = AliasExpansion::enter(n, AliasExpansionStage::DefaultArguments)?;
+                    // A default can name the same alias with more arguments supplied. Only another expansion
+                    // with the same number of explicit arguments needs to fill the same defaults.
+                    let _defaults = AliasExpansion::enter(n, AliasExpansionStage::DefaultArguments(vals.len()))?;
                     self.fill_defaults(&g, &self.alias_defaults[n], &mut vals, alias_edition)?;
                 }
                 let _expanding = AliasExpansion::enter(n, AliasExpansionStage::Body)?;
