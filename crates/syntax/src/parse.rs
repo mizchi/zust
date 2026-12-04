@@ -2728,6 +2728,9 @@ impl Parser<'_> {
 
     fn pat_ref_rest(&mut self) -> R<Pat> {
         let m = self.eat_ident("mut");
+        if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lifetime) {
+            return Err(self.err_plain(&format!("unexpected lifetime `{}` in pattern", token.text)));
+        }
         let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
         Ok(Pat::Ref(m, Box::new(inner)))
     }
@@ -3427,6 +3430,7 @@ impl Parser<'_> {
                     if !self.eat_close_angle() {
                         return Err(self.err("expected `>`"));
                     }
+                    let of_trait = path.segs.len();
                     while self.eat_punct("::") {
                         let n = self.ident()?;
                         let mut seg = Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() };
@@ -3435,6 +3439,17 @@ impl Parser<'_> {
                             seg.args = self.generic_args()?;
                         }
                         path.segs.push(seg);
+                    }
+                    // (`<A as Sel>::Plain::default()` / tokio's `<S as RotatorSelect>::Rotator::<{ N }>::default()`: an
+                    // item of the trait's associated type, the path `<<A as Sel>::Plain>::default`. The names after
+                    // the trait's path are kept apart here, where the `>` tells them from the trait's own)
+                    let mut q = q;
+                    if had_as.is_some() && path.segs.len() == of_trait + 2 {
+                        let last = path.segs.pop().unwrap();
+                        let pos = path.pos;
+                        q = Ty::Path(Some(Box::new(q)), path);
+                        path = Path { call_origin: None, global: false, segs: vec![last], pos };
+                        had_as = None;
                     }
                     // (`<_ as Tr>::f`: the trait's path, `Tr::f`, its Self found from the arguments as for any
                     // call by a trait's path: quote's `<_ as CheckHasIterator<true>>::check(has_iter)`)
@@ -4157,39 +4172,45 @@ impl Parser<'_> {
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
-            if first {
-                // How self is taken
+            if self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "&" | "mut" | "self")) {
                 let save = self.i;
-                let mut r = String::new();
-                let mut by_ref: Option<Option<String>> = None;
-                if self.is_punct("&") {
+                let by_ref = self.eat_punct("&").then(|| self.lifetime());
+                let mutable = self.eat_ident("mut");
+                if self.is_ident("self") && !self.punct_at(1, "::") {
                     self.i += 1;
-                    r.push('&');
-                    let l = self.lifetime();
-                    if let Some(l) = &l {
-                        r.push_str(l);
-                        r.push(' ');
+                    let typed = self.eat_punct(":");
+                    if typed && by_ref.is_some() {
+                        return Err(self.err_plain("type not allowed for shorthand `self` parameter"));
                     }
-                    by_ref = Some(l);
-                }
-                let m = self.eat_ident("mut");
-                if m {
-                    r.push_str("mut ");
-                }
-                if self.eat_ident("self") {
-                    r.push_str("self");
-                    let self_path = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
-                    let mut rt = match by_ref {
-                        Some(l) => Ty::Ref(l, m, Box::new(self_path)),
-                        None => self_path,
+                    if !first {
+                        let token = &self.toks[save];
+                        let position = self.shift(token.line, token.col);
+                        return Err(format!("{}:{}: unexpected `self` parameter in function", position.line, position.col + 1));
+                    }
+                    let mut text = String::new();
+                    if let Some(lifetime) = &by_ref {
+                        text.push('&');
+                        if let Some(lifetime) = lifetime {
+                            text.push_str(lifetime);
+                            text.push(' ');
+                        }
+                    }
+                    if mutable {
+                        text.push_str("mut ");
+                    }
+                    text.push_str("self");
+                    let implicit = || Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
+                    let ty = if typed {
+                        let ty = self.ty()?;
+                        text.push_str(&format!(": {}", ty_text(&ty)));
+                        ty
+                    } else if let Some(lifetime) = by_ref {
+                        Ty::Ref(lifetime, mutable, Box::new(implicit()))
+                    } else {
+                        implicit()
                     };
-                    if self.eat_punct(":") {
-                        let t = self.ty()?;
-                        r.push_str(&format!(": {}", ty_text(&t)));
-                        rt = t;
-                    }
-                    recv = Some(r);
-                    recv_ty = Some(rt);
+                    recv = Some(text);
+                    recv_ty = Some(ty);
                     first = false;
                     if !self.eat_punct(",") {
                         break;

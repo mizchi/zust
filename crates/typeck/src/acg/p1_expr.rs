@@ -5822,6 +5822,14 @@ impl Cx<'_> {
             bs.iter().any(|(t, _)| t == "FnOnce") && !bs.iter().any(|(t, _)| t == "Fn" || t == "FnMut"))
     }
 
+    /// The closure type is one whose body gives away a capture that only the entry owning the environment can
+    /// (Insts::fnonce_clo: `FnOnce` only, by the borrow check where it was made)
+    fn gives_capture_away(&self, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let Some(cid) = self.prog.closure_of_struct.get(&self.prog.base_of(sid)) else { return false };
+        self.insts.lock().unwrap().fnonce_clo.contains(cid)
+    }
+
     pub(crate) fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
         let Ty::Struct(sid) = ty else { return false };
         let base = self.prog.base_of(sid);
@@ -6006,6 +6014,12 @@ impl Cx<'_> {
                     self.temps.last().copied()
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
+                // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call
+                // cannot take the closure, rustc's E0507 (#823). No entry serves it: the one that borrows the
+                // environment stops where the capture goes)
+                if matches!(raw_callee.1, Ty::Ref(..)) && self.gives_capture_away(t) {
+                    return err(err_pos(func), "cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)");
+                }
                 let boxed_env = matches!(raw_callee.1, Ty::Box(inner) if *inner == t);
                 let owns_env = owner.is_some() && (boxed_env || matches!(raw_callee.1, Ty::Struct(_)));
                 let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
@@ -6485,6 +6499,27 @@ impl Cx<'_> {
         //  prelude with type arguments are left out, as without them (libc 0.2's offset_of!))
         if let Expr::Path(None, p) = strip_paren(func) {
             let n = p.segs.len();
+            if n >= 3 && p.segs[n - 2].name == "Weak" && !p.segs[n - 2].args.is_empty() {
+                let module = &p.segs[n - 3];
+                let std_module = match n {
+                    3 => !p.global && !self.prog.struct_index.contains_key(&format!("{}__Weak", module.name)),
+                    4 => p.segs[0].args.is_empty() && matches!(p.segs[0].name.as_str(), "std" | "alloc"),
+                    _ => false,
+                };
+                if std_module && module.args.is_empty() {
+                    let name = match module.name.as_str() {
+                        "rc" => "__RcWeak",
+                        "sync" => "__ArcWeak",
+                        _ => "",
+                    };
+                    if self.prog.struct_index.contains_key(name) {
+                        let ty = crate::parse::Seg { name: name.to_owned(), ..p.segs[n - 2].clone() };
+                        let path = Path { global: false, segs: vec![ty, p.segs[n - 1].clone()], ..p.clone() };
+                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                        return self.expr(call, expected);
+                    }
+                }
+            }
             if n >= 4 && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
                 let k = (1..n - 1).find(|&k| !p.segs[k].args.is_empty());
                 if let Some(k) = k.filter(|&k| {

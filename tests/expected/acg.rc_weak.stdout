@@ -1,0 +1,35 @@
+1 0
+1 2 1 2
+Some(5) (Weak)
+2 2
+1 1
+true
+None 0 0
+None 0 0
+true
+None
+leaf parent = None
+leaf parent = Some("branch")
+branch strong=1 weak=1
+leaf strong=2 weak=0
+kids 1
+drop branch parent=None
+leaf parent = None
+leaf strong=1 weak=0
+before
+loud 1 gone
+after true
+loud 2
+loud 2 gone
+true
+Some("text")
+Some([1, 2, 3]) 2
+None
+11 None
+Ok(11) None
+Some(20)
+21 20
+7 1
+me 7 gone, self upgrade false
+end
+drop leaf parent=None

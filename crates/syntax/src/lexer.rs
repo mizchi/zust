@@ -256,7 +256,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         };
     }
 
-    // (outer doc comments `///` / `/** */`: (start, end), looked at after the loop (E0585); only comments add to it)
+    // Collect doc comment spans for out-of-line validation after splitting.
     let mut docs: Vec<(usize, usize)> = Vec::new();
     while i < n {
         let c = s[i];
@@ -272,7 +272,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             while i < n && s[i] != b'\n' {
                 i += 1;
             }
-            if s[st0..].starts_with(b"///") && !s[st0..].starts_with(b"////") {
+            if s[st0..].starts_with(b"//!") || s[st0..].starts_with(b"///") && !s[st0..].starts_with(b"////") {
                 docs.push((st0, i));
             }
             st.prev_ws = true;
@@ -302,7 +302,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                     return Err(e);
                 }
             }
-            if s[st0..].starts_with(b"/**") && !s[st0..].starts_with(b"/***") && !s[st0..].starts_with(b"/**/") {
+            if s[st0..].starts_with(b"/*!") || s[st0..].starts_with(b"/**")
+                && !s[st0..].starts_with(b"/***") && !s[st0..].starts_with(b"/**/")
+            {
                 docs.push((st0, i));
             }
             st.prev_ws = true;
@@ -490,7 +492,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
     }
     // (E0585: out of line, so the loop above compiles as it did)
     if !docs.is_empty() {
-        dangling_docs(s, docs)?;
+        validate_doc_comments(s, docs)?;
     }
     if impl_header.is_some() {
         if let Some(error) = unterminated_literal(s) {
@@ -5369,6 +5371,10 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
+            // (the brace-first form too, `use {std::rc::Weak};`: the pass reads the tree exactly)
+            if words().any(|w| w == "process" || w == "Weak") {
+                return true;
+            }
             if !standard_root {
                 continue;
             }
@@ -5388,9 +5394,6 @@ fn renames_std(src: &str) -> bool {
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
-                return true;
-            }
-            if words().any(|w| w == "process") {
                 return true;
             }
         }
@@ -5466,6 +5469,8 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
+        // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
+        (b"rc" | b"sync", b"Weak") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,
         _ => 0,
@@ -8203,15 +8208,21 @@ pub fn doc_at_end(src: &str) -> Option<String> {
     })
 }
 
-/// E0585: an outer doc comment right before `}` / `;` / `,` (outside a macro's arguments) documents nothing
-#[inline(never)]
-fn dangling_docs(s: &[u8], docs: Vec<(usize, usize)>) -> Result<(), String> {
+/// Reject bare carriage returns and outer doc comments without an item.
+#[cold]
+fn validate_doc_comments(s: &[u8], docs: Vec<(usize, usize)>) -> Result<(), String> {
     let n = s.len();
     // (E0585: an outer doc comment right before `}` / `;` / `,` documents nothing. One forward pass: a doc that starts
     // before the previous lookahead's stop ends at the same token)
     let mut stop = 0usize;
     for (d0, d1) in docs {
-        if d0 < stop {
+        if let Some(at) = (d0 + 3..d1).find(|&at| s[at] == b'\r' && s.get(at + 1) != Some(&b'\n')) {
+            let line = s[..at].iter().filter(|&&c| c == b'\n').count() + 1;
+            let col = at - s[..at].iter().rposition(|&c| c == b'\n').map_or(0, |k| k + 1) + 1;
+            let kind = if s[d0 + 1] == b'*' { "block doc-comment" } else { "doc-comment" };
+            return Err(format!("{line}:{col}: bare CR not allowed in {kind}"));
+        }
+        if s[d0 + 2] == b'!' || d0 < stop {
             continue;
         }
         let mut j = d1;
