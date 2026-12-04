@@ -988,6 +988,20 @@ fn feature_gated_attributes_and_abis() {
 }
 
 #[test]
+fn rustc_splat_gates_parameters_in_definitions() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for declaration in [
+        "trait F { fn f(#[rustc_splat] _: ()); }",
+        "unsafe extern \"C\" { fn f(#[rustc_splat] value: u32); }",
+    ] {
+        let errors = session.check(&format!("{declaration}\nfn main() {{}}"));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let errors = session.check("trait F { fn f(#[rustc_splat] _: ()) {} }\nfn main() {}");
+    assert!(errors.iter().any(|d| d.msg.contains("the `rustc_splat` attribute is an experimental feature (E0658)")), "{errors:?}");
+}
+
+#[test]
 fn linkage_attribute_argument_feature_gates() {
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));

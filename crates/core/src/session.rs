@@ -2065,11 +2065,11 @@ impl Session {
             {
                 return Err(e);
             }
-            if !ext && splat && !sums[i].fns.is_empty() && head.contains("rustc_splat") {
-                let end = it.start + fn_body_start(head).unwrap_or(head.len());
-                if let Some(message) = gated_attr(&src, it.start, end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat"))) {
-                    return Err(message);
-                }
+            if !ext && splat && !sums[i].fns.is_empty() && head.contains("rustc_splat")
+                && let Some(body) = fn_body_start(head)
+                && let Some(message) = gated_attr(&src, it.start, it.start + body, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+            {
+                return Err(message);
             }
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
@@ -21513,6 +21513,9 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             if name != attr || (attr == "rustc_splat" && depth_at(k) != 1) {
                 continue;
             }
+        } else if name == "rustc_splat" && depth_at(k) > 1 {
+            // Foreign function declarations do not gate their parameter attributes.
+            continue;
         }
         if sym(j + 1, ":") {
             let contracts = name == "core" && sym(j + 2, ":")
