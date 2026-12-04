@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796425543398,
+  "lastUpdate": 1796425548157,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -286172,6 +286172,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8d97099f03d23d0cd287ce1248849deec705adee"
         },
         "date": 1796424972897,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 88.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1639,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5937,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "612b919b0c15ca2a4cdae7eb04b65b9f96c2de10",
+          "message": "Resolve raw keyword bindings in format strings (#853)\n\n* Resolve raw keyword bindings in format strings\n\n* Record expected output for the raw format capture probe",
+          "timestamp": "2026-12-05T07:53:44+09:00",
+          "tree_id": "9e8f5d3a12281fedaeb3065ef7e2a42c2b064f8d",
+          "url": "https://github.com/mizchi/zust/commit/612b919b0c15ca2a4cdae7eb04b65b9f96c2de10"
+        },
+        "date": 1796425547609,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
