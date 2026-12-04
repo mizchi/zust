@@ -3188,7 +3188,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     let mut dur_ops = false;
     let mut nonnull_from = false;
-    let mut poll_from = false;
     let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
@@ -3208,7 +3207,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     loop {
         let mut changed = false;
         // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
-        if !include_from && need.contains("TryLockError") {
+        if !include_from && (need.contains("TryLockError") || need.contains("Poll")) {
             include_from = true;
             op_impls.push("From");
             changed = true;
@@ -3312,14 +3311,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // "cannot find trait `From`")
         if !nonnull_from && need.contains("NonNull") {
             nonnull_from = true;
-            if !op_impls.contains(&"From") {
-                changed = true;
-                op_impls.push("From");
-            }
-        }
-        // (and Poll's `impl<T> From<T>`, tokio's `Ok(()).into()` as a poll fn's result)
-        if !poll_from && need.contains("Poll") {
-            poll_from = true;
             if !op_impls.contains(&"From") {
                 changed = true;
                 op_impls.push("From");

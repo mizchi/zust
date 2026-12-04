@@ -4648,7 +4648,7 @@ impl Program {
                 Some((kind != "Fn" || !m) && matches!(kind, "Fn" | "FnMut" | "FnOnce") && self.implements(*b, &format!("{needs}{rest}")))
             }
             // (`AssertUnwindSafe<F>` is `FnOnce() -> R` where F is: std's one impl, of that trait without arguments)
-            (Ty::Struct(_), _) if tr.starts_with("FnOnce") && self.unwind_safe_inner(t).is_some() => {
+            (Ty::Struct(_), _) if self.unwind_safe.is_some() && tr.starts_with("FnOnce") && self.unwind_safe_inner(t).is_some() => {
                 Some(parse_fn_bound(tr).is_some_and(|(k, ps, _)| k == "FnOnce" && ps.is_empty()) && self.implements(self.unwind_safe_inner(t)?, tr))
             }
             (Ty::Box(_), "Deref" | "DerefMut") => Some(true),
