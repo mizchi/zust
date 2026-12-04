@@ -1,1 +1,1 @@
-[{"pr": 780, "title": "Support const TypeId and validate const operations", "head": "fix/const-typeid-ui", "base": "main", "draft": false, "commit": "9ba56a65", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 783, "title": "Type alias cycles as errors, collect's element type for sets and maps, own modules named like std's", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "3cde2375", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
