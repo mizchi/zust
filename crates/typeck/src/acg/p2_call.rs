@@ -6853,6 +6853,43 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (a tuple with integer literals for `T: Tr`, `TcpListener::bind(("127.0.0.1", 0))` with `impl ToSocketAddrs
+            // for (&str, u16)`: the literals take the one choice of integer types with which the tuple implements
+            // every bound, when it does not with `i32`)
+            if exp.is_none() {
+                if let (Ty::Param(g), Expr::Tuple(es)) = (pt, strip_paren(a)) {
+                    let lits: Vec<usize> = es.iter().enumerate().filter(|(_, e)| is_unsuffixed_int_lit(e)).map(|(j, _)| j).collect();
+                    let bounds = sig0.generics.get(g as usize).map(|x| x.1.as_slice()).unwrap_or(&[]);
+                    let traits: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).filter(|b| self.prog.traits.contains_key(*b)).collect();
+                    if (1..=2).contains(&lits.len()) && !traits.is_empty() && sol[g as usize].is_none() {
+                        let base: Option<Vec<Ty>> = es.iter().enumerate().map(|(j, e)| if lits.contains(&j) { Some(Ty::I32) } else { self.peek(e).filter(|&t| !self.prog.has_param(t)) }).collect();
+                        if let Some(base) = base {
+                            let holds = |tys: Vec<Ty>| {
+                                let t = self.prog.instantiate(self.prog.tuple_base(tys.len()), tys).map(Ty::Struct).unwrap_or(Ty::Unit);
+                                (t != Ty::Unit && traits.iter().all(|tr| self.prog.implements(t, tr))).then_some(t)
+                            };
+                            if holds(base.clone()).is_none() {
+                                let ints = [Ty::I32, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Usize, Ty::I8, Ty::I16, Ty::I64, Ty::Isize, Ty::U128, Ty::I128];
+                                let mut found = vec![];
+                                for &x in &ints {
+                                    for &y in if lits.len() == 2 { &ints[..] } else { &ints[..1] } {
+                                        let mut tys = base.clone();
+                                        tys[lits[0]] = x;
+                                        if let Some(&second) = lits.get(1) {
+                                            tys[second] = y;
+                                        }
+                                        found.extend(holds(tys));
+                                    }
+                                }
+                                if let [t] = found.as_slice() {
+                                    exp = Some(*t);
+                                    sol[g as usize] = Some(*t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // (`[i64; N]` の N がまだ分からなくても、配列のリテラルには要素の型を渡す。長さはリテラルから決まる)
             if exp.is_none() {
                 if let Ty::Array(e, n) = self.prog.partial_subst(pt, &sol) {

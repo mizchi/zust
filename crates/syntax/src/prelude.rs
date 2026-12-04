@@ -613,7 +613,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
+    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -2197,6 +2197,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("read_dir") || sc.has("remove_dir_all") || sc.has("DirEntry") || sc.has("ReadDir") {
         need.extend(["read_dir", "ReadDir", "DirEntry", "Iterator", "next", "PathBuf", "FileType", "Metadata", "symlink_metadata", "__exr_fs_remove_file"]);
     }
+    // (std::net's sockets: the addresses a `ToSocketAddrs` gives are a Vec's iterator, which the sockets' own code
+    // goes through; a program that only connects names none of these)
+    if ["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "to_socket_addrs"].iter().any(|n| need.contains(*n)) {
+        need.extend([
+            "ToSocketAddrs", "to_socket_addrs", "SocketAddr", "SocketAddrV4", "SocketAddrV6", "IpAddr", "Ipv4Addr", "Ipv6Addr", "Iterator", "next",
+            "into_iter", "IntoIter", "IntoIterator", "Vec", "vec", "IoError", "Result", "Option", "Shutdown", "Duration",
+        ]);
+    }
     if sc.has("decode_utf16") {
         need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
     }
@@ -2976,6 +2984,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
         op_impls.push("From");
     }
+    // (std::os::fd's descriptors and std::net's sockets convert into each other, and the sockets iterate a Vec of
+    // addresses)
+    if need.contains("OwnedFd") {
+        op_impls.push("From");
+    }
+    if ["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs"].iter().any(|n| need.contains(*n)) {
+        op_impls.extend(["From", "IntoIterator"]);
+    }
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("Mutex") || need.contains("RwLock") {
         op_impls.push("Deref");
     }
@@ -3570,6 +3586,30 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     for bounded in ["0..10", "from..", "..end", "..=10"] {
         assert!(!full_range(bounded), "{bounded}");
     }
+}
+
+/// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
+/// `impl Debug` (their impls of the two are members of an owner, build.rs's prelude_impl_owner), nor with a File
+#[cfg(test)]
+#[test]
+fn descriptors_and_sockets_come_only_by_name() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let own = "struct G; impl Drop for G { fn drop(&mut self) {} }\n\
+               impl std::fmt::Debug for G { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"G\") } }\n\
+               fn main() { println!(\"{:?}\", G); }";
+    let file = "use std::fs::File; use std::os::fd::AsRawFd; fn main() { let f = File::open(\"/dev/null\").unwrap(); println!(\"{}\", f.as_raw_fd()); }";
+    for src in [own, file] {
+        let out = picked(src);
+        for name in ["OwnedFd", "BorrowedFd", "TcpStream", "TcpListener", "UdpSocket"] {
+            assert!(!out.contains(&format!("pub struct {name}")), "{name}: {src}");
+        }
+        assert!(!out.contains("pub trait AsFd") && !out.contains("pub trait ToSocketAddrs"), "{src}");
+    }
+    let out = picked("use std::net::TcpStream; fn main() { let _ = TcpStream::connect(\"127.0.0.1:1\"); }");
+    assert!(out.contains("pub struct TcpStream") && out.contains("pub trait ToSocketAddrs") && out.contains("impl ToSocketAddrs for str"));
+    assert!(!out.contains("pub struct UdpSocket") && !out.contains("pub struct OwnedFd"));
+    let out = picked("use std::os::fd::OwnedFd; fn f(f: std::fs::File) -> OwnedFd { f.into() }");
+    assert!(out.contains("pub struct OwnedFd") && out.contains("impl From<File> for OwnedFd") && !out.contains("pub struct TcpStream"));
 }
 
 #[cfg(test)]

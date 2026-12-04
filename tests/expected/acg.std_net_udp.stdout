@@ -1,0 +1,25 @@
+127.0.0.1 true
+true
+5
+peek 5 true
+"hello" true
+true
+4
+4
+[98, 97, 99, 107]
+4 [48, 49, 50, 51]
+false true
+true 9
+false 3
+None None
+Some(3s) Some(2s)
+true
+WouldBlock
+true
+true
+true
+true
+InvalidInput no addresses to send data to
+AddrInUse
+true ::1
+3 true

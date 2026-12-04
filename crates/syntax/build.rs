@@ -100,8 +100,15 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name. Nor is a
     // number type when the trait's arguments name an owner: `impl From<Ipv6Addr> for u128` comes with
     // Ipv6Addr, not with every program that names u128)
-    let number = |w: &str| from > 0 && matches!(w, "u128" | "i128" | "f64" | "f32");
     let (before, after) = idents.split_at(from);
+    // (nor is a descriptor's holder when the impl converts it from another: `impl From<OwnedFd> for File` comes
+    // with OwnedFd, not with every program that opens a file, and `impl From<TcpStream> for OwnedFd` with the socket)
+    let converted = |w: &str| match w {
+        "File" => before.iter().any(|x| word(x) == "OwnedFd"),
+        "OwnedFd" => before.iter().any(|x| !matches!(word(x), "impl" | "From" | "for" | "File")),
+        _ => false,
+    };
+    let number = |w: &str| from > 0 && (matches!(w, "u128" | "i128" | "f64" | "f32") || converted(w));
     after
         .iter()
         .map(word)
@@ -123,6 +130,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
             | "SplitNStr" | "SliceSplitN" | "PoisonError"
             | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
+            | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
             // (std::num's NonZero types: their impls only with them)
             w if w.starts_with("NonZero") => Some(w),
@@ -136,7 +144,9 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     idents.iter().map(|&(a, b)| &src[a as usize..b as usize]).find(|w| {
         matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
-            | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt")
+            | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
+            // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
+            | "AsFd" | "ToSocketAddrs")
             || matches!(*w, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer")
     })
 }
@@ -148,6 +158,14 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
             if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
+        // (the descriptor traits of a raw descriptor and of a reference, and an address's conversions: impls of no
+        // prelude type, so with the trait's name only)
+        ["impl", t, "for", "i32"] if matches!(*t, "AsRawFd" | "FromRawFd" | "IntoRawFd") => Some(*t),
+        ["impl", "T", "AsFd", "Sized", "AsFd", "for", ..] => Some("AsFd"),
+        // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
+        // every one that opens a file or a socket and converts something else)
+        ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),
+        ["impl", "ToSocketAddrs", "for", ..] | ["impl", "T", "ToSocketAddrs", "Sized", "ToSocketAddrs", "for", ..] => Some("ToSocketAddrs"),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
         // String by From / into, not for every `String::from("..")`)

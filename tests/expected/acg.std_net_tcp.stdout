@@ -1,0 +1,28 @@
+127.0.0.1 true
+true
+true
+true
+true
+nodelay true
+ttl true
+timeouts None None
+Some(1.5s)
+InvalidInput cannot set a 0 duration timeout
+peek true
+client got "pong\n"
+client end "bye"
+true
+true
+resolved true
+server: peer is loopback true
+server got "ping\n"
+server rest "tail"
+server conn 0 read 1 7
+server conn 1 read 1 9
+ConnectionRefused Some(111)
+InvalidInput invalid socket address
+InvalidInput invalid port value
+InvalidInput cannot set a 0 duration timeout Error { kind: InvalidInput, message: "cannot set a 0 duration timeout" }
+InvalidInput could not resolve to any addresses
+true
+AddrInUse
