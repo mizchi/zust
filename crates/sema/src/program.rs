@@ -7279,7 +7279,7 @@ impl Program {
                 env.push((name.clone(), value, Some(it), None));
             }
             let Expr::Block(_, _, b) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None).map_err(|e| placed_at(unplaced(e), sp.at))?;
+            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None, true).map_err(|e| placed_at(unplaced(e), sp.at))?;
             match v {
                 0 | 1 => Ok(v ^ i128::from(negate)),
                 _ => Err("unsupported result in a constant method".into()),
@@ -7289,10 +7289,10 @@ impl Program {
 
     /// A block of `let x = ..;` statements and a tail expression, with the locals in env (typed: a `let` keeps its
     /// value's type, the tail is evaluated as `want`)
-    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
+    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
         // (the untyped locals this block registers are dropped when it is done)
         let start = LAZY.with(|l| l.borrow().0);
-        let r = self.eval_block_in(b, env, depth, want);
+        let r = self.eval_block_in(b, env, depth, want, function_body);
         // (a local whose untyped value failed and that no use evaluated: an error if the block does not refer to it
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
@@ -7346,10 +7346,20 @@ impl Program {
         });
     }
 
-    fn eval_block_in(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
+    fn eval_block_in(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
         use crate::parse::{Pat, Stmt};
         let n = b.stmts.len();
         for (k, s) in b.stmts.iter().enumerate() {
+            let value = match s {
+                Stmt::Expr(crate::parse::Expr::Return(Some(value), _), _) if function_body => Some(value.as_ref()),
+                Stmt::Expr(value, false) if k + 1 == n => Some(value),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let value = subst_consts(value, env);
+                self.note_refs(&value);
+                return self.eval_t(&value, depth, want);
+            }
             match s {
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
@@ -7371,11 +7381,6 @@ impl Program {
                     // marker, so a chain of them does not grow)
                     let lazy = if t.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                     env.push((name.clone(), t.map_or(v, |it| it.wrap(v)), t, lazy));
-                }
-                Stmt::Expr(x, false) if k + 1 == n => {
-                    let x = subst_consts(x, env);
-                    self.note_refs(&x);
-                    return self.eval_t(&x, depth, want);
                 }
                 // (`x = 3;` to a local: its new value)
                 Stmt::Expr(crate::parse::Expr::Assign(l, r), _) => {
@@ -7647,7 +7652,7 @@ impl Program {
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) => match b.stmts.as_slice() {
                 [crate::parse::Stmt::Expr(x, false)] => self.eval_t(x, depth, want),
-                _ => self.eval_block_env(b, &mut vec![], depth + 1, want),
+                _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false),
             },
             Expr::Ref(false, x) => self.eval_t(x, depth, want),
             Expr::If(c, t, Some(els)) => {
@@ -7771,7 +7776,7 @@ impl Program {
                 let rt = int_of(&rt);
                 // (its places are in the body's text, not the source's: an E0080 there is at the call, as rustc's
                 // `evaluation of `X` failed inside this call`)
-                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want)).map_err(|e| placed_at(unplaced(e), p.pos))?;
+                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true).map_err(|e| placed_at(unplaced(e), p.pos))?;
                 match rt.or(t).or(want) {
                     Some(it) => Ok((it.wrap(v), Some(it))),
                     None => un(v),
@@ -8067,6 +8072,20 @@ impl Program {
             Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
                 let k = self.module_const(p).unwrap();
                 self.const_int_t(&k, depth)
+            }
+            Expr::MethodCall(recv, name, types, args, _)
+                if matches!(name.as_str(), "len" | "is_empty")
+                    && types.is_empty()
+                    && args.is_empty()
+                    && let Some((kind, contents)) = crate::ast_consteval::const_string_bytes(self, recv, depth + 1)
+                    // A trait method on a byte array can take precedence over the slice method.
+                    && kind != crate::ast_consteval::ConstStringKind::ByteArray =>
+            {
+                if name == "len" {
+                    Ok((contents.len() as i128, It::of_ty(Ty::Usize)))
+                } else {
+                    boolean(contents.is_empty())
+                }
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, _, args, sp) => {
