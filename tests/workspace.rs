@@ -1324,3 +1324,31 @@ fn library_statics_only_its_dependents_name() {
     assert_eq!(want, "3029 11 right 3039\n15 16\ntrue\nlib:  lib\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn stable_hoisting_preserves_nested_format_captures() {
+    let (got, want) = zustc_and_rustc(
+        "nested_format_capture",
+        &[
+            ("dep.rs", r##"
+pub fn captured() -> String {
+    const NAME: &str = "lib";
+    #[allow(non_upper_case_globals)]
+    const width: usize = 5;
+    #[allow(non_upper_case_globals)]
+    const label: &str = "low";
+    format!(r#"{NAME}:{NAME:>width$}:{label }"#)
+}
+
+pub fn quoted() -> String {
+    const NAME: &str = "lib";
+    assert_eq!(NAME, "lib");
+    stringify!(format!("{NAME}")).to_string()
+}
+"##),
+            ("app.rs", "fn main() { println!(\"{}\", dep::captured()); println!(\"{}\", dep::quoted()); }"),
+            ("ws.txt", "lib dep dep.rs\nbin app app.rs dep\n"),
+        ],
+    );
+    assert_eq!(got, want);
+}

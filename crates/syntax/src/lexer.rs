@@ -4176,6 +4176,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
+    let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
     // (an item's scope is its innermost block, `{ struct Bar; } { struct Bar; }` two: the `{` before its statement,
@@ -4471,6 +4472,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                     if tok(nk) != b"_" {
                         if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
                             pattern_items.push((tok(nk), block));
+                        }
+                        if matches!(t, b"const" | b"static") {
+                            format_values.push((tok(nk), block));
                         }
                         nested_names.push((tok(nk).to_vec(), block, ns));
                     }
@@ -4905,21 +4909,21 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             Some(st)
         };
-        // (a format string's inline capture of a renamed const or static, `format!("{NAME}")` beside a nested `const
-        // NAME`: it names the item as a path would. Only a name in upper case, as the modules' flattening reads one:
-        // a lower-case capture is far more often a local, which is not seen inside the string. The innermost block's
-        // item, as for a token)
+        // Inline captures of hoisted constants and statics resolve to the innermost item of the name.
+        // Ignore literal tokens protected from name resolution, including stringify! input.
         let mut captures: Vec<(usize, usize, usize)> = vec![]; // (the name's bytes in the source, renames の番号)
         for (ri, r) in renames.iter().enumerate() {
-            if rename_ns[ri] == HOIST_NS_TYPE || !r.2.first().is_some_and(u8::is_ascii_uppercase) {
+            if !format_values.contains(&(r.2.as_slice(), r.0)) {
                 continue;
             }
             for k in r.0 + 1..r.1 {
-                if toks[k].0 != 2 || s[toks[k].1] != b'"' {
+                if toks[k].0 != 2 || no_item[k] {
                     continue;
                 }
                 let lit = tok(k);
-                if lit.len() < r.2.len() + 4 || !format_string_arg(&toks, s, k) {
+                if !(lit.starts_with(b"\"") || lit.starts_with(b"r\"") || lit.starts_with(b"r#"))
+                    || lit.len() < r.2.len() + 4 || !format_string_arg(&toks, s, k)
+                {
                     continue;
                 }
                 let mut i = 0;
@@ -4936,7 +4940,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                     // `{x:>WIDTH$.PREC$}`)
                     let end = lit[i..].iter().position(|&c| c == b'}').map_or(lit.len(), |e| i + e);
                     let n = r.2.len();
-                    if lit[i + 1..end].starts_with(&r.2) && (i + 1 + n == end || lit[i + 1 + n] == b':') {
+                    if let Some(after_name) = lit[i + 1..end].strip_prefix(r.2.as_slice())
+                        && (after_name.starts_with(b":") || after_name.iter().all(u8::is_ascii_whitespace))
+                    {
                         captures.push((toks[k].1 + i + 1, toks[k].1 + i + 1 + n, ri));
                     }
                     if let Some(colon) = lit[i..end].iter().position(|&c| c == b':').map(|c| i + c) {
