@@ -2045,7 +2045,7 @@ impl Session {
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
         let loop_hints = src.contains("rustc_unroll");
-        let splat = src.contains("rustc_splat");
+        let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
             return Err(e);
         }
@@ -2066,7 +2066,8 @@ impl Session {
                 return Err(e);
             }
             if !ext && splat && head.contains("rustc_splat") && sums[i].fns.iter().any(|(_, sig)| sig.has_body)
-                && let Some(message) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+                && let Some(end) = fn_parameters_end(head)
+                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
             {
                 return Err(message);
             }
@@ -21456,15 +21457,17 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
     None
 }
 
-/// Token index of the closing parenthesis of a function's parameter list.
-fn fn_parameters_end(src: &str, tokens: &[(u8, usize, usize)]) -> Option<usize> {
+/// Byte offset of the closing parenthesis of a function's parameter list.
+#[cold]
+fn fn_parameters_end(src: &str) -> Option<usize> {
     let attrs = leading_attrs(src).len();
-    let function = tokens.iter().position(|&(kind, start, end)| kind == 0 && start >= attrs && &src[start..end] == "fn")?;
     let bytes = src.as_bytes();
+    let tokens = lexer::tokenize(bytes);
+    let function = tokens.iter().position(|&(kind, start, end)| kind == 0 && start >= attrs && &src[start..end] == "fn")?;
     let mut delimiters = 0;
     let mut generics = 0;
     let mut parameters = false;
-    for (index, &(kind, start, _)) in tokens.iter().enumerate().skip(function + 1) {
+    for &(kind, start, _) in &tokens[function + 1..] {
         if kind != 1 {
             continue;
         }
@@ -21476,7 +21479,7 @@ fn fn_parameters_end(src: &str, tokens: &[(u8, usize, usize)]) -> Option<usize> 
                 delimiters = 1;
             }
             b'(' | b'[' | b'{' => delimiters += 1,
-            b')' if parameters && delimiters == 1 => return Some(index),
+            b')' if parameters && delimiters == 1 => return Some(start),
             b')' | b']' | b'}' => delimiters -= 1,
             _ => {}
         }
@@ -21489,11 +21492,7 @@ fn fn_parameters_end(src: &str, tokens: &[(u8, usize, usize)]) -> Option<usize> 
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
 fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, nested: Option<(&str, &SrcItem, &str)>) -> Option<String> {
     let b = src.as_bytes();
-    let mut toks = lexer::tokenize(&b[from..to]);
-    if nested.is_some_and(|(_, _, name)| name == "rustc_splat") {
-        let end = fn_parameters_end(&src[from..to], &toks)?;
-        toks.truncate(end);
-    }
+    let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
     let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tx(k) == c;
     let depth_at = |k: usize| (0..k).filter(|&i| toks[i].0 == 1).fold(0i32, |depth, i| match tx(i) {
