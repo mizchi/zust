@@ -2964,17 +2964,37 @@ impl Parser<'_> {
     fn call_args(&mut self) -> R<Vec<Expr>> {
         self.expect_open("(")?;
         let mut v = Vec::new();
+        let mut last_arg = self.i;
         while !self.is_close() {
             // (an argument's outer attributes, `f(x, #[inline] |a| a)`: rustc takes them in a list of expressions)
             if self.is_punct("#") {
                 self.expr_attrs()?;
             }
+            last_arg = self.i;
             v.push(self.expr(true)?);
             if !self.eat_punct(",") {
                 break;
             }
         }
-        self.expect_close(")")?;
+        if let Err(error) = self.expect_close(")") {
+            if self.is_punct(";")
+                && let Some(Expr::Closure(_, params, _, body, _)) = v.last()
+                && !matches!(**body, Expr::Block(..))
+            {
+                let mut depth = 0;
+                let mut bars = self.toks[last_arg..self.i].iter().filter(|token| {
+                    match token.kind {
+                        TokKind::Open => depth += 1,
+                        TokKind::Close => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && token.text == "|"
+                });
+                let bar = bars.nth(usize::from(!params.is_empty())).unwrap_or(&self.toks[last_arg]);
+                return Err(format!("{}:{}: closure bodies that contain statements must be surrounded by braces", bar.line, bar.col + 1));
+            }
+            return Err(error);
+        }
         Ok(v)
     }
 
@@ -3246,6 +3266,9 @@ impl Parser<'_> {
             let b = self.block()?;
             Expr::Block(None, false, b)
         } else {
+            if self.is_ident("let") {
+                return Err(self.err_plain("expected expression, found `let` statement"));
+            }
             self.expr(true)?
         };
         Ok(Expr::Closure(mv, ps, ret, Box::new(body), start))
