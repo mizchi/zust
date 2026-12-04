@@ -3399,7 +3399,9 @@ impl Cx<'_> {
                 // its impl's const under the name the impl wrote)
                 Some(t)
             } else {
-                None
+                // (a primitive by name, `f64::EXP_MASK` of a trait's default const with `impl FloatTraits for f64`
+                // (zmij): the type, for the defaults of the traits it implements below)
+                Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
             let base = match ty {
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;

@@ -6798,6 +6798,19 @@ impl Program {
         found
     }
 
+    /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
+    /// Result<&T>` of a `SliceRead<'a>` method takes a `&SliceRead` (serde_json's parse_str_bytes)
+    pub fn resolve_bound_g(&self, t: &TySyn, generics: &[&str], self_ty: Option<Ty>) -> R<Ty> {
+        let r = self.resolve_g(t, generics);
+        let (Err(_), Some(st)) = (&r, self_ty.filter(|_| generics.len() < 255 && !generics.contains(&"Self"))) else { return r };
+        let mut names = generics.to_vec();
+        names.push("Self");
+        let Ok(with_self) = self.resolve_g(t, &names) else { return r };
+        let mut args: Vec<Ty> = (0..generics.len()).map(|i| Ty::Param(i as u8)).collect();
+        args.push(st);
+        Ok(self.subst(with_self, &args))
+    }
+
     /// TySyn → Ty. Names in generics become type parameters
     pub fn resolve_g(&self, t: &TySyn, generics: &[&str]) -> R<Ty> {
         self.resolve_g_edition(t, generics, self.edition)
@@ -9225,6 +9238,28 @@ impl Program {
             }),
             _ => true,
         })
+    }
+
+    /// The default method m of a trait implemented for the reference type t itself and not for what it refers to,
+    /// which the impl leaves out: `collect_seq` of serde's Serializer for a `&mut Ser<W>` (`impl<W: io::Write>
+    /// Serializer for &mut Ser<W>`). Of the trait `named`, when the call names one
+    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Option<u32> {
+        if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
+            return None;
+        }
+        let exact = self.ref_impls.iter().filter(|(rt, _)| *rt == t).map(|(_, tr)| tr);
+        let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
+        exact
+            .chain(by_pat)
+            .filter(|tr| named.is_none_or(|n| n == tr.as_str()))
+            .filter_map(|tr| {
+                let d = self.traits.get(tr)?.iter().copied().find(|&d| {
+                    let sg = &self.sigs[d as usize];
+                    sg.has_body && sg.has_self && self.names[d as usize].rsplit("::").next() == Some(m)
+                })?;
+                (self.ref_impls.contains(&(t, tr.clone())) || self.ref_impl_pat_holds(t, tr)).then_some(d)
+            })
+            .min()
     }
 
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for

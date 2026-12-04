@@ -2864,6 +2864,44 @@ impl Cx<'_> {
                 self.copy(tmp, src, t);
                 return Ok((Some(tmp), t));
             }
+            // (the probe's autoref to an impl for the reference, where the type has no method of the name: `ser.req(1)`,
+            // or `Tr::dflt(&mut ser, 7)` lowered as `(ser).dflt(7)`, with only `impl Tr for &mut Ser`; `&Ser`'s before
+            // `&mut Ser`'s. Of a variable or a field of one: the receiver is read again as the reference's referent)
+            fn pure_place(e: &Expr) -> bool {
+                match e {
+                    Expr::Path(None, p) => ident_of(p).is_some(),
+                    Expr::Field(b, ..) => pure_place(b),
+                    Expr::Paren(i) => pure_place(i),
+                    _ => false,
+                }
+            }
+            if derefs == 0 && !via_deref && pure_place(recv) {
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
+                let st = Ty::Struct(sid);
+                let key = format!("{}::__ref_{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+                let own: Vec<u32> = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).collect();
+                let pick = [false, true].into_iter().find(|&m| {
+                    let rt = Ty::Ref(m, intern(st));
+                    let takes = |c: &u32| {
+                        let sig = &self.prog.sigs[*c as usize];
+                        let self_t = match sig.params.first() {
+                            Some(Ty::Ref(_, i)) if matches!(**i, Ty::Ref(..)) => **i,
+                            Some(&f) => f,
+                            None => return false,
+                        };
+                        self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
+                    };
+                    own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref()).is_some()
+                });
+                if let Some(m) = pick {
+                    let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(recv.clone()))), name.clone(), gargs.clone(), margs.clone(), msp);
+                    let ne: &Expr = self.keep_expr(ne);
+                    if let Some(tr) = named {
+                        self.explicit_traits.insert(ne as *const Expr as usize, tr);
+                    }
+                    return self.expr(ne, expected);
+                }
+            }
             let sname = self.prog.structs[sid as usize].name.clone();
             // (only an associated function of the name, or a trait's default one: rustc's note)
             if self.prog.method(sid, &name).or_else(|| self.prog.default_method(sid, &name)).is_some_and(|d| !self.prog.sigs[d as usize].has_self) {
@@ -4398,6 +4436,24 @@ impl Cx<'_> {
                     let r = self.expr(&c, expected).map(Some);
                     self.keep_overload.set(None);
                     return r;
+                }
+            } else if let Ty::Struct(sid) = *inner {
+                // (a default method the impl for the reference leaves out, `serializer.collect_seq(self)` of serde's
+                // Serializer with `impl Serializer for &mut Ser<W>`: the trait's, with the reference as Self. X's
+                // own method of the name comes first, unless the call names the trait)
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.clone());
+                let own = |s: &Self| s.prog.self_method(sid, method).or_else(|| s.prog.impl_default_method(sid, method)).is_some();
+                if let Some(d) = self.prog.ref_self_default(t, method, named.as_deref()).filter(|_| named.is_some() || !own(self)) {
+                    self.check_unsafe_call(d, msp.start)?;
+                    let a0 = match self.prog.sigs[d as usize].params.first() {
+                        Some(Ty::Ref(m, _)) => Expr::Ref(*m, Box::new(recv.clone())),
+                        _ => recv.clone(),
+                    };
+                    let a0: &Expr = self.keep_expr(a0);
+                    let (v, vt) = self.expr(a0, None)?;
+                    let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    return self.call_fn(d, Some((v, vt)), &args, tf, expected, SP).map(Some);
                 }
             }
         }
@@ -6936,7 +6992,7 @@ impl Cx<'_> {
                         // (one closure-trait bound at most: nothing to compare)
                     } else {
                     let names: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
-                    let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_g(t, &names).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
+                    let sigs: Vec<Vec<Ty>> = sig0.generics.get(g as usize).map(|(_, bs)| bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).filter_map(|(_, ps, _)| ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig0.self_ty).ok()).collect::<Option<Vec<Ty>>>()).collect()).unwrap_or_default();
                     fn shape(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
                         match (a, b) {
                             (Ty::Ref(m1, x), Ty::Ref(m2, y)) => m1 != m2 || shape(p, *x, *y),

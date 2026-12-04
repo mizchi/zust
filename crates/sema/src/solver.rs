@@ -939,7 +939,7 @@ impl Solver<'_> {
     }
 
     /// 型パラメータに `Fn(A) -> B` の境界があり、渡したのがクロージャなら A / B と単一化する
-    pub fn unify_fn_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
+    pub fn unify_fn_bounds(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>) {
         // (`R: RangeBounds<usize>` given a range: its ends are of that type (proc-macro2's `lit.subspan(1..2)`), not
         // the literals' i32)
         for (g, (_, bounds)) in generics.iter().enumerate() {
@@ -973,12 +973,12 @@ impl Solver<'_> {
             let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
             let Some((cps, cr)) = self.callable(v, ps.len()) else { continue };
             for (t, c) in ps.iter().zip(cps) {
-                if let Ok(t) = self.prog.resolve_g(t, &names) {
+                if let Ok(t) = self.prog.resolve_bound_g(t, &names, self_ty) {
                     let k = self.known_g(t, pv);
                     self.unify(c, k);
                 }
             }
-            if let Ok(t) = self.prog.resolve_g(&r, &names) {
+            if let Ok(t) = self.prog.resolve_bound_g(&r, &names, self_ty) {
                 let k = self.known_g(t, pv);
                 self.unify(cr, k);
             }
@@ -1607,7 +1607,7 @@ impl Solver<'_> {
                     self.unify(a, k);
                 }
                 let prog = self.prog;
-                self.unify_fn_bounds(&prog.sigs[id as usize].generics, &mut pv);
+                self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
                 // (a generic fn returning `impl Trait`, with its arguments known: the type of its body for them)
