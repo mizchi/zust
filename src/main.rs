@@ -29,10 +29,42 @@ fn edition(s: &str) -> u16 {
 
 /// `--cfg`'s value: `name`, or `name="value"`
 fn cfg_arg(s: &str) -> (String, Option<String>) {
-    match s.split_once('=') {
-        Some((k, v)) => (k.trim().to_string(), Some(v.trim().trim_matches('"').to_string())),
-        None => (s.trim().to_string(), None),
+    use zustc::parse::{TokKind, tokenize};
+
+    let invalid = |reason: &str| -> ! {
+        eprintln!("error: invalid `--cfg` argument: `{s}` ({reason})");
+        std::process::exit(1);
+    };
+    let expected = || -> ! {
+        let grammar = r#"expected `key` or `key="value"`"#;
+        if s.split_once('=').is_some_and(|(_, value)| !value.contains('"')) {
+            invalid(&format!(r#"{grammar}, ensure escaping is appropriate for your shell, try 'key="value"' or key=\"value\""#));
+        }
+        invalid(grammar)
+    };
+    let tokens = tokenize(s).unwrap_or_else(|_| expected());
+    let Some((key, rest)) = tokens.split_first() else { expected() };
+    if key.kind != TokKind::Ident || key.text == "_" {
+        expected();
     }
+    let name = key.text.strip_prefix("r#").unwrap_or(&key.text);
+    let value = match rest {
+        [] => None,
+        [eq, value] if eq.text == "=" => {
+            match zustc::cfg::str_value(&value.text) {
+                Some(value) => Some(value),
+                None if value.kind == TokKind::Lit || matches!(value.text.as_str(), "true" | "false") => {
+                    invalid("argument value must be a string")
+                }
+                None => expected(),
+            }
+        }
+        [first, second, ..] if first.text == ":" && first.joint && second.text == ":" => {
+            invalid("argument key must be an identifier")
+        }
+        _ => expected(),
+    };
+    (name.to_string(), value)
 }
 
 fn die(msg: String) -> ! {

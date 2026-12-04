@@ -248,9 +248,17 @@ def run_one_inner(path, kind, tmp):
             if ok:
                 return "fail", "accepted: no error reported"
             # (rejected: count it only when an error is reported on a line an annotation points at)
-            want = error_lines(open(path, errors="replace").read())
+            want = error_lines(text)
             got = {int(m.group(1)) for m in re.finditer(r"^error: [^\n]*?:(\d+):\d+:", r.stderr, re.M)}
-            return ("pass", "") if want & got else ("wrong-line", first_error(r.stderr))
+            # //~? matches an error by message without requiring a source line.
+            any_line = re.findall(r"//~\?\s+(?:ERROR|error)[ \t]+([^\n]+)", text)
+            if want & got or any_line and any(
+                expected.strip() in diagnostic
+                for diagnostic in r.stderr.splitlines() if diagnostic.startswith("error")
+                for expected in any_line if expected.strip()
+            ):
+                return "pass", ""
+            return "wrong-line", first_error(r.stderr)
         libs = ["-L", HELPERS] if HELPERS else []
         r = subprocess.run([*LIMIT, ZUSTC, path, "-o", exe, "--no-cache", ed, *flags, *libs], capture_output=True, text=True, timeout=60)
         if crashed(r):
