@@ -95,14 +95,13 @@ export function createRustEditor(container, initialSource, status, run) {
   monaco.languages.registerCompletionItemProvider("rust", {
     triggerCharacters: [".", ":"],
     async provideCompletionItems(document, position, _context, token) {
-      const version = document.getVersionId();
       const cursor = document.getOffsetAt(position);
       const word = document.getWordUntilPosition(position);
       const end = document.getWordAtPosition(position)?.endColumn ?? position.column;
       const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, end);
       try {
         const { items, incomplete } = await request("complete", document.getValue(), cursor);
-        if (token.isCancellationRequested || document.getVersionId() !== version) return { suggestions: [] };
+        if (token.isCancellationRequested) return { suggestions: [] };
         return {
           incomplete,
           suggestions: items.map(({ label, detail, kind }, i) => ({

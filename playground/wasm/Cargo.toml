@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 serde_json = "1"
 zust-core = { path = "../../crates/core" }
 zust-ide = { path = "../../crates/ide" }
+zust-syntax = { path = "../../crates/syntax" }
 zust-wasm = { path = "../../crates/wasm" }
 
 [profile.release]

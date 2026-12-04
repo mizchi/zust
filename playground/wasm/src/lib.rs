@@ -6,6 +6,7 @@ use zust_ide::navigate::{self, FileIndex};
 thread_local! {
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static PRELUDE_INDEX: FileIndex = FileIndex::library(zust_syntax::prelude::PRELUDE.to_owned(), vec![]);
 }
 
 #[unsafe(no_mangle)]
@@ -76,7 +77,7 @@ pub extern "C" fn complete(offset: usize) -> i32 {
             return Err("Invalid completion offset".into());
         }
         let index = FileIndex::new(src.to_owned(), vec![]);
-        let (items, incomplete) = navigate::complete(&[&index], 0, offset);
+        let (items, incomplete) = PRELUDE_INDEX.with(|prelude| navigate::complete(&[&index, prelude], 0, offset));
         let items: Vec<_> = items.into_iter().map(|item| {
             let kind = if item.local {
                 "Variable".into()

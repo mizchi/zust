@@ -142,6 +142,7 @@ dependencies = [
  "serde_json",
  "zust-core",
  "zust-ide",
+ "zust-syntax",
  "zust-wasm",
 ]
 

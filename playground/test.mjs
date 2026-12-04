@@ -36,6 +36,8 @@ const local = 'fn main() { let answer = 42; let _ = "🦀"; ans';
 assert.ok(complete(instance, local, local.length).items.some((item) => item.label === "answer" && item.kind === "Variable"));
 const member = "struct Counter; impl Counter { fn increment(&self) {} } fn main() { let c: Counter = Counter; c.inc";
 assert.ok(complete(instance, member, member.length).items.some((item) => item.label === "increment" && item.kind === "Method"));
+const vec = "fn main() { let v: Vec<u32> = Vec::new(); v.pu";
+assert.ok(complete(instance, vec, vec.length).items.some((item) => item.label === "push" && item.kind === "Method"));
 
 assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
   maxOutput: 1,
