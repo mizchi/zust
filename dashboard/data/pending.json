@@ -1,1 +1,1 @@
-[]
+[{"pr": 796, "title": "Compare array references with slice references", "head": "fix/array-slice-ref-comparison", "base": "main", "draft": false, "commit": "a44dc1b2", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}, {"pr": 797, "title": "fixedbitset and zeroize check clean: slice comparison methods, op-assign methods, blanket impls by their bounds", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "c2aebdd5", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
