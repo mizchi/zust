@@ -6524,6 +6524,7 @@ compile-fail	parser/range-inclusive-extra-equals.rs
 compile-fail	parser/range-inclusive-suggestion-span.rs
 compile-fail	parser/range_inclusive.rs
 compile-fail	parser/range_inclusive_dotdotdot.rs
+run-pass	parser/ranges-precedence.rs
 compile-fail	parser/raw/issue-70677-panic-on-unterminated-raw-str-at-eof.rs
 compile-fail	parser/raw/raw-byte-string-eof.rs
 compile-fail	parser/raw/raw-byte-string-literals.rs
