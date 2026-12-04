@@ -10544,7 +10544,13 @@ impl Program {
                 }
                 let mut sol = vec![None; a.ngen];
                 if self.match_ty(a.self_ty, base, &mut sol) {
-                    let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
+                    // (a parameter of the impl that its self type does not say, `impl<'a, P> Outer<'a, P> for ()`: the
+                    // trait's argument, which the application does not keep. Where the value does not name it, it is
+                    // the same type for every one)
+                    if sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(a.value, i as u8)) {
+                        continue;
+                    }
+                    let mut args: Vec<Ty> = sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect();
                     // (the mark's place, then the associated type's own arguments)
                     args.push(Ty::Unit);
                     args.extend_from_slice(gargs);
@@ -10747,6 +10753,20 @@ impl Program {
             return None;
         }
         self.assoc_of(it, "Item")
+    }
+
+    /// t names the type parameter i
+    fn names_param(&self, t: Ty, i: u8) -> bool {
+        match t {
+            Ty::Param(j) => j == i,
+            Ty::Array(x, n) => n.checked_sub(CONST_LEN_BASE) == Some(i as _) || self.names_param(*x, i),
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) => self.names_param(*x, i),
+            Ty::Struct(sid) => self.structs[sid as usize].args.iter().any(|&a| self.names_param(a, i)),
+            Ty::Assoc(a) => self.names_param(a.base, i),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&p| self.names_param(p, i)),
+            Ty::Dyn(s) => s.contains(PMARK) && dyn_marks(s).any(|j| j == i),
+            _ => false,
+        }
     }
 
     /// t names a type parameter numbered `from` or above
