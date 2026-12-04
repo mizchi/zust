@@ -2728,6 +2728,9 @@ impl Parser<'_> {
 
     fn pat_ref_rest(&mut self) -> R<Pat> {
         let m = self.eat_ident("mut");
+        if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lifetime) {
+            return Err(self.err_plain(&format!("unexpected lifetime `{}` in pattern", token.text)));
+        }
         let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
         Ok(Pat::Ref(m, Box::new(inner)))
     }
@@ -4157,39 +4160,45 @@ impl Parser<'_> {
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
-            if first {
-                // How self is taken
+            if self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "&" | "mut" | "self")) {
                 let save = self.i;
-                let mut r = String::new();
-                let mut by_ref: Option<Option<String>> = None;
-                if self.is_punct("&") {
+                let by_ref = self.eat_punct("&").then(|| self.lifetime());
+                let mutable = self.eat_ident("mut");
+                if self.is_ident("self") && !self.punct_at(1, "::") {
                     self.i += 1;
-                    r.push('&');
-                    let l = self.lifetime();
-                    if let Some(l) = &l {
-                        r.push_str(l);
-                        r.push(' ');
+                    let typed = self.eat_punct(":");
+                    if typed && by_ref.is_some() {
+                        return Err(self.err_plain("type not allowed for shorthand `self` parameter"));
                     }
-                    by_ref = Some(l);
-                }
-                let m = self.eat_ident("mut");
-                if m {
-                    r.push_str("mut ");
-                }
-                if self.eat_ident("self") {
-                    r.push_str("self");
-                    let self_path = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
-                    let mut rt = match by_ref {
-                        Some(l) => Ty::Ref(l, m, Box::new(self_path)),
-                        None => self_path,
+                    if !first {
+                        let token = &self.toks[save];
+                        let position = self.shift(token.line, token.col);
+                        return Err(format!("{}:{}: unexpected `self` parameter in function", position.line, position.col + 1));
+                    }
+                    let mut text = String::new();
+                    if let Some(lifetime) = &by_ref {
+                        text.push('&');
+                        if let Some(lifetime) = lifetime {
+                            text.push_str(lifetime);
+                            text.push(' ');
+                        }
+                    }
+                    if mutable {
+                        text.push_str("mut ");
+                    }
+                    text.push_str("self");
+                    let implicit = || Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "Self".to_string(), args: Vec::new(), fn_args: None, text: "Self".to_string() }], pos: Default::default() });
+                    let ty = if typed {
+                        let ty = self.ty()?;
+                        text.push_str(&format!(": {}", ty_text(&ty)));
+                        ty
+                    } else if let Some(lifetime) = by_ref {
+                        Ty::Ref(lifetime, mutable, Box::new(implicit()))
+                    } else {
+                        implicit()
                     };
-                    if self.eat_punct(":") {
-                        let t = self.ty()?;
-                        r.push_str(&format!(": {}", ty_text(&t)));
-                        rt = t;
-                    }
-                    recv = Some(r);
-                    recv_ty = Some(rt);
+                    recv = Some(text);
+                    recv_ty = Some(ty);
                     first = false;
                     if !self.eat_punct(",") {
                         break;

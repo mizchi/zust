@@ -963,6 +963,23 @@ fn associated_type_feature_gates() {
 }
 
 #[test]
+fn receiver_syntax_is_restricted_to_the_first_parameter() {
+    let mut session = Session::new(Options { edition: 2024, ..Options::default() });
+    for (source, line, col, message) in [
+        ("fn f(a: u8, self) {} fn main() {}", 1, 13, "unexpected `self` parameter"),
+        ("struct S; impl S { fn f(&'a self::S: &S) {} }", 1, 26, "unexpected lifetime `'a` in pattern"),
+        ("fn f(a: u8, &mut self: &mut ()) {} fn main() {}", 1, 24, "type not allowed for shorthand `self` parameter"),
+    ] {
+        let errors = session.check(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!((errors[0].line, errors[0].col), (line, col));
+        assert!(errors[0].msg.contains(message), "{errors:?}");
+    }
+    let source = "const VALUE: () = (); fn f(self::VALUE: ()) {} fn main() { f(()); }";
+    assert!(session.check(source).is_empty());
+}
+
+#[test]
 fn proc_macro_exports_respect_configuration() {
     let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let inactive = r#"#![crate_type = "proc-macro"]
@@ -980,6 +997,21 @@ pub fn exported() {}
 "#;
     let errors = check(active);
     assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot export any items")), "{errors:?}");
+}
+
+#[test]
+fn bare_carriage_returns_in_doc_comments_are_rejected() {
+    let first = |src| {
+        Session::new(Options { jobs: 1, ..Options::default() })
+            .check(src).first().map(|d| (d.line, d.col, d.msg.clone()))
+    };
+    let line_message = "bare CR not allowed in doc-comment".to_string();
+    let block_message = "bare CR not allowed in block doc-comment".to_string();
+    assert_eq!(first("/// before\rafter\nfn main() {}"), Some((1, 11, line_message.clone())));
+    assert_eq!(first("//! before\rafter\nfn main() {}"), Some((1, 11, line_message)));
+    assert_eq!(first("/** first\n  before\rafter */\nfn main() {}"), Some((2, 9, block_message)));
+    assert_eq!(first("/// before\r\nfn main() {}\r\n"), None);
+    assert_eq!(first("// before\rafter\nfn main() {}"), None);
 }
 
 #[test]
