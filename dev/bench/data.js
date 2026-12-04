@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796352204607,
+  "lastUpdate": 1796352209384,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -159532,6 +159532,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.43,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01cab780b7f17d0df35df6cbbf6fa69002f80153",
+          "message": "#5: Preserve the layout of named and packed dynamically sized types (#766)\n\n* Track named DST tails and preserve packed dynamic layout\n\nUse runtime tail alignment for field offsets and drop, capped by repr(packed). Expose the data pointer when casting a fat raw pointer to a sized pointee.\n\n* Resolve nongeneric layouts without locking the struct table",
+          "timestamp": "2026-12-04T11:36:21+09:00",
+          "tree_id": "5f493b4c949f36bb9bc118cc43e657ea66e2cbc5",
+          "url": "https://github.com/mizchi/zust/commit/01cab780b7f17d0df35df6cbbf6fa69002f80153"
+        },
+        "date": 1796352208717,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.493,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.218,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.171,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 26.032,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.249,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.405,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.51,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 301.852,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.762,
             "unit": "MiB"
           }
         ]
