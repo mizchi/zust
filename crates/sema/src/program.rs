@@ -9110,7 +9110,12 @@ impl Program {
 
     /// For an instance, its base definition
     pub fn base_of(&self, sid: u32) -> u32 {
-        self.structs[sid as usize].base.unwrap_or(sid & !DST_TAG)
+        let id = sid & !DST_TAG;
+        // Named definitions keep their own IDs and precede the instances.
+        if (id as usize) < self.nongeneric_struct_ids.len() {
+            return id;
+        }
+        self.structs[id as usize].base.unwrap_or(id)
     }
 
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
@@ -10861,12 +10866,12 @@ impl Program {
                     .collect(),
             }
         };
-        let mut todo: Vec<(TySyn, Vec<String>)> = fields_of(shape)
+        let mut todo: Vec<(TySyn, Vec<String>, u32)> = fields_of(shape)
             .into_iter()
-            .map(|t| (t, generics.clone()))
+            .map(|t| (t, generics.clone(), 0))
             .collect();
         let mut visited_bases = HashSet::default();
-        while let Some((t, gs)) = todo.pop() {
+        while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
                 TySyn::Named(n) if !gs.contains(&n) => {
                     if let Some(&sid) = self.struct_index.get(&n) {
@@ -10884,11 +10889,18 @@ impl Program {
                 TySyn::App(n, _) if n.contains("::") || (!self.struct_index.contains_key(&n) && !self.aliases.contains_key(&n)) => {}
                 // (`type Alias<T> = (T, <() as Tr>::A);`: its value with the arguments, whose projections are skipped
                 // and whose other parts are held as written)
-                TySyn::App(n, args) if self.aliases.get(&n).is_some_and(|a| syn_has_assoc(&a.1)) => {
+                TySyn::App(n, args) if alias_depth < 64 && self.aliases.get(&n).is_some_and(|a| syn_has_assoc(&a.1)) => {
                     let (ps, body) = self.aliases[&n].clone();
                     if ps.len() == args.len() {
-                        todo.push((subst_tysyn(&body, &ps, &args), gs.clone()));
+                        todo.push((subst_tysyn(&body, &ps, &args), gs, alias_depth + 1));
                     }
+                }
+                // (`type MapImpl<K, V> = BTreeMap<K, V>;` held as `MapImpl<String, Value>`: what the alias stands for
+                // holds by value, not each of its arguments (serde_json's `Value::Object(Map<String, Value>)`). Not
+                // an alias through itself, which resolving reports)
+                TySyn::App(n, args) if alias_depth < 64 && self.aliases.get(&n).is_some_and(|a| a.0.len() == args.len()) && !self.struct_index.contains_key(&n) => {
+                    let (ps, body) = self.aliases[&n].clone();
+                    todo.push((subst_tysyn(&body, &ps, &args), gs, alias_depth + 1));
                 }
                 TySyn::App(n, args) => {
                     // The type arguments the type holds by value (`Vec<T>`'s T is behind a pointer, so it is not needed)
@@ -10904,29 +10916,31 @@ impl Program {
                             // (a struct of the build and its number of parameters by its name; its parameters and field
                             // types by its index: for what its fields hold by value)
                             let index = &self.struct_index;
+                            let aliases = &self.aliases;
                             let defs = HeldDefs {
                                 sid_of: &|m: &str| index.get(m).map(|&d| (d, sdefs[d as usize].3.len())),
                                 def_of: &|d: u32| (sdefs[d as usize].3.clone(), fields_of(&sdefs[d as usize].2)),
+                                alias_of: &|m: &str| aliases.get(m).cloned(),
                             };
                             for (k, v) in by_value.iter_mut().enumerate() {
                                 *v = struct_holds_param(sid, k, &defs, 0, held);
                             }
                         }
                         if visited_bases.insert(sid) {
-                            todo.extend(fs.into_iter().map(|t| (t, bg.clone())));
+                            todo.extend(fs.into_iter().map(|t| (t, bg.clone(), alias_depth)));
                         }
                     }
-                    todo.extend(args.into_iter().zip(by_value).filter(|(_, v)| *v).map(|(a, _)| (a, gs.clone())));
+                    todo.extend(args.into_iter().zip(by_value).filter(|(_, v)| *v).map(|(a, _)| (a, gs.clone(), alias_depth)));
                 }
-                TySyn::Tuple(es) => todo.extend(es.into_iter().map(|a| (a, gs.clone()))),
+                TySyn::Tuple(es) => todo.extend(es.into_iter().map(|a| (a, gs.clone(), alias_depth))),
                 TySyn::Array(e, len) => {
                     // (the types its length takes the size of, laid out first: `[u8; size_of::<Pair>()]`)
                     if let ArrLen::Const(text) = &len {
                         let mut deps = vec![];
                         self.size_of_deps(text, 0, &mut deps);
-                        todo.extend(deps.into_iter().map(|d| (d, gs.clone())));
+                        todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
                     }
-                    todo.push((*e, gs))
+                    todo.push((*e, gs, alias_depth))
                 }
                 _ => {}
             }
@@ -13186,10 +13200,11 @@ fn syn_has_app(t: &TySyn, aliases: &FxMap<String, (Vec<String>, TySyn)>) -> bool
 }
 
 /// The structs of the build, for what they hold by value: a struct's index and number of parameters by its name, and its
-/// parameters and field types by its index
+/// parameters and field types by its index; a type alias's parameters and what it stands for, by its name
 struct HeldDefs<'a> {
     sid_of: &'a dyn Fn(&str) -> Option<(u32, usize)>,
     def_of: &'a dyn Fn(u32) -> (Vec<String>, Vec<TySyn>),
+    alias_of: &'a dyn Fn(&str) -> Option<(Vec<String>, TySyn)>,
 }
 
 /// Whether a struct holds its k-th parameter by value, from a depth on: (struct, k, depth) → the answer. Without it, n
@@ -13218,7 +13233,11 @@ fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mu
         TySyn::App(n, _) if n == "Box" => false,
         TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| np == args.len() && depth < 8) {
             Some((sid, _)) => args.iter().enumerate().any(|(k, a)| syn_holds_by_value(a, g, defs, depth + 1, held) && struct_holds_param(sid, k, defs, depth + 1, held)),
-            None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
+            // (`map: MapImpl<K, V>` with `type MapImpl<K, V> = BTreeMap<K, V>;`: what the alias stands for)
+            None => match (defs.alias_of)(n).filter(|a| a.0.len() == args.len() && depth < 8 && (defs.sid_of)(n).is_none()) {
+                Some((ps, body)) => syn_holds_by_value(&subst_tysyn(&body, &ps, args), g, defs, depth + 1, held),
+                None => args.iter().any(|a| syn_holds_by_value(a, g, defs, depth + 1, held)),
+            },
         },
         TySyn::Tuple(es) => es.iter().any(|a| syn_holds_by_value(a, g, defs, depth, held)),
         TySyn::Array(e, _) => syn_holds_by_value(e, g, defs, depth, held),

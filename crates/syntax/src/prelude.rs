@@ -27,34 +27,14 @@ pub(crate) struct PItem {
     pub hash: crate::key::Key,
     pub idents: &'static [(u32, u32)],
     pub kind: ItemKind,
+    owner: Option<&'static str>,
+    trait_gate: Option<&'static str>,
+    impl_gate: Option<&'static str>,
 }
 
 /// The prelude's items (build.rs split them): (item, the name it defines, whether it is usable only through core::)
 fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
-    static ITEMS: OnceLock<Vec<(PItem, Option<&'static str>, bool)>> = OnceLock::new();
-    ITEMS.get_or_init(|| {
-        PRELUDE_ITEMS
-            .iter()
-            .map(|&(start, end, line, k, a, idents, hi, lo, name, core_only)| {
-                let it = PItem {
-                    start: start as usize,
-                    end: end as usize,
-                    line: line as usize,
-                    hash: (hi as u128) << 64 | lo as u128,
-                    idents,
-                    kind: match k {
-                        0 => ItemKind::Normal,
-                        1 => ItemKind::ImplHeader,
-                        2 => ItemKind::ImplMember(a),
-                        3 => ItemKind::TraitHeader,
-                        4 => ItemKind::TraitMember(a),
-                        _ => ItemKind::InnerAttr,
-                    },
-                };
-                (it, name, core_only)
-            })
-            .collect()
-    })
+    PRELUDE_ITEMS
 }
 
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
@@ -307,80 +287,14 @@ fn op_trait_name(h: usize) -> Option<&'static str> {
     })[h]
 }
 
-/// Trait declarations added only when the name is needed (members with common names like `write` / `hash`)
+/// The name required before selecting a prelude trait declaration.
 fn gated_trait(h: usize) -> Option<&'static str> {
-    // (computed once per item)
-    static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                if !matches!(it.kind, ItemKind::TraitHeader) {
-                    return None;
-                }
-                it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).find(|w| {
-                    matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher"
-                        // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
-                        | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt")
-                        || matches!(*w, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer")
-                })
-            })
-            .collect()
-    })[h]
+    items()[h].0.trait_gate
 }
 
-/// A trait impl added only when the trait's name is needed (`impl Read for &[u8]`)
+/// The name required before selecting a prelude trait impl.
 fn gated_impl(h: usize) -> Option<&'static str> {
-    // (computed once per item, as is_iterator_trait)
-    static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut ws = Vec::new();
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                if !matches!(it.kind, ItemKind::ImplHeader) {
-                    return None;
-                }
-                ws.clear();
-                ws.extend(it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]));
-                match ws.as_slice() {
-                    ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
-                    ["impl", param, bound, "Sized", tr, "for", "mut", target]
-                        if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
-                    ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
-                    // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
-                    // String by From / into, not for every `String::from("..")`)
-                    ["impl", "From", .., "for", "String"] => Some("__string_from"),
-                    // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
-                    ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
-                    // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
-                    // as_deref: only for a program that names Rc / Arc with those)
-                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"From") => Some("__rc_from"),
-                    _ if matches!(ws.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && ws.contains(&"AsRef") => Some("__rc_asref"),
-                    ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
-                    // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
-                    ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
-                    // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
-                    ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
-                    // (`{:?}` of a range: only for a program that formats with Debug)
-                    ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
-                    // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
-                    // them (`__optiter_ext`), not for every one that iterates)
-                    ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
-                    // (`r.start()` / `r.end()` of a RangeInclusive: only for a program that calls them)
-                    ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
-                    // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
-                    ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
-                    // (a range's `len`, `bounds.len()`: with the trait, or for a program that seems to hold a range in a
-                    // variable (`__range_len`), without the other iterators' impls)
-                    ["impl", "ExactSizeIterator", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_len"),
-                    // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
-                    _ if ws.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
-                    _ => None,
-                }
-            })
-            .collect()
-    })[h]
+    items()[h].0.impl_gate
 }
 
 /// Names (last segment) of the traits the user impls by hand (`impl Ord for S` / `impl<T> Add for W<T>`)
@@ -666,57 +580,9 @@ fn is_seq_eq_impl(h: usize) -> bool {
         && PRELUDE[it.start..it.end].contains("PartialEq<")
 }
 
-/// The type's name, when h is the header of an impl for Vec / String
+/// The prelude type whose impl has header h.
 fn owner(h: usize) -> Option<&'static str> {
-    static OWNERS: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-    OWNERS.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                if !matches!(it.kind, ItemKind::ImplHeader) {
-                    return None;
-                }
-                // (`impl From<String> for PathBuf` belongs to PathBuf: with a `for`, look at the type after it)
-                // (the words read in place, with no Vec per item: this runs over every impl of the prelude, once per
-                // process, and so is part of every build)
-                let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
-                let from = it.idents.iter().position(|w| word(w) == "for").map(|i| i + 1).unwrap_or(0);
-                // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name. Nor is a
-                // number type when the trait's arguments name an owner: `impl From<Ipv6Addr> for u128` comes with
-                // Ipv6Addr, not with every program that names u128)
-                let number = |w: &str| from > 0 && matches!(w, "u128" | "i128" | "f64" | "f32");
-                let (before, after) = it.idents.split_at(from);
-                after
-                    .iter()
-                    .map(word)
-                    .filter(|w| !number(w))
-                    .chain(before.iter().map(word))
-                    .chain(after.iter().map(word).filter(|w| number(w)))
-                    .find_map(|w| match w {
-                        "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "CharIndices"
-                        | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-                        | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
-                        | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
-                        | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
-                        | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "SipHasher" | "VarError"
-                        | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
-                        | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
-                        | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
-                        | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
-                        | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn"
-                        | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-                        | "SplitNStr" | "SliceSplitN" | "PoisonError"
-                        | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
-                        | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
-                        // (std::num's NonZero types: their impls only with them)
-                        w if w.starts_with("NonZero") => Some(w),
-                        // HashMap's iterators (HmIter and so on) only when HashMap is used
-                        w if w.starts_with("Hm") => Some("HashMap"),
-                        _ => None,
-                    })
-            })
-            .collect()
-    })[h]
+    items()[h].0.owner
 }
 
 /// The name of `fn x` / `struct X` / `enum X` (`__core_x` is looked up as x)
@@ -725,7 +591,7 @@ fn owner(h: usize) -> Option<&'static str> {
 /// Prelude types a program may define for itself (no part of the compiler names them): when the program does, the
 /// prelude's own is renamed `__p_<name>` in the prelude text, so the two do not collide
 const SHADOWABLE: &[&str] = &[
-    "Chain", "Entry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
+    "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
@@ -1246,9 +1112,6 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 const VEC_FROM: &str = "#Vec::from";
 /// `fmt::format(args)` written, a path's last segment (the fn, not the macro `format!`): a mark, as VEC_FROM
 const FMT_FORMAT: &str = "#fmt::format";
-/// A bool parsed by name: `parse::<bool>()`, `bool::from_str(..)`, or ParseBoolError named. A mark: `impl FromStr for
-/// bool` comes with it, not with every program that names bool and parses something
-const BOOL_PARSE: &str = "#bool::parse";
 
 /// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
 const FMT_ALIGN: &str = "#Formatter::align";
@@ -2121,8 +1984,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // prelude's types ast_types gives them, `BtIter` / `DqIter` / `HmKeys`, which the program does not name (itertools'
     // `impl PeekingNext for alloc::collections::btree_map::Iter<'a, K, V>`). The module's name alone: a macro's expansion
     // spaces the path its fragment gives)
+    let btree_map = sc.has("btree_map");
+    if btree_map {
+        need.extend(["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"]);
+    }
     for (m, tys) in [
-        ("btree_map", &["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"][..]),
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
         ("hash_map", &["HashMap"][..]),
         ("hash_set", &["HashSet", "SetIntoIter", "HashMap"][..]),
@@ -2131,6 +1997,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(tys.iter().copied());
         }
     }
+    // (`btree_map::IntoKeys<K, V>` / `IntoValues`, named as types: the map's `into_keys()` / `into_values()` iterators)
+    if btree_map {
+        for (std, own) in [("IntoKeys", "__BtIntoKeys"), ("IntoValues", "__BtIntoValues")] {
+            if sc.has(std) {
+                need.insert(own);
+            }
+        }
+    }
+    let btree_into_len = need.contains("len")
+        && (btree_map || need.contains("BTreeMap"))
+        && ["into_iter", "into_keys", "into_values", "__BtIntoKeys", "__BtIntoValues"].iter().any(|name| need.contains(name));
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with
     //  dst: &mut [T] is its `.iter_mut()`)
     if need.contains("zip") || need.contains("chain") {
@@ -2824,6 +2701,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             range_len = true;
         }
     }
+    // Owning BTreeMap iterators also implement ExactSizeIterator through adapters such as Map. Selecting
+    // those impls for an implicit `len` call does not require the independent range implementations.
+    let btree_len_only = btree_into_len && !need.contains("ExactSizeIterator");
+    if btree_len_only {
+        need.insert("ExactSizeIterator");
+    }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
@@ -3349,8 +3232,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if chosen[i] || matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
                 continue;
             }
+            // The implicitly selected ExactSizeIterator impls all define `len`. Its default uses
+            // Iterator's declaration of `size_hint`, even if the program needs no iterator's override.
+            let hint_declaration = btree_len_only && matches!(it.kind, ItemKind::TraitMember(_))
+                && name.as_deref() == Some("size_hint");
             // (most items are wanted only by their name: one lookup decides them before the gates below)
-            if !by_more_than_name(i) && !name.as_deref().is_some_and(|n| need.contains(n)) {
+            if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
                 continue;
             }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,
@@ -3398,7 +3285,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // (impls such as `impl Read for &[u8]` also only when the trait's name is needed)
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
-                    if !need.contains(tn) && !(tn == "__range_len" && need.contains("ExactSizeIterator")) {
+                    let wanted = need.contains(tn)
+                        || (tn == "__range_len" && !btree_len_only && need.contains("ExactSizeIterator"));
+                    if !wanted {
                         continue;
                     }
                 }
@@ -3525,7 +3414,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     _ => false,
                 };
             // A variant name (Some and so on) needs its enum
-            let wanted = err_impl || drop_member || match name {
+            let wanted = err_impl || drop_member || hint_declaration || match name {
                 Some(n) => need.contains(*n),
                 None => false,
             } || (name.as_deref() == Some("Option")
@@ -3546,7 +3435,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if wanted {
                 chosen[i] = true;
                 changed = true;
+                let declaration_only = btree_len_only && !need.contains("size_hint")
+                    && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
+                        if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
                 add_idents(&mut need, it.idents);
+                if declaration_only {
+                    need.remove("size_hint");
+                }
                 if let ItemKind::ImplMember(h) | ItemKind::TraitMember(h) = it.kind {
                     if !chosen[h as usize] {
                         chosen[h as usize] = true;

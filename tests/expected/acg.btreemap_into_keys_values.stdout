@@ -1,0 +1,27 @@
+[1]
+[2, 3]
+a
+b
+drop 10
+key 1
+drop 20
+key 2
+drop 1
+drop 2
+got 2
+drop 11
+drop 1
+(2, Some(2)) 2
+drop 2
+drop 12
+drop 3
+drop 13
+drop 1
+drop 11
+(2, Some(2)) 2
+drop 2
+drop 12
+drop 3
+drop 13
+drop 11
+drop 21

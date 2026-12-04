@@ -1,0 +1,4 @@
+Entry { n: 7 }
+Some(Entry { n: 2 })
+Some(Entry { n: 4 })
+3 9

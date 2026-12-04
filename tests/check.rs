@@ -5656,3 +5656,14 @@ fn main() {
     let diagnostics = session.check(valid);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn shallow_generic_aliases_do_not_share_an_expansion_limit() {
+    let mut source = String::from("type Link<T> = *const T;\nstruct Node {\n");
+    for index in 0..65 {
+        source.push_str(&format!("    field{index}: Link<Node>,\n"));
+    }
+    source.push_str("}\nfn main() {}\n");
+    let errors = Session::new(Options::default()).check(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}

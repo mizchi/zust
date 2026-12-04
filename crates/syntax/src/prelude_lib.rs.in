@@ -16704,11 +16704,11 @@ impl<K, V> HashMap<K, V> {
     pub fn entry(&mut self, k: K) -> Entry<K, V> {
         self.grow();
         let (i, found) = self.find(&k);
-        Entry {
-            map: self,
-            key: Some(k),
-            idx: i,
-            found: found,
+        if found {
+            drop(k);
+            Entry::Occupied(OccupiedEntry { map: self, idx: i })
+        } else {
+            Entry::Vacant(VacantEntry { map: self, key: k, idx: i })
         }
     }
     pub fn iter(&self) -> HmIter<K, V> {
@@ -16757,61 +16757,129 @@ impl<K, V> Drop for HashMap<K, V> {
     }
 }
 
-pub struct Entry<K, V> {
+// (std's `hash_map::Entry`: the slot of a key, taken or free. `idx` is the slot `find` gave after `grow`, so a free
+// one is written in place)
+pub enum Entry<K, V> {
+    Occupied(OccupiedEntry<K, V>),
+    Vacant(VacantEntry<K, V>),
+}
+
+pub struct OccupiedEntry<K, V> {
     map: &mut HashMap<K, V>,
-    key: Option<K>,
     idx: usize,
-    found: bool,
+}
+
+pub struct VacantEntry<K, V> {
+    map: &mut HashMap<K, V>,
+    key: K,
+    idx: usize,
 }
 
 impl<K, V> Entry<K, V> {
     pub fn or_insert(self, v: V) -> &mut V {
-        let m = self.map;
-        let i = self.idx;
-        let mut key = self.key;
-        if self.found {
-            drop(v);
-        } else {
-            unsafe {
-                if *m.st.add(i) == 0 {
-                    m.used += 1;
-                }
-                m.st.add(i).write(1);
-                m.ks.add(i).write(key.take().unwrap());
-                m.vs.add(i).write(v);
-            }
-            m.len += 1;
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(v),
         }
-        drop(key);
-        unsafe { &mut *m.vs.add(i) }
     }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V {
-        if self.found {
-            let m = self.map;
-            let i = self.idx;
-            drop(self.key);
-            unsafe { &mut *m.vs.add(i) }
-        } else {
-            self.or_insert(f())
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(f()),
+        }
+    }
+    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V {
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let v = f(&e.key);
+                e.insert(v)
+            }
         }
     }
     pub fn or_default(self) -> &mut V {
-        if self.found {
-            let m = self.map;
-            let i = self.idx;
-            drop(self.key);
-            unsafe { &mut *m.vs.add(i) }
-        } else {
-            self.or_insert(__exr_default::<V>())
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(__exr_default::<V>()),
         }
     }
     pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Entry<K, V> {
-        if self.found {
-            unsafe {
-                f(&mut *self.map.vs.add(self.idx));
+        match self {
+            Entry::Occupied(e) => {
+                unsafe {
+                    f(&mut *e.map.vs.add(e.idx));
+                }
+                Entry::Occupied(e)
             }
+            Entry::Vacant(e) => Entry::Vacant(e),
         }
-        self
+    }
+    pub fn key(&self) -> &K {
+        match self {
+            Entry::Occupied(e) => e.key(),
+            Entry::Vacant(e) => e.key(),
+        }
+    }
+}
+
+impl<K, V> OccupiedEntry<K, V> {
+    pub fn key(&self) -> &K {
+        unsafe { &*self.map.ks.add(self.idx) }
+    }
+    pub fn get(&self) -> &V {
+        unsafe { &*self.map.vs.add(self.idx) }
+    }
+    pub fn get_mut(&mut self) -> &mut V {
+        unsafe { &mut *self.map.vs.add(self.idx) }
+    }
+    pub fn into_mut(self) -> &mut V {
+        let m = self.map;
+        let i = self.idx;
+        unsafe { &mut *m.vs.add(i) }
+    }
+    pub fn insert(&mut self, v: V) -> V {
+        unsafe {
+            let old = self.map.vs.add(self.idx).read();
+            self.map.vs.add(self.idx).write(v);
+            old
+        }
+    }
+    pub fn remove(self) -> V {
+        let (k, v) = self.remove_entry();
+        drop(k);
+        v
+    }
+    pub fn remove_entry(self) -> (K, V) {
+        let m = self.map;
+        let i = self.idx;
+        unsafe {
+            m.st.add(i).write(2);
+        }
+        m.len -= 1;
+        unsafe { (m.ks.add(i).read(), m.vs.add(i).read()) }
+    }
+}
+
+impl<K, V> VacantEntry<K, V> {
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+    pub fn into_key(self) -> K {
+        self.key
+    }
+    pub fn insert(self, v: V) -> &mut V {
+        let m = self.map;
+        let i = self.idx;
+        unsafe {
+            if *m.st.add(i) == 0 {
+                m.used += 1;
+            }
+            m.st.add(i).write(1);
+            m.ks.add(i).write(self.key);
+            m.vs.add(i).write(v);
+        }
+        m.len += 1;
+        unsafe { &mut *m.vs.add(i) }
     }
 }
 
@@ -17233,6 +17301,14 @@ impl<K, V> BTreeMap<K, V> {
         m.vs.len = 0;
         BtIntoIter { k: ks.into_iter(), v: vs.into_iter() }
     }
+    // (the keys alone, in order: each value is dropped as its key is given, as std's does)
+    pub fn into_keys(self) -> __BtIntoKeys<K, V> {
+        __BtIntoKeys { it: self.into_iter() }
+    }
+    // (the values alone, in their keys' order)
+    pub fn into_values(self) -> __BtIntoValues<K, V> {
+        __BtIntoValues { it: self.into_iter() }
+    }
     // `m[&k]`
     pub fn index(&self, k: &K) -> &V {
         match self.get(k) {
@@ -17256,58 +17332,127 @@ impl<K, V> BTreeMap<K, V> {
             None => None,
         }
     }
-    pub fn entry(&mut self, k: K) -> BtEntry<K, V> {
+    pub fn entry(&mut self, k: K) -> __BtE<K, V> {
         let (i, found) = self.bt_find(&k);
-        BtEntry { map: self, key: Some(k), idx: i, found: found }
+        if found {
+            drop(k);
+            __BtE::Occupied(__BtOccupiedE { map: self, idx: i })
+        } else {
+            __BtE::Vacant(__BtVacantE { map: self, key: k, idx: i })
+        }
     }
 }
 
-pub struct BtEntry<K, V> {
-    map: &mut BTreeMap<K, V>,
-    key: Option<K>,
-    idx: usize,
-    found: bool,
+// (std's `btree_map::Entry` / `OccupiedEntry` / `VacantEntry`, under names as long as std's (prep's STD_RENAMES):
+// the place of a key among the sorted keys, there or where it goes)
+pub enum __BtE<K, V> {
+    Occupied(__BtOccupiedE<K, V>),
+    Vacant(__BtVacantE<K, V>),
 }
 
-impl<K, V> BtEntry<K, V> {
+pub struct __BtOccupiedE<K, V> {
+    map: &mut BTreeMap<K, V>,
+    idx: usize,
+}
+
+pub struct __BtVacantE<K, V> {
+    map: &mut BTreeMap<K, V>,
+    key: K,
+    idx: usize,
+}
+
+impl<K, V> __BtE<K, V> {
     pub fn or_insert(self, v: V) -> &mut V {
-        let m = self.map;
-        let i = self.idx;
-        let mut key = self.key;
-        if self.found {
-            drop(v);
-        } else {
-            m.ks.insert(i, key.take().unwrap());
-            m.vs.insert(i, v);
+        match self {
+            __BtE::Occupied(e) => e.into_mut(),
+            __BtE::Vacant(e) => e.insert(v),
         }
-        unsafe { &mut *m.vs.ptr.add(i) }
     }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V {
-        let m = self.map;
-        let i = self.idx;
-        let mut key = self.key;
-        if !self.found {
-            m.ks.insert(i, key.take().unwrap());
-            m.vs.insert(i, f());
+        match self {
+            __BtE::Occupied(e) => e.into_mut(),
+            __BtE::Vacant(e) => e.insert(f()),
         }
-        unsafe { &mut *m.vs.ptr.add(i) }
+    }
+    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V {
+        match self {
+            __BtE::Occupied(e) => e.into_mut(),
+            __BtE::Vacant(e) => {
+                let v = f(&e.key);
+                e.insert(v)
+            }
+        }
     }
     pub fn or_default(self) -> &mut V {
+        match self {
+            __BtE::Occupied(e) => e.into_mut(),
+            __BtE::Vacant(e) => e.insert(__exr_default::<V>()),
+        }
+    }
+    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> __BtE<K, V> {
+        match self {
+            __BtE::Occupied(e) => {
+                f(unsafe { &mut *e.map.vs.ptr.add(e.idx) });
+                __BtE::Occupied(e)
+            }
+            __BtE::Vacant(e) => __BtE::Vacant(e),
+        }
+    }
+    pub fn key(&self) -> &K {
+        match self {
+            __BtE::Occupied(e) => e.key(),
+            __BtE::Vacant(e) => e.key(),
+        }
+    }
+}
+
+impl<K, V> __BtOccupiedE<K, V> {
+    pub fn key(&self) -> &K {
+        unsafe { &*self.map.ks.ptr.add(self.idx) }
+    }
+    pub fn get(&self) -> &V {
+        unsafe { &*self.map.vs.ptr.add(self.idx) }
+    }
+    pub fn get_mut(&mut self) -> &mut V {
+        unsafe { &mut *self.map.vs.ptr.add(self.idx) }
+    }
+    pub fn into_mut(self) -> &mut V {
         let m = self.map;
         let i = self.idx;
-        let mut key = self.key;
-        if !self.found {
-            m.ks.insert(i, key.take().unwrap());
-            m.vs.insert(i, __exr_default::<V>());
-        }
         unsafe { &mut *m.vs.ptr.add(i) }
     }
-    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> BtEntry<K, V> {
-        let e = self;
-        if e.found {
-            f(unsafe { &mut *e.map.vs.ptr.add(e.idx) });
+    pub fn insert(&mut self, v: V) -> V {
+        unsafe {
+            let old = self.map.vs.ptr.add(self.idx).read();
+            self.map.vs.ptr.add(self.idx).write(v);
+            old
         }
-        e
+    }
+    pub fn remove(self) -> V {
+        let (k, v) = self.remove_entry();
+        drop(k);
+        v
+    }
+    pub fn remove_entry(self) -> (K, V) {
+        let m = self.map;
+        let i = self.idx;
+        (m.ks.remove(i), m.vs.remove(i))
+    }
+}
+
+impl<K, V> __BtVacantE<K, V> {
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+    pub fn into_key(self) -> K {
+        self.key
+    }
+    pub fn insert(self, v: V) -> &mut V {
+        let m = self.map;
+        let i = self.idx;
+        m.ks.insert(i, self.key);
+        m.vs.insert(i, v);
+        unsafe { &mut *m.vs.ptr.add(i) }
     }
 }
 
@@ -17367,12 +17512,73 @@ pub struct BtIntoIter<K, V> {
 
 impl<K, V> Iterator for BtIntoIter<K, V> {
     type Item = (K, V);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.k.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<(K, V)> {
         match self.k.next() {
             Some(k) => Some((k, self.v.next().unwrap())),
             None => None,
         }
     }
+}
+
+impl<K, V> ExactSizeIterator for BtIntoIter<K, V> {
+    fn len(&self) -> usize { self.k.len() }
+}
+
+impl<K, V> Drop for BtIntoIter<K, V> {
+    fn drop(&mut self) {
+        while let Some((key, value)) = self.next() {
+            drop(key);
+            drop(value);
+        }
+    }
+}
+
+pub struct __BtIntoKeys<K, V> {
+    it: BtIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for __BtIntoKeys<K, V> {
+    type Item = K;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.it.k.len();
+        (len, Some(len))
+    }
+    fn next(&mut self) -> Option<K> {
+        match self.it.next() {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+}
+
+impl<K, V> ExactSizeIterator for __BtIntoKeys<K, V> {
+    fn len(&self) -> usize { self.it.k.len() }
+}
+
+pub struct __BtIntoValues<K, V> {
+    it: BtIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for __BtIntoValues<K, V> {
+    type Item = V;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.it.k.len();
+        (len, Some(len))
+    }
+    fn next(&mut self) -> Option<V> {
+        match self.it.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
+}
+
+impl<K, V> ExactSizeIterator for __BtIntoValues<K, V> {
+    fn len(&self) -> usize { self.it.k.len() }
 }
 
 impl<K, V> __FromIter for BTreeMap<K, V> {

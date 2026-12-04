@@ -1311,6 +1311,10 @@ const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("mpsc", "Receiver", "__Rcvr__"),
     // (`std::fmt::Write`, not `std::io::Write`)
     ("fmt", "Write", "__FWr"),
+    // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
+    ("btree_map", "Entry", "__BtE"),
+    ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
+    ("btree_map", "VacantEntry", "__BtVacantE"),
 ];
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
@@ -1322,11 +1326,16 @@ pub fn std_rename_of(module: &str, name: &str) -> Option<&'static str> {
 /// Rename them where they come from that module: `module::Name`, or `Name` imported by a `use` of that module (and
 /// neither imported from elsewhere nor defined in the file). In the code only: a literal's or a comment's text stays
 pub fn std_renames(src: &str) -> Option<String> {
+    // A qualified path or an import from one of these modules needs a path separator.
+    if !src.contains("::") {
+        return None;
+    }
     // (each module name is looked for once: this runs on every build)
     let has_atomic = src.contains("atomic");
     let has_mpsc = src.contains("mpsc");
     let has_fmt_write = src.contains("Write") && src.contains("fmt");
-    if !has_atomic && !has_mpsc && !has_fmt_write {
+    let has_bt_entry = src.contains("btree_map") && src.contains("Entry");
+    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry {
         return None;
     }
     let b = src.as_bytes();
@@ -1336,7 +1345,7 @@ pub fn std_renames(src: &str) -> Option<String> {
     // (src's tokens, when a name is to be renamed or a `use` is read)
     let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
     for &(m, name, to) in STD_RENAMES {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, _ => has_mpsc }) || !src.contains(name) {
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, _ => has_mpsc }) || !src.contains(name) {
             continue;
         }
         // (nothing is renamed without a `m::name` path or a `use` that may import the name from m (imports_from
@@ -1356,7 +1365,7 @@ pub fn std_renames(src: &str) -> Option<String> {
                 t = t[nl + 1..].trim_start();
             }
             let Some(u) = t.strip_prefix("use ").or_else(|| t.strip_prefix("pub use ")) else { continue };
-            let (from_m, elsewhere) = classify_use(u, m, name);
+            let (from_m, elsewhere) = classify_use(u, m, name, |_| {});
             imported |= from_m;
             other |= elsewhere;
         }
@@ -1395,7 +1404,9 @@ pub fn std_renames(src: &str) -> Option<String> {
                 let k = t.partition_point(|x| x.1 < at);
                 t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at)
             };
-            if word && (after_m || (bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::")))) && code() {
+            let rename = scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
+                .unwrap_or_else(|| after_m || bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::") || cur[..at].ends_with("btree_map::")));
+            if word && rename && code() {
                 out.push_str(to);
                 changed = true;
             } else {
@@ -1417,9 +1428,17 @@ struct UseScopes {
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
     super_globs: Vec<bool>,
+    imports: Vec<(usize, usize)>,
+    from_module: Vec<usize>,
 }
 
 impl UseScopes {
+    /// Inside an import, resolve a path segment from its own use-tree path.
+    fn rename_in_import(&self, i: usize) -> Option<bool> {
+        self.imports.iter().any(|&(start, end)| start <= i && i < end)
+            .then(|| self.from_module.contains(&i))
+    }
+
     /// The innermost block at byte i (0: none)
     fn block_at(&self, i: usize) -> usize {
         let mut best: Option<usize> = None;
@@ -1453,7 +1472,7 @@ impl UseScopes {
 /// What a `use` tree (the text after `use`, to its `;`) imports of a name: (from module m, from elsewhere), by each leaf's
 /// own path: `std::{fmt, io::Write}` imports io's `Write`; `fmt::*` counts as m's; `Write as W` binds W, not the name,
 /// and `IoWrite as Write` binds the name to another item
-fn classify_use(u: &str, m: &str, name: &str) -> (bool, bool) {
+fn classify_use<'a>(u: &'a str, m: &str, name: &str, mut from_module: impl FnMut(&'a str)) -> (bool, bool) {
     // (the tokens: identifiers, `::`, `{`, `}`, `,`, `*`)
     let mut toks: Vec<&str> = vec![];
     let b = u.as_bytes();
@@ -1547,6 +1566,11 @@ fn classify_use(u: &str, m: &str, name: &str) -> (bool, bool) {
     trees(&toks, 0, &[], &mut leaves);
     let (mut from_m, mut other) = (false, false);
     for (p, alias) in &leaves {
+        for (previous, segment) in p.iter().zip(p.iter().skip(1)) {
+            if *previous == m && *segment == name {
+                from_module(segment);
+            }
+        }
         // (`Write::{self}` imports `Write`)
         let p = if p.len() > 1 && p.last() == Some(&"self") { &p[..p.len() - 1] } else { &p[..] };
         let Some((&last, pre)) = p.split_last() else { continue };
@@ -1604,7 +1628,13 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
             }
         }
     }
-    let mut sc = UseScopes { uses: vec![(false, false); blocks.len() + 1], super_globs: vec![false; blocks.len() + 1], blocks };
+    let mut sc = UseScopes {
+        uses: vec![(false, false); blocks.len() + 1],
+        super_globs: vec![false; blocks.len() + 1],
+        blocks,
+        imports: vec![],
+        from_module: vec![],
+    };
     let mut k = 0;
     while k < toks.len() {
         if toks[k].0 == 0 && tk(k) == "use" {
@@ -1613,8 +1643,12 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
             while j < toks.len() && !sym(j, ";") {
                 j += 1;
             }
-            let tree = &src[start..toks.get(j).map_or(b.len(), |t| t.1)];
-            let (from_m, elsewhere) = classify_use(tree, m, name);
+            let end = toks.get(j).map_or(b.len(), |t| t.1);
+            let tree = &src[start..end];
+            sc.imports.push((start, end));
+            let (from_m, elsewhere) = classify_use(tree, m, name, |segment| {
+                sc.from_module.push(segment.as_ptr().addr() - src.as_ptr().addr());
+            });
             let slot = sc.block_at(toks[k].1);
             sc.uses[slot].0 |= from_m;
             sc.uses[slot].1 |= elsewhere;

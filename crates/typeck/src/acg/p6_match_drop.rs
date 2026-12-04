@@ -640,7 +640,6 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
         let sflag = self.last_scrut;
-        let t1 = self.temps.len();
         let else_blk = self.b.create_block();
         let merge = self.b.create_block();
         let mut result_ty: Option<Ty> = None;
@@ -663,6 +662,7 @@ impl Cx<'_> {
         } else if self.bk.pat_moves > pm {
             self.deref_move_check(lexpr)?;
         }
+        let t1 = self.temps.len();
         let (tv, tt) = self.block(then_branch, expected)?;
         // (the pattern's bindings first: one may borrow from a temporary, a guard of a cell the temporary owns)
         self.pop_scope();
@@ -2492,7 +2492,7 @@ impl Cx<'_> {
             Loc::Slot(ss)
         };
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc, ty, flag, depth: 0, off: 0 });
+        self.temps.push(Owned { loc, ty, flag, depth: self.scopes.len(), off: 0 });
         Some(flag)
     }
 
@@ -2749,7 +2749,7 @@ impl Cx<'_> {
             return;
         }
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: 0, off: 0 });
+        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0 });
     }
 
     /// ローカル変数 (の場所) の drop フラグ
@@ -2889,12 +2889,12 @@ impl Cx<'_> {
         let Place::Mem(a, o, _) = place else { return None };
         // (an or-pattern's alternatives each record their variant, `E::A(x, ..) | E::B(x, ..)`: which one matched is
         // known only at run time, so no part is split by one variant's layout; split_moved takes it as a whole move)
-        let vs: Vec<&(Option<Value>, i32, u32, usize)> = vars.iter().filter(|v| v.0 == Some(a)).collect();
-        if vs.iter().any(|x| vs.iter().any(|y| x.1 == y.1 && x.2 == y.2 && x.3 != y.3)) {
+        let vars: Vec<_> = vars.into_iter().filter(|v| v.0 == Some(a)).map(|v| (v.1 - o, v.2, v.3)).collect();
+        if vars.iter().any(|x| vars.iter().any(|y| x.0 == y.0 && x.1 == y.1 && x.2 != y.2)) {
             return None;
         }
-        let parts = moved.iter().map(|&(b, mo, t)| (b == Some(a)).then_some((mo - o, t))).collect::<Option<Vec<_>>>()?;
-        Some((parts, vars.iter().filter(|v| v.0 == Some(a)).map(|v| (v.1 - o, v.2, v.3)).collect()))
+        let parts = moved.into_iter().map(|(b, mo, t)| (b == Some(a)).then_some((mo - o, t))).collect::<Option<Vec<_>>>()?;
+        Some((parts, vars))
     }
 
     /// A part of a local was moved out of (e: the local or a field of it, its parts: what a pattern moved out of e, or
@@ -3620,9 +3620,75 @@ impl Cx<'_> {
                 }
             }
         } else if let Some(f) = flag {
+            if let Some(parts) = self.rel_parts.take()
+                && self.split_temp(f, parts)
+            {
+                return Ok(());
+            }
             self.clear_flag(f);
         }
         Ok(())
+    }
+
+    /// A pattern moved parts out of a temporary (its flag f, `let (_, v) = pair();`, `match next() { Some((k, _)) =>
+    /// .. }`): what is left of it is owned part by part from here, and dropped where the temporary would be, as rustc
+    /// drops what a partial move leaves. False when it is not split (all of it moved, or its parts are not known):
+    /// the caller clears f, and nothing of it is dropped
+    fn split_temp(&mut self, f: StackSlot, parts: PatParts) -> bool {
+        let Some(o) = self.temps.iter().rev().find(|o| o.flag == f).copied() else { return false };
+        if o.off != 0 || !self.own_rest(o.loc, o.ty, Some(parts)) {
+            return false;
+        }
+        self.clear_flag(f);
+        true
+    }
+
+    /// What `parts` (the parts a pattern moved out) leave of the value of type ty at loc becomes temporaries of its
+    /// own, one a part that needs dropping. They are of the scope the pattern's bindings are in (the innermost, which
+    /// release_outer has set aside): an early exit drops them after those bindings (drop_for_exit). False when
+    /// nothing is owned (all of it moved, or its parts are not known)
+    pub(crate) fn own_rest(&mut self, loc: Loc, ty: Ty, parts: Option<PatParts>) -> bool {
+        let Some((moved, vars)) = parts else { return false };
+        if !matches!(loc, Loc::Ptr(_)) {
+            return false;
+        }
+        let moved: Vec<(i32, Ty)> = moved.into_iter().filter(|&(_, k)| self.needs_drop(k)).collect();
+        if moved.is_empty() || moved.iter().any(|&(mo, k)| mo == 0 && k == ty) {
+            return false;
+        }
+        self.part_vars = vars;
+        let mut rest = vec![];
+        let known = self.temp_rest(0, ty, &moved, &mut rest);
+        self.part_vars.clear();
+        if !known {
+            return false;
+        }
+        let depth = self.scopes.len();
+        // (the last pushed is dropped first: the fields in their order)
+        for &(off, k) in rest.iter().rev() {
+            let flag = self.new_flag(true);
+            self.temps.push(Owned { loc, ty: k, flag, depth, off });
+        }
+        true
+    }
+
+    /// The parts (offset, type) of the part (off, t) that `moved` leaves and that need dropping, into out. False when
+    /// a part that holds a moved one cannot be split (part_kids)
+    fn temp_rest(&self, off: i32, t: Ty, moved: &[(i32, Ty)], out: &mut Vec<(i32, Ty)>) -> bool {
+        let Some(kids) = self.part_kids(t, off, moved) else { return false };
+        for (o, k) in kids {
+            if moved.iter().any(|&(mo, mt)| mo == o && mt == k) {
+                continue;
+            }
+            let size = self.prog.size_align(k).0 as i32;
+            let inner: Vec<(i32, Ty)> = moved.iter().copied().filter(|&(mo, _)| o <= mo && mo < o + size).collect();
+            if inner.is_empty() {
+                out.push((o, k));
+            } else if !self.temp_rest(o, k, &inner, out) {
+                return false;
+            }
+        }
+        true
     }
 
     /// パターンの束縛のスコープ (いちばん内側) を除いて release する:
@@ -3852,13 +3918,20 @@ impl Cx<'_> {
 
     /// 早期脱出 (return / break / continue): 深さ depth 以上のローカル変数と temps[t..] を drop する
     pub(crate) fn drop_for_exit(&mut self, depth: usize, t: usize) {
-        let temps: Vec<Owned> = self.temps[t.min(self.temps.len())..].to_vec();
-        for o in temps.into_iter().rev() {
-            self.emit_owned_drop(o);
-        }
+        // (a temporary's depth is the number of scopes open where it was made: it outlives the locals of the scopes
+        // opened after it (a scrutinee's temporaries and the arm's bindings, `match f().g() { (a, _) => return }`),
+        // and goes before those of the scope its statement is in)
+        let mut temps = self.temps[t.min(self.temps.len())..].to_vec();
         let locals: Vec<Owned> = self.owned.iter().filter(|o| o.depth >= depth).copied().collect();
         for o in locals.into_iter().rev() {
+            while let Some(i) = temps.iter().rposition(|l| l.depth > o.depth) {
+                let l = temps.remove(i);
+                self.emit_owned_drop(l);
+            }
             self.emit_owned_drop(o);
+        }
+        for l in temps.into_iter().rev() {
+            self.emit_owned_drop(l);
         }
     }
 
@@ -3888,19 +3961,21 @@ impl Cx<'_> {
         self.temps.extend(keep);
     }
 
-    /// The temporaries of a statement from t: the one whose flag is `value` (the value a `ref` binding refers to) lives
-    /// to the block's end, the others are dropped now
-    pub(crate) fn extend_value_temp(&mut self, t: usize, value: Option<StackSlot>) {
-        let ts: Vec<Owned> = self.temps.drain(t.min(self.temps.len())..).collect();
+    /// Extend the initializer a `ref` binding borrows, including remainder owners added by a partial move.
+    pub(crate) fn extend_value_temp(&mut self, t: usize, value: Option<StackSlot>, remainder_start: usize) {
+        let start = t.min(self.temps.len());
+        let ts: Vec<Owned> = self.temps.drain(start..).collect();
         let depth = self.scopes.len() - 1;
-        let (keep, rest): (Vec<Owned>, Vec<Owned>) = ts.into_iter().partition(|o| value == Some(o.flag));
-        for o in rest.into_iter().rev() {
-            self.emit_owned_drop(o);
+        let first_owner = self.owned.len();
+        for (i, mut owner) in ts.into_iter().enumerate().rev() {
+            if value == Some(owner.flag) || start + i >= remainder_start {
+                owner.depth = depth;
+                self.owned.push(owner);
+            } else {
+                self.emit_owned_drop(owner);
+            }
         }
-        for mut o in keep {
-            o.depth = depth;
-            self.owned.push(o);
-        }
+        self.owned[first_owner..].reverse();
     }
 
     /// let の初期化式の一時値は、ブロックの終わりまで延ばす (rustc の一時値の寿命延長の近似)
