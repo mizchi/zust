@@ -4943,6 +4943,7 @@ compile-fail	macros/issue-102878.rs
 compile-fail	macros/issue-105011.rs
 compile-fail	macros/issue-10536.rs
 compile-fail	macros/issue-106837.rs
+compile-fail	macros/issue-112342-1.rs
 check-pass	macros/issue-112342-2.rs
 compile-fail	macros/issue-11692-1.rs
 compile-fail	macros/issue-11692-2.rs
@@ -4968,6 +4969,7 @@ run-pass	macros/issue-41803.rs
 compile-fail	macros/issue-46438.rs
 run-pass	macros/issue-5060.rs
 run-pass	macros/issue-52169.rs
+compile-fail	macros/issue-57597.rs
 compile-fail	macros/issue-61033-1.rs
 compile-fail	macros/issue-6596-1.rs
 compile-fail	macros/issue-6596-2.rs
@@ -5032,6 +5034,7 @@ compile-fail	macros/macro-match-nonterminal.rs
 check-pass	macros/macro-meta-items-modern.rs
 compile-fail	macros/macro-metavar-expr-concat/empty-input.rs
 run-pass	macros/macro-method-issue-4621.rs
+compile-fail	macros/macro-missing-delimiters.rs
 compile-fail	macros/macro-missing-fragment.rs
 check-pass	macros/macro-multiple-items.rs
 compile-fail	macros/macro-multiple-matcher-bindings.rs
@@ -5075,6 +5078,7 @@ run-pass	macros/macro-with-attrs2.rs
 run-pass	macros/macro-with-braces-in-expr-position.rs
 compile-fail	macros/macro_undefined.rs
 compile-fail	macros/macros-in-trait-positions-issue-40845.rs
+compile-fail	macros/malformed_macro_lhs.rs
 compile-fail	macros/meta-item-absolute-path.rs
 run-pass	macros/meta-variable-misuse.rs
 compile-fail	macros/missing-bang-in-decl.rs
@@ -5093,6 +5097,7 @@ check-pass	macros/pub-item-inside-macro.rs
 check-pass	macros/pub-method-inside-macro.rs
 compile-fail	macros/recovery-allowed.rs
 check-pass	macros/recovery-forbidden.rs
+compile-fail	macros/remove-repetition-issue-139480.rs
 compile-fail	macros/repetition-matches-empty-token-tree.rs
 check-pass	macros/semi-after-macro-ty.rs
 check-pass	macros/std-2024-macros.rs
@@ -5109,6 +5114,7 @@ compile-fail	macros/typo-in-repeat-expr.rs
 compile-fail	macros/undefined-macro-in-impl.rs
 check-pass	macros/user-defined-macro-rules.rs
 compile-fail	macros/vec-macro-in-pattern.rs
+compile-fail	macros/vis-repetition-matches-empty.rs
 compile-fail	macros/write-missing-destination.rs
 compile-fail	malformed/do-not-ice-on-note_and_explain.rs
 compile-fail	malformed/issue-107423-unused-delim-only-one-no-pair.rs
