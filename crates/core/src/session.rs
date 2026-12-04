@@ -2044,6 +2044,9 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
+        if let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
+            return Err(e);
+        }
         for it in &items[..user_src] {
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
@@ -21154,6 +21157,50 @@ fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos>
     at
 }
 
+/// Check attributes on declarations that preprocessing removes.
+#[cold]
+fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<String> {
+    let bytes = src.as_bytes();
+    let possible = src.match_indices('#').any(|(hash, _)| {
+        let open = skip_space(bytes, hash + 1);
+        if bytes.get(open) != Some(&b'[') {
+            return false;
+        }
+        let name = &bytes[skip_space(bytes, open + 1)..];
+        name.starts_with(b"export_stable") || name.starts_with(b"allow_internal_")
+    });
+    if !possible {
+        return None;
+    }
+    let mut feats = None;
+    for item in lexer::split(src).ok()? {
+        if own_lines != 0 && item.line > own_lines {
+            break;
+        }
+        let text = &src[item.start..item.end];
+        let attrs = leading_attrs(text);
+        if attrs.is_empty() {
+            continue;
+        }
+        let mut declaration = &text[attrs.len()..];
+        if let Some(rest) = after_word(declaration, "pub") {
+            declaration = crate::cfg::trim_trivia(rest);
+            if declaration.starts_with('(') {
+                let Some((_, rest)) = declaration.split_once(')') else { continue };
+                declaration = crate::cfg::trim_trivia(rest);
+            }
+        }
+        if after_word(declaration, "mod").is_some()
+            || after_word(declaration, "macro_rules").is_some_and(|rest| crate::cfg::trim_trivia(rest).starts_with('!'))
+        {
+            if let Some(e) = gated_attr(src, item.start, item.start + attrs.len(), elf, &mut feats) {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
@@ -21186,16 +21233,34 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         if j + 1 < toks.len() && toks[j].0 == 0 && tx(j) == "unsafe" && sym(j + 1, "(") {
             j += 2;
         }
-        if j >= toks.len() || toks[j].0 != 0 || sym(j + 1, ":") {
-            continue;
-        }
-        let name = tx(j);
-        let attr_start = from + toks[k].1;
         let at = |i: usize| {
             let line = src[..i].matches('\n').count() + 1;
             let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
             (line, src[start..i].chars().count() + 1)
         };
+        let path_start = j;
+        if sym(j, ":") && sym(j + 1, ":") {
+            j += 2;
+        }
+        if j >= toks.len() || toks[j].0 != 0 {
+            continue;
+        }
+        let name = tx(j);
+        if sym(j + 1, ":") {
+            let contracts = name == "core" && sym(j + 2, ":")
+                && toks.get(j + 7).is_some_and(|t| t.1 < attr_end)
+                && tx(j + 3) == "contracts" && sym(j + 4, ":") && sym(j + 5, ":")
+                && matches!(tx(j + 6), "requires" | "ensures") && matches!(tx(j + 7), "(" | "]");
+            if contracts && !feats.get_or_insert_with(|| enabled_features(src)).iter().any(|f| f == "contracts") {
+                let (line, col) = at(from + toks[path_start].1);
+                return Some(format!("{line}:{col}: use of unstable library feature `contracts` (E0658)"));
+            }
+            continue;
+        }
+        if path_start != j {
+            continue;
+        }
+        let attr_start = from + toks[k].1;
         if name == "link_name" && sym(j + 1, "=") && toks.get(j + 2).is_some_and(|t| t.0 == 2)
             && str_lit_value(tx(j + 2)).is_some_and(|symbol| symbol.starts_with("llvm."))
         {
@@ -21337,7 +21402,13 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
                 return Some(format!("{line}:{col}: transparent unions are unstable (E0658)"));
             }
         }
-        let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| (f, m, attr_start))) else { continue };
+        let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| {
+            let pos = match name {
+                "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
+                _ => attr_start,
+            };
+            (f, m, pos)
+        })) else { continue };
         // (the source's enabled features: read once, at the first gated attribute)
         let enabled = feats.get_or_insert_with(|| enabled_features(src));
         if !enabled.iter().any(|f| f == feat) {
@@ -21399,6 +21470,9 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         "needs_allocator" => experimental("allocator_internals"),
         "panic_runtime" => experimental("panic_runtime"),
         "needs_panic_runtime" => experimental("needs_panic_runtime"),
+        "bench" => Some(("test", "use of unstable library feature `test`: `bench` is a part of custom test frameworks which are unstable".into())),
+        "export_stable" => experimental("export_stable"),
+        "rustc_align_static" => experimental("static_align"),
         "rustc_unroll" => experimental("loop_hints"),
         "rustc_splat" => experimental("splat"),
         // (stability attributes: the standard library's)
@@ -21614,9 +21688,15 @@ fn gated_attrs_len(b: &[u8]) -> Option<usize> {
         while b.get(end).is_some_and(|&c| ident(c)) {
             end += 1;
         }
-        if end > start && b.get(skip_space(b, end)) != Some(&b':') {
+        if b.get(start) == Some(&b':') {
+            gated = true;
+        } else if end > start {
             let name = std::str::from_utf8(&b[start..end]).ok()?;
-            gated |= matches!(name, "doc" | "repr" | "target_feature" | "link" | "used") || attr_gate(name, &[]).is_some();
+            gated |= if b.get(skip_space(b, end)) == Some(&b':') {
+                name == "core"
+            } else {
+                matches!(name, "doc" | "repr" | "target_feature" | "link" | "used") || attr_gate(name, &[]).is_some()
+            };
         }
         i = skip_space(b, close + 1);
     }
