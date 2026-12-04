@@ -4317,6 +4317,7 @@ run-pass	let-else/let-else.rs
 compile-fail	let-else/uninitialized-refutable-let-issue-123844.rs
 run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
+run-pass	lexer/floating-point-0e10-issue-40408.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
 compile-fail	lexer/lex-bad-char-literals-2.rs
 compile-fail	lexer/lex-bad-char-literals-3.rs

@@ -1831,44 +1831,6 @@ fn seq_accessor_option(need: &mut crate::fxhash::FxSet<&str>) {
     }
 }
 
-/// A float literal such as `1.5` (a `.` between digits) outside string literals: the `.` and `"` of the source are
-/// gone through with memchr (`str::find` of a char), not byte by byte, as a large program has none of the one and few
-/// of the other (a quote after `\\` or `'` does not open or close a string)
-fn float_lit_in(src: &str) -> bool {
-    let b = src.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    // (the byte at 0 and the last are not looked at, as by the byte loop this replaces. `from` is 0 or just after an
-    // ASCII `"` / `.`: a char boundary)
-    let end = b.len() - 1;
-    let next = |from: usize, c: char| match src[from..].find(c) {
-        Some(k) if from + k < end => from + k,
-        _ => usize::MAX,
-    };
-    let first = |c: char| match next(0, c) {
-        0 => next(1, c),
-        k => k,
-    };
-    let mut in_str = false;
-    let (mut q, mut d) = (first('"'), first('.'));
-    loop {
-        if q < d {
-            if b[q - 1] != b'\\' && b[q - 1] != b'\'' {
-                in_str = !in_str;
-            }
-            q = next(q + 1, '"');
-        } else if d != usize::MAX {
-            if !in_str && b[d - 1].is_ascii_digit() && b[d + 1].is_ascii_digit() {
-                return true;
-            }
-            d = next(d + 1, '.');
-        } else {
-            return false;
-        }
-    }
-}
-
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
     let all = items();
     cache.items = None;
@@ -2927,7 +2889,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if wide_ops {
         wide(&mut need);
     }
-    // Floats: formatting, powi and the libm declarations (with f64 / f32 named, or a literal such as `1.5`)
+    // Floats: formatting, powi and the libm declarations (with f64 / f32 named, or a decimal literal such as `1.5` or `1e8`)
     // (not a function name such as `fn f64(..)`: only a type position, such as `: f64` / `as f64` / `f64::`)
     let float_named = (need.contains("f64") || need.contains("f32")) && sc.any_pre("float_named", &["f64", "f32"], &|user_src: &str| {
         let b = user_src.as_bytes();
@@ -2967,7 +2929,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             })
         })
     });
-    let float_lit = !float_named && sc.any("float_lit", &|user_src: &str| float_lit_in(user_src));
+    let float_lit = !float_named && user_items.iter().any(|item| item.float_literal);
     // (`d.as_secs_f64()`: the float comes from the prelude's Duration)
     let float_dur = (need.contains("Duration") || need.contains("Instant")) && (sc.has("_f64") || sc.has("_f32"));
     if float_named || float_lit || float_dur {
@@ -3679,6 +3641,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             line: cur_line,
             hash: it.hash,
             idents: it.idents.iter().map(|&(a, b)| (shift(a), shift(b))).collect(),
+            float_literal: false,
             kind,
         });
         out.push_str(text);

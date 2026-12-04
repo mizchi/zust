@@ -47,6 +47,8 @@ pub struct SrcItem {
     pub hash: Key,
     /// アイテム内の識別子トークン (byte range)。参照関係の構文的な過大近似に使う
     pub idents: Vec<(u32, u32)>,
+    /// Whether the item contains a decimal floating-point literal.
+    pub float_literal: bool,
     pub kind: ItemKind,
 }
 
@@ -65,6 +67,24 @@ pub enum ItemKind {
     TraitMember(u32),
     /// `#![no_std]` などのクレート属性
     InnerAttr,
+}
+
+/// Inspect a decimal number's suffix or fraction. The item splitter ends an exponent
+/// token before its sign, so the following source bytes may be part of the exponent.
+fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
+    let text = &source[start..end];
+    let suffix = text.iter().position(|c| !c.is_ascii_digit() && *c != b'_').map_or(end, |i| start + i);
+    match source.get(suffix) {
+        Some(b'.') => suffix < end || !source.get(suffix + 1).is_some_and(|&c| c == b'.' || is_ident_start(c)),
+        Some(b'e' | b'E') if suffix < end => {
+            let mut exponent = suffix + 1;
+            if matches!(source.get(exponent), Some(b'+' | b'-')) {
+                exponent += 1;
+            }
+            source[exponent..].iter().find(|&&c| c != b'_').is_some_and(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -258,6 +278,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
 
     // Collect doc comment spans for out-of-line validation after splitting.
     let mut docs: Vec<(usize, usize)> = Vec::new();
+    let mut float_literal = false;
     while i < n {
         let c = s[i];
         // 空白
@@ -363,6 +384,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             tok!(start, i, 3u8);
             // (`3f32`: the suffix is a name the prelude selection looks for, as `f32` written as a type is)
             let hex = s[start] == b'0' && start + 1 < i && matches!(s[start + 1], b'x' | b'X' | b'b' | b'o');
+            if !hex && !float_literal {
+                float_literal = decimal_float_literal(s, start, i);
+            }
             if i - start > 3 && !hex && matches!(&s[i - 3..i], b"f32" | b"f64") {
                 if let Some(cur) = st.cur.as_mut() {
                     cur.2.push(((i - 3) as u32, i as u32));
@@ -486,8 +510,10 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 line: ln,
                 hash: h.finish(),
                 idents,
+                float_literal,
                 kind,
             });
+            float_literal = false;
         }
     }
     // (E0585: out of line, so the loop above compiles as it did)
