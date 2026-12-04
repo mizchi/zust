@@ -1,1 +1,1 @@
-[{"pr": 798, "title": "Infer array elements from the collected type", "head": "fix/typed-array-into-iter", "base": "main", "draft": false, "commit": "91823203", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[]
