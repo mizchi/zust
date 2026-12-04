@@ -2044,6 +2044,7 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
+        let loop_hints = has_attrs && src.contains("rustc_unroll");
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
             return Err(e);
         }
@@ -2054,9 +2055,14 @@ impl Session {
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
-                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.wasm, &mut feats)) {
+                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.wasm, &mut feats, None)) {
                     return Err(e);
                 }
+            }
+            if !ext && loop_hints && head.contains("rustc_unroll")
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some("rustc_unroll"))
+            {
+                return Err(e);
             }
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
@@ -21436,7 +21442,7 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
         if after_word(declaration, "mod").is_some()
             || after_word(declaration, "macro_rules").is_some_and(|rest| crate::cfg::trim_trivia(rest).starts_with('!'))
         {
-            if let Some(e) = gated_attr(src, item.start, item.start + attrs.len(), elf, &mut feats) {
+            if let Some(e) = gated_attr(src, item.start, item.start + attrs.len(), elf, &mut feats, None) {
                 return Some(e);
             }
         }
@@ -21447,7 +21453,7 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
-fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>) -> Option<String> {
+fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, only: Option<&str>) -> Option<String> {
     let b = src.as_bytes();
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
@@ -21489,6 +21495,9 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             continue;
         }
         let name = tx(j);
+        if only.is_some_and(|only| name != only) {
+            continue;
+        }
         if sym(j + 1, ":") {
             let contracts = name == "core" && sym(j + 2, ":")
                 && toks.get(j + 7).is_some_and(|t| t.1 < attr_end)
