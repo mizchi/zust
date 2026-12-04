@@ -2544,6 +2544,29 @@ impl Cx<'_> {
         // A bare unit variant such as None is a temporary receiver.
         let recv_is_place = is_place_expr(recv)
             && !matches!(strip_paren(recv), Expr::Path(None, p) if self.is_variant_path(p));
+        // Calling an inherent mutable method on an explicit dereference borrows
+        // the target through DerefMut, before the arguments are evaluated.
+        if !self.prog.deref_mut_of.is_empty()
+            && recv_is_place && self.explicit_trait.is_none()
+            && matches!(strip_paren(recv), Expr::Unary(op, x, _) if op == "*"
+                && matches!(self.peek(x), Some(Ty::Struct(s)) if self.prog.deref_mut_of.contains(&self.prog.base_of(s))))
+            && let Some(target @ Ty::Struct(s)) = self.peek(recv)
+            && let Some(id) = self.prog.self_method_of(s, method)
+        {
+            let sig = &self.prog.sigs[id as usize];
+            if sig.impl_trait.is_none() && sig.trait_of.is_none() && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
+                && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            {
+                let deref = Box::new(strip_paren(recv).clone());
+                self.lets.insert(&*deref as *const Expr as usize, target);
+                if !self.bk.direct.is_empty() {
+                    borrowck::copy_marks(strip_paren(recv), &deref, &mut self.bk.direct, 0);
+                }
+                let receiver = Box::new(paren(Expr::Ref(true, deref)));
+                let ne = self.keep_expr(Expr::MethodCall(receiver, method.to_string(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
+            }
+        }
         let mut p = if recv_is_place {
             self.place(recv)?
         } else {
