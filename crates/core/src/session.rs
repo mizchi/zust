@@ -1558,7 +1558,7 @@ impl Session {
         let mut fpriv: Option<Box<crate::program::FieldPriv>> = None;
         let mut late_err: Option<String> = None;
         if let Some(toks) = &src0_toks {
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None) {
                 return Err(e);
             }
         }
@@ -2598,7 +2598,13 @@ impl Session {
         let mut prog = match kept {
             Some(p) => p,
             None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, deny_bare, item_editions)
-                .map_err(|e| name_line(&e, &src, &items))?,
+                .map_err(|e| {
+                    if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
+                        AMBIGUOUS_MAIN.to_owned()
+                    } else {
+                        name_line(&e, &src, &items)
+                    }
+                })?,
         };
         if let (Some(k), Some(f)) = (&mut self.prog_keep, prog_fp) {
             if k.last == f && k.prog.as_ref().is_none_or(|(fp, _)| *fp != f) {
@@ -7488,6 +7494,27 @@ fn use_leaves(
     end
 }
 
+const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
+
+/// Resolve the implicit reference to `main` in the root's value namespace.
+#[cold]
+fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
+    if !src.contains("main") || !src.contains("::") {
+        return false;
+    }
+    let fresh;
+    let tokens = match tokens {
+        Some(tokens) => tokens,
+        None => {
+            fresh = crate::lexer::tokenize(src.as_bytes());
+            &fresh
+        }
+    };
+    let mut ambiguous = false;
+    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous));
+    ambiguous
+}
+
 /// E0603: a path through the program's own inline modules (`a::b::f()`, `use crate::a::f;`, `super::m::C`) to a
 /// module or item that is not visible where the path is written: "function `f` is private", at that segment, the
 /// first in the text. A path is read only as far as it names the program's own modules and items: one that starts at
@@ -7506,6 +7533,7 @@ fn private_path(
     injected: bool,
     fpriv: &mut Option<Box<crate::program::FieldPriv>>,
     late: &mut Option<String>,
+    entry: Option<&mut bool>,
 ) -> Option<String> {
     let b = src.as_bytes();
     let n = toks.len();
@@ -7898,6 +7926,7 @@ fn private_path(
     // (E0659: read where some module has more than one glob import, and every module is in this text)
     let globs = imps.iter().flatten().filter(|x| x.glob == 2).count();
     let amb_on = globs >= 2 && !unknown_mods && !src.contains("ambiguous_glob_imports");
+    let entry_needs_lookup = globs >= 2 && entry.is_some() && !unknown_mods && imps[0].iter().filter(|imp| imp.glob == 2).take(2).count() == 2;
     // (E0451: read where a struct or union of a module other than the crate root has a field that is not `pub`; the
     // names of those)
     let mut hidden_structs: FxSet<&[u8]> = FxSet::default();
@@ -7945,7 +7974,7 @@ fn private_path(
     // or a glob of `self` / `super` / `crate`)
     let cycle_on = !unknown_mods && imps.iter().flatten().any(|x| x.glob == 0 && x.segs.len() >= 2 && !matches!(x.vis, PVis::Priv))
         || !unknown_mods && imps.iter().flatten().any(|x| x.glob == 2 && x.segs.first().is_some_and(|&f| matches!(t(f), b"self" | b"super" | b"crate")));
-    let mut amb = (amb_on || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(|| Ambiguity {
+    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(|| Ambiguity {
         b,
         toks,
         close: &close,
@@ -8381,6 +8410,11 @@ fn private_path(
         let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
         format!("{line}:{col}: {msg}")
     };
+    if entry_needs_lookup && found.is_none()
+        && let (Some(entry), Some(resolver)) = (entry, amb.as_mut())
+    {
+        *entry = resolver.lookup(0, b"main", 0, 2).is_some_and(|defs| ambiguous_in(&defs, 2));
+    }
     *late = found_late.map(place);
     found.map(place)
 }
