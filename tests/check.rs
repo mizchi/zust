@@ -6138,3 +6138,37 @@ fn main() {}
     let errors = rust_2024.check(source);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn map_entries_keep_the_map_borrowed() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (map, module) in [("HashMap", "hash_map"), ("BTreeMap", "btree_map")] {
+        let expressions = [
+            "*map.entry(1).or_insert(2)",
+            "*map.entry(1).or_insert_with(|| 2)",
+            "*map.entry(1).key()",
+        ];
+        for expr in expressions {
+            let source = format!(
+                "use std::collections::{map};\nfn example(map: &mut {map}<i32, i32>) -> i32 {{\n    let value = {expr};\n    value + map.len() as i32\n}}\nfn main() {{}}"
+            );
+            let diagnostics = session.check(&source);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+        for (binding, result) in [
+            ("let value = map.entry(1).or_insert(2);", "*value"),
+            ("let value = map.entry(1).or_insert_with(|| 2);", "*value"),
+            ("let entry = map.entry(1);", "*entry.key()"),
+            ("let value = match map.entry(1) { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(2) };", "*value"),
+        ] {
+            let source = format!(
+                "use std::collections::{{{map}, {module}::Entry}};\nfn example(map: &mut {map}<i32, i32>) -> i32 {{\n    {binding}\n    let length = map.len();\n    {result} + length as i32\n}}\nfn main() {{}}"
+            );
+            let diagnostics = session.check(&source);
+            assert!(
+                diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("mutably borrowed")),
+                "{source}\n{diagnostics:?}"
+            );
+        }
+    }
+}
