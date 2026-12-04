@@ -3586,7 +3586,10 @@ impl Program {
             }
             if tr.starts_with("PartialEq<") || tr.starts_with("PartialOrd<") || sn == "__array" || sn == "__slice" || sn.starts_with("__dyn_") {
                 // (`impl BufRead for &[u8]`: remembered for whether bounds hold)
-                if sn == "__slice" && matches!(sm.impl_self_ty, Some(TySyn::Ref(false, _))) && !tr.contains('<') {
+                if sn == "__slice" && matches!(sm.impl_self_ty, Some(TySyn::Ref(false, _))) && !tr.contains('<')
+                    // The typed reference impl below handles `&[SocketAddr]` and its element type.
+                    && !(ii >= user && matches!(tr.as_str(), "ToSocketAddrs" | "__p_ToSocketAddrs"))
+                {
                     p.ref_slice_traits.insert(tr.clone());
                 }
                 // (`impl<T> Tr for [T] {}` of a trait of the program's: its default methods are the slice's)
@@ -4813,6 +4816,13 @@ impl Program {
         // to one))
         // (a trait object implements its trait's supertraits itself, whatever the blanket impl asks: `dyn Trait:
         // Supertrait` with `trait Trait: Supertrait`, also where tr's blanket impls are for references only)
+        // The prelude only forwards `ToSocketAddrs` through shared references to a type that implements it.
+        if matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs") && !self.user_traits.contains(tr) {
+            return match t {
+                Ty::Ref(false, inner) => self.goal(*inner, tr),
+                _ => Certainty::No,
+            };
+        }
         if matches!(t, Ty::Dyn(_)) {
             return Certainty::Yes;
         }

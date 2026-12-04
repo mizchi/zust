@@ -39,7 +39,30 @@ fn main() {
 const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
+    let mut lookup_names = Vec::new();
     for it in &items {
+        let header = match it.kind {
+            lexer::ItemKind::ImplMember(h) => Some(&items[h as usize]),
+            _ => None,
+        };
+        let name = lexer::prelude_item_name(&src, &it.idents, matches!(it.kind, lexer::ItemKind::Normal), header.map(|it| it.idents.as_slice()));
+        lookup_names.extend(name);
+        let is_drop = |item: &lexer::SrcItem| {
+            matches!(item.kind, lexer::ItemKind::ImplHeader)
+                && item.idents.iter().any(|&(a, b)| &src[a as usize..b as usize] == "Drop")
+        };
+        let is_sequence_equality = |item: &lexer::SrcItem| {
+            let text = &src[item.start..item.end];
+            matches!(item.kind, lexer::ItemKind::ImplHeader)
+                && text.starts_with("impl<T, U") && text.contains("PartialEq<")
+        };
+        let special_name = matches!(name, Some("Option" | "Result" | "__exr_str_cmp" | "Range" | "RangeInclusive" | "__err_mark" | "eq"
+            | "__exr_malloc" | "__exr_free" | "__exr_drop_in_place"))
+            || name.is_some_and(|name| name.starts_with("__exr_fnptr"));
+        let more_than_name = special_name || header.is_some_and(|item| {
+            is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
+        });
+        let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
         let kind = match it.kind {
             lexer::ItemKind::Normal => "ItemKind::Normal".into(),
             lexer::ItemKind::ImplHeader => "ItemKind::ImplHeader".into(),
@@ -58,21 +81,17 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         // Use two u64 literals for the self-host.
         write!(
             out,
-            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
+            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, drop_impl: {drop_impl}, sequence_equality: {sequence_equality}, more_than_name: {more_than_name}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
             it.start, it.end, it.line,
         ).unwrap();
         for (x, y) in &it.idents {
             write!(out, "({x}, {y}),").unwrap();
         }
-        let header = match it.kind {
-            lexer::ItemKind::ImplMember(h) => Some(&items[h as usize].idents[..]),
-            _ => None,
-        };
-        let name = lexer::prelude_item_name(&src, &it.idents, matches!(it.kind, lexer::ItemKind::Normal), header);
         let core_only = it.idents.iter().any(|&(a, b)| src[a as usize..b as usize].starts_with("__core_"));
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
+    write_lookup_names(&mut out, lookup_names);
     // (the names the prelude gives a struct / enum / trait / union: prelude::rename_user_collisions)
     out.push_str("pub static PRELUDE_TYPE_NAMES: &[&str] = &[\n");
     for it in &items {
@@ -92,6 +111,52 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
     std::fs::write(out_dir.join("prelude_items.rs"), out).unwrap();
 }
 
+/// Index prelude names by first byte and length, including the extra names checked by prelude selection.
+fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
+    const NAME_BUCKETS_PER_FIRST_BYTE: usize = 32;
+    let helpers: Vec<_> = names.iter().filter_map(|name| {
+        let suffix = name.strip_prefix("__exr_str_").or_else(|| name.strip_prefix("__exr_char_"))?;
+        (!suffix.is_empty()).then_some(suffix.strip_suffix("_fn").unwrap_or(suffix))
+    }).collect();
+    names.extend(helpers);
+    names.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
+    names.extend([
+            "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
+            "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
+            "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
+            "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
+            "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
+            "copy_from_slice", "clone_from_slice", "clone_from", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
+            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
+            "cast_mut", "cast_const",
+            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
+            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
+            // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
+            "bool",
+            // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
+            "Any",
+            // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
+            "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
+        ]);
+    let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
+    for name in names {
+        let index = name.as_bytes()[0] as usize * NAME_BUCKETS_PER_FIRST_BYTE
+            + name.len().min(NAME_BUCKETS_PER_FIRST_BYTE - 1);
+        let bucket = &mut buckets[index];
+        if !bucket.contains(&name) {
+            bucket.push(name);
+        }
+    }
+    writeln!(out, "const NAME_BUCKETS_PER_FIRST_BYTE: usize = {NAME_BUCKETS_PER_FIRST_BYTE};").unwrap();
+    out.push_str("static PRELUDE_LOOKUP_NAMES: &[&[&str]] = &[\n");
+    for bucket in buckets {
+        writeln!(out, "    &{bucket:?},").unwrap();
+    }
+    out.push_str("];\n");
+}
+
 /// The prelude type that owns an impl, used to select its methods together with it.
 fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str> {
     // (`impl From<String> for PathBuf` belongs to PathBuf: with a `for`, look at the type after it)
@@ -100,8 +165,15 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     // (when the type after it is no owner, as in `impl __PathExt for str`, by the trait's name. Nor is a
     // number type when the trait's arguments name an owner: `impl From<Ipv6Addr> for u128` comes with
     // Ipv6Addr, not with every program that names u128)
-    let number = |w: &str| from > 0 && matches!(w, "u128" | "i128" | "f64" | "f32");
     let (before, after) = idents.split_at(from);
+    // (nor is a descriptor's holder when the impl converts it from another: `impl From<OwnedFd> for File` comes
+    // with OwnedFd, not with every program that opens a file, and `impl From<TcpStream> for OwnedFd` with the socket)
+    let converted = |w: &str| match w {
+        "File" => before.iter().any(|x| word(x) == "OwnedFd"),
+        "OwnedFd" => before.iter().any(|x| !matches!(word(x), "impl" | "From" | "for" | "File")),
+        _ => false,
+    };
+    let number = |w: &str| from > 0 && (matches!(w, "u128" | "i128" | "f64" | "f32") || converted(w));
     after
         .iter()
         .map(word)
@@ -123,6 +195,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
             | "SplitNStr" | "SliceSplitN" | "PoisonError"
             | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
+            | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
             // (std::num's NonZero types: their impls only with them)
             w if w.starts_with("NonZero") => Some(w),
@@ -136,7 +209,9 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     idents.iter().map(|&(a, b)| &src[a as usize..b as usize]).find(|w| {
         matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
-            | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt")
+            | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
+            // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
+            | "AsFd" | "ToSocketAddrs")
             || matches!(*w, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer")
     })
 }
@@ -148,6 +223,14 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
             if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
+        // (the descriptor traits of a raw descriptor and of a reference, and an address's conversions: impls of no
+        // prelude type, so with the trait's name only)
+        ["impl", t, "for", "i32"] if matches!(*t, "AsRawFd" | "FromRawFd" | "IntoRawFd") => Some(*t),
+        ["impl", "T", "AsFd", "Sized", "AsFd", "for", ..] => Some("AsFd"),
+        // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
+        // every one that opens a file or a socket and converts something else)
+        ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),
+        ["impl", "ToSocketAddrs", "for", ..] | ["impl", "T", "ToSocketAddrs", "Sized", "ToSocketAddrs", "for", ..] => Some("ToSocketAddrs"),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
         // String by From / into, not for every `String::from("..")`)

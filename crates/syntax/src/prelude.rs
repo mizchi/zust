@@ -30,6 +30,9 @@ pub(crate) struct PItem {
     owner: Option<&'static str>,
     trait_gate: Option<&'static str>,
     impl_gate: Option<&'static str>,
+    drop_impl: bool,
+    sequence_equality: bool,
+    more_than_name: bool,
 }
 
 /// The prelude's items (build.rs split them): (item, the name it defines, whether it is usable only through core::)
@@ -227,37 +230,14 @@ fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
     })
 }
 
-/// Whether h declares a comparison trait (PartialEq / Eq / PartialOrd / Ord)
-/// Whether the selection's `wanted` can be true for item i by more than its name (others only when named)
+/// Whether the item's inclusion can depend on more than its name.
 fn by_more_than_name(i: usize) -> bool {
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, name, _)| {
-                let special = matches!(
-                    name.as_deref(),
-                    Some("Option" | "Result" | "__exr_str_cmp" | "Range" | "RangeInclusive" | "__err_mark" | "eq")
-                ) || name.as_deref().is_some_and(|n| n == BOX_ALLOC || n == BOX_FREE || n == DROP_GLUE || n.starts_with("__exr_fnptr"));
-                special
-                    || match it.kind {
-                        ItemKind::ImplMember(h) => is_seq_eq_impl(h as usize) || (owner(h as usize).is_some() && is_drop_impl(h as usize)),
-                        _ => false,
-                    }
-            })
-            .collect()
-    })[i]
+    items()[i].0.more_than_name
 }
 
-/// Whether h is an `impl Drop for ..` header (computed once per item)
+/// Whether h heads an `impl Drop for ..`.
 fn is_drop_impl(h: usize) -> bool {
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| matches!(it.kind, ItemKind::ImplHeader) && it.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == "Drop"))
-            .collect()
-    })[h]
+    items()[h].0.drop_impl
 }
 
 fn is_cmp_trait(h: usize) -> bool {
@@ -582,15 +562,12 @@ fn add_idents(need: &mut crate::fxhash::FxSet<&'static str>, idents: &[(u32, u32
 }
 
 fn bucket(first: u8, len: usize) -> usize {
-    first as usize * 32 + len.min(31)
+    first as usize * NAME_BUCKETS_PER_FIRST_BYTE + len.min(NAME_BUCKETS_PER_FIRST_BYTE - 1)
 }
 
 /// Whether h heads an `impl<T, U ..> PartialEq<..> for [T..]` (arrays / slices compared across types)
 fn is_seq_eq_impl(h: usize) -> bool {
-    let it = &items()[h].0;
-    matches!(it.kind, ItemKind::ImplHeader)
-        && PRELUDE[it.start..it.end].starts_with("impl<T, U")
-        && PRELUDE[it.start..it.end].contains("PartialEq<")
+    items()[h].0.sequence_equality
 }
 
 /// The prelude type whose impl has header h.
@@ -613,7 +590,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
+    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -1798,42 +1775,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Collect only the user's identifiers that match a name the prelude defines (or a related name).
     // Building a set of every identifier costs ms per build on a large program, so look up in a small set
     // Compare directly with the few candidates per first character: no hashing, so large programs stay fast
-    static NAMES: OnceLock<Vec<Vec<&'static str>>> = OnceLock::new();
-    let by_first = NAMES.get_or_init(|| {
-        let mut h: Vec<&'static str> = all.iter().filter_map(|x| x.1.as_deref()).collect();
-        // `s.to_uppercase()` / `c.is_alphabetic()` are looked up by the `__exr_str_*` / `__exr_char_*` helper names
-        h.extend(helper_suffixes().keys().copied());
-        h.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
-        h.extend([
-            "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
-            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
-            "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
-            "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
-            "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
-            "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
-            "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
-            "copy_from_slice", "clone_from_slice", "clone_from", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
-            "cast_mut", "cast_const",
-            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
-            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
-            // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
-            "bool",
-            // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
-            "Any",
-            // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
-            "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-        ]);
-        // Candidates per (first byte, length): however many prelude names there are, 0 or 1 comparisons per identifier
-        let mut t: Vec<Vec<&'static str>> = vec![vec![]; 256 * 32];
-        for n in h {
-            let k = bucket(n.as_bytes()[0], n.len());
-            if !t[k].contains(&n) {
-                t[k].push(n);
-            }
-        }
-        t
-    });
+    let by_first = PRELUDE_LOOKUP_NAMES;
     // (Fx hashing: the set is asked thousands of times per build)
     let mut need: crate::fxhash::FxSet<&str> = Default::default();
     let bytes = user_src.as_bytes();
@@ -2196,6 +2138,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // `fs::remove_dir_all` reads the directory with it)
     if sc.has("read_dir") || sc.has("remove_dir_all") || sc.has("DirEntry") || sc.has("ReadDir") {
         need.extend(["read_dir", "ReadDir", "DirEntry", "Iterator", "next", "PathBuf", "FileType", "Metadata", "symlink_metadata", "__exr_fs_remove_file"]);
+    }
+    // (std::net's sockets: the addresses a `ToSocketAddrs` gives are a Vec's iterator, which the sockets' own code
+    // goes through; a program that only connects names none of these)
+    if ["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "to_socket_addrs"].iter().any(|n| need.contains(*n)) {
+        need.extend([
+            "ToSocketAddrs", "to_socket_addrs", "SocketAddr", "SocketAddrV4", "SocketAddrV6", "IpAddr", "Ipv4Addr", "Ipv6Addr", "Iterator", "next",
+            "into_iter", "IntoIter", "IntoIterator", "Vec", "vec", "IoError", "Result", "Option", "Shutdown", "Duration",
+        ]);
     }
     if sc.has("decode_utf16") {
         need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
@@ -2976,6 +2926,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
         op_impls.push("From");
     }
+    // (std::os::fd's descriptors and std::net's sockets convert into each other, and the sockets iterate a Vec of
+    // addresses)
+    if need.contains("OwnedFd") {
+        op_impls.push("From");
+    }
+    if need.contains("ToSocketAddrs") {
+        op_impls.extend(["From", "IntoIterator"]);
+    }
     if need.contains("Cow") || need.contains("__CowStr") || need.contains("Mutex") || need.contains("RwLock") {
         op_impls.push("Deref");
     }
@@ -3570,6 +3528,30 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     for bounded in ["0..10", "from..", "..end", "..=10"] {
         assert!(!full_range(bounded), "{bounded}");
     }
+}
+
+/// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
+/// `impl Debug` (their impls of the two are members of an owner, build.rs's prelude_impl_owner), nor with a File
+#[cfg(test)]
+#[test]
+fn descriptors_and_sockets_come_only_by_name() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let own = "struct G; impl Drop for G { fn drop(&mut self) {} }\n\
+               impl std::fmt::Debug for G { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"G\") } }\n\
+               fn main() { println!(\"{:?}\", G); }";
+    let file = "use std::fs::File; use std::os::fd::AsRawFd; fn main() { let f = File::open(\"/dev/null\").unwrap(); println!(\"{}\", f.as_raw_fd()); }";
+    for src in [own, file] {
+        let out = picked(src);
+        for name in ["OwnedFd", "BorrowedFd", "TcpStream", "TcpListener", "UdpSocket"] {
+            assert!(!out.contains(&format!("pub struct {name}")), "{name}: {src}");
+        }
+        assert!(!out.contains("pub trait AsFd") && !out.contains("pub trait ToSocketAddrs"), "{src}");
+    }
+    let out = picked("use std::net::TcpStream; fn main() { let _ = TcpStream::connect(\"127.0.0.1:1\"); }");
+    assert!(out.contains("pub struct TcpStream") && out.contains("pub trait ToSocketAddrs") && out.contains("impl ToSocketAddrs for str"));
+    assert!(!out.contains("pub struct UdpSocket") && !out.contains("pub struct OwnedFd"));
+    let out = picked("use std::os::fd::OwnedFd; fn f(f: std::fs::File) -> OwnedFd { f.into() }");
+    assert!(out.contains("pub struct OwnedFd") && out.contains("impl From<File> for OwnedFd") && !out.contains("pub struct TcpStream"));
 }
 
 #[cfg(test)]

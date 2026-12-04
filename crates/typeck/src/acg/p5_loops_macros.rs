@@ -506,6 +506,16 @@ impl Cx<'_> {
                 let (base, inner) = self.for_temp_base(r)?;
                 Some((base, Expr::MethodCall(Box::new(inner), name.clone(), tf.clone(), vec![], *sp)))
             }
+            // (`for a in addr.to_socket_addrs()?` with a method whose result is not known before the call is made (a
+            // trait's method of a slice or a number, `impl ToSocketAddrs for &[SocketAddr]`): the value goes to the
+            // local first, and the loop is by what the local then is, an iterator or a sequence)
+            x @ Expr::Try(inner) if matches!(strip_paren(inner), Expr::MethodCall(..) | Expr::Call(..)) && self.peek(x).is_none() => {
+                let mut pe = path_expr("for#tmp");
+                if let Expr::Path(_, p) = &mut pe {
+                    p.pos = expr_start(x);
+                }
+                Some((x.clone(), pe))
+            }
             x @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Array(..)) => {
                 let t = self.peek(x)?;
                 let seq = match t {

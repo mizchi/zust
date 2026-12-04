@@ -1,0 +1,1 @@
+12:13: the trait bound `&Wrapper: ToSocketAddrs` is not satisfied (for `A`)
