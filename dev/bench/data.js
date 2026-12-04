@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796347831918,
+  "lastUpdate": 1796347836546,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -159076,6 +159076,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.227,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c5c4820dfe6af4765ae9ead59a7a21f6c588e552",
+          "message": "Gate LLVM intrinsic links and ELF raw-dylib links (#764)\n\nReport E0658 for foreign declarations with LLVM link names and for raw-dylib link kinds on ELF targets when their required features are disabled.\n\nRefs #76.",
+          "timestamp": "2026-12-04T10:23:12+09:00",
+          "tree_id": "694f69fa33d4c800ce4a2bcd3773cdb73bb2f182",
+          "url": "https://github.com/mizchi/zust/commit/c5c4820dfe6af4765ae9ead59a7a21f6c588e552"
+        },
+        "date": 1796347836055,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.206,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.183,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.8,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.177,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.596,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.443,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 298.943,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.449,
             "unit": "MiB"
           }
         ]
