@@ -742,6 +742,14 @@ impl Cx<'_> {
             Expr::Ref(_, x) => x,
             e => e,
         });
+        let owned_vec = match base_ty {
+            Some(Ty::Struct(sid)) if !matches!(e, Expr::Ref(..))
+                && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from) =>
+            {
+                self.vec_fields(sid).filter(|&(_, _, item)| self.needs_drop(item))
+            }
+            _ => None,
+        };
         let mut bt = base_ty;
         while let Some(Ty::Ref(_, i)) = bt {
             if bt.is_some_and(|t| t.is_fat()) {
@@ -872,7 +880,37 @@ impl Cx<'_> {
                 }
             }
         }
-        let (ptr, len, elem) = self.indexable(if sub { e } else { base_e })?;
+        let take_vec = owned_vec.filter(|_| adapters.first().is_none_or(|a| a == "into_iter"));
+        let rev = if take_vec.is_some() {
+            adapters.iter().filter(|&a| a == "rev").count() % 2 != 0
+        } else {
+            rev
+        };
+        let (ptr, len, elem) = if let Some((ptr_off, len_off, elem)) = take_vec {
+            let (base, off) = if is_place_expr(base_e) && self.const_of(base_e).is_none() {
+                let Place::Mem(base, off, _) = self.place(base_e)? else {
+                    return err(expr_start(base_e), "owned Vec needs an address");
+                };
+                (base, off)
+            } else {
+                let (addr, ty) = self.expr(base_e, None)?;
+                if ty == Ty::Never {
+                    return Ok((None, Ty::Never));
+                }
+                (addr.ok_or("owned Vec needs an address")?, 0)
+            };
+            let ptr_off = off + ptr_off as i32;
+            let len_off = off + len_off as i32;
+            let ptr = self.b.ins().load(PTR, mf(), base, ptr_off);
+            let len = self.b.ins().load(types::I64, mf(), base, len_off);
+            // Transfer the allocation and elements to the loop. The emptied Vec's drop is a no-op.
+            let zero = self.b.ins().iconst(PTR, 0);
+            self.b.ins().store(mf(), zero, base, ptr_off);
+            self.b.ins().store(mf(), zero, base, len_off);
+            (ptr, len, elem)
+        } else {
+            self.indexable(if sub { e } else { base_e })?
+        };
         let mut mode = by_ref;
         let base_is_ref = by_ref.is_none() && matches!(self.peek(base_e), Some(Ty::Ref(..)));
         if base_is_ref {
@@ -907,13 +945,15 @@ impl Cx<'_> {
                 Some(Ty::Struct(sid)) => self.vec_fields(sid),
                 _ => None,
             };
-            if let (Some((_, lo, _)), true) = (vec, is_place_expr(base_e)) {
-                if let Place::Mem(a, o, _) = self.place(base_e)? {
-                    let z = self.b.ins().iconst(types::I64, 0);
-                    self.b.ins().store(mf(), z, a, o + lo as i32);
+            if take_vec.is_none() {
+                if let (Some((_, lo, _)), true) = (vec, is_place_expr(base_e)) {
+                    if let Place::Mem(a, o, _) = self.place(base_e)? {
+                        let z = self.b.ins().iconst(types::I64, 0);
+                        self.b.ins().store(mf(), z, a, o + lo as i32);
+                    }
+                } else if self.needs_drop(elem) {
+                    self.mark_moved(base_e);
                 }
-            } else if self.needs_drop(elem) {
-                self.mark_moved(base_e);
             }
             // (the borrow check: `into_iter` takes the Vec / array, which is not used after (E0382). The elements are
             // read by the loop itself, not through it)
@@ -921,6 +961,15 @@ impl Cx<'_> {
                 self.bk_acc(base_e, crate::acg::borrowck::Acc::Move);
             }
         }
+        // A loop that took ownership of the sequence also drops the items it never visits.
+        let tail = if take_vec.is_some() || mode.is_none() && !borrowed
+            && matches!(base_ty, Some(Ty::Array(..))) && self.needs_drop(elem)
+        {
+            self.scopes.push(vec![]);
+            Some(self.own_for_tail(ptr, len, elem, take_vec.is_some()))
+        } else {
+            None
+        };
         let i = self.b.declare_var(types::I64);
         let start = if rev { len } else { self.b.ins().iconst(types::I64, 0) };
         self.b.def_var(i, start);
@@ -941,6 +990,14 @@ impl Cx<'_> {
         } else {
             iv
         };
+        if let Some(tail) = tail {
+            if rev {
+                self.b.ins().stack_store(idx, tail, FOR_TAIL_END);
+            } else {
+                let next = self.b.ins().iadd_imm_s(idx, 1);
+                self.b.ins().stack_store(next, tail, FOR_TAIL_START);
+            }
+        }
         let addr = self.elem_addr(ptr, idx, elem);
         // (`v.iter().cloned()`: each element is cloned (`Clone::clone` of a reference to it, a user's `Clone` too), not
         // copied bit for bit; a primitive's clone is its copy)
@@ -957,11 +1014,20 @@ impl Cx<'_> {
         };
         // (`for (i, x) in v.iter().enumerate()`: binds i and x separately, without building a pair)
         let tuple_pat = matches!(&**fpat, Pat::Tuple(t) if t.len() == 2);
+        // enumerate() numbers the iterator as it exists at that step, before any later rev().
+        let number = if enumerate && take_vec.is_some()
+            && adapters.iter().take_while(|&a| a != "enumerate").filter(|&a| a == "rev").count() % 2 != 0
+        {
+            let last = self.b.ins().iadd_imm_s(len, -1);
+            self.b.ins().isub(last, idx)
+        } else {
+            idx
+        };
         let (val, vt) = if enumerate && tuple_pat {
-            self.pending_pair = Some((idx, val, vt));
+            self.pending_pair = Some((number, val, vt));
             (None, Ty::Unit)
         } else if enumerate {
-            self.make_pair(idx, val, vt)?
+            self.make_pair(number, val, vt)?
         } else {
             (val, vt)
         };
@@ -974,6 +1040,9 @@ impl Cx<'_> {
         }
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(exit);
+        if tail.is_some() {
+            self.pop_scope();
+        }
         Ok((None, Ty::Unit))
     }
 
@@ -1019,9 +1088,9 @@ impl Cx<'_> {
     /// A `for` loop's item (at place, owned by the pass) after its pattern p bound from it (ob, pv0: the owning
     /// bindings and the moved parts before): what p did not move out of it is dropped at the end of the pass, as the
     /// temporary of `match next() { Some(p) => body }` is (`for (_, v) in pairs`, `for (n, _) in pairs`)
-    fn for_item_rest(&mut self, p: &Pat, place: Place, ob: usize, pv0: (usize, usize)) {
+    fn for_item_rest(&mut self, place: Place, ob: usize, pv0: (usize, usize)) {
         let Place::Mem(a, 0, t) = place else { return };
-        if matches!(p, Pat::Wild) || matches!(t, Ty::Ref(..)) || !self.needs_drop(t) {
+        if matches!(t, Ty::Ref(..)) || !self.needs_drop(t) {
             return;
         }
         // (the bindings' scope is the innermost: own_rest takes the one around it, as release_outer leaves it)
@@ -1069,15 +1138,9 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
-            self.for_item_rest(&tp[1], pv, ob, pv0);
+            self.for_item_rest(pv, ob, pv0);
         } else {
             let place = to_place(self, val, vt);
-            // (`for _ in arr`: `_` binds nothing; the element moved out of arr is dropped at once)
-            if let (Pat::Wild, Place::Mem(a, 0, t)) = (&**fpat, place) {
-                if !matches!(t, Ty::Ref(..)) && self.needs_drop(t) {
-                    self.drop_in_place(a, t);
-                }
-            }
             self.rg_for_item(f, vt);
             self.for_pat_check(fpat, place.ty())?;
             self.runtime_pat_guard(fpat, place)?;
@@ -1088,7 +1151,7 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
-            self.for_item_rest(fpat, place, ob, pv0);
+            self.for_item_rest(place, ob, pv0);
             self.rg.pat = None;
         }
         let bound = self.pending_bound.take();

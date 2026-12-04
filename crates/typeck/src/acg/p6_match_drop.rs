@@ -2483,6 +2483,18 @@ impl Cx<'_> {
         self.owned.push(Owned { loc, ty, flag, depth, off: 0 });
     }
 
+    /// Own the unvisited elements until the current loop's scope exits.
+    pub(crate) fn own_for_tail(&mut self, ptr: Value, len: Value, elem: Ty, heap: bool) -> StackSlot {
+        let tail = self.b.create_stack_slot(32, 8);
+        let zero = self.b.ins().iconst(PTR, 0);
+        self.b.ins().stack_store(ptr, tail, 0);
+        self.b.ins().stack_store(zero, tail, FOR_TAIL_START);
+        self.b.ins().stack_store(len, tail, FOR_TAIL_END);
+        self.b.ins().stack_store(if heap { ptr } else { zero }, tail, FOR_TAIL_ALLOCATION);
+        self.own_local(Loc::ForTail(tail), elem, true);
+        tail
+    }
+
     /// 一時値 v (集約型ならアドレス) を文の終わりまで所有する。drop が要らなければ None
     pub(crate) fn own_temp(&mut self, v: Value, ty: Ty) -> Option<StackSlot> {
         if !self.needs_drop(ty) {
@@ -3881,6 +3893,22 @@ impl Cx<'_> {
                 self.b.ins().stack_addr(PTR, ss, 0)
             }
             Loc::Zst(_) => self.b.ins().iconst(PTR, 0),
+            Loc::ForTail(tail) => {
+                let ptr = self.b.ins().stack_load(PTR, tail, 0);
+                let start = self.b.ins().stack_load(types::I64, tail, FOR_TAIL_START);
+                let end = self.b.ins().stack_load(types::I64, tail, FOR_TAIL_END);
+                let first = self.elem_addr(ptr, start, o.ty);
+                let len = self.b.ins().isub(end, start);
+                self.drop_elems(first, len, o.ty);
+                let allocation = self.b.ins().stack_load(PTR, tail, FOR_TAIL_ALLOCATION);
+                let release = self.b.create_block();
+                self.b.ins().brif(allocation, release, &[], done, &[]);
+                self.b.switch_to_block(release);
+                self.free(allocation);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+                return;
+            }
         };
         let addr = self.addr_plus(addr, o.off);
         self.drop_in_place(addr, o.ty);

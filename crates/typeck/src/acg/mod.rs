@@ -1347,7 +1347,13 @@ pub enum Loc {
     Ptr(Value),
     /// (番号は借用検査が変数を見分けるため)
     Zst(u32),
+    /// The unvisited range of a by-value `for` loop, owned by its scope.
+    ForTail(StackSlot),
 }
+
+const FOR_TAIL_START: i32 = 8;
+const FOR_TAIL_END: i32 = 16;
+const FOR_TAIL_ALLOCATION: i32 = 24;
 
 #[derive(Clone, Copy)]
 pub enum Place {
@@ -2740,7 +2746,7 @@ impl Cx<'_> {
             Loc::Var(v) => Some(self.b.use_var(v)),
             Loc::Slot(ss) => Some(self.b.ins().stack_load(PTR, ss, 0)),
             Loc::Ptr(a) => Some(self.b.ins().load(PTR, mf(), a, 0)),
-            Loc::Zst(_) => None,
+            Loc::Zst(_) | Loc::ForTail(_) => None,
         }
     }
 
@@ -2748,7 +2754,7 @@ impl Cx<'_> {
         match l {
             Loc::Slot(ss) => Some(self.b.ins().stack_addr(PTR, ss, 0)),
             Loc::Ptr(v) => Some(v),
-            Loc::Var(_) | Loc::Zst(_) => None,
+            Loc::Var(_) | Loc::Zst(_) | Loc::ForTail(_) => None,
         }
     }
 
