@@ -6392,6 +6392,31 @@ impl Cx<'_> {
     }
 
     fn call_in(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        if let Expr::Call(function, args) = c
+            && let (Expr::Path(Some(ty), path), [arg]) = (&**function, args.as_slice())
+            && let crate::parse::Ty::Slice(item) = &**ty
+            && let [method] = path.segs.as_slice()
+            && method.name == "into_vec" && method.args.is_empty()
+        {
+            if let Some(&id) = self.prog.index.get("__exr_box_slice_into_vec") {
+                let element = if !matches!(&**item, crate::parse::Ty::Infer) {
+                    Some(self.parse_ty(item)?)
+                } else {
+                    match self.peek(arg) {
+                        Some(Ty::Box(Ty::Slice(t) | Ty::Array(t, _))) => Some(**t),
+                        _ => None,
+                    }
+                };
+                if let Some(element) = element {
+                    let slice = Ty::Box(intern(Ty::Slice(intern(element))));
+                    let (value, ty) = self.expr(arg, Some(slice))?;
+                    let Some(value) = value else { return Ok((None, Ty::Never)) };
+                    return self.call_fn(id, Some((value, ty)), &[], None, expected, path.pos);
+                }
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_box_slice_into_vec")), vec![arg.clone()]));
+                return self.expr(call, expected);
+            }
+        }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's; also `<&[T;
         // N]>::try_from(&s[..N])` of a slice (chrono's parse_rfc3339))
         if let Expr::Call(f, args) = c {

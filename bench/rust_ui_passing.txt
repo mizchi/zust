@@ -1120,6 +1120,7 @@ compile-fail	borrowck/issue-17718-static-move.rs
 compile-fail	borrowck/issue-20801.rs
 run-pass	borrowck/issue-23338-params-outlive-temps-of-body.rs
 compile-fail	borrowck/issue-24267-flow-exit.rs
+run-pass	borrowck/issue-29166.rs
 compile-fail	borrowck/issue-31287-drop-in-guard.rs
 compile-fail	borrowck/issue-33819.rs
 compile-fail	borrowck/issue-36082.rs
