@@ -7885,6 +7885,13 @@ fn __exr_c_path<G>(p: &[u8]) -> Vec<u8> {
     v
 }
 
+fn __exr_checked_fs_path(path: &[u8]) -> Result<Vec<u8>, IoError> {
+    if __exr_has_nul::<()>(path) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    Ok(__exr_c_path::<()>(path))
+}
+
 fn __exr_read_fd_all<G>(fd: i32) -> Result<Vec<u8>, IoError> {
     let mut v: Vec<u8> = Vec::with_capacity(4096);
     loop {
@@ -7907,7 +7914,7 @@ fn __exr_read_fd_all<G>(fd: i32) -> Result<Vec<u8>, IoError> {
 }
 
 pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
-    let c = __exr_c_path::<()>(path.__as_bytes());
+    let c = __exr_checked_fs_path(path.__as_bytes())?;
     let fd = unsafe { __exr_open(c.as_ptr(), 0, 0) };
     if fd < 0 {
         return Err(IoError::last_os_error());
@@ -7966,7 +7973,7 @@ pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
 }
 
 pub fn __exr_fs_write<P, C>(path: P, contents: C) -> Result<(), IoError> {
-    let c = __exr_c_path::<()>(path.__as_bytes());
+    let c = __exr_checked_fs_path(path.__as_bytes())?;
     // O_WRONLY | O_CREAT | O_TRUNC, 0o666
     let fd = unsafe { __exr_open(c.as_ptr(), 0x241, 0o666) };
     if fd < 0 {
@@ -9708,7 +9715,7 @@ pub fn __exr_fs_read_link<P>(path: P) -> Result<PathBuf, IoError> {
 }
 
 pub fn __exr_fs_remove_file<P>(path: P) -> Result<(), IoError> {
-    let c = __exr_c_path::<()>(path.__as_bytes());
+    let c = __exr_checked_fs_path(path.__as_bytes())?;
     if unsafe { __exr_unlink(c.as_ptr()) } != 0 {
         return Err(IoError::last_os_error());
     }
@@ -9731,6 +9738,51 @@ pub fn __exr_fs_rename<P, Q>(from: P, to: Q) -> Result<(), IoError> {
         return Err(IoError::last_os_error());
     }
     Ok(())
+}
+
+unsafe extern "C" {
+    #[link_name = "link"]
+    fn __exr_link(from: *const u8, to: *const u8) -> i32;
+    #[link_name = "symlink"]
+    fn __exr_symlink(from: *const u8, to: *const u8) -> i32;
+    #[link_name = "realpath"]
+    fn __exr_realpath(path: *const u8, resolved: *mut u8) -> *mut u8;
+}
+
+pub fn __core_hard_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
+    let from = __exr_checked_fs_path(from.__as_bytes())?;
+    let to = __exr_checked_fs_path(to.__as_bytes())?;
+    if unsafe { __exr_link(from.as_ptr(), to.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_soft_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
+    let from = __exr_checked_fs_path(from.__as_bytes())?;
+    let to = __exr_checked_fs_path(to.__as_bytes())?;
+    if unsafe { __exr_symlink(from.as_ptr(), to.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_canonicalize<P>(path: P) -> Result<PathBuf, IoError> {
+    let c = __exr_checked_fs_path(path.__as_bytes())?;
+    let resolved = unsafe { __exr_realpath(c.as_ptr(), core::ptr::null_mut::<u8>()) };
+    if resolved.is_null() {
+        return Err(IoError::last_os_error());
+    }
+    let mut length = 0;
+    while unsafe { *resolved.add(length) } != 0 {
+        length += 1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(resolved, length) }.to_vec();
+    unsafe { __exr_free(resolved); }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(PathBuf { s }),
+        Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+    }
 }
 
 pub fn __exr_env_var_os<K>(key: K) -> Option<String> {
@@ -25298,7 +25350,11 @@ pub fn __core_create_dir<P>(path: P) -> Result<(), IoError> {
 
 // `fs::create_dir_all(p)`: its parents first; a directory there already is no error
 pub fn __core_create_dir_all<P>(path: P) -> Result<(), IoError> {
-    let t = __exr_name_string::<()>(path.__as_bytes());
+    let bytes = path.__as_bytes();
+    if __exr_has_nul::<()>(bytes) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let t = __exr_name_string::<()>(bytes);
     let p = t.trim_end_matches('/');
     if p.is_empty() || p == "." {
         return Ok(());

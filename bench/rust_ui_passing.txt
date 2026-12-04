@@ -7935,6 +7935,7 @@ run-pass	statics/static-recursive.rs
 compile-fail	statics/uninhabited-static.rs
 compile-fail	statics/unsized-static-without-body-index-141804.rs
 compile-fail	statics/unsizing-wfcheck-issue-127299.rs
+run-pass	std/fs-nul-byte-paths.rs
 run-pass	std/issue-3563-3.rs
 run-pass	std/park-timeout-wakeup-59020.rs
 run-pass	std/stdio-from.rs
