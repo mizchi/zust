@@ -1,1 +1,1 @@
-[{"pr": 803, "title": "Reject fixed export symbols on generic functions", "head": "codex/reject-fixed-symbols-on-generics", "base": "main", "draft": false, "commit": "225b66a1", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 804, "title": "Gate rustc_unroll on loop statements", "head": "codex/gate-rustc-unroll-on-loops", "base": "main", "draft": false, "commit": "bd30271c", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
