@@ -708,8 +708,32 @@ fn check_impl_ret(sig: &PSig, owner: Option<&Owner>) -> R<()> {
     }
     for b in bs {
         let Bound::Trait(_, p) = b else { continue };
-        let Some(s) = p.segs.last().filter(|s| s.name == "use" && p.segs.len() == 1) else { continue };
+        let Some(s) = p.segs.last().filter(|s| s.name == "use" && p.segs.len() == 1 && !p.global) else { continue };
+        let report = |message: String| {
+            if p.pos.line != 0 { format!("{}:{}: {message}", p.pos.line, p.pos.col + 1) } else { message }
+        };
+        let mut captured = Vec::with_capacity(s.args.len());
+        let mut seen_non_lifetime = false;
         for a in &s.args {
+            let name = match a {
+                crate::parse::GArg::Lifetime(l) => {
+                    if seen_non_lifetime {
+                        return Err(report(format!("lifetime parameter `{l}` must be listed before non-lifetime parameters")));
+                    }
+                    l
+                }
+                crate::parse::GArg::Ty(PTy::Path(None, q))
+                    if !q.global && matches!(q.segs.as_slice(), [s] if s.args.is_empty() && s.fn_args.is_none()) =>
+                {
+                    seen_non_lifetime = true;
+                    &q.segs[0].name
+                }
+                _ => return Err(report("expected a lifetime, type or const parameter in `use<...>`".into())),
+            };
+            if captured.contains(&name.as_str()) {
+                return Err(report(format!("cannot capture parameter `{name}` twice")));
+            }
+            captured.push(name.as_str());
             match a {
                 crate::parse::GArg::Lifetime(l) if l == "'_" => {
                     // (fine when an argument has an elided lifetime for it to name, or the arguments name one
@@ -744,6 +768,28 @@ fn check_impl_ret(sig: &PSig, owner: Option<&Owner>) -> R<()> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for param in &sig.generics.params {
+            let (name, kind) = match param {
+                GParam::Ty(name, ..) => (name, "type"),
+                GParam::Const(name, ..) => (name, "const"),
+                GParam::Lifetime(_) => continue,
+            };
+            if !captured.contains(&name.as_str()) {
+                return Err(report(format!("`impl Trait` must mention all {kind} parameters in scope")));
+            }
+        }
+        if let Some(owner) = owner {
+            for (name, bounds) in &owner.generics {
+                if name.starts_with('#') || captured.contains(&name.as_str()) {
+                    continue;
+                }
+                if name == "Self" {
+                    return Err(report("`impl Trait` must mention the `Self` type of the trait".into()));
+                }
+                let kind = if bounds.iter().any(|b| b == CONST_GENERIC) { "const" } else { "type" };
+                return Err(report(format!("`impl Trait` must mention all {kind} parameters in scope")));
             }
         }
     }
