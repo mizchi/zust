@@ -448,7 +448,7 @@ name = "zust-ir"
 version = "0.1.0"
 
 [[package]]
-name = "zust-rvspike"
+name = "zust-ncspike"
 version = "0.0.0"
 dependencies = [
  "cranelift-codegen",

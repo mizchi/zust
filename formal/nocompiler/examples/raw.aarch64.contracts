@@ -1,0 +1,18 @@
+# Contracts for examples/raw.rs compiled for AArch64 (see slices.riscv64.contracts for the format, and
+# slices.aarch64.contracts for why there is no `out`).
+
+fn sum_raw [ρ, n]
+  in     x0: int(ρ), x1: u64(n)
+  borrow ρ ↦ bytes[8n] ro
+  where  n < 2^60, 8 ∣ ρ
+  stack  0
+inv .Loc inv [k] x4: u64(k), x9: int(ρ) where 0 ≤ k ≤ n decreases n − k
+expect sum_raw checked
+
+fn sum_raw_oob [ρ, n]
+  in     x0: int(ρ), x1: u64(n)
+  borrow ρ ↦ bytes[8n] ro
+  where  n < 2^60, 8 ∣ ρ
+  stack  0
+inv .Loc inv [k] x4: u64(k), x9: int(ρ) where 0 ≤ k ≤ n + 1 decreases n + 1 − k
+expect sum_raw_oob reject mem-bounds

@@ -1,4 +1,5 @@
-# Contracts for examples/slices.rs, in NoCompiler's typed-assembly syntax (docs/typed/syntax.md there).
+# Contracts for examples/slices.rs compiled for riscv64, in NoCompiler's typed-assembly syntax (docs/typed/syntax.md
+# there).
 # `fn NAME` starts a function's signature (the lines up to the next `fn`, `inv` or `expect`);
 # `inv LABEL ANNOTATION` puts `#: ANNOTATION` after the skeleton's label LABEL (a loop head; its name is the
 # function's name and the offset, so it moves when the code does: run.sh fails if the label is gone);

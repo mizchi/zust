@@ -212,3 +212,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-02 | [Region (lifetime) checking, part 112: implied bounds of projection results, early-bound lifetimes of fn items (higher-ranked bounds, 70)](2026-12-02-05-region-check-112.md) |
 | 2026-12-02 | [Region (lifetime) checking, part 113: a closure that stores its parameter in a capture (higher-ranked bounds, 71)](2026-12-02-06-region-check-113.md) |
 | 2026-12-04 | [NoCompiler: checking zustc's RV64 code for memory safety (spike)](2026-12-04-01-nocompiler-spike.md) |
+| 2026-12-04 | [NoCompiler on AArch64: zustc's AArch64 code, and what a macOS port would need](2026-12-04-02-nocompiler-aarch64.md) |

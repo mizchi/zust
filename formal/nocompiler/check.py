@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Checks the functions of one RV64 object (from zust-rvspike) against a contracts file with NoCompiler.
+"""Checks the functions of one object (from zust-ncspike) against a contracts file with NoCompiler.
 
-usage: check.py <nocompiler> <outdir> <file.contracts>
+usage: check.py <nocompiler> <aarch64|riscv64> <outdir> <file.contracts>
 
 For each `expect NAME VERDICT`: `safe skeleton` writes the function as text, the signature and loop invariants
 of the contracts file are added as `#:` lines, and `safe check` gives the verdict. A checked function's text is
 then tied to the object's bytes with `safe verify-text`.
 
-Callees: a call to a zustc function followed by `nop; jal ra, __zust_trap` is a panic path (zustc reports the
-panic, then traps), so that callee gets the contract `where false` on exit (it ends the path), as NoCompiler's
+Callees: a call to a zustc function followed by the call of `__zust_trap` (nops between) is a panic path (zustc
+reports the panic, then traps), so that callee gets the contract `where false` on exit (it ends the path), as NoCompiler's
 Rust frontend assumes of rustc's `noreturn` panics. This is an assumption, not checked. Any other call has no
 contract, so NoCompiler rejects it (`call-sig`).
 """
 import re, subprocess, sys
 
-NORETURN = "#: extern fn {} [] out a0: int where false stack 64"
+NORETURN = "#: extern fn {} [] out {}: int where false stack 64"
+# per target: the comment that ends an instruction line, a call, a nop, the result register
+TARGETS = {
+    "riscv64": ("#", r"call\s+(\w+)|jal\s+ra,\s*(\w+)", r"addi\s+zero,\s*zero,\s*0|nop", "a0"),
+    "aarch64": ("//", r"bl\s+(\w+)", r"nop", "x0"),
+}
 
 
 def parse(path):
@@ -42,15 +47,12 @@ def parse(path):
     return sigs, invs, expects
 
 
-def panic_callees(lines):
-    ins = [l.split("#")[0].strip() for l in lines]
-    ins = [l for l in ins if l and not l.endswith(":") and not l.startswith(".")]
-    out = set()
-    for a, b, c in zip(ins, ins[1:], ins[2:]):
-        m = re.fullmatch(r"call\s+(zust_\w+)", a)
-        if m and re.fullmatch(r"addi\s+zero,\s*zero,\s*0", b) and re.fullmatch(r"jal\s+ra,\s*__zust_trap", c):
-            out.add(m.group(1))
-    return sorted(out)
+def panic_callees(lines, target):
+    comment, call, nop, _ = TARGETS[target]
+    ins = [l.split(comment)[0].strip() for l in lines]
+    ins = [l for l in ins if l and not l.endswith(":") and not l.startswith(".") and not re.fullmatch(nop, l)]
+    callee = lambda l: (m := re.fullmatch(call, l)) and (m.group(1) or m.group(m.lastindex))
+    return sorted({callee(a) for a, b in zip(ins, ins[1:]) if (callee(a) or "").startswith("zust_") and callee(b) == "__zust_trap"})
 
 
 def run(*args):
@@ -59,14 +61,14 @@ def run(*args):
 
 
 def main():
-    nc, outdir, contracts = sys.argv[1:4]
+    nc, target, outdir, contracts = sys.argv[1:5]
     sigs, invs, expects = parse(contracts)
-    obj = f"{outdir}/rv64.o"
+    obj = f"{outdir}/{target}.o"
     fail = False
     for name, want in expects:
         rc, text = run(nc, "safe", "skeleton", "--function", name, obj)
         if rc != 0:
-            print(f"FAIL {name}: skeleton: {text.strip()}")
+            print(f"FAIL {target} {name}: skeleton: {text.strip()}")
             fail = True
             continue
         lines = text.splitlines()
@@ -78,11 +80,11 @@ def main():
                     body.append(f"#: {ann}")
         missing = [lb for lb, _ in invs.get(name, []) if f"{lb}:" not in lines]
         if missing:
-            print(f"FAIL {name}: the skeleton has no label {', '.join(missing)} (the code moved: update the contracts)")
+            print(f"FAIL {target} {name}: the skeleton has no label {', '.join(missing)} (the code moved: update the contracts)")
             fail = True
             continue
         head = ["#: " + l for l in sigs[name]]
-        externs = [NORETURN.format(c) for c in panic_callees(lines) + ["__zust_trap"]]
+        externs = [NORETURN.format(c, TARGETS[target][3]) for c in panic_callees(lines, target) + ["__zust_trap"]]
         path = f"{outdir}/{name}.s"
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(externs + head + body) + "\n")
@@ -91,17 +93,17 @@ def main():
         out = out.strip()
         first = out.splitlines()[0] if out else ""
         if got != want:
-            print(f"FAIL {name}: expected {' '.join(want)}, got {' '.join(got)}\n{out}")
+            print(f"FAIL {target} {name}: expected {' '.join(want)}, got {' '.join(got)}\n{out}")
             fail = True
             continue
         if got == ["checked"]:
             rc, vt = run(nc, "safe", "verify-text", path, obj)
             if rc != 0:
-                print(f"FAIL {name}: verify-text: {vt.strip()}")
+                print(f"FAIL {target} {name}: verify-text: {vt.strip()}")
                 fail = True
                 continue
             first += "; " + vt.strip().splitlines()[-1].split(": ", 1)[-1]
-        print(f"ok   {name} ({' '.join(want)}): {first}")
+        print(f"ok   {target} {name} ({' '.join(want)}): {first}")
     sys.exit(1 if fail else 0)
 
 

@@ -1,5 +1,5 @@
 [package]
-name = "zust-rvspike"
+name = "zust-ncspike"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -13,6 +13,6 @@ build = "build.rs"
 zustc = { path = "../../.." }
 minclif = { path = "../../../crates/minclif" }
 zust-clif = { path = "../../../crates/clif" }
-cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "riscv64"] }
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "riscv64", "arm64"] }
 cranelift-frontend = "0.137"
 object = { version = "0.36", default-features = false, features = ["std", "read_core", "elf", "write"] }

@@ -1,5 +1,6 @@
-//! Copies zustc's Cranelift backend (crates/clif/src/lib.rs and simd.rs) into `$OUT_DIR`, retargeted to riscv64, so
-//! the RV64 code is made from the same minclif recording by the same lowering, not from a copy of it. Each edit must
+//! Copies zustc's Cranelift backend (crates/clif/src/lib.rs and simd.rs) into `$OUT_DIR`, retargeted (the ISA is
+//! `crate::isa_name()`: riscv64 or aarch64), so
+//! the RV64 / AArch64 code is made from the same minclif recording by the same lowering, not from a copy of it. Each edit must
 //! apply exactly once; the build fails if the backend changed under it.
 
 const LIB: &str = "../../../crates/clif/src/lib.rs";
@@ -21,11 +22,13 @@ fn main() {
     let mut lib = plain(&std::fs::read_to_string(LIB).expect(LIB));
     let mut simd = plain(&std::fs::read_to_string(SIMD).expect(SIMD));
     edit(&mut lib, "mod simd;", "mod simd { include!(concat!(env!(\"OUT_DIR\"), \"/simd.rs\")); }");
-    // (the ISA: riscv64 with Cranelift's defaults (RV64GC less C: no compressed instructions), for NoCompiler's RV64IM)
+    // (the ISA: Cranelift's defaults for it; riscv64's are RV64GC less C (no compressed instructions), as NoCompiler's
+    // RV64IM wants)
     let a = lib.find("    let mut ib = cranelift_native::builder().unwrap();").expect("cranelift_native::builder");
     let b = lib.find("    ib.finish(settings::Flags::new(f)).unwrap()").expect("ib.finish");
-    lib.replace_range(a..b, "    let ib = cranelift_codegen::isa::lookup_by_name(\"riscv64\").unwrap();\n");
-    // (relocations: ELF RISC-V kinds; a label (the auipc a %pcrel_lo refers to) by its offset, after a \u{7} mark)
+    lib.replace_range(a..b, "    let ib = cranelift_codegen::isa::lookup_by_name(crate::isa_name()).unwrap();\n");
+    // (relocations: their ELF kinds (RISC-V's, AArch64's); a label (the auipc a %pcrel_lo refers to) by its offset,
+    // after a \u{7} mark)
     edit(&mut lib, "            CReloc::X86CallPLTRel4 | CReloc::X86CallPCRel4 => 4,
             CReloc::X86GOTPCRel4 => 9,
             CReloc::X86PCRel4 => 2,
@@ -33,7 +36,12 @@ fn main() {
             CReloc::RiscvGotHi20 => 20,
             CReloc::RiscvPCRelHi20 => 23,
             CReloc::RiscvPCRelLo12I => 24,
-            CReloc::Abs8 => 2,");
+            CReloc::Arm64Call => 283,
+            CReloc::Aarch64AdrPrelPgHi21 => 275,
+            CReloc::Aarch64AddAbsLo12Nc => 277,
+            CReloc::Aarch64AdrGotPage21 => 311,
+            CReloc::Aarch64Ld64GotLo12Nc => 312,
+            CReloc::Abs8 => if crate::isa_name() == \"aarch64\" { 257 } else { 2 },");
     edit(&mut lib, "            ref t => return Err(format!(\"cranelift: unsupported reloc target {t:?}\")),",
         "            RelocTarget::Label(l) => format!(\"\\u{7}L{}\", l.as_offset()),\n            ref t => return Err(format!(\"cranelift: unsupported reloc target {t:?}\")),");
     // (the x86 trampoline that sets al before a variadic call does not apply)
