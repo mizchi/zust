@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Compile Rust to WebAssembly with zustc in your browser.">
-  <title>zust Playground</title>
+  <title>Zust(Rust) Playground</title>
   <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./monaco/editor.css">
   <link rel="stylesheet" href="./playground.css">
   <script type="module" src="./app.mjs"></script>
 </head>
@@ -18,13 +19,14 @@
   </header>
   <main class="wrap playground">
     <div class="intro">
-      <h1>Rust Playground</h1>
+      <h1>Zust(Rust) Playground</h1>
       <p>Compile and run a single Rust file with zustc in your browser.</p>
     </div>
     <div class="workspace">
       <section class="pane editor" aria-labelledby="source-title">
         <div class="pane-bar">
-          <h2 id="source-title"><label for="source">main.rs</label></h2>
+          <h2 id="source-title">main.rs</h2>
+          <span id="diagnostics" role="status">Checking…</span>
           <select id="example" aria-label="Load an example">
             <option value="">Examples</option>
             <option value="hello">Hello, Wasm</option>
@@ -32,9 +34,7 @@
             <option value="error">Type error</option>
           </select>
         </div>
-        <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off">fn main() {
-    println!("Hello from zust!");
-}</textarea>
+        <div id="source"></div>
         <div class="pane-footer">
           <button id="run" type="button" title="Ctrl or Command + Enter">Run</button>
           <button id="stop" type="button" disabled>Stop</button>
