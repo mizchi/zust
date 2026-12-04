@@ -6142,7 +6142,7 @@ fn lint_forbid_group(name: &str) -> Option<&'static str> {
         | "unused_parens" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
-        | "bare_trait_objects" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
+        | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
         | "unused" | "nonstandard_style" | "warnings" => Some(""),
         _ => None,
     }
@@ -6151,6 +6151,7 @@ fn lint_forbid_group(name: &str) -> Option<&'static str> {
 /// An explicit forbid of a lint applies when a lower level names it directly or
 /// through one of its lint groups. The `warnings` group has separate rules.
 fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
+    let name = if name == "bad_style" { "nonstandard_style" } else { name };
     lint_forbid_group(name).is_some()
         && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
 }

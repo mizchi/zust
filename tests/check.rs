@@ -5849,6 +5849,16 @@ fn an_explicit_crate_forbid_applies_to_active_item_lint_levels() {
             2,
             "allow(unused) incompatible with previous forbid (E0453)",
         ),
+        (
+            "#![forbid(overflowing_literals)]\n#[allow(overflowing_literals)]\nfn main() {}\n",
+            2,
+            "allow(overflowing_literals) incompatible with previous forbid (E0453)",
+        ),
+        (
+            "#![forbid(non_snake_case)]\n#[allow(bad_style)]\nfn main() {}\n",
+            2,
+            "allow(bad_style) incompatible with previous forbid (E0453)",
+        ),
     ] {
         let errors = check(source);
         assert!(errors.iter().any(|diagnostic| diagnostic.line == line && diagnostic.msg == message), "{errors:?}");
