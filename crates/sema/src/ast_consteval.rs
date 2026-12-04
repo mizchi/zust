@@ -487,6 +487,29 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let Expr::Path(None, p) = &**f else {
                         return Err("unsupported constant".to_string());
                     };
+                    let standard_path = match p.segs.as_slice() {
+                        [_, _] => !p.global,
+                        [root, module, _, _] => matches!(root.name.as_str(), "core" | "std") && module.name == "any",
+                        _ => false,
+                    };
+                    if standard_path
+                        && let [.., owner, method] = p.segs.as_slice()
+                        && method.name == "of"
+                        && matches!(owner.name.as_str(), "TypeId" | "__p_TypeId")
+                        && prog.struct_index.get(&owner.name) == Some(&sid)
+                        && prog.struct_item.get(sid as usize).is_some_and(|&i| i >= prog.prelude_from)
+                    {
+                        let [crate::parse::GArg::Ty(argument)] = method.args.as_slice() else {
+                            return Err("TypeId::of requires one type argument".to_string());
+                        };
+                        if !args.is_empty() {
+                            return Err("TypeId::of takes no value arguments".to_string());
+                        }
+                        let t = prog.resolve(&crate::ast_types::tysyn(argument, None)?)?;
+                        let (_, _, field_offset) = sd.fields.first().ok_or("missing TypeId payload")?;
+                        put_int(v, off + field_offset, Ty::U64.bits() / 8, i128::from(prog.type_id_bits(t)));
+                        return Ok(());
+                    }
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     // (only a constructor of this struct: a call of a const fn (`static C: (f64, u8) = m();`) is
                     // not one, and its fields are not its arguments)

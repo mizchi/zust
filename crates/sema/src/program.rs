@@ -786,6 +786,9 @@ pub struct Program {
     pub fn_traits: bool,
     /// The crate enables the `const_trait_impl` feature.
     pub const_trait_impl: bool,
+    /// The crate enables loops and the question-mark operator in const contexts.
+    pub const_for: bool,
+    pub const_try: bool,
     /// `#[allow(dangerous_implicit_autorefs)]` (or warn / expect) somewhere in the program: the deny lint is not an error
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
@@ -2092,6 +2095,8 @@ impl Program {
             imported_variants: vec![],
             fn_traits: false,
             const_trait_impl: false,
+            const_for: false,
+            const_try: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
             deny_late_bound_args: false,
@@ -11648,13 +11653,15 @@ impl Program {
         }
     }
 
-    /// A type's identity as a key (`TypeId::of`): its structural hash (`hash_ty`, which memoizes instances), not
-    /// its display name: a program's `struct v128` is not `__m128i`, at any depth (`&v128`, `(v128,)`,
-    /// `Option<v128>`), and a deeply nested instance's key stays fixed-size
-    pub fn type_key(&self, t: Ty) -> String {
-        let mut h = KeyHasher::new();
-        self.hash_ty(t, &mut h);
-        format!("{:032x}", h.finish())
+    /// The payload of `TypeId::of::<T>()`, based on the type's structural identity.
+    pub fn type_id_bits(&self, t: Ty) -> u64 {
+        let mut structural = KeyHasher::new();
+        self.hash_ty(t, &mut structural);
+        let mut bits = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in format!("{:032x}", structural.finish()).bytes() {
+            bits = (bits ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        bits
     }
 
     /// For cache keys: hashes a type (a struct by its deep hash)
