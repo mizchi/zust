@@ -2005,12 +2005,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
-    if need.contains("len")
+    let btree_into_len = need.contains("len")
         && (btree_map || need.contains("BTreeMap"))
-        && ["into_iter", "into_keys", "into_values", "__BtIntoKeys", "__BtIntoValues"].iter().any(|name| need.contains(name))
-    {
-        need.insert("ExactSizeIterator");
-    }
+        && ["into_iter", "into_keys", "into_values", "__BtIntoKeys", "__BtIntoValues"].iter().any(|name| need.contains(name));
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with
     //  dst: &mut [T] is its `.iter_mut()`)
     if need.contains("zip") || need.contains("chain") {
@@ -2704,6 +2701,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             range_len = true;
         }
     }
+    // Owning BTreeMap iterators also implement ExactSizeIterator through adapters such as Map. Selecting
+    // those impls for an implicit `len` call does not require the independent range implementations.
+    let btree_len_only = btree_into_len && !need.contains("ExactSizeIterator");
+    if btree_len_only {
+        need.insert("ExactSizeIterator");
+    }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
@@ -3229,8 +3232,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if chosen[i] || matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
                 continue;
             }
+            // The implicitly selected ExactSizeIterator impls all define `len`. Its default uses
+            // Iterator's declaration of `size_hint`, even if the program needs no iterator's override.
+            let hint_declaration = btree_len_only && matches!(it.kind, ItemKind::TraitMember(_))
+                && name.as_deref() == Some("size_hint");
             // (most items are wanted only by their name: one lookup decides them before the gates below)
-            if !by_more_than_name(i) && !name.as_deref().is_some_and(|n| need.contains(n)) {
+            if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
                 continue;
             }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,
@@ -3278,7 +3285,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // (impls such as `impl Read for &[u8]` also only when the trait's name is needed)
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
-                    if !need.contains(tn) && !(tn == "__range_len" && need.contains("ExactSizeIterator")) {
+                    let wanted = need.contains(tn)
+                        || (tn == "__range_len" && !btree_len_only && need.contains("ExactSizeIterator"));
+                    if !wanted {
                         continue;
                     }
                 }
@@ -3405,7 +3414,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     _ => false,
                 };
             // A variant name (Some and so on) needs its enum
-            let wanted = err_impl || drop_member || match name {
+            let wanted = err_impl || drop_member || hint_declaration || match name {
                 Some(n) => need.contains(*n),
                 None => false,
             } || (name.as_deref() == Some("Option")
@@ -3426,7 +3435,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if wanted {
                 chosen[i] = true;
                 changed = true;
+                let declaration_only = btree_len_only && !need.contains("size_hint")
+                    && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
+                        if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
                 add_idents(&mut need, it.idents);
+                if declaration_only {
+                    need.remove("size_hint");
+                }
                 if let ItemKind::ImplMember(h) | ItemKind::TraitMember(h) = it.kind {
                     if !chosen[h as usize] {
                         chosen[h as usize] = true;

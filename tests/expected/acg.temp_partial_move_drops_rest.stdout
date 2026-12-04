@@ -28,9 +28,9 @@ drop 91
 drop 100
 10
 drop 101
-borrowed 111
-drop 110
+moved 110, borrowed 111
 leave ref
+drop 110
 drop 111
 drop 120
 drop 121

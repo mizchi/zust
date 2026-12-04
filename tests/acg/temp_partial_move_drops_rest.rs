@@ -76,8 +76,7 @@ fn main() {
     }
     {
         let (moved, ref borrowed) = tup(110);
-        println!("borrowed {}", borrowed.0);
-        drop(moved);
+        println!("moved {}, borrowed {}", moved.0, borrowed.0);
         println!("leave ref");
     }
     let _ = (

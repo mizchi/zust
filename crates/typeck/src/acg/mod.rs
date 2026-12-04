@@ -3707,10 +3707,12 @@ impl Cx<'_> {
                     self.bk_bind_begin();
                     // (the pattern's position, after the `let`, where an error of a `x @ sub` in it is reported)
                     let ap0 = std::mem::replace(&mut self.at_pat_at, Some(Sp { line: let_at.line, col: let_at.col + 4 }).filter(|s| s.line != 0));
+                    let owned_before_pattern = self.owned.len();
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.at_pat_at = ap0;
                     self.bk_bind_end();
                     r?;
+                    let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
                     }
@@ -3741,6 +3743,7 @@ impl Cx<'_> {
                     }
                     // (as for a plain let: what the bindings may borrow (a `ref` binding, a reference in the value)
                     // lives to the end of the block, the rest is dropped here: `let (n, _) = (c.borrow().len(), 0);`)
+                    let before_extension = self.owned.len();
                     if extends_temps(init) || self.bk_ty(place.ty()).1 {
                         self.extend_temps(t0);
                     } else if format!("{pat:?}").contains("Ident(true") {
@@ -3749,6 +3752,12 @@ impl Cx<'_> {
                         self.extend_value_temp(t0, value_flag, remainder_start);
                     } else {
                         self.drop_temps(t0);
+                    }
+                    // Extended initializer temporaries outlive the pattern bindings. Their owners
+                    // must precede the binding owners because scope exit walks this list in reverse.
+                    let extended = self.owned.len() - before_extension;
+                    if extended != 0 && binding_owners != 0 {
+                        self.owned[before_extension - binding_owners..].rotate_right(extended);
                     }
                 }
                 Stmt::Let(Pat::Wild, ann_ty, init, None, let_at) => {
