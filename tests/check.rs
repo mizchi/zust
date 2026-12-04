@@ -326,16 +326,17 @@ impl Deref for Num {
     type Target = i32;
     fn deref(&self) -> &i32 { &self.0 }
 }
-const BAD: &i32 = &Num(7);
-fn main() {}
+const BAD: &i32 =
+    &Num(7);
+fn main() { assert_eq!(*BAD, 7); }
 "#;
     let feature = format!("#![feature(const_trait_impl)]\n{source}");
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     session.keep_for_edits();
     for (source, line, code) in [
-        (source, 7, "(E0015)"),
-        (&feature, 8, "(E0277)"),
-        (source, 7, "(E0015)"),
+        (source, 8, "(E0015)"),
+        (&feature, 9, "(E0277)"),
+        (source, 8, "(E0015)"),
     ] {
         let diagnostics = session.check(source);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");

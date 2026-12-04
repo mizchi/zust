@@ -15287,6 +15287,7 @@ impl Session {
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         collect_const_errors(&a, src, &mut errs);
+        merge_const_call_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
@@ -15417,6 +15418,54 @@ fn place_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef, msg:
         return format!("{written}:1: in constant `{}`: {msg}", c.name);
     }
     unhoist_err(a, format!("{line}:1: in constant `{}`: {msg}", c.name))
+}
+
+fn wrapped_const_call_error<'a>(e: &'a str, a: &Analysis, src: &str) -> Option<(usize, usize, usize, &'a str)> {
+    let (name, raw) = e.strip_prefix("0:1: in constant `")?.split_once("`: ")?;
+    let mut msg = raw;
+    while let Some((pos, text)) = msg.split_once(": ") {
+        let Some((line, col)) = pos.split_once(':') else { break };
+        if line.parse::<usize>().is_err() || col.parse::<usize>().is_err() {
+            break;
+        }
+        msg = text;
+    }
+    let const_call = msg.starts_with("cannot call non-const method ")
+        || msg.starts_with("cannot call non-const associated function ")
+        || msg.starts_with("cannot perform non-const deref coercion")
+        || msg.starts_with("the trait bound ") && msg.contains(": const Deref");
+    if !const_call {
+        return None;
+    }
+    let c = &a.prog.consts[*a.prog.const_index.get(name)? as usize];
+    let eq = const_init_eq(src, name, Some(a.items[c.item as usize].line), Some(&c.expr))?;
+    let start = skip_space(src.as_bytes(), eq + 1);
+    let end = scope_end(src.as_bytes(), start);
+    let pos = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
+    let last = pos.line as usize + src[start..end].matches('\n').count();
+    Some((pos.line as usize, pos.col as usize + 1, last, msg))
+}
+
+/// Prefer a probe's diagnostic at the initializer when lowering a use also produced a locationless error.
+fn merge_const_call_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+    let mut index = 0;
+    while index < errors.len() {
+        let Some((line, init_col, last, msg)) = wrapped_const_call_error(&errors[index], a, src) else {
+            index += 1;
+            continue;
+        };
+        let found_probe = errors.iter().filter_map(|e| e.strip_suffix(msg)).filter_map(|pos| pos.strip_suffix(": ")).any(|pos| {
+            let Some((l, c)) = pos.split_once(':') else { return false };
+            let (Ok(l), Ok(c)) = (l.parse::<usize>(), c.parse::<usize>()) else { return false };
+            (line..=last).contains(&l) && (l > line || c >= init_col)
+        });
+        if found_probe {
+            errors.remove(index);
+        } else {
+            errors[index] = format!("{line}:{init_col}: {msg}");
+            index += 1;
+        }
+    }
 }
 
 /// An error of a constant's evaluation that has no place (`0:1: in constant `X`: overflow in constant`): at the line
