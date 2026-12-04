@@ -20085,14 +20085,18 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
     }
     let user_sums = &sums[..user.min(sums.len()).min(items.len())];
     // (an item's written types, in order: its fns' signatures, its fields, its impl header)
-    fn sig_tys(sm: &Summary) -> impl Iterator<Item = &TySyn> {
+    fn sig_tys(sm: &Summary) -> impl Iterator<Item = (&TySyn, Option<(Option<usize>, usize)>)> {
         sm.fns
             .iter()
             .flat_map(|(_, sig)| sig.params.iter().chain(std::iter::once(&sig.ret)))
-            .chain(sm.structs.iter().flat_map(|(_, fs)| fs.iter().map(|f| &f.1)))
-            .chain(sm.enums.iter().flat_map(|(_, vs)| vs.iter().flat_map(|x| x.fields.iter().map(|f| &f.1))))
-            .chain(sm.impl_self_ty.iter())
-            .chain(sm.impl_trait_args.iter())
+            .map(|ty| (ty, None))
+            .chain(sm.structs.iter().flat_map(|(_, fs)| {
+                fs.iter().enumerate().map(|(field, f)| (&f.1, Some((None, field))))
+            }))
+            .chain(sm.enums.iter().flat_map(|(_, vs)| vs.iter().enumerate().flat_map(|(variant, v)| {
+                v.fields.iter().enumerate().map(move |(field, f)| (&f.1, Some((Some(variant), field))))
+            })))
+            .chain(sm.impl_self_ty.iter().chain(sm.impl_trait_args.iter()).map(|ty| (ty, None)))
     }
     // (a field that must be Sized (a variant's, a struct's before the last) of a type that is not, or (`param`) of a
     // parameter of the item's, which is one when the item says `?Sized` for it)
@@ -20199,12 +20203,16 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
                 }
             }
         }
-        for t in sig_tys(sm) {
+        for (t, field) in sig_tys(sm) {
             if !may(t) {
                 continue;
             }
             if let Some((outer, x)) = find(t, &needs_sized) {
-                let pos = outer.map_or_else(|| format!("{}:1", it.line), |o| at(o));
+                let pos = outer.map_or_else(|| {
+                    let (line, col) = field.and_then(|(variant, index)| field_pos(text, variant.is_some(), variant.unwrap_or_default(), index))
+                        .unwrap_or_default();
+                    format!("{}:{}", it.line + line, col + 1)
+                }, |o| at(o));
                 return Some(format!("{pos}: {}", msg(x)));
             }
         }
@@ -20288,6 +20296,18 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
     // every summary for each impl was quadratic in a program of many impls)
     let mut decl_of: Option<FxMap<&str, usize>> = None;
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if items[ii].kind == ItemKind::Normal {
+            // A standalone constant or static stores a value of its declared type.
+            let storage = sm.consts.iter().map(|(_, ty, _)| ty)
+                .chain(sm.statics.iter().map(|(_, ty, _, _)| ty));
+            for ty in storage {
+                let Ok(ty) = prog.resolve(ty) else { continue };
+                let bad = if prog.maybe_unsized(ty) { Some(ty) } else { prog.sized_wf(ty, 0) };
+                if let Some(b) = bad {
+                    return Some(format!("{}:1: {}", items[ii].line, size_msg(b, &[])));
+                }
+            }
+        }
         // (an impl's self type and trait arguments: `impl Foo for Option<[u8]>`)
         if let Some(st) = &sm.impl_self_ty {
             if matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
