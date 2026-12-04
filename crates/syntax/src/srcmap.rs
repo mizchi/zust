@@ -764,7 +764,31 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
             }) {
                 cfg_test = true;
             }
-            if let Some(r) = a.strip_prefix("path") {
+            // (`#[cfg_attr(p, path = "x.rs")]` the cfg pass left, in a macro call's arguments: the path when p holds.
+            // mio's `cfg_os_poll! { #[cfg_attr(all(..), path = "selector/epoll.rs")] .. mod selector; }`, one
+            // attribute for each selector)
+            let held = a.strip_prefix("cfg_attr").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')')).and_then(|inner| {
+                let inner = crate::cfg::blank_comments(inner);
+                let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+                let at = inner.char_indices().find_map(|(i, c)| {
+                    if in_str {
+                        in_str = c != '"' || esc;
+                        esc = c == '\\' && !esc;
+                        return None;
+                    }
+                    match c {
+                        '"' => in_str = true,
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => return Some(i),
+                        _ => {}
+                    }
+                    None
+                })?;
+                let (pred, rest) = (inner[..at].trim(), inner[at + 1..].trim());
+                (crate::cfg::cfg_check(pred).is_ok() && crate::cfg::cfg_holds(pred, cfg)).then(|| rest.to_string())
+            });
+            if let Some(r) = held.as_deref().unwrap_or(a).strip_prefix("path") {
                 if let (Some(i), Some(j)) = (r.find('"'), r.rfind('"')) {
                     if j > i {
                         path_attr = Some(r[i + 1..j].to_string());
@@ -1004,6 +1028,16 @@ mod circular_tests {
     fn false_cfg_in_macro_args_is_not_read() {
         let main = "macro_rules! wrap { ($($i:item)*) => { $( #[cfg(not(nothing_set))] $i )* } }\nwrap! {\n    #[cfg(any(nothing_set, all(unix, also_not)))]\n    mod fancy;\n    #[cfg(/* not in a normal build */ test)]\n    mod missing;\n    mod plain;\n}\nfn main() {}\n";
         let dir = tmp_crate("cfg_macro_args", &[("main.rs", main), ("plain.rs", "pub fn plain_fn() {}\n"), ("fancy.rs", "pub fn fancy_fn() {}\n")]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("plain_fn"), "{src}");
+        assert!(!src.contains("fancy_fn"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_attr_path_in_macro_args_picks_the_held_one() {
+        let main = "macro_rules! wrap { ($($i:item)*) => { $( $i )* } }\nwrap! {\n    #[cfg_attr(all(nothing_set, unix), path = \"sel/fancy.rs\")]\n    #[cfg_attr(not(nothing_set), path = \"sel/plain.rs\")]\n    #[cfg_attr(any(nothing_set, also_not), path = \"sel/missing.rs\")]\n    mod selector;\n}\nfn main() {}\n";
+        let dir = tmp_crate("cfg_attr_path_args", &[("main.rs", main), ("sel/plain.rs", "pub fn plain_fn() {}\n"), ("sel/fancy.rs", "pub fn fancy_fn() {}\n")]);
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("plain_fn"), "{src}");
         assert!(!src.contains("fancy_fn"), "{src}");

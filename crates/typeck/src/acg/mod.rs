@@ -4793,8 +4793,9 @@ impl Cx<'_> {
                         Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
                         None if self.prog.structs[sid as usize].name == "String" => Some(Ty::Ref(m, intern(Ty::Str))),
                         // (a type that derefs to a slice or a str, `&c[a..b]` of a `Cow<[u8]>` (data-encoding's
-                        // `self.0[0 .. 256].try_into()`): the range of what it points to)
-                        None => self.unsized_deref_method(b, m).and_then(|(_, _, ret)| match ret {
+                        // `self.0[0 .. 256].try_into()`): the range of what it points to. Behind a reference too,
+                        // `&self[..]` in a method of bytes' BytesMut)
+                        None => self.unsized_deref_of(t, m).and_then(|(_, _, ret)| match ret {
                             Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
                             _ => None,
                         }),

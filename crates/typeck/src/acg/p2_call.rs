@@ -2207,6 +2207,14 @@ impl Cx<'_> {
                             }
                         }
                     }
+                    // (into a reference, `impl<'a> From<&'a mut [MaybeUninit<u8>]> for &'a mut UninitSlice` (bytes'): the
+                    // impl for the reference, whose self type is the one expected)
+                    Some(t @ Ty::Ref(_, Ty::Struct(sid))) => {
+                        if let Some(id) = self.prog.method(*sid, "__ref_from").filter(|&id| self.prog.sigs[id as usize].self_ty.is_some_and(|st| self.prog.match_ty(st, t, &mut vec![None; self.prog.sigs[id as usize].generics.len()]))) {
+                            let args: [&Expr; 1] = [recv];
+                            return self.call_fn(id, None, &args, None, Some(t), SP);
+                        }
+                    }
                     Some(t) if t.is_int() || t.is_float() => {
                         // (a value of a type of the program's, `impl From<J> for f64`: that `from`; a number's is the
                         // widening cast)
@@ -6583,6 +6591,15 @@ impl Cx<'_> {
                     other => Expr::Ref(m, Box::new(unary(unary(other.clone())))),
                 };
                 deref_args.push((i, ne));
+            }
+            // (an argument cast to a pointer of an inferred pointee for a `*mut T` / `*const T` parameter,
+            // `slice::from_raw_parts_mut(ptr as *mut _, len)` where a `&mut [MaybeUninit<u8>]` is expected (bytes'
+            // UninitSlice): T is the expected result's, as rustc unifies the result first, not the source's pointee)
+            for (a, &pt) in args.iter().zip(&sig0.params[skip.min(sig0.params.len())..]) {
+                let hole_ptr = matches!(strip_paren(a), Expr::Cast(_, t) if matches!(&**t, crate::parse::Ty::Ptr(_, i) if matches!(**i, crate::parse::Ty::Infer)));
+                if hole_ptr && matches!(pt, Ty::Ptr(_, Ty::Param(g)) if sol.get(*g as usize).is_some_and(|x| x.is_none())) {
+                    by_ret = true;
+                }
             }
             if by_ret {
                 if let Some(et) = expected.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) {

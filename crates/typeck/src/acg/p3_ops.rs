@@ -2058,7 +2058,12 @@ impl Cx<'_> {
 
     /// The trait method that takes `*x` to an unsized place, with its return type.
     pub(crate) fn unsized_deref_method(&self, e: &Expr, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
-        let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
+        self.unsized_deref_of(self.peek(e)?, mutable)
+    }
+
+    /// unsized_deref_method of a value of type t
+    pub(crate) fn unsized_deref_of(&self, t: Ty, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
+        let Ty::Struct(sid) = t else { return None };
         if self.vec_fields(sid).is_some() {
             return None;
         }
