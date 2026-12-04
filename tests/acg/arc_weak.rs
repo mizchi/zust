@@ -35,7 +35,12 @@ fn take_clone<T: Clone>(t: &T) -> T {
     t.clone()
 }
 
+fn default_value<T: Default>() -> T {
+    T::default()
+}
+
 fn main() {
+    assert!(default_value::<Weak<u8>>().upgrade().is_none());
     assert!(std::sync::Weak::<u8>::new().upgrade().is_none());
     let a = Arc::new(5);
     println!("{} {}", Arc::strong_count(&a), Arc::weak_count(&a));

@@ -31,7 +31,12 @@ impl Speak for Loud {
     }
 }
 
+fn default_value<T: Default>() -> T {
+    T::default()
+}
+
 fn main() {
+    assert!(default_value::<Weak<u8>>().upgrade().is_none());
     assert!(std::rc::Weak::<u8>::new().upgrade().is_none());
     // counts
     let a = Rc::new(5);
