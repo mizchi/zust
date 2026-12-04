@@ -5666,6 +5666,18 @@ impl Program {
         self.struct_index.get(n).is_some_and(|id| self.struct_defaults.contains_key(id) && !self.structs[*id as usize].generics.is_empty())
     }
 
+    /// The evaluator's definition for a free or associated const function at this path.
+    pub(crate) fn const_fn_name<'a>(&'a self, p: &'a crate::parse::Path) -> Option<&'a str> {
+        let [first, rest @ ..] = p.segs.as_slice() else { return None };
+        if rest.is_empty() {
+            return self.const_fns.contains_key(first.name.as_str()).then_some(first.name.as_str());
+        }
+        let id = self.fn_by_p(&PPath::of(p), None)?;
+        let name = self.names[id as usize].as_str();
+        let user = self.item_of[id as usize].is_some_and(|item| item < self.prelude_from);
+        (user && !self.sigs[id as usize].has_self && self.const_fns.contains_key(name)).then_some(name)
+    }
+
     /// x meets the bounds bs (T's of an impl for `&T`): a trait with an impl for references to a type parameter, of
     /// which Program::evaluate's blanket answer holds any type, by that impl's bounds for a reference (`&&S: Name` of
     /// `S: Name`) and by x's own impls otherwise; any other bound as evaluate answers it
@@ -7871,18 +7883,19 @@ impl Program {
                 Ok((v, It::of_name("usize")))
             }
             // (a call of a `const fn` with integer arguments: its body with the parameters bound)
-            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && self.const_fns.contains_key(p.segs[0].name.as_str())) => {
-                let Expr::Path(None, p) = &**f else { unreachable!() };
+            Expr::Call(f, args) if let Expr::Path(None, p) = &**f
+                && let Some(name) = self.const_fn_name(p)
+            => {
                 if depth > 48 {
                     return Err("constant evaluation recursed too deeply".into());
                 }
-                let (ps, body) = self.const_fns[p.segs[0].name.as_str()].clone();
+                let (ps, body) = self.const_fns[name].clone();
                 if ps.len() != args.len() {
                     return Err("wrong number of arguments in a constant call".into());
                 }
                 // (its parameters and result are its signature's integer types: `const fn flip(x: u8) -> u8 { !x >> 4 }`
                 // shifts a u8; a parameter or result of another type is untyped)
-                let (pts, rt) = self.const_fn_tys.get(p.segs[0].name.as_str()).cloned().unwrap_or_default();
+                let (pts, rt) = self.const_fn_tys.get(name).cloned().unwrap_or_default();
                 let int_of = |n: &str| It::of_name(&self.prim_of_name(n));
                 let mut env: Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)> = vec![];
                 for (k, (n, a)) in ps.iter().zip(args).enumerate() {
