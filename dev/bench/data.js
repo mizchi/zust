@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796421628934,
+  "lastUpdate": 1796421634216,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -235393,6 +235393,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.495,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9a6e6630b6eb13e84ccd35af46d63dd098b3cf52",
+          "message": "Support prefix ranges as values (#837)\n\n* Support prefix ranges as values\n\n* Exercise range type selection through the prelude\n\n* Skip prelude range and Ref scans on unrelated source\n\n* Reuse prelude source checks across related helpers\n\n* Select prefix ranges through borrows, comments, and Debug bounds\n\n* Avoid scanning the upper side of infix ranges\n\n* Select open range Debug impls independently of bounded ranges",
+          "timestamp": "2026-12-05T06:49:40+09:00",
+          "tree_id": "5e931e017a15c9855fef37cef6df3188bb383f6d",
+          "url": "https://github.com/mizchi/zust/commit/9a6e6630b6eb13e84ccd35af46d63dd098b3cf52"
+        },
+        "date": 1796421633354,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 91.176,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.727,
             "unit": "%"
           }
         ]
