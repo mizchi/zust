@@ -15444,7 +15444,7 @@ impl Session {
                             // (a closure's body: with what its parent's lowering, which the record stands for, told it)
                             let bo = g.body_of(id);
                             let clo_facts = if g.kind_free.contains(&bo) || g.fnonce_clo.contains(&bo) || g.closure_rg.contains_key(&bo) { g.facts_of(bo) } else { vec![] };
-                            let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts };
+                            let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], data_fns: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts };
                             crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut me);
                         }
                         memo.ents.insert(name, ChkEnt { body, body_hash: bh, children, me, ok });

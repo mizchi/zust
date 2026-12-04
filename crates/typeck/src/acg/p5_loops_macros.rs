@@ -3945,8 +3945,9 @@ impl Cx<'_> {
 
     /// The index of anonymous data of these bytes, which points to nothing (a new one if there is none)
     fn data_index(&mut self, bytes: Vec<u8>) -> u32 {
-        let rels = &self.data_relocs;
-        match self.datas.iter().enumerate().position(|(k, d)| *d == bytes && (rels.is_empty() || !rels.iter().any(|r| r.0 == k as u32))) {
+        let (rels, fns) = (&self.data_relocs, &self.data_fns);
+        let plain = |k: usize| (rels.is_empty() || !rels.iter().any(|r| r.0 == k as u32)) && (fns.is_empty() || !fns.iter().any(|r| r.0 == k as u32));
+        match self.datas.iter().enumerate().position(|(k, d)| *d == bytes && plain(k)) {
             Some(k) => k as u32,
             None => {
                 self.datas.push(bytes);
@@ -3956,41 +3957,52 @@ impl Cx<'_> {
     }
 
     /// Adds a constant's value as anonymous data, with the anonymous data it points to (a promoted `&["a", "b"]`: the
-    /// array, and the strings' bytes), and returns its address. None when it points to a static or a fn, which a
-    /// function's data cannot name
+    /// array, and the strings' bytes) and the fns it names, and returns its address. None when it points to a static
+    /// or holds a trait object, which a function's data cannot name
     pub(crate) fn data_addr_val(&mut self, dv: crate::ast_consteval::DataVal) -> Option<Value> {
-        if !anon_only(&dv) {
+        if !fn_local(&dv) {
             return None;
         }
         let k = self.data_index_val(dv);
         Some(self.symbol_addr(NS_DATA, k))
     }
 
-    /// data_addr_val's data (only anonymous data in it): what it points to first, so that data points only to data
-    /// before it
+    /// data_addr_val's data (only anonymous data and fns in it): what it points to first, so that data points only
+    /// to data before it
     fn data_index_val(&mut self, dv: crate::ast_consteval::DataVal) -> u32 {
+        use crate::ast_consteval::DRef;
         if dv.relocs.is_empty() {
             return self.data_index(dv.bytes);
         }
-        let mut to: Vec<(u32, u32)> = vec![];
+        let (mut to, mut fns): (Vec<(u32, u32)>, Vec<(u32, u32)>) = (vec![], vec![]);
         for (off, r) in dv.relocs {
-            if let crate::ast_consteval::DRef::Anon(i) = r {
-                to.push((off, self.data_index_val(i)));
+            match r {
+                DRef::Anon(i) => to.push((off, self.data_index_val(i))),
+                DRef::Func(f) => fns.push((off, f)),
+                DRef::Static(_) | DRef::Vtable(_) => {}
             }
         }
         to.sort_unstable();
+        fns.sort_unstable();
         let points = |rels: &[(u32, u32, u32)], k: u32| -> Vec<(u32, u32)> { rels.iter().filter(|r| r.0 == k).map(|r| (r.1, r.2)).collect() };
-        if let Some(k) = (0..self.datas.len() as u32).find(|&k| self.datas[k as usize] == dv.bytes && points(&self.data_relocs, k) == to) {
+        if let Some(k) = (0..self.datas.len() as u32).find(|&k| self.datas[k as usize] == dv.bytes && points(&self.data_relocs, k) == to && points(&self.data_fns, k) == fns) {
             return k;
         }
         self.datas.push(dv.bytes);
         let k = self.datas.len() as u32 - 1;
         self.data_relocs.extend(to.into_iter().map(|(off, t)| (k, off, t)));
+        self.data_fns.extend(fns.into_iter().map(|(off, f)| (k, off, f)));
         k
     }
 }
 
-/// dv points only to anonymous data (no static, no fn), which a function's data can hold (Cx::data_addr_val)
-pub(crate) fn anon_only(dv: &crate::ast_consteval::DataVal) -> bool {
-    dv.relocs.iter().all(|(_, r)| matches!(r, crate::ast_consteval::DRef::Anon(i) if anon_only(i)))
+/// dv points only to anonymous data and to fns (no static, no trait object's vtable), which a function's data can
+/// hold (Cx::data_addr_val)
+pub(crate) fn fn_local(dv: &crate::ast_consteval::DataVal) -> bool {
+    use crate::ast_consteval::DRef;
+    dv.relocs.iter().all(|(_, r)| match r {
+        DRef::Anon(i) => fn_local(i),
+        DRef::Func(_) => true,
+        DRef::Static(_) | DRef::Vtable(_) => false,
+    })
 }

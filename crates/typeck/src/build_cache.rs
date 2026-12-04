@@ -220,10 +220,14 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
     Some(if tag == 8 { insts.request_once(prog, target) } else { target })
 }
 
+/// encode_blob's first number: the bit that says the anonymous data's fn pointers are written (above any alignment)
+const DATA_FNS: u32 = 34;
+
 /// Writes the machine code + relocations + anonymous data + vtables + panic locations (integers as varints, offsets and lines as deltas from the previous one)
 pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
-    // (the low bit: the closures' facts follow at the end; the next: the pointers in the anonymous data follow it)
-    put_uv(out, (b.align as u64) << 2 | (!b.data_relocs.is_empty() as u64) << 1 | !b.clo_facts.is_empty() as u64);
+    // (the low bit: the closures' facts follow at the end; the next: the pointers in the anonymous data follow it;
+    // DATA_FNS, above the alignment: the fn pointers in the anonymous data follow those)
+    put_uv(out, (!b.data_fns.is_empty() as u64) << DATA_FNS | (b.align as u64) << 2 | (!b.data_relocs.is_empty() as u64) << 1 | !b.clo_facts.is_empty() as u64);
     put_bytes(out, &b.code);
     put_uv(out, b.relocs.len() as u64);
     let mut prev = 0u32;
@@ -267,6 +271,14 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
             put_uv(out, d as u64);
             put_uv(out, o as u64);
             put_uv(out, t as u64);
+        }
+    }
+    if !b.data_fns.is_empty() {
+        put_uv(out, b.data_fns.len() as u64);
+        for &(d, o, f) in &b.data_fns {
+            put_uv(out, d as u64);
+            put_uv(out, o as u64);
+            put_func(out, f, prog, insts);
         }
     }
     put_uv(out, b.vtables.len() as u64);
@@ -395,6 +407,13 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
     for _ in 0..ndr {
         data_relocs.push((r.uv()? as u32, r.uv()? as u32, r.uv()? as u32));
     }
+    let ndf = if a0 >> DATA_FNS & 1 != 0 { r.uv()? as usize } else { 0 };
+    let mut data_fns = Vec::with_capacity(ndf);
+    for _ in 0..ndf {
+        let (d, o) = (r.uv()? as u32, r.uv()? as u32);
+        let tag = r.u8()?;
+        data_fns.push((d, o, get_func(&mut r, tag, prog, insts)?));
+    }
     let nv = r.uv()? as usize;
     let mut vtables = Vec::with_capacity(nv);
     for _ in 0..nv {
@@ -432,7 +451,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let mut g = insts.lock().unwrap();
         g.give_facts(&clo_facts);
     }
-    Some(Blob { align, code, relocs, datas, data_relocs, vtables, traps, line_base, code_ref: None, clo_facts })
+    Some(Blob { align, code, relocs, datas, data_relocs, data_fns, vtables, traps, line_base, code_ref: None, clo_facts })
 }
 
 #[cfg(test)]

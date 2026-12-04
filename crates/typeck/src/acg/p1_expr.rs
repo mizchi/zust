@@ -2475,6 +2475,17 @@ impl Cx<'_> {
                         (_, Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) | Ty::Ptr(_, Ty::Slice(e) | Ty::Array(e, _))) if matches!(*i, Ty::Slice(Ty::Param(_))) => {
                             Ty::Ptr(m, intern(Ty::Slice(e)))
                         }
+                        // (`src as *const _ as *const [_; SIZE]` with src: &[u8] (bytes' `get_u16`), where no pointer type
+                        // is expected: the array the inference gave the cast, whose `_` the value's uses say
+                        // (`u16::from_be_bytes(*p)`); else of the source's elements)
+                        (ex, _) if matches!(*i, Ty::Array(Ty::Param(_), _)) && !ex.is_some_and(|x| matches!(x, Ty::Ptr(..)) && !has_hole(self.prog, x)) => {
+                            let Ty::Array(_, n) = *i else { unreachable!() };
+                            match (self.peek(e), from) {
+                                (Some(Ty::Ptr(_, a @ Ty::Array(_, pn))), _) if *pn == n && !has_hole(self.prog, *a) => Ty::Ptr(m, a),
+                                (_, Ty::Ref(_, Ty::Slice(el) | Ty::Array(el, _)) | Ty::Ptr(_, Ty::Slice(el) | Ty::Array(el, _))) => Ty::Ptr(m, intern(Ty::Array(el, n))),
+                                _ => to,
+                            }
+                        }
                         _ => match expected {
                             Some(e @ Ty::Ptr(..)) if !has_hole(self.prog, e) => e,
                             _ => to,
@@ -3056,7 +3067,7 @@ impl Cx<'_> {
     }
 
     /// promote's value and its type, nothing emitted yet: None when it is not promoted (a part blocks it, the
-    /// evaluator does not read it, it points to a static or a fn, or it has no bytes)
+    /// evaluator does not read it, it points to a static or holds a trait object, or it has no bytes)
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -3077,9 +3088,10 @@ impl Cx<'_> {
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
-        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too, but not a static
-        // or a fn, which a function's data cannot name)
-        if dv.bytes.is_empty() || !super::p5_loops_macros::anon_only(&dv) {
+        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too, and it may name
+        // fns (a table of fn pointers), but not a static or a trait object's vtable, which a function's data cannot
+        // name)
+        if dv.bytes.is_empty() || !super::p5_loops_macros::fn_local(&dv) {
             return None;
         }
         Some((dv, t))

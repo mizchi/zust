@@ -7,10 +7,12 @@ use crate::minclif::{DataDef, Reloc};
 // (Fx hashing: deterministic and cheaper than the std map's random-seeded SipHash)
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
-/// The fns (and instances) a Blob refers to: its calls and address-takings, and its vtables' slots
+/// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
+/// in its data
 fn blob_fns(b: &Blob) -> Vec<u32> {
     let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
     v.extend(b.vtables.iter().flatten().copied());
+    v.extend(b.data_fns.iter().map(|r| r.2));
     v
 }
 
@@ -249,7 +251,7 @@ impl Session {
                 if let Some(b) = blobs.get(&id) {
                     let fs = b.relocs.iter().filter_map(|r| if let Target::Func(f) = r.target { Some(f) } else { None });
                     let vs = b.vtables.iter().flat_map(|v| v.iter().copied());
-                    for f in fs.chain(vs) {
+                    for f in fs.chain(vs).chain(b.data_fns.iter().map(|r| r.2)) {
                         if f != u32::MAX && acg::vt_lit(f).is_none() && (f as usize) < a.prog.names.len() && concrete(&a.prog, f as usize) && !a.is_ext(f) && !blobs.contains_key(&f) && !live[f as usize] {
                             live[f as usize] = true;
                             user_live.push(f);
@@ -502,6 +504,7 @@ impl ObjectGraph {
                 }
             }
             functions.extend(b.vtables.iter().flatten().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
+            functions.extend(b.data_fns.iter().map(|r| r.2));
         }
         for f in &missing {
             self.functions.remove(f);
@@ -773,8 +776,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
         for (k, d) in blob.datas.iter().enumerate() {
-            // (data pointing to data: what it points to is before it, so it has its name)
-            let rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            // (data pointing to data: what it points to is before it, so it has its name. And to fns, by theirs)
+            let mut rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            rs.extend(blob.data_fns.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, fname(r.2))));
             if rs.is_empty() {
                 data_names.push(anon_data(d, &mut datas));
                 continue;
@@ -934,8 +938,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
 }
 
 /// ICF's key of the anonymous data k of b: its bytes after their length, then the number of pointers in it and, for
-/// each, its offset and the key of the data it points to (which is before it: the recursion ends). Each part says
-/// how long it is, so no two contents share a key
+/// each, its offset and the key of the data it points to (which is before it: the recursion ends), then the number
+/// of fn pointers in it and, for each, its offset and the fn (as it is named: two tables of fns that fold together
+/// keep their functions apart). Each part says how long it is, so no two contents share a key
 fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
     let bytes = &b.datas[k as usize];
     key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -945,6 +950,12 @@ fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
     for &(_, o, t) in b.data_relocs.iter().filter(|r| r.0 == k) {
         key.extend_from_slice(&o.to_le_bytes());
         data_key(b, t, key);
+    }
+    let n = b.data_fns.iter().filter(|r| r.0 == k).count();
+    key.extend_from_slice(&(n as u32).to_le_bytes());
+    for &(_, o, f) in b.data_fns.iter().filter(|r| r.0 == k) {
+        key.extend_from_slice(&o.to_le_bytes());
+        key.extend_from_slice(&f.to_le_bytes());
     }
 }
 

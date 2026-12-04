@@ -198,3 +198,37 @@ fn a_names_signature_change_reaches_its_callers() {
     assert_eq!((r.fns_compiled, c.as_str()), (8, "30\n"), "{r:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A promoted constant that holds fn pointers (`&VTABLE`) read back from the cache: the data's relocations to its
+/// fns are in the blob, so a build that compiles only another fn gives the same program
+#[test]
+fn promoted_fn_pointers_come_back_from_the_cache() {
+    let dir = std::env::temp_dir().join(format!("d2cache_datafns_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cp = dir.join("p.cache");
+    let run = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+        s.load_cache(&cp);
+        let rep = s.build(src, &out).unwrap();
+        s.save_cache(&cp).unwrap();
+        (rep, String::from_utf8(std::process::Command::new(&out).output().unwrap().stdout).unwrap())
+    };
+    let src = |k: u32| {
+        format!(
+            "struct Vt {{ add: fn(u32, u32) -> u32, name: &'static str, neg: fn(i64) -> i64 }}\n\
+             fn add(a: u32, b: u32) -> u32 {{ a + b }}\nfn neg(a: i64) -> i64 {{ -a }}\n\
+             const VT: Vt = Vt {{ add, name: \"ops\", neg }};\n\
+             fn table() -> &'static Vt {{ &VT }}\n\
+             fn local() -> &'static Vt {{ &Vt {{ add, name: \"own\", neg }} }}\n\
+             fn noise() -> u32 {{ {k} }}\n\
+             fn main() {{ let (t, l) = (table(), local()); println!(\"{{}} {{}} {{}} {{}} {{}} {{}}\", t.name, (t.add)(noise(), 2), (t.neg)(5), l.name, (l.add)(1, 2), (l.neg)(-7)); }}\n"
+        )
+    };
+    let (_, a) = run(&src(40));
+    assert_eq!(a, "ops 42 -5 own 3 7\n");
+    let (r, b) = run(&src(41));
+    assert_eq!(r.fns_compiled, 1, "{r:?}");
+    assert_eq!(b, "ops 43 -5 own 3 7\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
