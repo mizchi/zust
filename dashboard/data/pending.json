@@ -1,1 +1,1 @@
-[{"pr": 826, "title": "Validate procedural macro crate declarations", "head": "compat/proc-macro-declarations", "base": "main", "draft": false, "commit": "11d95670", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 827, "title": "Support explicit casts to dynamically sized pointees", "head": "compat/explicit-dst-casts", "base": "main", "draft": false, "commit": "01cc603b", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
