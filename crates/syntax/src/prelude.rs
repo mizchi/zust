@@ -3207,7 +3207,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     loop {
         let mut changed = false;
         // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
-        if !include_from && need.contains("TryLockError") {
+        if !include_from && (need.contains("TryLockError") || need.contains("Poll")) {
             include_from = true;
             op_impls.push("From");
             changed = true;

@@ -177,6 +177,24 @@ fn matches_parts_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> O
     Some((e, p, guard))
 }
 
+/// `ready!(e)` (std::task): `match e { Poll::Ready(t) => t, Poll::Pending => return Poll::Pending }`, the argument at
+/// its own positions and the arms at the argument's start. None if the arguments are not one expression
+pub fn ready_match_in(g: &MacroArguments, base: Pos) -> Option<Expr> {
+    // (std's takes `$e:expr` alone: no trailing comma)
+    let inner = strip_delims(g)?;
+    let mut args = macro_args_in(g, base)?;
+    if args.len() != 1 || inner.trim_end().ends_with(',') {
+        return None;
+    }
+    let x = args.pop()?;
+    let at = pos_at(g, g.find(inner).unwrap_or(1), base);
+    let arms = "match () { ::core::task::Poll::Ready(__exr_ready) => __exr_ready, ::core::task::Poll::Pending => return ::core::task::Poll::Pending }";
+    match crate::parse::parse_expr_at(arms, at).ok()? {
+        Expr::Match(_, arms) => Some(Expr::Match(Box::new(x), arms)),
+        _ => None,
+    }
+}
+
 /// A vec! argument list or repetition as an array expression, at the original positions.
 pub fn vec_body_at(g: &str, base: Pos) -> Option<Expr> {
     vec_body_with_spans(g, base, None)

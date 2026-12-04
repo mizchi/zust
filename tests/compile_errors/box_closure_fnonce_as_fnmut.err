@@ -1,0 +1,1 @@
+7:22: expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce` (E0525)

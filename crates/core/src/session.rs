@@ -2859,21 +2859,26 @@ impl Session {
             let Some(rest) = text.strip_prefix("use ") else { continue };
             let rest = rest.trim_start();
             let rest = rest.strip_prefix("::").unwrap_or(rest);
-            for m in ["fs", "env"] {
-                let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
-                let list = list.trim_end().trim_end_matches(';').trim();
-                let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
-                for entry in list.split(',').map(str::trim) {
-                    // (`var as get_var`: the local name, the fn's own)
-                    let (orig, local) = match entry.split_once(" as ") {
-                        Some((o, l)) => (o.trim(), l.trim()),
-                        None => (entry, entry),
-                    };
-                    let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-                    // (not a module or a type, nor `self`)
-                    if lower(orig) && lower(local) && orig != "self" && local != "_" {
-                        prog.std_fn_imports.push((local.to_string(), m.to_string(), orig.to_string()));
-                    }
+            // A macro expansion can put spaces around `::`. Read each path component once.
+            let Some((root, rest)) = rest.split_once("::") else { continue };
+            if !matches!(root.trim(), "std" | "core") {
+                continue;
+            }
+            let Some((module, list)) = rest.split_once("::") else { continue };
+            let module = module.trim();
+            if !matches!(module, "fs" | "env" | "future" | "iter") {
+                continue;
+            }
+            let list = list.trim_end().trim_end_matches(';').trim();
+            let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
+            for entry in list.split(',').map(str::trim) {
+                let (orig, local) = match entry.split_once(" as ") {
+                    Some((o, l)) => (o.trim(), l.trim()),
+                    None => (entry, entry),
+                };
+                let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                if lower(orig) && lower(local) && orig != "self" && local != "_" {
+                    prog.std_fn_imports.push((local.to_string(), module.to_string(), orig.to_string()));
                 }
             }
         }

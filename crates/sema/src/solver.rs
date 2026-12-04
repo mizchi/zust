@@ -713,6 +713,10 @@ impl Solver<'_> {
         match t {
             Ty::Fn(f) => Some((f.params.clone(), f.ret)),
             Ty::Struct(sid) => {
+                // (`AssertUnwindSafe<F>`: called as F, without arguments)
+                if let Some(inner) = self.prog.unwind_safe_inner(t) {
+                    return self.closure_sig(inner).filter(|(ps, _)| ps.is_empty());
+                }
                 let cid = *self.prog.closure_of_struct.get(&self.prog.base_of(sid))?;
                 let args = &self.prog.structs[sid as usize].args;
                 let s0 = &self.prog.sigs[cid as usize];
@@ -762,6 +766,10 @@ impl Solver<'_> {
                 // (a generic fn's closure, its type parameters still variables: what `fn equivalent_key<Q, K, V>(k: &Q)
                 // -> impl Fn(&(K, V)) -> bool` gives, passed to `impl FnMut(&T) -> bool` (hashbrown), whose bound
                 // then gives K and V)
+                // (`AssertUnwindSafe<F>`, F still a variable: called as F, without arguments)
+                Some(Shape::Adt(b, st, 1)) if n == 0 && self.prog.unwind_safe == Some(b) => {
+                    f = self.adt_args[st as usize];
+                }
                 Some(Shape::Adt(b, st, l)) => {
                     let cid = *self.prog.closure_of_struct.get(&b)?;
                     let s0 = &self.prog.sigs[cid as usize];
