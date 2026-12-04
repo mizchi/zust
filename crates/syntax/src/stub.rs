@@ -270,7 +270,12 @@ pub fn items(src: &str) -> Vec<StubItem> {
         // (not a const generic parameter's `const`, `trait Check<const B: bool> { .. }` (quote's runtime.rs), which
         // would take the trait and the items after it up to the next `;` for one)
         let generic_const = |q: usize| q > 0 && (sym(q - 1, b'<') || sym(q - 1, b','));
-        let semi_kind = (j..n.min(j + 4)).any(|q| id(q, b"const") && !const_fn(q) && !generic_const(q) || id(q, b"static") || id(q, b"use") || id(q, b"type"));
+        // (nor a member of a body that opens within those tokens, `impl Table { const SHIFT: usize = 6; }` / `trait
+        // T { type Out; }`: the item is the block, which ends at its `}`; read as a const it would run on to the next
+        // `;`, and the item after it, taken for a part of it, would be removed with it where the type is not reached)
+        let semi_kind = (j..n.min(j + 4))
+            .take_while(|&q| !sym(q, b'{'))
+            .any(|q| id(q, b"const") && !const_fn(q) && !generic_const(q) || id(q, b"static") || id(q, b"use") || id(q, b"type"));
         // (`#![..]` (an inner attribute) is one by itself)
         if sym(k, b'#') && sym(k + 1, b'!') && sym(k + 2, b'[') && close[k + 2] != usize::MAX {
             k = close[k + 2] + 1;
@@ -487,6 +492,20 @@ mod tests {
         assert!(!out.contains("///"), "{out}");
         assert!(out.contains("pub fn a() {}"), "{out}");
         assert_eq!(out.lines().count(), src.lines().count());
+    }
+
+    /// An `impl` / `trait` block whose body starts with a const or a type is one item, up to its `}`: read as a const
+    /// it ran on to the next `;`, the item after it became a part of it, and was removed with it where the type was
+    /// not reached (`dep::go` not found after `impl Table { const SHIFT: usize = 6; }`)
+    #[test]
+    fn a_block_that_starts_with_a_const_ends_at_its_brace() {
+        let src = "struct Table;\nimpl Table {\n    const SHIFT: usize = 6;\n}\npub fn go() { loop {} }\ntrait T { type Out; }\npub fn after_trait() { loop {} }\ntrait U { const X: u8; }\npub struct S { x: u8 }\nconst K: [u8; 2] = { [1, 2] };\npub fn last() { loop {} }\n";
+        let its = items(src);
+        let names: Vec<&str> = its.iter().map(|it| it.names[0].as_str()).collect();
+        assert_eq!(names, ["Table", "Table", "go", "T", "after_trait", "U", "S", "K", "last"]);
+        let keep: Vec<bool> = its.iter().map(|it| !it.names.contains(&"Table".to_string())).collect();
+        let out = prune(src, &its, &keep);
+        assert!(out.contains("pub fn go()") && !out.contains("SHIFT"), "{out}");
     }
 
     /// #687: a trait's methods name it, and an impl for a type of no crate says which trait it is of. An impl for a

@@ -44,6 +44,78 @@ fn split_top(s: &str, sep: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// The operands of an `asm!` whose template is comments alone (`asm!("/*{0}*/", inout(reg) x)`, zmij's barriers
+/// against the optimizer): it assembles to nothing, so no instruction reads or writes them. None for any other
+/// template, and for an operand an instruction would have to give its value (`out`, `inout(reg) a => b`) or that
+/// changes the control flow (`options(noreturn)`, a label), and for an option that is not one of the stable ones
+/// that only say what the code leaves alone
+fn asm_of_comments(g: &str) -> Option<Vec<Expr>> {
+    let parts = split_top(strip_delims(g)?, ",")?;
+    let (mut templates, mut ops) = (0, vec![]);
+    for part in &parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(t) = crate::parse::parse_expr(part).ok().as_ref().and_then(str_lit) {
+            // (only before the operands)
+            if !ops.is_empty() {
+                return None;
+            }
+            let mut rest = t.as_str();
+            while let Some(i) = rest.find("/*") {
+                if !rest[..i].trim().is_empty() {
+                    return None;
+                }
+                rest = &rest[i + 2..];
+                rest = &rest[rest.find("*/")? + 2..];
+            }
+            if !rest.trim().is_empty() {
+                return None;
+            }
+            templates += 1;
+            continue;
+        }
+        let toks = tokenize(part).ok()?;
+        // (`name = in(reg) x`)
+        let k = if toks.len() > 2 && toks[0].kind == TokKind::Ident && toks[1].text == "=" { 2 } else { 0 };
+        let dir = toks.get(k)?;
+        match dir.text.as_str() {
+            // (the options that say what the code leaves alone: `noreturn` changes the control flow, `pure` asks
+            // for an output, and the others are unstable or of one target)
+            "options" => {
+                let named = |o: &str| toks[k + 1..].iter().any(|t| t.text == o);
+                let known = toks[k + 1..].iter().all(|t| t.kind != TokKind::Ident || matches!(t.text.as_str(), "nomem" | "readonly" | "nostack" | "preserves_flags"));
+                if !known || named("nomem") && named("readonly") {
+                    return None;
+                }
+                continue;
+            }
+            "in" | "inout" | "inlateout" => {}
+            _ => return None,
+        }
+        // (the register class or name in parentheses, then the expression)
+        if toks.get(k + 1)?.kind != TokKind::Open {
+            return None;
+        }
+        let mut depth = 0;
+        let close = toks[k + 1..].iter().position(|t| {
+            match t.kind {
+                TokKind::Open => depth += 1,
+                TokKind::Close => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })? + k + 1;
+        let from = toks.get(close + 1)?.lo as usize;
+        if toks[close + 1..].iter().any(|t| t.text == "=>") {
+            return None;
+        }
+        ops.push(crate::parse::parse_expr(&part[from..]).ok()?);
+    }
+    (templates > 0).then_some(ops)
+}
+
 /// The text of `stringify!(tokens)` / `concat!("a", 1, 'c', true, stringify!(x))`, unquoted
 pub(crate) fn lit_macro_text(name: &str, g: &str) -> Result<String, String> {
     if name == "stringify" {
@@ -1907,6 +1979,18 @@ impl Cx<'_> {
                 };
                 let v = self.b.ins().iconst(types::I8, matches!(f.as_str(), "sse" | "sse2" | "fxsr") as i64);
                 Ok((Some(v), Ty::Bool))
+            }
+            // (`asm!("/*{0}*/", inout(reg) x)`: a template of comments alone assembles to nothing, so its operands are
+            // only checked (an integer, a float or a pointer, as rustc takes them); any other asm! is not supported)
+            "asm" if asm_of_comments(g).is_some() => {
+                for x in asm_of_comments(g).unwrap_or_default() {
+                    let e: &Expr = self.keep_expr(x);
+                    let (_, t) = self.expr(e, None)?;
+                    if !(t.is_int() || t.is_float() || matches!(t, Ty::Ptr(..) | Ty::Fn(_))) {
+                        return err(expr_start(e), format!("cannot use value of type `{}` for inline assembly", self.prog.tn(t)));
+                    }
+                }
+                Ok((None, Ty::Unit))
             }
             _ => err(SP, format!("macro `{name}!` is not supported")),
         }
