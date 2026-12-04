@@ -1,1 +1,1 @@
-[{"pr": 831, "title": "Keep HashMap and BTreeMap borrowed while entry references are live", "head": "fix/map-entry-borrows", "base": "main", "draft": false, "commit": "ce132fe8", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 831, "title": "Keep HashMap and BTreeMap borrowed while entry references are live", "head": "fix/map-entry-borrows", "base": "main", "draft": false, "commit": "d49bdb65", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
