@@ -1067,9 +1067,16 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
         let c = b[i];
         if matches!(c, b's' | b'e' | b't' | b'u') && (i == 0 || !is_id(b[i - 1])) {
             let rest = &b[i..];
-            let kw = [&b"struct "[..], b"enum ", b"trait ", b"type ", b"union "].into_iter().find(|k| rest.starts_with(k));
-            if let Some(k) = kw {
-                let mut a = i + k.len();
+            let (prefix_len, alias) = match c {
+                b's' if rest.starts_with(b"struct ") => (7, false),
+                b'e' if rest.starts_with(b"enum ") => (5, false),
+                b't' if rest.starts_with(b"trait ") => (6, false),
+                b't' if rest.starts_with(b"type ") => (5, true),
+                b'u' if rest.starts_with(b"union ") => (6, false),
+                _ => (0, false),
+            };
+            if prefix_len != 0 {
+                let mut a = i + prefix_len;
                 while a < b.len() && b[a] == b' ' {
                     a += 1;
                 }
@@ -1080,7 +1087,7 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
                 let w = &user_src[a..e];
                 // (not in a comment or a string: a doc comment's `# struct IpAddr;`, `#[doc = " # struct IpAddr;"]`
                 // defines nothing. Looked at only for a name that would count)
-                if is_shadowable(w) && !defined.contains(&w) && lex_to(b, &mut lk, &mut ls, i) == LexAt::Code && !(k == b"type " && in_member(i)) {
+                if is_shadowable(w) && !defined.contains(&w) && lex_to(b, &mut lk, &mut ls, i) == LexAt::Code && !(alias && in_member(i)) {
                     defined.push(w);
                 }
                 i = e.max(i + 1);
