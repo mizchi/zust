@@ -3677,7 +3677,14 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
         assert!(select(src, &items).contains("struct RangeFull"), "{src}");
     }
     for bounded in ["0..10", "from..", "..end", "..=10"] {
-        assert!(!full_range(bounded), "{bounded}");
+        let src = format!("fn f() {{ let r = {bounded}; }}");
+        let items = crate::lexer::split(&src).unwrap();
+        assert!(!select(&src, &items).contains("struct RangeFull"), "{bounded}");
+    }
+    for (expr, name) in [("..end", "RangeTo"), ("..=10", "RangeToInclusive"), ("[..end]", "RangeTo")] {
+        let src = format!("fn f() {{ let r = {expr}; }}");
+        let items = crate::lexer::split(&src).unwrap();
+        assert!(select(&src, &items).contains(&format!("struct {name}<")), "{expr}");
     }
 }
 
