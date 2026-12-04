@@ -1394,6 +1394,15 @@ impl Cx<'_> {
                 }
             }
         }
+        if method == "into_vec" && margs.is_empty() && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(name, _)| name != method)
+            && matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Slice(_))))
+        {
+            let mut callee = crate::acg::path_of("__exr_box_slice_into_vec");
+            callee.pos = msp.at;
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![(**recv).clone()]));
+            return self.expr(call, expected);
+        }
         if let Some(Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
