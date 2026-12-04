@@ -1,1 +1,1 @@
-[{"pr": 766, "title": "#5: Preserve the layout of named and packed dynamically sized types", "head": "codex/ui-named-dst-layout", "base": "main", "draft": false, "commit": "6088e0b0", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 767, "title": "Support Cell views of slices and arrays", "head": "codex/ui-cell-slice-and-array", "base": "main", "draft": false, "commit": "35ee9201", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
