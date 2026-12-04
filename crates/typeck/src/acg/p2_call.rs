@@ -7997,12 +7997,19 @@ impl Cx<'_> {
                     "f64" => Ty::F64,
                     _ => expected.filter(|t| t.is_float()).unwrap_or(Ty::F64),
                 };
-                // (an f32 literal is rounded once, from its digits: through f64 it can round twice)
+                let deny_overflow = self.user_code && !self.prog.allow_overflowing_literals;
+                // An f32 literal is rounded once from its digits.
                 let v = if ty == Ty::F32 {
                     let x: f32 = digits.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+                    if deny_overflow && !x.is_finite() {
+                        return err(SP, "literal out of range for `f32`");
+                    }
                     self.b.ins().f32const(x)
                 } else {
                     let x: f64 = digits.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+                    if deny_overflow && !x.is_finite() {
+                        return err(SP, "literal out of range for `f64`");
+                    }
                     self.b.ins().f64const(x)
                 };
                 Ok((Some(v), ty))
