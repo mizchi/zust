@@ -2313,6 +2313,10 @@ impl Inf<'_> {
                 let v = self.expr(x);
                 self.with(Shape::Ref(*m, v))
             }
+            Expr::RawRef(m, x) => {
+                let v = self.expr(x);
+                self.with(Shape::Ptr(*m, v))
+            }
             Expr::Field(b, name, _) => {
                 let b = self.expr(b);
                 self.field(b, name)
