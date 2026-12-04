@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796347841711,
+  "lastUpdate": 1796347847472,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -258387,6 +258387,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5828,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c5c4820dfe6af4765ae9ead59a7a21f6c588e552",
+          "message": "Gate LLVM intrinsic links and ELF raw-dylib links (#764)\n\nReport E0658 for foreign declarations with LLVM link names and for raw-dylib link kinds on ELF targets when their required features are disabled.\n\nRefs #76.",
+          "timestamp": "2026-12-04T10:23:12+09:00",
+          "tree_id": "694f69fa33d4c800ce4a2bcd3773cdb73bb2f182",
+          "url": "https://github.com/mizchi/zust/commit/c5c4820dfe6af4765ae9ead59a7a21f6c588e552"
+        },
+        "date": 1796347846887,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2079,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5831,
             "unit": "tests"
           }
         ]
