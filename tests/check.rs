@@ -943,6 +943,33 @@ fn swallowed_block_at_the_keyword() {
 }
 
 #[test]
+fn opaque_arguments_keep_their_relaxed_sized_bound() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for spec in ["impl ?Sized", "impl Iterator<Item = u8> + ?Sized"] {
+        let source = format!("fn by_value(_: {spec}) {{}} fn main() {{}}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 1 && d.msg.contains("cannot be known at compilation time (E0277)")), "{diagnostics:?}");
+    }
+    let source = r#"fn by_ref(_: &impl ?Sized) {} fn b<T: ?Sized>(v: &T) { by_ref(v); } fn main() { by_ref("abc"); }"#;
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn associated_types_are_sized_unless_relaxed() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for value in ["[u8]", "dyn Marker", "Wrapper<[u8]>"] {
+        let source = format!("trait Marker {{}} struct Wrapper<T: ?Sized>(T);\ntrait Tr {{ type Output; }}\nimpl Tr for () {{\n    type Output = {value};\n}}\nfn main() {{}}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("cannot be known at compilation time (E0277)")), "{diagnostics:?}");
+    }
+    for (bound, value) in [("", "&'static [u8]"), (": ?Sized", "[u8]"), (": ?Sized", "dyn Marker")] {
+        let source = format!("trait Marker {{}} trait Tr {{ type Output{bound}; }} impl Tr for () {{ type Output = {value}; }} fn main() {{}}");
+        assert!(session.check(&source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn associated_type_feature_gates() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (input, expected) in [
