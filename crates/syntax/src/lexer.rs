@@ -7749,6 +7749,22 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         }
         v
     };
+    // (the tokens of the `use` items, from `use` to the `;`: asked once a std module is imported under a name)
+    let mut in_use: Vec<bool> = vec![];
+    let use_stmts = || {
+        let mut v = vec![false; toks.len()];
+        let mut k = 0;
+        while k < toks.len() {
+            if is_id(k) && tk(k) == b"use" && !(k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':'))) {
+                while k < toks.len() && !is_sym(k, b';') {
+                    v[k] = true;
+                    k += 1;
+                }
+            }
+            k += 1;
+        }
+        v
+    };
     let mut k = 0;
     while k < toks.len() {
         // (`use a::b::m as x;`, in a tree too: `use crate::{arch::m as x, y};`)
@@ -7770,7 +7786,12 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             }
             // Leave repeated crate names to module resolution. The last name in `pub use quote::quote`
             // can be a macro, even when an unrelated module also has that name.
-            if path.first() == Some(last) || !declared_in.iter().any(|&(n, _)| n == last.as_slice()) {
+            // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
+            //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
+            //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
+            let declared = declared_in.iter().any(|&(n, _)| n == last.as_slice());
+            let facade = !declared && alias != *last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
+            if path.first() == Some(last) || !(declared || facade) {
                 continue;
             }
             // (an import of a name the scope declares a module of is not that module, as a `use` of a module there would
@@ -7790,14 +7811,37 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             if in_tree.is_empty() {
                 in_tree = use_trees();
             }
+            // (the `use` is a module's own, not a function body's: `self::imp::..` in that module names it)
+            let in_module = sc.is_none_or(|x| ranges.contains(&x));
             for t in lo..hi {
                 if (k..=e).contains(&t) || inner.iter().any(|&(o, c)| o <= t && t <= c) || in_tree[t] {
                     continue;
                 }
-                if is_id(t) && tk(t) == alias.as_slice() && is_sym(t + 1, b':') && is_sym(t + 2, b':') && !(t >= 2 && is_sym(t - 1, b':') && is_sym(t - 2, b':')) && !(t >= 1 && is_sym(t - 1, b'.')) {
-                    // Atomic hint paths need type-namespace resolution. The
-                    // last segment of the import alone cannot identify a module.
-                    if t + 3 < toks.len() && tk(t + 3) == b"spin_loop_hint" { continue; }
+                if !(is_id(t) && tk(t) == alias.as_slice() && is_sym(t + 1, b':') && is_sym(t + 2, b':')) || (t >= 1 && is_sym(t - 1, b'.')) {
+                    continue;
+                }
+                // (a later segment of another path is not the name; `self::imp::..` is, written from the module)
+                let after_path = t >= 2 && is_sym(t - 1, b':') && is_sym(t - 2, b':');
+                let self_form = after_path && in_module && t >= 3 && is_id(t - 3) && tk(t - 3) == b"self" && !(t >= 5 && is_sym(t - 4, b':') && is_sym(t - 5, b':'));
+                if after_path && !self_form {
+                    continue;
+                }
+                if facade {
+                    if in_use.is_empty() {
+                        in_use = use_stmts();
+                    }
+                    if !in_use[t] {
+                        continue;
+                    }
+                }
+                // Atomic hint paths need type-namespace resolution. The
+                // last segment of the import alone cannot identify a module.
+                if t + 3 < toks.len() && tk(t + 3) == b"spin_loop_hint" { continue; }
+                if self_form {
+                    // (`self::imp` as a whole: the path in place of `self`, and nothing for the rest)
+                    reps.push((t - 3, text.clone(), hi - lo));
+                    reps.extend((t - 2..=t).map(|x| (x, vec![], hi - lo)));
+                } else {
                     reps.push((t, text.clone(), hi - lo));
                 }
             }

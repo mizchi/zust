@@ -10232,6 +10232,11 @@ impl Program {
         let blanket = |a: &&AssocDef| matches!(a.self_ty, Ty::Param(_));
         let exact = self.assocs.iter().filter(|a| !blanket(a)).map(|a| (a, true));
         let rest = self.assocs.iter().filter(blanket).chain(self.assocs.iter().filter(|a| !blanket(a))).map(|a| (a, false));
+        // (an impl that fits the type but whose bounds it does not meet gives a projection with nothing behind it:
+        // serde's `impl<A: SeqAccess> SeqAccess for &mut A { type Error = A::Error; }` asked the `Error` of a `&mut
+        // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
+        // ser::Serializer for &mut Serializer<W, F>`), and that projection only where there is none)
+        let mut unresolved = None;
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
@@ -10272,8 +10277,16 @@ impl Program {
                     continue;
                 };
                 args.extend(std::iter::repeat_n(Ty::Unit, if a.ngat > 0 { a.ngat + 1 } else { 0 }));
-                return Some(self.subst(a.value, &args));
+                let v = self.subst(a.value, &args);
+                if matches!((a.value, v), (Ty::Assoc(_), Ty::Assoc(_))) && !args.iter().any(|&x| self.has_param(x)) {
+                    unresolved.get_or_insert(v);
+                    continue;
+                }
+                return Some(v);
             }
+        }
+        if unresolved.is_some() {
+            return unresolved;
         }
         // (a placeholder's associated type its bounds' traits declare: a placeholder of its own)
         // (or one a bound binds, `I: Iterator<Item = u8>`, `type EdgesIter: Iterator<Item = Self::Edge>`: the binding's
