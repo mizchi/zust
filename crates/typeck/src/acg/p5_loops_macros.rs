@@ -786,6 +786,15 @@ impl Cx<'_> {
         // (a method or function call of unknown type (`s.split(' ')` and so on) counts as an iterator too)
         let iterator = match bt {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_none() && !guard_seq,
+            // An owned or mutably borrowed Iterator trait object also advances through next().
+            Some(Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) | Ty::Dyn(_)) => {
+                let mut recv = self.peek(fexpr);
+                while let Some(Ty::Ref(true, inner @ (Ty::Ref(true, _) | Ty::Box(_)))) = recv {
+                    recv = Some(*inner);
+                }
+                matches!(recv, Some(Ty::Ref(true, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))
+                    if self.prog.bound_implies(tr, &["Iterator"], false, 0))
+            }
             None => matches!(e, Expr::MethodCall(..) | Expr::Call(..)),
             _ => false,
         };
