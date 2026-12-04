@@ -430,10 +430,8 @@ fn open_range(src: &str) -> bool {
 }
 
 /// Select the types of range expressions with no lower bound, including `..` itself.
+#[cold]
 fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
-    if !src.contains("..") {
-        return;
-    }
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     for (i, _) in src.match_indices("..") {
         let before = src[..i].trim_end();
@@ -1975,7 +1973,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
         // A prefix range needs its type even when the source only spells the literal.
         if may_have_range {
-            add_prefix_range_types(&user_src[it.start..it.end], &mut names);
+            let source = &user_src[it.start..it.end];
+            if source.contains("..") {
+                add_prefix_range_types(source, &mut names);
+            }
         }
         need.extend(names.iter().copied());
         chain |= c;
@@ -2133,15 +2134,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(f);
         }
     }
-    for (path, f) in [
-        ("Ref::map", "__exr_ref_map"),
-        ("RefMut::map", "__exr_refmut_map"),
-        ("Ref::clone", "__exr_ref_clone"),
-        ("Ref::map_split", "__exr_ref_map_split"),
-        ("RefMut::map_split", "__exr_refmut_map_split"),
-    ] {
-        if sc.has(path) {
-            need.extend([f, "__core_forget", "forget"]);
+    // Skip the member scans when neither Ref nor RefMut appears in the source.
+    if sc.has_text("Ref") {
+        for (path, f) in [
+            ("Ref::map", "__exr_ref_map"),
+            ("RefMut::map", "__exr_refmut_map"),
+            ("Ref::clone", "__exr_ref_clone"),
+            ("Ref::map_split", "__exr_ref_map_split"),
+            ("RefMut::map_split", "__exr_refmut_map_split"),
+        ] {
+            if sc.has(path) {
+                need.extend([f, "__core_forget", "forget"]);
+            }
         }
     }
     if need.contains("spin_loop_hint") {
