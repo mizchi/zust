@@ -12347,6 +12347,20 @@ impl Program {
         }
     }
 
+    /// The inclusive ranges that implement ExactSizeIterator in the prelude.
+    pub fn exact_inclusive_range_elem(&self, sid: u32) -> Option<Ty> {
+        let base = self.base_of(sid) as usize;
+        if zust_syntax::prelude::unrenamed(&self.structs[base].name) != "RangeInclusive"
+            || !self.struct_item.get(base).is_some_and(|&index| index >= self.prelude_from)
+        {
+            return None;
+        }
+        match self.structs[sid as usize].args.as_slice() {
+            [ty @ (Ty::U8 | Ty::I8 | Ty::U16 | Ty::I16)] => Some(*ty),
+            _ => None,
+        }
+    }
+
     pub fn field(&self, sid: u32, name: &str) -> Option<(Ty, u32)> {
         self.structs[sid as usize]
             .fields

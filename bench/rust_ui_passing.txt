@@ -4317,6 +4317,7 @@ run-pass	let-else/let-else.rs
 compile-fail	let-else/uninitialized-refutable-let-issue-123844.rs
 run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
+run-pass	lexer/floating-point-0e10-issue-40408.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
 compile-fail	lexer/lex-bad-char-literals-2.rs
 compile-fail	lexer/lex-bad-char-literals-3.rs
@@ -5318,6 +5319,7 @@ run-pass	mir/mir_fat_ptr.rs
 run-pass	mir/mir_heavy_promoted.rs
 run-pass	mir/mir_match_arm_guard.rs
 run-pass	mir/mir_match_test.rs
+run-pass	mir/mir_misc_casts.rs
 run-pass	mir/mir_small_agg_arg.rs
 run-pass	mir/mir_static_subtype.rs
 run-pass	mir/mir_struct_with_assoc_ty.rs
@@ -6523,6 +6525,7 @@ compile-fail	parser/range-inclusive-extra-equals.rs
 compile-fail	parser/range-inclusive-suggestion-span.rs
 compile-fail	parser/range_inclusive.rs
 compile-fail	parser/range_inclusive_dotdotdot.rs
+run-pass	parser/ranges-precedence.rs
 compile-fail	parser/raw/issue-70677-panic-on-unterminated-raw-str-at-eof.rs
 compile-fail	parser/raw/raw-byte-string-eof.rs
 compile-fail	parser/raw/raw-byte-string-literals.rs
@@ -7019,6 +7022,7 @@ run-pass	range/range-implement-clone.rs
 compile-fail	range/range-negative-literal-unsigned-type.rs
 compile-fail	range/range-pattern-out-of-bounds-issue-68972.rs
 compile-fail	range/range-to-iterator-suggestion-issue-147749.rs
+run-pass	range/range_inclusive.rs
 compile-fail	range/range_traits-2.rs
 compile-fail	range/range_traits-3.rs
 check-pass	range/range_traits-4.rs
@@ -8847,6 +8851,7 @@ compile-fail	traits/object/vs-lifetime.rs
 run-pass	traits/object/with-lifetime-bound.rs
 compile-fail	traits/object/with-self-in-projection-output-bad.rs
 run-pass	traits/objects-owned-object-borrowed-method-headerless.rs
+build-pass	traits/operator-overloading-issue-52025.rs
 compile-fail	traits/param-without-lifetime-constraint.rs
 run-pass	traits/parameterized-with-bounds.rs
 compile-fail	traits/partialeq-ref-mismatch-diagnostic.rs
