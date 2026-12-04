@@ -2045,10 +2045,11 @@ impl Session {
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
         let loop_hints = src.contains("rustc_unroll");
+        let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
             return Err(e);
         }
-        for it in &items[..user_src] {
+        for (i, it) in items[..user_src].iter().enumerate() {
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
             let ext = extern_block(head.as_bytes(), 0);
@@ -2060,9 +2061,15 @@ impl Session {
                 }
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
-                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it)))
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_unroll")))
             {
                 return Err(e);
+            }
+            if !ext && splat && head.contains("rustc_splat") && sums[i].fns.iter().any(|(_, sig)| sig.has_body)
+                && let Some(end) = fn_parameters_end(head)
+                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+            {
+                return Err(message);
             }
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
@@ -21450,10 +21457,40 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
     None
 }
 
+/// Byte offset of the closing parenthesis of a function's parameter list.
+#[cold]
+fn fn_parameters_end(src: &str) -> Option<usize> {
+    let attrs = leading_attrs(src).len();
+    let bytes = src.as_bytes();
+    let tokens = lexer::tokenize(bytes);
+    let function = tokens.iter().position(|&(kind, start, end)| kind == 0 && start >= attrs && &src[start..end] == "fn")?;
+    let mut delimiters = 0;
+    let mut generics = 0;
+    let mut parameters = false;
+    for &(kind, start, _) in &tokens[function + 1..] {
+        if kind != 1 {
+            continue;
+        }
+        match bytes[start] {
+            b'<' if delimiters == 0 => generics += 1,
+            b'>' if delimiters == 0 && bytes[start - 1] != b'-' => generics -= 1,
+            b'(' if delimiters == 0 && generics == 0 => {
+                parameters = true;
+                delimiters = 1;
+            }
+            b'(' | b'[' | b'{' => delimiters += 1,
+            b')' if parameters && delimiters == 1 => return Some(start),
+            b')' | b']' | b'}' => delimiters -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
-fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, loop_item: Option<(&str, &SrcItem)>) -> Option<String> {
+fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, nested: Option<(&str, &SrcItem, &str)>) -> Option<String> {
     let b = src.as_bytes();
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
@@ -21483,7 +21520,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             j += 2;
         }
         let at = |i: usize| {
-            if let Some((orig, item)) = loop_item {
+            if let Some((orig, item, _)) = nested {
                 return item_pos(src, orig, &crate::prep::hoist_marks(src), item, i - item.start);
             }
             let line = src[..i].matches('\n').count() + 1;
@@ -21495,14 +21532,19 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             j += 2;
         }
         let qualified = path_start != j;
-        if loop_item.is_some() {
+        if nested.is_some() {
             j = attribute_ident(&b[from..to], &toks, j);
         }
         if j >= toks.len() || toks[j].0 != 0 {
             continue;
         }
         let name = tx(j);
-        if loop_item.is_some() && name != "rustc_unroll" {
+        if let Some((_, _, attr)) = nested {
+            if name != attr || (attr == "rustc_splat" && depth_at(k) != 1) {
+                continue;
+            }
+        } else if name == "rustc_splat" && depth_at(k) > 1 {
+            // Foreign function declarations do not gate their parameter attributes.
             continue;
         }
         if sym(j + 1, ":") {
@@ -21664,6 +21706,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| {
             let pos = match name {
                 "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
+                "rustc_splat" if nested.is_some() => from + toks[path_start].1,
                 _ => attr_start,
             };
             (f, m, pos)
