@@ -14198,6 +14198,11 @@ impl Program {
                 ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
                 // (an OsStr is a str: its encoded bytes are the text's own)
                 ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias() => Some("__exr_os_from_bytes"),
+                // (std::os::unix::ffi::OsStrExt's `from_bytes`, by the type or by the trait, `Path::new::<OsStr>(
+                // OsStrExt::from_bytes(b))` (socket2): the trait has that one fn without a receiver, for OsStr. Not a
+                // program's own trait of the name)
+                ("OsStr", "from_bytes") if std_path_alias() => Some("__exr_os_str_of_bytes"),
+                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") => Some("__exr_os_str_of_bytes"),
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),

@@ -196,6 +196,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "SplitNStr" | "SliceSplitN" | "PoisonError"
             | "File" | "OpenOptions" | "Metadata" | "FileType" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
+            | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" => Some(w),
             // (std::num's NonZero types: their impls only with them)
             w if w.starts_with("NonZero") => Some(w),
@@ -211,7 +212,7 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
-            | "AsFd" | "ToSocketAddrs")
+            | "AsFd" | "ToSocketAddrs" | "SocketAddrExt")
             || matches!(*w, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer")
     })
 }

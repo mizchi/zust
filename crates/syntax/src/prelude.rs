@@ -590,7 +590,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
+    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -853,6 +853,31 @@ pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
 
 /// The marker `vec::Drain` of std's `vec` becomes (std_vec_drain): as long as the path, so no column moves
 pub const STD_VEC_DRAIN: &str = "__vecDrain";
+
+/// The prelude's name of `std::os::unix::net::SocketAddr`, as long as `SocketAddr`: std::net's has that name here, and
+/// a path is read by its last name
+pub const UNIX_ADDR: &str = "__UnixAddr";
+
+/// The program's paths to `std::os::unix::net::SocketAddr`, `.. os::unix::net::SocketAddr`, written with the prelude's
+/// name for it (UNIX_ADDR, of the same length: no position moves). The lexer writes a name a `use` brings from that
+/// module as the path (std_shadows_in), so each use of it is one. Not a path through a module of the program's,
+/// `sys::unix::net::SocketAddr`, which is its own type. None if there is nothing to write
+pub fn unix_socket_addr(src: &str) -> Option<String> {
+    if !src.contains("SocketAddr") || !src.contains("unix") {
+        return None;
+    }
+    let b = src.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let word = |k: usize, w: &[u8]| toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
+    let colons = |k: usize| toks[k].0 == 1 && toks[k + 1].0 == 1 && &b[toks[k].1..toks[k].2] == b":" && &b[toks[k + 1].1..toks[k + 1].2] == b":";
+    let mut out: Option<Vec<u8>> = None;
+    for k in 9..toks.len() {
+        if word(k, b"SocketAddr") && colons(k - 2) && word(k - 3, b"net") && colons(k - 5) && word(k - 6, b"unix") && colons(k - 8) && word(k - 9, b"os") {
+            out.get_or_insert_with(|| b.to_vec())[toks[k].1..toks[k].2].copy_from_slice(UNIX_ADDR.as_bytes());
+        }
+    }
+    out.map(|v| String::from_utf8(v).expect("an ASCII name over an ASCII name"))
+}
 
 /// `vec::Drain<'a, T>` through std's `vec` (slab's `use alloc::vec::{self, Vec};` beside its own `Drain`): written
 /// STD_VEC_DRAIN, which tysyn reads as the IntoIter `Vec::drain` gives here, so the path is not the program's `Drain`
@@ -2147,6 +2172,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "into_iter", "IntoIter", "IntoIterator", "Vec", "vec", "IoError", "Result", "Option", "Shutdown", "Duration",
         ]);
     }
+    // (std::os::unix::net's: their addresses (`__UnixAddr`, which a signature names and a program seldom does) and
+    // what the sockets' own code goes through)
+    if ["UnixStream", "UnixListener", "UnixDatagram", UNIX_ADDR, "SocketAddrExt"].iter().any(|n| need.contains(*n)) {
+        need.extend([UNIX_ADDR, "__AsBytes", "IoError", "Result", "Option", "Vec", "String", "Shutdown", "Duration", "Debug", "Formatter"]);
+    }
     if sc.has("decode_utf16") {
         need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
     }
@@ -2155,6 +2185,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
         need.insert("__exr_os_from_bytes");
+    }
+    // (`OsStr::from_bytes(b)` / `OsStrExt::from_bytes(b)`, std::os::unix::ffi's: the same, as a safe fn)
+    // (by the text: `from_bytes` is no prelude item's name; "OsStr" is OsStrExt's start too)
+    if sc.has("from_bytes") && sc.has("OsStr") {
+        need.insert("__exr_os_str_of_bytes");
     }
     if sc.has("create_dir_all") {
         need.extend(["metadata", "create_dir", "Metadata"]);
@@ -3685,6 +3720,42 @@ fn select_keeps_standard_helpers_for_raw_identifiers() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert!(select(source, &items).contains(helper), "{source}");
+    }
+}
+
+/// std::os::unix::net's sockets come with their names, and its `SocketAddr` is the prelude's own type, apart from
+/// std::net's of the name
+#[cfg(test)]
+#[test]
+fn unix_sockets_come_only_by_name() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let tcp = "use std::net::{SocketAddr, TcpStream}; fn main() { let a: SocketAddr = \"127.0.0.1:1\".parse().unwrap(); let _ = TcpStream::connect(a); }";
+    let out = picked(tcp);
+    for name in ["UnixStream", "UnixListener", "UnixDatagram", UNIX_ADDR] {
+        assert!(!out.contains(&format!("pub struct {name}")), "{name}");
+    }
+    assert!(!out.contains("pub trait SocketAddrExt"));
+    let out = picked("use std::os::unix::net::UnixStream; fn main() { let _ = UnixStream::pair(); }");
+    assert!(out.contains("pub struct UnixStream") && out.contains(&format!("pub struct {UNIX_ADDR}")));
+    assert!(!out.contains("pub struct UnixDatagram") && !out.contains("pub struct TcpStream") && !out.contains("pub trait SocketAddrExt"));
+    assert_eq!(
+        unix_socket_addr("fn f(a: std::os::unix::net::SocketAddr, b: std::net::SocketAddr, c: sys::unix::net::SocketAddr) {}").as_deref(),
+        Some(format!("fn f(a: std::os::unix::net::{UNIX_ADDR}, b: std::net::SocketAddr, c: sys::unix::net::SocketAddr) {{}}").as_str())
+    );
+    assert_eq!(unix_socket_addr("fn f(b: std::net::SocketAddr) {}"), None);
+    assert_eq!(unix_socket_addr("mod unix {} fn f(b: std::net::SocketAddr) {}"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn selects_os_str_from_bytes_only_for_its_callers() {
+    for (source, expected) in [
+        ("use std::ffi::OsStr; use std::os::unix::ffi::OsStrExt; fn f(b: &[u8]) { OsStr::from_bytes(b); }", true),
+        ("use std::os::unix::ffi::OsStrExt; fn f(b: &[u8]) -> &std::path::Path { std::path::Path::new(OsStrExt::from_bytes(b)) }", true),
+        ("struct S; impl S { fn from_bytes(b: &[u8]) -> S { S } } fn f(b: &[u8]) { S::from_bytes(b); }", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains("fn __exr_os_str_of_bytes"), expected, "{source}");
     }
 }
 

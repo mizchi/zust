@@ -5458,6 +5458,9 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
+        // written from the root, where prelude::unix_socket_addr finds it)
+        (b"unix", b"net") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
@@ -6728,7 +6731,9 @@ fn rename_module_collisions_pass(
             // (and one under its own name that std_shadows names, `use core::fmt::Result;`, in that item's namespaces:
             //  beside the scope's own item of another namespace (a `fn Result`), and in a block beside the module's
             //  `type Result<T>` too, which it shadows there (at a module's level the two are an E0255))
-            let shadow_ns = if local == name[0] { std_shadows(&mpath[mpath.len() - 1], &name[0]) } else { 0 };
+            // (and std::os::unix::net's `SocketAddr`, by its module's two names: std::net's is the one the bare name is)
+            let unix_addr = matches!(mpath, [.., unix, net] if unix == b"unix" && net == b"net") && name[0] == b"SocketAddr";
+            let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else { std_shadows(&mpath[mpath.len() - 1], &name[0]) };
             let clash = def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & shadow_ns != 0);
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {

@@ -2451,6 +2451,29 @@ impl Inf<'_> {
                             self.ptr_casts.push((pv, xv));
                             return self.with(Shape::Ptr(m, pv));
                         }
+                        // (`buf as *const [_]` (socket2's `&*(buf as *const [_] as *const [u8])`): a pointer to a
+                        // slice of the operand's elements, when its type says them; else of what the uses say)
+                        if let Ty::Ptr(m, Ty::Slice(Ty::Param(crate::program::HOLE))) = t {
+                            let ev = self.var();
+                            let r = self.find(xv);
+                            let elem = match self.shape[r as usize] {
+                                Some(Shape::Ref(_, i) | Shape::Ptr(_, i)) => {
+                                    let i = self.find(i);
+                                    match self.shape[i as usize] {
+                                        Some(Shape::Slc(e) | Shape::Arr(e, _)) => Some(e),
+                                        Some(Shape::Known(Ty::Slice(e) | Ty::Array(e, _))) => Some(self.known(*e)),
+                                        _ => None,
+                                    }
+                                }
+                                Some(Shape::Known(Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) | Ty::Ptr(_, Ty::Slice(e) | Ty::Array(e, _)))) => Some(self.known(**e)),
+                                _ => None,
+                            };
+                            if let Some(e) = elem {
+                                self.unify(ev, e);
+                            }
+                            let sv = self.with(Shape::Slc(ev));
+                            return self.with(Shape::Ptr(m, sv));
+                        }
                         // (`&data as *const *const ()` with `let data = ptr::null();`: the reference coerces to the
                         // pointer, so what it refers to is the pointer's pointee, when not known yet; not for a
                         // `*const dyn Trait`, which a reference to any type implementing it unsizes to)

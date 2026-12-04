@@ -1,0 +1,49 @@
+127.0.0.1:80
+"ping"
+unnamed unnamed
+(unnamed)
+true
+true
+None None
+Some(2s)
+InvalidInput
+true
+true
+"more"
+true
+pathname true
+true
+true
+unnamed pathname
+"world"
+server: peer unnamed
+server got "hello"
+server conn 0 7
+server conn 1 9
+ConnectionRefused
+AddrInUse
+NotFound
+InvalidInput paths must not contain interior null bytes
+InvalidInput path must be shorter than SUN_LEN
+true
+abstract None
+true true
+None
+InvalidInput abstract socket name must be shorter than SUN_LEN
+abstract true
+"abs"
+true
+pathname unnamed
+5
+5 "dgram" unnamed
+3 pathname
+3
+5
+5
+4
+true
+true
+true
+true unnamed
+AddrInUse
+unnamed
