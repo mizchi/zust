@@ -1396,8 +1396,12 @@ pub fn std_renames(src: &str) -> Option<String> {
                     } else {
                         // (a definition of the name in the source is a binding of its own block (use_scopes): tokio's
                         // `struct Write` in one module leaves `use std::fmt::Write; impl Write for X` in another's fn)
-                        !cur[..at].trim_end().ends_with("::")
-                            && scoped.as_ref().is_some_and(|sc| sc.bare_at(at))
+                        // (by the tokens: a comment may stand between a path's `::` and the name, and an enum's
+                        // variant of the name is declared, not a use of the import)
+                        token().is_some_and(|(t, k)| {
+                            !(k >= 2 && t[k - 1].0 == 1 && &src[t[k - 2].1..t[k - 1].2] == "::")
+                                && scoped.as_ref().is_some_and(|sc| sc.bare_at(at) && !sc.variant_decl(src, t, k))
+                        })
                     }
                 });
             if rename && token().is_some() {
@@ -1441,6 +1445,8 @@ struct UseScopes<'a> {
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
     modules: Vec<(usize, &'a str, ModuleTarget)>,
+    /// by block: whether it is an enum's body
+    enum_bodies: Vec<bool>,
 }
 
 impl UseScopes<'_> {
@@ -1519,6 +1525,27 @@ impl UseScopes<'_> {
             };
         }
         Some(target)
+    }
+
+    /// Whether token k is the name of a variant in its enum's declaration (`enum Op { Write, Read(u8) }`): directly
+    /// in the enum's body, and in no parentheses or brackets of a variant's fields or attributes
+    fn variant_decl(&self, src: &str, toks: &[(u8, usize, usize)], k: usize) -> bool {
+        let slot = self.block_at(toks[k].1);
+        if slot == 0 || !self.enum_bodies[slot - 1] {
+            return false;
+        }
+        let open = self.blocks[slot - 1].0;
+        let mut depth = 0i32;
+        for &(kind, a, b) in toks[..k].iter().rev().take_while(|t| t.1 > open) {
+            if kind == 1 {
+                match &src[a..b] {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        depth == 0 && k >= 1 && toks[k - 1].0 == 1 && matches!(&src[toks[k - 1].1..toks[k - 1].2], "{" | "," | "]")
     }
 
     /// Resolve a bare name against the closest block that imports it.
@@ -1696,16 +1723,25 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
     // (a macro call's braces, `name! {` / `macro_rules! name {`: what they hold is the enclosing block's)
     let mut macro_blocks: Vec<bool> = vec![];
     let mut open: Vec<usize> = vec![];
+    // (an enum's body: the first brace after the keyword, before any `;` or `}`)
+    let mut enum_bodies: Vec<bool> = vec![];
+    let mut after_enum = false;
     for k in 0..toks.len() {
         if sym(k, "{") {
             let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
             open.push(blocks.len());
             blocks.push((toks[k].1, b.len(), is_mod));
             macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
+            enum_bodies.push(std::mem::take(&mut after_enum));
         } else if sym(k, "}") {
+            after_enum = false;
             if let Some(o) = open.pop() {
                 blocks[o].1 = toks[k].1;
             }
+        } else if sym(k, ";") {
+            after_enum = false;
+        } else if toks[k].0 == 0 && tk(k) == "enum" {
+            after_enum = true;
         }
     }
     let mut sc = UseScopes {
@@ -1715,6 +1751,7 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         imports: vec![],
         from_module: vec![],
         modules: vec![],
+        enum_bodies,
     };
     let mut imports = vec![];
     let mut k = 0;

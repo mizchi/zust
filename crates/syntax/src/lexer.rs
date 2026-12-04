@@ -5369,6 +5369,10 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
+            // (the brace-first form too, `use {std::rc::Weak};`: the pass reads the tree exactly)
+            if words().any(|w| w == "process" || w == "Weak") {
+                return true;
+            }
             if !standard_root {
                 continue;
             }
@@ -5388,9 +5392,6 @@ fn renames_std(src: &str) -> bool {
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
-                return true;
-            }
-            if words().any(|w| w == "process" || w == "Weak") {
                 return true;
             }
         }

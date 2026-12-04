@@ -2173,10 +2173,20 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`std::rc::Weak` / `std::sync::Weak`: the word is no prelude item's name, and the path tells which of the two)
     // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
     if sc.has("Weak") {
-        if ["::rc", "{rc::", " rc::", ",rc::", "\nrc::", "\trc::"].iter().any(|t| sc.has(t)) {
+        // (the word next to a `::`, after whatever is no part of a name: `Option<rc::Weak<T>>`, `use std::{sync};`)
+        let segment = |m: &str| {
+            let b = sc.src.as_bytes();
+            let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            sc.src.match_indices(m).any(|(i, _)| {
+                let end = i + m.len();
+                (i == 0 || !is_id(b[i - 1])) && !b.get(end).is_some_and(|&c| is_id(c))
+                    && (sc.src[end..].trim_start().starts_with("::") || sc.src[..i].trim_end().ends_with("::"))
+            })
+        };
+        if segment("rc") {
             need.insert("__RcWeak");
         }
-        if ["::sync", "{sync::", " sync::", ",sync::", "\nsync::", "\tsync::"].iter().any(|t| sc.has(t)) {
+        if segment("sync") {
             need.insert("__ArcWeak");
         }
     }
