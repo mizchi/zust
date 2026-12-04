@@ -4231,6 +4231,9 @@ impl Program {
                 }
             }
         }
+        if !user_traits.is_empty() {
+            p.check_associated_constant_types(&items[..user], &sums[..user])?;
+        }
         // (a free constant of an uninhabited type (`!`, an enum with no variants) has no value to evaluate to; an
         // associated one is evaluated only where it is used)
         for c in p.consts.iter().filter(|c| c.stat.is_none() && (c.item as usize) < user && !c.name.contains("::")) {
@@ -11652,6 +11655,62 @@ impl Program {
             let header = headers[side as usize];
             !unsized_binding(&u, other, ty, 0) || header.impl_generics.get(i as usize).is_some_and(|g| header.adt_unsized.contains(&g.0))
         })
+    }
+
+    /// Compare an impl's associated constant with the trait declaration using that impl's type arguments.
+    #[cold]
+    fn check_associated_constant_types(&self, items: &[SrcItem], sums: &[Summary]) -> R<()> {
+        use crate::lexer::ItemKind;
+        let mut declared = FxMap::default();
+        for (item, summary) in items.iter().zip(sums) {
+            let ItemKind::TraitMember(owner) = item.kind else { continue };
+            let Some((name, ty)) = summary.assoc_const_decl.as_deref() else { continue };
+            let header = &sums[owner as usize];
+            if let Some(trait_name) = header.trait_decl.as_deref() {
+                declared.insert((trait_name, name.as_str()), (ty, header));
+            }
+        }
+        if declared.is_empty() {
+            return Ok(());
+        }
+        for (index, (item, summary)) in items.iter().zip(sums).enumerate() {
+            let ItemKind::ImplMember(owner) = item.kind else { continue };
+            if summary.consts.is_empty() {
+                continue;
+            }
+            let implementation = &sums[owner as usize];
+            if implementation.impl_trait.is_none() || implementation.impl_generics.len() >= HOLE as usize {
+                continue;
+            }
+            let names: Vec<&str> = implementation.impl_generics.iter().map(|(name, _)| name.as_str()).collect();
+            let (trait_name, args) = impl_trait_of(self, items, sums, index, &names);
+            let Some(args) = args else { continue };
+            let Some(self_ty) = implementation.impl_self_ty.as_ref().and_then(|ty| self.resolve_g(ty, &names).ok()) else { continue };
+            let self_sid = if let Ty::Struct(sid) = self_ty { Some(sid) } else { None };
+            let actual = TyEnv {
+                self_sid,
+                self_ty: Some(self_ty),
+                params: names.iter().enumerate().map(|(i, &name)| (name.to_string(), Ty::Param(i as u8))).collect(),
+            };
+            for (name, ty, _) in &summary.consts {
+                let name = name.rsplit("::").next().unwrap_or(name).split('#').next().unwrap_or(name);
+                let Some(&(decl, trait_header)) = declared.get(&(trait_name.as_str(), name)) else { continue };
+                let params: Vec<_> = trait_header.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).collect();
+                if params.len() != args.len() {
+                    continue;
+                }
+                let expected = TyEnv {
+                    self_sid,
+                    self_ty: Some(self_ty),
+                    params: params.into_iter().zip(&args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
+                };
+                let (Ok(expected), Ok(actual)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
+                if expected != actual && !self.has_param(expected) && !self.has_param(actual) {
+                    return Err(format!("{}:1: implemented const `{name}` has an incompatible type for trait (E0326)", item.line));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The impls of the consts of const_groups, once types resolve: their self types and trait arguments. Two inherent

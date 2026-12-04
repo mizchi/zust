@@ -1671,10 +1671,10 @@ impl Cx<'_> {
                             e => self.expr(e, Some(t))?,
                         };
                         self.same(SP, ct, t)?;
-                        if !(t.is_int() || t == Ty::Bool || t == Ty::Char) {
-                            return err(SP, "literal patterns need an integer, char, bool or string");
+                        if !(t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
+                            return err(SP, "literal patterns need an integer, float, char, bool or string");
                         }
-                        let cond = self.b.ins().icmp(IntCC::Equal, v.unwrap(), c.unwrap());
+                        let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
                         self.require(cond, fail);
                         Ok(())
                     }
