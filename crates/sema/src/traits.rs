@@ -506,8 +506,13 @@ impl TraitDb {
     /// Bar2<Ok = Self::Ok>` with `type Sibling = Foo2`): `Self` in b is the impl's self type, and its associated types
     /// are normalized by the solver. Some((projection, it, asked)) when a binding is another type (E0271)
     pub fn assoc_bound(&self, p: &Program, t: Ty, b: &str, self_ty: Ty) -> (Ans, Option<(String, Ty, Ty)>) {
-        if b == "Sized" && p.maybe_unsized(t) {
-            return (Ans::No, None);
+        if b == "Sized" {
+            if p.maybe_unsized(t) {
+                return (Ans::No, None);
+            }
+            if !p.has_param(t) {
+                return (Ans::Yes, None);
+            }
         }
         let Some(pr) = pred_of(p, t, b, &["Self"]) else { return (Ans::Overflow, None) };
         let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };

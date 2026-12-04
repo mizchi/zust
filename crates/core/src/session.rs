@@ -3589,6 +3589,10 @@ impl Session {
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
                 let tr = tr.rsplit("::").next().unwrap_or(tr).to_string();
                 let Some(bounds) = prog.assoc_bounds.get(&(tr.clone(), n.clone())).cloned() else { continue };
+                // A known sized type satisfies its only bound without instantiating the impl.
+                if bounds.as_slice() == ["Sized"] && !prog.has_param(v) && !prog.maybe_unsized(v) {
+                    continue;
+                }
                 // (nor an impl whose where clause is on another type: the definition may hold its bounds through it,
                 // as the one wasm-bindgen's `#[wasm_bindgen]` writes, `impl<T> IntoJsGeneric for JsOption<T> where
                 // JsOption<T>: JsGeneric { type JsCanon = JsOption<T>; }`, which the placeholders do not assume)
