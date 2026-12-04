@@ -3888,7 +3888,7 @@ const _: () = assert!(!{ FLAG } == true);
 const _: () = assert!(!{ let value = false; value } == true);
 const _: () = assert!(!{ let flag: bool = { let value = FLAG; value }; flag });
 const _: () = assert!({ let mut value = false; value = !value; value });
-const _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);
+const _: () = assert!({ let flag = false; !{ let flag = 0u8; flag } == 255u8 && !flag });
 const _: () = assert!(!(false,).0 == true);
 const _: () = assert!(![false; 1][0]);
 const _: () = assert!(!*&FLAG);
@@ -3918,6 +3918,12 @@ fn main() {}
         (8, "evaluation panicked: not yet implemented: detail (E0080)"),
         (34, "assertion failed (E0080)"),
     ]);
+
+    // A let pattern that names an existing constant uses that constant.
+    let constant_pattern = "const FLAG: bool = false;\nconst _: () = assert!(!{ let FLAG = 0u8; FLAG } == 255u8);\nfn main() {}";
+    let errors = check(constant_pattern);
+    let diagnostics = errors.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [(2, "mismatched types: expected `u8`, found `bool`")]);
 
     let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
     let errors = check(shadowed);

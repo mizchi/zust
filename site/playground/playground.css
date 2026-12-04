@@ -1,40 +1,45 @@
-.masthead { border-bottom: 1px solid var(--line); background: var(--panel); }
-.masthead-inner { display: flex; align-items: center; justify-content: space-between; min-height: 56px; }
-.repository { color: var(--muted); font-weight: 500; text-decoration: none; }
+body { --playground-gutter: clamp(8px, 1vw, 16px); display: flex; flex-direction: column; height: 100dvh; }
+.masthead-inner, .workspace {
+  padding-left: max(var(--playground-gutter), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--playground-gutter), env(safe-area-inset-right, 0px));
+}
+.masthead { flex: none; border-bottom: 1px solid var(--line); background: var(--panel); }
+.masthead-inner { display: flex; align-items: center; gap: 12px; min-height: 46px; }
+.masthead h1 { margin: 0; font: 600 16px var(--sans); }
+.repository { margin-left: auto; color: var(--muted); font-weight: 500; text-decoration: none; }
 .repository:hover { color: var(--accent); }
-.playground { padding-block: clamp(24px, 5vw, 64px); }
-.intro p { margin: 0; color: var(--muted); font-size: 16px; }
-.workspace { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; margin-top: 28px; }
-.pane { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
-.pane-bar, .pane-footer { display: flex; align-items: center; gap: 10px; min-height: 51px; padding: 9px 14px; }
-.pane-bar { justify-content: space-between; border-bottom: 1px solid var(--line); }
-.pane-bar h2 { color: var(--fg); font: 600 14px var(--mono); }
+.workspace { flex: 1; display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); min-height: 440px; gap: var(--playground-gutter); padding-block: var(--playground-gutter); }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+.pane-bar, .pane-footer { flex: none; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 12px; }
+.pane-bar { min-height: 49px; border-bottom: 1px solid var(--line); }
+.pane-bar select { margin-left: auto; }
 .pane-bar select, button { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); font: 500 14px var(--sans); padding: 6px 10px; }
 button { cursor: pointer; min-width: 60px; }
 button:disabled { cursor: default; opacity: .5; }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#source { width: 100%; height: clamp(320px, 54vh, 560px); font-family: var(--mono); }
-#diagnostics { color: var(--muted); font: 12px var(--sans); margin-left: auto; }
+#source { flex: 1; min-height: 0; font-family: var(--mono); }
+#diagnostics { color: var(--muted); font: 12px var(--sans); }
 #diagnostics.has-errors { color: var(--bad); }
 .pane-footer { border-top: 1px solid var(--line); }
 #run { color: var(--panel); background: var(--accent); border-color: var(--accent); }
 #run:hover:not(:disabled) { filter: brightness(.9); }
 kbd, #status { color: var(--muted); font: 13px var(--mono); }
 kbd { margin-left: auto; }
-.console { flex: 1; padding: 16px; max-height: 65vh; overflow: auto; background: var(--shade); font: 14px/1.7 var(--mono); }
+.console { flex: 1; padding: 12px; overflow: auto; background: var(--shade); font: 14px/1.7 var(--mono); }
 .console pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 #stderr { color: var(--bad); }
 #stdout:not(:empty) + #stderr:not([hidden]) { margin-top: 1em; }
-#wasm-artifact { border-top: 1px solid var(--line); padding: 10px 14px; }
+#wasm-artifact { flex: none; border-top: 1px solid var(--line); padding: 10px 14px; }
 .wasm-artifact-bar { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
-.wasm-artifact-bar h3 { margin: 0; font: 600 14px var(--mono); }
+#wasm-name { font: 600 14px var(--mono); }
 #wasm-size { color: var(--muted); font: 12px var(--mono); }
 #wasm-download { margin-left: auto; font: 500 13px var(--sans); }
 #wasm-artifact details { margin-top: 8px; }
 #wasm-preview-label { cursor: pointer; color: var(--muted); font: 12px var(--sans); }
 #wasm-preview { margin: 6px 0 0; padding: 8px; max-height: 8em; overflow: auto; background: var(--shade); font: 12px/1.5 var(--mono); }
 @media (max-width: 680px) {
+  body { height: auto; }
   .workspace { grid-template-columns: 1fr; }
-  #source { height: 320px; }
-  .console { min-height: 140px; }
+  #source { flex: none; height: 320px; }
+  .console { flex: auto; min-height: 140px; max-height: 65vh; }
 }
