@@ -2086,10 +2086,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.extend(["IoError", "Result"]);
     }
-    if ["RangeFull", "RangeTo", "RangeToInclusive", "RangeFrom", "Range", "RangeInclusive"].iter().any(|range| need.contains(range))
+    if ["RangeFull", "RangeTo", "RangeToInclusive", "RangeFrom"].iter().any(|range| need.contains(range))
         && sc.has("Debug")
     {
-        need.extend(["__range_debug", "fmt"]);
+        need.extend(["__open_range_debug", "fmt"]);
     }
     // Formatting macros: Formatter and the output functions (codegen calls them; the source never names them)
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
@@ -2106,7 +2106,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.extend(FMT_NAMES.iter().copied());
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
-            need.insert("__range_debug");
+            need.extend(["__range_debug", "__open_range_debug"]);
         }
         // (`{:?}` of a raw pointer)
         if sc.has("*const") || sc.has("*mut") {

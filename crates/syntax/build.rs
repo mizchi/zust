@@ -260,8 +260,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
-        ["impl", "T", "Debug", "Debug", "for", r, ..] if matches!(*r, "RangeFrom" | "RangeTo" | "RangeToInclusive") => Some("__range_debug"),
-        ["impl", "Debug", "for", "RangeFull"] => Some("__range_debug"),
+        ["impl", "T", "Debug", "Debug", "for", r, ..] if matches!(*r, "RangeFrom" | "RangeTo" | "RangeToInclusive") => Some("__open_range_debug"),
+        ["impl", "Debug", "for", "RangeFull"] => Some("__open_range_debug"),
         // (option::IntoIter / Iter's double-ended, exact-size and Clone methods: only for a program that wants
         // them (`__optiter_ext`), not for every one that iterates)
         ["impl", "T", "OptIter", "T"] => Some("__optiter_ext"),
