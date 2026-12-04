@@ -31,30 +31,7 @@ pub(crate) struct PItem {
 
 /// The prelude's items (build.rs split them): (item, the name it defines, whether it is usable only through core::)
 fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
-    static ITEMS: OnceLock<Vec<(PItem, Option<&'static str>, bool)>> = OnceLock::new();
-    ITEMS.get_or_init(|| {
-        PRELUDE_ITEMS
-            .iter()
-            .map(|&(start, end, line, k, a, idents, hi, lo, name, core_only)| {
-                let it = PItem {
-                    start: start as usize,
-                    end: end as usize,
-                    line: line as usize,
-                    hash: (hi as u128) << 64 | lo as u128,
-                    idents,
-                    kind: match k {
-                        0 => ItemKind::Normal,
-                        1 => ItemKind::ImplHeader,
-                        2 => ItemKind::ImplMember(a),
-                        3 => ItemKind::TraitHeader,
-                        4 => ItemKind::TraitMember(a),
-                        _ => ItemKind::InnerAttr,
-                    },
-                };
-                (it, name, core_only)
-            })
-            .collect()
-    })
+    PRELUDE_ITEMS
 }
 
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
@@ -2121,8 +2098,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // prelude's types ast_types gives them, `BtIter` / `DqIter` / `HmKeys`, which the program does not name (itertools'
     // `impl PeekingNext for alloc::collections::btree_map::Iter<'a, K, V>`). The module's name alone: a macro's expansion
     // spaces the path its fragment gives)
+    let btree_map = sc.has("btree_map");
+    if btree_map {
+        need.extend(["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"]);
+    }
     for (m, tys) in [
-        ("btree_map", &["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"][..]),
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
         ("hash_map", &["HashMap"][..]),
         ("hash_set", &["HashSet", "SetIntoIter", "HashMap"][..]),
@@ -2132,7 +2112,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`btree_map::IntoKeys<K, V>` / `IntoValues`, named as types: the map's `into_keys()` / `into_values()` iterators)
-    if sc.has("btree_map") {
+    if btree_map {
         for (std, own) in [("IntoKeys", "__BtIntoKeys"), ("IntoValues", "__BtIntoValues")] {
             if sc.has(std) {
                 need.insert(own);

@@ -2889,12 +2889,12 @@ impl Cx<'_> {
         let Place::Mem(a, o, _) = place else { return None };
         // (an or-pattern's alternatives each record their variant, `E::A(x, ..) | E::B(x, ..)`: which one matched is
         // known only at run time, so no part is split by one variant's layout; split_moved takes it as a whole move)
-        let vs: Vec<&(Option<Value>, i32, u32, usize)> = vars.iter().filter(|v| v.0 == Some(a)).collect();
-        if vs.iter().any(|x| vs.iter().any(|y| x.1 == y.1 && x.2 == y.2 && x.3 != y.3)) {
+        let vars: Vec<_> = vars.into_iter().filter(|v| v.0 == Some(a)).map(|v| (v.1 - o, v.2, v.3)).collect();
+        if vars.iter().any(|x| vars.iter().any(|y| x.0 == y.0 && x.1 == y.1 && x.2 != y.2)) {
             return None;
         }
-        let parts = moved.iter().map(|&(b, mo, t)| (b == Some(a)).then_some((mo - o, t))).collect::<Option<Vec<_>>>()?;
-        Some((parts, vars.iter().filter(|v| v.0 == Some(a)).map(|v| (v.1 - o, v.2, v.3)).collect()))
+        let parts = moved.into_iter().map(|(b, mo, t)| (b == Some(a)).then_some((mo - o, t))).collect::<Option<Vec<_>>>()?;
+        Some((parts, vars))
     }
 
     /// A part of a local was moved out of (e: the local or a field of it, its parts: what a pattern moved out of e, or
@@ -3620,10 +3620,12 @@ impl Cx<'_> {
                 }
             }
         } else if let Some(f) = flag {
-            let parts = self.rel_parts.take();
-            if !self.split_temp(f, parts) {
-                self.clear_flag(f);
+            if let Some(parts) = self.rel_parts.take()
+                && self.split_temp(f, parts)
+            {
+                return Ok(());
             }
+            self.clear_flag(f);
         }
         Ok(())
     }
@@ -3632,9 +3634,9 @@ impl Cx<'_> {
     /// .. }`): what is left of it is owned part by part from here, and dropped where the temporary would be, as rustc
     /// drops what a partial move leaves. False when it is not split (all of it moved, or its parts are not known):
     /// the caller clears f, and nothing of it is dropped
-    fn split_temp(&mut self, f: StackSlot, parts: Option<PatParts>) -> bool {
+    fn split_temp(&mut self, f: StackSlot, parts: PatParts) -> bool {
         let Some(o) = self.temps.iter().rev().find(|o| o.flag == f).copied() else { return false };
-        if o.off != 0 || !self.own_rest(o.loc, o.ty, parts) {
+        if o.off != 0 || !self.own_rest(o.loc, o.ty, Some(parts)) {
             return false;
         }
         self.clear_flag(f);
@@ -3919,16 +3921,16 @@ impl Cx<'_> {
         // (a temporary's depth is the number of scopes open where it was made: it outlives the locals of the scopes
         // opened after it (a scrutinee's temporaries and the arm's bindings, `match f().g() { (a, _) => return }`),
         // and goes before those of the scope its statement is in)
-        let mut temps: Vec<Owned> = self.temps[t.min(self.temps.len())..].iter().rev().copied().collect();
+        let mut temps = self.temps[t.min(self.temps.len())..].to_vec();
         let locals: Vec<Owned> = self.owned.iter().filter(|o| o.depth >= depth).copied().collect();
         for o in locals.into_iter().rev() {
-            while let Some(i) = temps.iter().position(|l| l.depth > o.depth) {
+            while let Some(i) = temps.iter().rposition(|l| l.depth > o.depth) {
                 let l = temps.remove(i);
                 self.emit_owned_drop(l);
             }
             self.emit_owned_drop(o);
         }
-        for l in temps {
+        for l in temps.into_iter().rev() {
             self.emit_owned_drop(l);
         }
     }

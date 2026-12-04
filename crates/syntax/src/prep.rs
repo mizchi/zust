@@ -1326,6 +1326,10 @@ pub fn std_rename_of(module: &str, name: &str) -> Option<&'static str> {
 /// Rename them where they come from that module: `module::Name`, or `Name` imported by a `use` of that module (and
 /// neither imported from elsewhere nor defined in the file). In the code only: a literal's or a comment's text stays
 pub fn std_renames(src: &str) -> Option<String> {
+    // A qualified path or an import from one of these modules needs a path separator.
+    if !src.contains("::") {
+        return None;
+    }
     // (each module name is looked for once: this runs on every build)
     let has_atomic = src.contains("atomic");
     let has_mpsc = src.contains("mpsc");

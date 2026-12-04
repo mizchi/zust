@@ -9110,7 +9110,12 @@ impl Program {
 
     /// For an instance, its base definition
     pub fn base_of(&self, sid: u32) -> u32 {
-        self.structs[sid as usize].base.unwrap_or(sid & !DST_TAG)
+        let id = sid & !DST_TAG;
+        // Named definitions keep their own IDs and precede the instances.
+        if (id as usize) < self.nongeneric_struct_ids.len() {
+            return id;
+        }
+        self.structs[id as usize].base.unwrap_or(id)
     }
 
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
