@@ -8103,6 +8103,9 @@ unsafe extern "C" {
     fn __exr_unsetenv(name: *const u8) -> i32;
 }
 
+// Serialize the Rust environment accessors and mutations that share libc's environment.
+static mut __EXR_ENV_LOCK: u32 = 0;
+
 // (`env::set_var(k, v)` / `env::remove_var(k)`: libc's setenv / unsetenv, as std's on unix. A NUL in the key or the
 // value, and a key libc refuses (empty, or with a `=`), panic as std's do, not a prefix set or removed)
 pub fn __exr_env_set_var<K, V>(key: K, value: V) {
@@ -8114,7 +8117,11 @@ pub fn __exr_env_set_var<K, V>(key: K, value: V) {
     }
     let k = __exr_c_path::<()>(kb);
     let v = __exr_c_path::<()>(vb);
-    if unsafe { __exr_setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 {
+    let lock = &raw mut __EXR_ENV_LOCK;
+    __exr_lock(lock);
+    let result = unsafe { __exr_setenv(k.as_ptr(), v.as_ptr(), 1) };
+    __exr_unlock(lock);
+    if result != 0 {
         let m = format!("failed to set environment variable `{:?}` to `{:?}`: Invalid argument (os error 22)", ks, vs);
         panic!("{}", m);
     }
@@ -8128,19 +8135,21 @@ pub fn __exr_env_remove_var<K>(key: K) {
         panic!("{}", m);
     }
     let k = __exr_c_path::<()>(kb);
-    if unsafe { __exr_unsetenv(k.as_ptr()) } != 0 {
+    let lock = &raw mut __EXR_ENV_LOCK;
+    __exr_lock(lock);
+    let result = unsafe { __exr_unsetenv(k.as_ptr()) };
+    __exr_unlock(lock);
+    if result != 0 {
         let m = format!("failed to remove environment variable `{:?}`: Invalid argument (os error 22)", ks);
         panic!("{}", m);
     }
 }
 
 pub fn __exr_env_var<K>(key: K) -> Result<String, VarError> {
-    let c = __exr_c_path::<()>(key.__as_bytes());
-    let p = unsafe { __exr_getenv(c.as_ptr()) };
-    if p.is_null() {
-        return Err(VarError::NotPresent);
+    match __exr_env_var_os(key) {
+        Some(s) => Ok(s),
+        None => Err(VarError::NotPresent),
     }
-    Ok(String::from(__exr_cstr::<()>(p)))
 }
 
 // --- std::borrow::Cow (スライスの Cow<[T]> は Cow<T>、Cow<str> は __CowStr) ---
@@ -9830,11 +9839,46 @@ pub fn __core_canonicalize<P>(path: P) -> Result<PathBuf, IoError> {
 
 pub fn __exr_env_var_os<K>(key: K) -> Option<String> {
     let c = __exr_c_path::<()>(key.__as_bytes());
+    let lock = &raw mut __EXR_ENV_LOCK;
+    __exr_lock(lock);
     let p = unsafe { __exr_getenv(c.as_ptr()) };
-    if p.is_null() {
-        return None;
+    let result = if p.is_null() { None } else { Some(String::from(__exr_cstr::<()>(p))) };
+    __exr_unlock(lock);
+    result
+}
+
+pub fn __vros<K>(key: K) -> Option<OsString> {
+    __exr_env_var_os(key)
+}
+
+pub type VarsOs = IntoIter<(OsString, OsString)>;
+
+pub fn __vrsos() -> VarsOs {
+    let mut entries: Vec<(OsString, OsString)> = Vec::new();
+    let lock = &raw mut __EXR_ENV_LOCK;
+    __exr_lock(lock);
+    unsafe {
+        let mut slot = __exr_environ;
+        while !slot.is_null() && !(*slot).is_null() {
+            let entry = *slot;
+            let mut len = 0usize;
+            let mut separator = 0usize;
+            while *entry.add(len) != 0 {
+                if len != 0 && separator == 0 && *entry.add(len) == b'=' {
+                    separator = len;
+                }
+                len += 1;
+            }
+            if separator != 0 {
+                let key = core::slice::from_raw_parts(entry, separator).to_vec();
+                let value = core::slice::from_raw_parts(entry.add(separator + 1), len - separator - 1).to_vec();
+                entries.push((String { vec: key }, String { vec: value }));
+            }
+            slot = slot.add(1);
+        }
     }
-    Some(String::from(__exr_cstr::<()>(p)))
+    __exr_unlock(lock);
+    entries.into_iter()
 }
 
 // `env::split_paths(&path)`: `:` で区切った PathBuf の列
@@ -10581,6 +10625,8 @@ impl Command {
         // Preserve inherited entries as raw bytes. Process-wide environment changes use the same Unix
         // safety rules as std::env::set_var.
         if !self.__env_clear {
+            let lock = &raw mut __EXR_ENV_LOCK;
+            __exr_lock(lock);
             unsafe {
                 let mut slot = __exr_environ;
                 while !slot.is_null() && !(*slot).is_null() {
@@ -10599,6 +10645,7 @@ impl Command {
                     slot = slot.add(1);
                 }
             }
+            __exr_unlock(lock);
         }
         for entry in entries.iter() {
             envp.push(entry.as_ptr());

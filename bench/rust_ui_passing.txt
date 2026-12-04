@@ -6994,6 +6994,7 @@ compile-fail	proc-macro/signature-proc-macro-derive.rs
 compile-fail	proc-macro/signature-proc-macro.rs
 compile-fail	proc-macro/visibility-path.rs
 run-pass	process-termination/process-termination-simple.rs
+run-pass	process/env-vars.rs
 run-pass	process/windows-exit-code-still-active.rs
 run-pass	ptr_ops/ptr-swap-basic.rs
 run-pass	ptr_ops/ptr-swap-overlapping-regions.rs

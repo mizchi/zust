@@ -14603,7 +14603,18 @@ impl Program {
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
                 ("env", "remove_var") => Some("__exr_env_remove_var"),
-                ("env", "var_os") => Some("__exr_env_var_os"),
+                ("env", "var_os") if n == 3 && name(0) == "std"
+                    || n == 2 && !self.index.contains_key("var_os") =>
+                {
+                    Some("__exr_env_var_os")
+                }
+                ("env", "__vros") => Some("__vros"),
+                ("env", "vars_os") if n == 3 && name(0) == "std"
+                    || n == 2 && !self.index.contains_key("vars_os") =>
+                {
+                    Some("__vrsos")
+                }
+                ("env", "__vrsos") => Some("__vrsos"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
