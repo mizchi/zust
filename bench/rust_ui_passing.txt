@@ -2936,6 +2936,7 @@ compile-fail	error-codes/E0620.rs
 compile-fail	error-codes/E0621-does-not-trigger-for-closures.rs
 compile-fail	error-codes/E0624.rs
 compile-fail	error-codes/E0637.rs
+compile-fail	error-codes/E0642.rs
 compile-fail	error-codes/E0646.rs
 compile-fail	error-codes/E0648.rs
 compile-fail	error-codes/E0657.rs
@@ -6792,6 +6793,7 @@ compile-fail	pattern/move-ref-patterns/move-ref-patterns-default-binding-modes.r
 compile-fail	pattern/move-ref-patterns/pattern-ref-bindings-reassignment.rs
 compile-fail	pattern/multiple-bindings-on-var.rs
 compile-fail	pattern/mut-pattern-of-immutable-borrow.rs
+compile-fail	pattern/no-patterns-in-args-2.rs
 compile-fail	pattern/no-patterns-in-args.rs
 compile-fail	pattern/or-pattern-binding-mismatch.rs
 compile-fail	pattern/or-pattern-mismatched-variable-and-variant.rs

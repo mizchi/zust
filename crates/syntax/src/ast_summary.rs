@@ -4853,7 +4853,7 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
         LexKind::ImplHeader | LexKind::TraitHeader => format!("{text}}}"),
         _ => text.to_string(),
     };
-    let f = parse_file(&text)?;
+    let f = if matches!(it.kind, LexKind::TraitMember(_)) { crate::parse::parse_trait_member(&text)? } else { parse_file(&text)? };
     // (`for<`, also with spaces or a line break before the `<`)
     let hrtb = text.match_indices("for").any(|(i, _)| text[i + 3..].trim_start().starts_with('<'));
     HRTB_TEXT.with(|c| c.set(hrtb));
