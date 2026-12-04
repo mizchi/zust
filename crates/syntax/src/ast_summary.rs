@@ -3968,12 +3968,12 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
         _ => format!("{}::{}", ow.base, fs.name),
     };
-    if !ow.is_trait && ow.impl_trait.is_none() && ow.generics.is_empty()
-        && sig.has_self && matches!(&ow.self_ty, TySyn::Named(_))
-        && matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
-        && sig.ret == TySyn::Prim(Ty::Bool)
-    {
-        note_const_fn(item, sm, fs, &name, true);
+    if !ow.is_trait && ow.impl_trait.is_none() && ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_)) {
+        let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
+            && sig.ret == TySyn::Prim(Ty::Bool);
+        if !sig.has_self || bool_method {
+            note_const_fn(item, sm, fs, &name, sig.has_self);
+        }
     }
     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), sm)?;
     sm.fns.push((name, sig));
