@@ -6021,3 +6021,25 @@ fn main() {{}}
         assert!(errors.iter().any(|d| d.line == 20 && d.msg.contains("lifetime may not live long enough")), "{receiver}: {errors:?}");
     }
 }
+
+#[test]
+fn opaque_callable_captures_follow_edition() {
+    let source = r#"
+use std::sync::Arc;
+fn capture<'a>(callback: Arc<dyn Fn() + 'a>) -> impl Fn() {
+    move || callback()
+}
+fn main() {}
+"#;
+    let mut rust_2021 = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let errors = rust_2021.check(source);
+    assert!(errors.iter().any(|err| err.msg.ends_with("(E0700)")), "{errors:?}");
+
+    let static_capture = source.replace(" + 'a", "");
+    let errors = rust_2021.check(&static_capture);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mut rust_2024 = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    let errors = rust_2024.check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
