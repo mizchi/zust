@@ -1354,6 +1354,10 @@ impl Cx<'_> {
         {
             return Ok(None);
         }
+        // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
+        // call's: taken before the receiver is lowered, which may hold a `try_into` of its own (a call inlined there,
+        // regex-automata's `usize::try_from(wire::read_u32(..))` with -O))
+        let own_hint = if name == "try_into" { self.try_into_hint.take() } else { None };
         // if the receiver is `&u64` / `&mut u64`, the pointee's value (auto-deref)
         let (a, a_ty) = if matches!(self.peek(&*mc_recv), Some(Ty::Ref(..))) {
             self.expr(&*mc_recv, None)?
@@ -1958,7 +1962,7 @@ impl Cx<'_> {
             }
             "try_into" => {
                 // the type comes from type inference's record (Result<T, TryFromIntError>)
-                let hint = self.try_into_hint.take();
+                let hint = own_hint;
                 let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| {
                     let dst = hint?;
                     self.result_of(dst, if t == Ty::Char { crate::types::char_to_int_error(dst)? } else { "TryFromIntError" })

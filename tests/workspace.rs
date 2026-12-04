@@ -1285,3 +1285,41 @@ fn main() {
     assert!(check[0].errors.is_empty(), "{check:?}");
     assert!(check[1].errors.iter().any(|e| e.contains("Debug")), "{check:?}");
 }
+
+/// Items written inside fn bodies of library crates (#847): two libraries with a `fn imp`, a `struct Local` with a
+/// method and a `static BASE` inside fns of the same shape, in a plain fn, a generic fn, a method, a trait's default
+/// method, two blocks of one fn and a nested fn of a nested fn's name. Each has one symbol, the same in its crate's
+/// build and in the builds of the crates that instantiate the generic fn around it (a library and the bin), and no
+/// two crates share one
+#[test]
+fn items_nested_in_library_fns_have_one_name_in_every_build() {
+    let (got, want) = zustc_and_rustc(
+        "nested_names",
+        &[
+            ("first.rs", "pub fn f(x: u32) -> u32 {\n    fn imp(x: u32) -> u32 {\n        x + 3\n    }\n    imp(x)\n}\npub fn g<T: Into<u64>>(x: T) -> u64 {\n    fn imp(x: u64) -> u64 {\n        x + 30\n    }\n    struct Local(u64);\n    impl Local {\n        fn get(&self) -> u64 {\n            self.0 + 2\n        }\n    }\n    static BASE: u64 = 3000;\n    imp(Local(x.into()).get()) + BASE\n}\npub struct S(pub u64);\nimpl S {\n    pub fn m<T: Into<u64>>(&self, x: T) -> u64 {\n        fn imp(x: u64) -> u64 {\n            x + 300\n        }\n        let a = {\n            fn inner() -> u64 {\n                3\n            }\n            inner()\n        };\n        let b = {\n            fn inner() -> u64 {\n                30\n            }\n            inner()\n        };\n        imp(x.into() + self.0) + a + b\n    }\n}\npub trait Tr {\n    fn d<T: Into<u64>>(&self, x: T) -> u64 {\n        fn imp(x: u64) -> u64 {\n            x + 7\n        }\n        imp(x.into())\n    }\n}\nimpl Tr for S {}\npub mod deep {\n    pub fn two<T: Into<u64>>(x: T) -> u64 {\n        fn imp<U: Into<u64>>(u: U) -> u64 {\n            fn imp(x: u64) -> u64 {\n                x + 3\n            }\n            imp(u.into())\n        }\n        imp(x)\n    }\n}\n"),
+            ("second.rs", "pub fn f(x: u32) -> u32 {\n    fn imp(x: u32) -> u32 {\n        x * 5\n    }\n    imp(x)\n}\npub fn g<T: Into<u64>>(x: T) -> u64 {\n    fn imp(x: u64) -> u64 {\n        x * 50\n    }\n    struct Local(u64);\n    impl Local {\n        fn get(&self) -> u64 {\n            self.0 * 2\n        }\n    }\n    static BASE: u64 = 5000;\n    imp(Local(x.into()).get()) + BASE\n}\npub struct S(pub u64);\nimpl S {\n    pub fn m<T: Into<u64>>(&self, x: T) -> u64 {\n        fn imp(x: u64) -> u64 {\n            x * 500\n        }\n        let a = {\n            fn inner() -> u64 {\n                5\n            }\n            inner()\n        };\n        let b = {\n            fn inner() -> u64 {\n                50\n            }\n            inner()\n        };\n        imp(x.into() + self.0) + a + b\n    }\n}\npub trait Tr {\n    fn d<T: Into<u64>>(&self, x: T) -> u64 {\n        fn imp(x: u64) -> u64 {\n            x * 7\n        }\n        imp(x.into())\n    }\n}\nimpl Tr for S {}\npub mod deep {\n    pub fn two<T: Into<u64>>(x: T) -> u64 {\n        fn imp<U: Into<u64>>(u: U) -> u64 {\n            fn imp(x: u64) -> u64 {\n                x * 5\n            }\n            imp(u.into())\n        }\n        imp(x)\n    }\n}\n"),
+            ("mid.rs", "use first::Tr;\npub fn via(x: u8) -> u64 {\n    fn imp(x: u64) -> u64 {\n        x + 1\n    }\n    imp(first::g(x)) + first::deep::two(x) + first::S(1).m(x) + first::S(2).d(x)\n}\n"),
+            ("app.rs", "use first::Tr as _;\nuse second::Tr as _;\nfn main() {\n    fn imp(x: u32) -> u32 {\n        x + 9\n    }\n    println!(\"{} {} {}\", first::f(1), second::f(1), imp(1));\n    println!(\"{} {} {}\", first::g(2u32), second::g(2u8), mid::via(2));\n    println!(\"{} {} {} {}\", first::S(1).m(4u8), second::S(1).m(4u16), first::S(0).d(6u32), second::S(0).d(6u8));\n    println!(\"{} {}\", first::deep::two(8u8), second::deep::two(8u64));\n}\n"),
+            ("ws.txt", "lib first first.rs\nlib second second.rs\nlib mid mid.rs first\nbin app app.rs first second mid\n"),
+        ],
+    );
+    assert_eq!(got, want);
+}
+
+/// A library's statics that its own compiled code does not name: `pub static` read by its dependents, a private one
+/// and one written in a generic fn's body, which only the instances the dependents make read. They are in the
+/// library's object, once (the counter two crates add to is one)
+#[test]
+fn library_statics_only_its_dependents_name() {
+    let (got, want) = zustc_and_rustc(
+        "lib_statics",
+        &[
+            ("first.rs", "use std::sync::atomic::{AtomicU32, Ordering};\nstatic BASE: u64 = 3000;\nstatic TABLE: &[u64] = &[1, 20, 300];\npub static PUB: u64 = 11;\npub static NAMES: [&str; 2] = [\"left\", \"right\"];\npub static COUNT: AtomicU32 = AtomicU32::new(5);\npub static UNUSED: AtomicU32 = AtomicU32::new(0);\npub fn g<T: Into<u64>>(x: T) -> u64 {\n    static STEP: u64 = 7;\n    x.into() + BASE + TABLE[1] + STEP\n}\npub fn bump() -> u32 {\n    COUNT.fetch_add(1, Ordering::Relaxed)\n}\n"),
+            ("mid.rs", "pub fn via(x: u8) -> u64 {\n    first::COUNT.fetch_add(10, std::sync::atomic::Ordering::Relaxed);\n    first::g(x) + first::PUB\n}\n"),
+            ("app.rs", "use std::sync::atomic::Ordering;\nfn main() {\n    println!(\"{} {} {} {}\", first::g(2u8), first::PUB, first::NAMES[1], mid::via(1));\n    println!(\"{} {}\", first::bump(), first::COUNT.load(Ordering::Relaxed));\n    println!(\"{}\", std::ptr::eq(&first::PUB, &first::PUB));\n}\n"),
+            ("ws.txt", "lib first first.rs\nlib mid mid.rs first\nbin app app.rs first mid\n"),
+        ],
+    );
+    assert_eq!(want, "3029 11 right 3039\n15 16\ntrue\n");
+    assert_eq!(got, want);
+}

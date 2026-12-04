@@ -163,9 +163,18 @@ impl Session {
             a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
                 (c.stat.is_some() && a.archive_export(c.item)).then_some(id as u32)
             }).collect()
+        } else if self.ctx.lib.is_some() {
+            // (a library's statics are its object's, whether or not its own code names one: a dependent's code does,
+            // `pub static`, and so does the instance a dependent makes of this crate's generic fn)
+            a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
+                (c.stat.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]).then_some(id as u32)
+            }).collect()
         } else {
             Vec::new()
         };
+        if self.ctx.lib.is_some() {
+            graph.unnamed_roots = static_roots.iter().copied().collect();
+        }
         let mut wave = user_live.clone();
         // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
         // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
@@ -470,6 +479,9 @@ struct ObjectGraph {
     functions: FxSet<u32>,
     statics: FxMap<u32, crate::ast_consteval::DataVal>,
     vtables: FxMap<crate::ast_consteval::StaticVtable, Vec<u32>>,
+    /// A library's statics taken as roots only because a dependent's code may name them: one that cannot be
+    /// evaluated is left out (it is an error where this crate's code names it, as it was)
+    unnamed_roots: FxSet<u32>,
 }
 
 impl ObjectGraph {
@@ -485,8 +497,12 @@ impl ObjectGraph {
                     || (ctx.lib.is_some() && matches!(c.name.as_str(), "__EXR_CALLER" | "__EXR_CALLER_TAB")) {
                     continue;
                 }
-                self.read_static(a, insts, ci, &mut statics, &mut functions)
-                    .map_err(|e| format!("in static `{}`: {e}", c.name))?;
+                let root = self.unnamed_roots.remove(&ci);
+                match self.read_static(a, insts, ci, &mut statics, &mut functions) {
+                    Ok(()) => {}
+                    Err(_) if root => {}
+                    Err(e) => return Err(format!("in static `{}`: {e}", c.name)),
+                }
             }
             let Some(f) = functions.pop() else { break };
             if !self.functions.insert(f) {
@@ -695,7 +711,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         todo.extend(prog.const_index.get("__EXR_CALLER").copied());
         todo.extend(prog.const_index.get("__EXR_CALLER_TAB").copied());
     }
-    if a.archive {
+    if a.archive || ctx.lib.is_some() {
         todo.extend(graph.statics.keys().copied());
     }
     todo.sort_unstable();

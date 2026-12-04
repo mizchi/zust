@@ -10771,10 +10771,11 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
         }
         let raw = tw(nk);
         // (a fn-local item hoisted out has a `__h<N>` suffix; a module's item a `mod__` prefix)
-        let raw = match raw.rfind("__h") {
-            Some(i) if i > 0 && raw[i + 3..].chars().all(|c| c.is_ascii_digit()) && raw.len() > i + 3 => &raw[..i],
-            _ => raw,
-        };
+        // (an item of a nested item of its name has two, `imp__h<N>__h<N>`)
+        let mut raw = raw;
+        while let Some(i) = raw.rfind("__h").filter(|&i| i > 0 && raw.len() > i + 3 && raw[i + 3..].chars().all(|c| c.is_ascii_digit())) {
+            raw = &raw[..i];
+        }
         let name = raw.rsplit("__").next().unwrap_or(raw);
         let name = if raw.contains("__") { name.trim_start_matches("u_") } else { raw };
         if name.is_empty() || name == "_" || name.starts_with("r#") {
@@ -12790,7 +12791,10 @@ fn hoisted_binding_levels(written: &str, src: &str, items: &[SrcItem], cols: &[u
         let Some(row) = crate::prep::hoisted_at(&marks, lowered_line) else { continue };
         let Some(&line) = lines.get(row - 1) else { continue };
         let name = word(&pair[1]);
-        let name = name.rsplit_once("__h").filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())).map_or(name, |(n, _)| n);
+        let mut name = name;
+        while let Some((n, _)) = name.rsplit_once("__h").filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
+            name = n;
+        }
         let tokens = crate::lexer::tokenize(line.as_bytes());
         let declaration = &src[it.start..decl as usize];
         let estimated = declaration.rsplit('\n').next().unwrap_or("").chars().count() as u32 + if it.line == lowered_line { col + 1 } else { 1 };

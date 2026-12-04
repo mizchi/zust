@@ -103,7 +103,7 @@ fn prep_full_with_spans(
         None => s2,
     };
     let mut moved = None;
-    let hoisted = lexer::hoist_nested_items_parts_with_spans(s3, spans.as_deref_mut()).map(|(mut body, mut parts)| {
+    let hoisted = lexer::hoist_nested_items_parts_in(s3, crates, spans.as_deref_mut()).map(|(mut body, mut parts)| {
         let mut info: Vec<(usize, usize)> = Vec::new();
         let mut multiple_layers = false;
         let mut has_mod = false;
@@ -138,7 +138,7 @@ fn prep_full_with_spans(
                 body.push_str(&item);
             }
             if !nested { break; }
-            let Some((next, children)) = lexer::hoist_nested_items_parts_with_spans(&body, spans.as_deref_mut()) else { break };
+            let Some((next, children)) = lexer::hoist_nested_items_parts_in(&body, crates, spans.as_deref_mut()) else { break };
             multiple_layers |= !children.is_empty();
             body = next;
             parts = children;
