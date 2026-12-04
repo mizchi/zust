@@ -52,6 +52,61 @@ fn is_ident_cont(c: char) -> bool {
     unicode_ident::is_xid_continue(c)
 }
 
+/// The diagnostic for a malformed Unicode escape, given the bytes following `\u`.
+fn unicode_escape_error(tail: &[u8], quote: u8) -> Option<&'static str> {
+    let Some(body) = tail.strip_prefix(b"{") else { return Some("incorrect unicode escape sequence") };
+    let mut digits = 0;
+    let mut value = 0;
+    for &byte in body {
+        match byte {
+            b'}' if digits == 0 => return Some("empty unicode escape"),
+            b'}' => return char::from_u32(value).is_none().then_some("invalid unicode character escape"),
+            b'_' if digits == 0 => return Some("invalid start of unicode escape"),
+            b'_' => {}
+            _ if byte == quote => return Some("unterminated unicode escape"),
+            _ => {
+                let Some(digit) = (byte as char).to_digit(16) else { return Some("invalid character in unicode escape") };
+                digits += 1;
+                if digits > 6 {
+                    return Some("overlong unicode escape");
+                }
+                value = 16 * value + digit;
+            }
+        }
+    }
+    Some("unterminated unicode escape")
+}
+
+fn invalid_escape(src: &str, slash: usize, line: u32, line_start: usize, quote: u8, prefix: u8) -> Option<String> {
+    let bytes = src.as_bytes();
+    let escaped = *bytes.get(slash + 1)?;
+    let tail = &bytes[slash + 2..];
+    let message = match escaped {
+        b'\\' | b'\'' | b'"' | b'n' | b'r' | b't' | b'0' => return None,
+        b'\n' if quote == b'"' => return None,
+        b'\r' if quote == b'"' && tail.first() == Some(&b'\n') => return None,
+        b'u' if prefix == b'b' => "unicode escape in byte literal",
+        b'u' => unicode_escape_error(tail, quote)?,
+        b'x' => match tail.get(..2) {
+            Some(hex) if hex.iter().all(u8::is_ascii_hexdigit) => {
+                if matches!(prefix, b'b' | b'c') || hex[0] <= b'7' {
+                    return None;
+                }
+                "out of range hex escape"
+            }
+            Some(hex) if hex.iter().all(|&b| b != quote) => "invalid character in numeric character escape",
+            _ => "numeric character escape is too short",
+        },
+        _ => {
+            let escaped = src[slash + 1..].chars().next().unwrap();
+            let col = src[line_start..slash].chars().count() + 2;
+            return Some(format!("{line}:{col}: unknown character escape: `{}`", escaped.escape_default()));
+        }
+    };
+    let col = src[line_start..slash].chars().count() + 1;
+    Some(format!("{line}:{col}: {message}"))
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     tokenize_source(src, false)
 }
@@ -130,6 +185,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             i += 1;
             while i < b.len() && b[i] != b'"' {
                 if b[i] == b'\\' {
+                    if let Some(error) = invalid_escape(src, i, line, line_start, b'"', c) {
+                        return Err(error);
+                    }
                     i += 1;
                 }
                 if i < b.len() && b[i] == b'\n' {
@@ -180,6 +238,9 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                 i = q + 1;
                 while i < b.len() && b[i] != b'\'' {
                     if b[i] == b'\\' {
+                        if let Some(error) = invalid_escape(src, i, tline, line_start, b'\'', c) {
+                            return Err(error);
+                        }
                         i += 1;
                     }
                     i += 1;
@@ -235,6 +296,35 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                     }
                 } else {
                     break;
+                }
+            }
+            if hex {
+                let base = match b[start + 1] {
+                    b'b' => 2,
+                    b'o' => 8,
+                    _ => 16,
+                };
+                let mut digits = 0;
+                for (offset, &byte) in b[start + 2..i].iter().enumerate() {
+                    if byte == b'_' {
+                        continue;
+                    }
+                    if (byte as char).is_digit(base) {
+                        digits += 1;
+                    } else if byte.is_ascii_digit() {
+                        return Err(format!("{tline}:{}: invalid digit for a base {base} literal", col as usize + offset + 3));
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0 {
+                    return Err(format!("{tline}:{}: no valid digits found for number (E0768)", col + 1));
+                }
+                if let Some(after_dot) = src[i..].strip_prefix('.')
+                    && !after_dot.starts_with('.') && !after_dot.chars().next().is_some_and(is_ident_start)
+                {
+                    let base_name = match base { 2 => "binary", 8 => "octal", _ => "hexadecimal" };
+                    return Err(format!("{tline}:{}: {base_name} float literal is not supported", col + 1));
                 }
             }
             kind = TokKind::Lit;

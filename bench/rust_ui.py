@@ -233,7 +233,7 @@ def run_one_inner(path, kind, tmp):
     """(status, why it is not "pass")"""
     name = os.path.splitext(os.path.basename(path))[0]
     exe = os.path.join(tmp, re.sub(r"[^\w]", "_", os.path.relpath(path, TESTS)))
-    text = open(path, errors="replace").read()
+    text = open(path, errors="replace", newline="\n").read().replace("\r\n", "\n")
     ed = "--edition=" + edition(text)
     # (`//@ compile-flags: --test`: the test harness; a run runs every test, as compiletest runs the test binary)
     flags = extra_flags(text) or []

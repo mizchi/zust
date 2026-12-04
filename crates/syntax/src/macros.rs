@@ -1160,6 +1160,29 @@ fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
     Ok(raw_doc_arguments(tokens, source, source))
 }
 
+/// Report a tokenization error at its position in the macro invocation.
+#[cold]
+fn macro_argument_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
+    let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
+    let shift = |line: u32, col: u32| {
+        (base.line + line.saturating_sub(1), col + if line == 1 { base.col } else { 0 })
+    };
+    if let Err(detail) = crate::parse::tokenize(args) {
+        let mut parts = detail.splitn(3, ':');
+        if let (Some(line), Some(col), Some(message)) = (
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next(),
+        ) {
+            let (line, col) = shift(line, col);
+            return format!("{line}:{col}: {}", message.trim_start());
+        }
+    }
+    let at = error.span().start();
+    let (line, col) = shift(at.line as u32, at.column as u32 + 1);
+    format!("{line}:{col}: {error}")
+}
+
 fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
     if !(arguments.contains("///") || arguments.contains("//!") || arguments.contains("/**") || arguments.contains("/*!")) {
         return tokens;
@@ -3308,7 +3331,8 @@ fn expand_joined(
             let body: Option<String> = match rules {
                 Some(rules) => {
                     let args_start = toks[i + 2].2;
-                    let ts = macro_arguments(&text[args_start..toks[ge].1]).map_err(|e| format!("1:1: {e}"))?;
+                    let arguments = &text[args_start..toks[ge].1];
+                    let ts = macro_arguments(arguments).map_err(|e| macro_argument_lex_error(&text, args_start, arguments, e))?;
                     let args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));

@@ -291,10 +291,30 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     // (a call of a `const fn` whose body is `let`s and a tail: that tail with the parameters and lets put in)
     if let Expr::Call(f, args) = e {
         if let Expr::Path(None, p) = &**f {
-            if let Some((ps, body)) = ident(p).and_then(|n| prog.const_fns.get(n)) {
+            let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
+                && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
+            if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
                 if !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char) {
-                    let tail = inline_const_fn(ps, body, args)?;
-                    return write(prog, &tail, ty, v, off, depth + 1);
+                    let (ps, body) = &prog.const_fns[name];
+                    let associated = p.segs.len() >= 2;
+                    let args_typed = associated.then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
+                    let args = args_typed.as_deref().unwrap_or(args);
+                    match inline_const_fn(ps, body, args) {
+                        Ok(tail) => return write(prog, &tail, ty, v, off, depth + 1),
+                        Err(error) if associated && args.len() == ps.len() && let Ty::Struct(sid) = ty => {
+                            let Expr::Block(None, _, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
+                            if !args.is_empty() {
+                                use crate::parse::{Pat, Stmt};
+                                let mut stmts: Vec<Stmt> = ps.iter().zip(args).map(|(name, value)| {
+                                    Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
+                                }).collect();
+                                stmts.extend(b.stmts);
+                                b.stmts = stmts;
+                            }
+                            return write_const_struct_block(prog, &b, sid, v, off, depth + 1);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -513,7 +533,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     // (only a constructor of this struct: a call of a const fn (`static C: (f64, u8) = m();`) is
                     // not one, and its fields are not its arguments)
-                    // (`Type::new(x)` keeps the old reading, the arguments as the fields in order)
+                    // (constructor shims without a recorded const body can use their arguments as fields)
                     if vi.is_none() {
                         let base = prog.structs[prog.base_of(sid) as usize].name.split('<').next().unwrap_or("").to_string();
                         let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
@@ -629,6 +649,45 @@ pub fn dump(dv: &DataVal, indent: usize, out: &mut Vec<String>) {
     }
 }
 
+/// Materialize scalar arguments at the callee's widths before substituting them into the body.
+fn static_const_args(prog: &Program, name: &str, args: &[Expr], depth: u32) -> R<Vec<Expr>> {
+    let types = prog.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or(&[]);
+    args.iter().enumerate().map(|(i, arg)| {
+        let Some(ty) = types.get(i).and_then(|name| It::of_name(prog.const_decl(name).as_ref())) else { return Ok(arg.clone()) };
+        let (value, _) = prog.eval_t(arg, depth, Some(ty))?;
+        Ok(crate::program::typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(arg)))
+    }).collect()
+}
+
+/// A struct returned from a const block that constructs a local array for one of its fields.
+fn write_const_struct_block(prog: &Program, b: &crate::parse::Block, sid: u32, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
+    use crate::parse::Stmt;
+    let unsupported = || "unsupported struct const fn body in a static initializer".to_string();
+    let Some((Stmt::Expr(Expr::Struct(_, values, None), false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
+    let sd = &prog.structs[sid as usize];
+    if sd.is_enum || sd.fields.len() != values.len() {
+        return Err(unsupported());
+    }
+    let mut ran_block = false;
+    for (name, field) in values {
+        let (_, ty, at) = sd.fields.iter().find(|(n, ..)| n == name).ok_or_else(unsupported)?;
+        match (ty, field) {
+            (Ty::Array(et, n), Expr::Path(None, p)) if et.is_int() || **et == Ty::Bool => {
+                let name = ident(p).ok_or_else(unsupported)?;
+                let items = array_block_local(prog, stmts, name, **et, *n)?;
+                ran_block = true;
+                let (es, _) = prog.size_align(**et);
+                for (i, x) in items.into_iter().enumerate() {
+                    put_int(v, off + at + es * i as u32, es, x);
+                }
+            }
+            (_, Expr::Lit(..)) => write(prog, field, *ty, v, off + at, depth + 1)?,
+            _ => return Err(unsupported()),
+        }
+    }
+    if ran_block { Ok(()) } else { Err(unsupported()) }
+}
+
 /// A float constant: a literal, `-x`, `+ - * /` of them, a cast of an integer constant, another const
 /// A `const fn`'s body (`let`s and a tail expression) as one expression of its arguments
 fn inline_const_fn(ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
@@ -666,8 +725,10 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         Expr::Binary(op, a, b, sp) => Expr::Binary(op.clone(), r(a)?, r(b)?, *sp),
         Expr::Cast(x, t) => Expr::Cast(r(x)?, t.clone()),
         Expr::Call(f, xs) => Expr::Call(f.clone(), all(xs)?),
+        Expr::MethodCall(x, name, types, args, span) => Expr::MethodCall(r(x)?, name.clone(), types.clone(), all(args)?, *span),
         Expr::Tuple(xs) => Expr::Tuple(all(xs)?),
         Expr::Array(xs) => Expr::Array(all(xs)?),
+        Expr::Repeat(x, n) => Expr::Repeat(r(x)?, r(n)?),
         Expr::Field(x, f, sp) => Expr::Field(r(x)?, f.clone(), *sp),
         Expr::Index(x, i, sp) => Expr::Index(r(x)?, r(i)?, *sp),
         Expr::Struct(p, fs, None) => Expr::Struct(p.clone(), fs.iter().map(|(n, x)| subst(x, env).map(|x| (n.clone(), x))).collect::<R<Vec<_>>>()?, None),
@@ -758,6 +819,13 @@ fn local_array_const_body<'a>(prog: &Program, block: &'a crate::parse::Block, ty
 /// `[a, b]`), loops, assignments to a local or an element (`t[i] = x`, `i += 1`), and a tail that names an
 /// array local. Each integer is the constant evaluator's, with the locals put in as literals of their types
 fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec<i128>> {
+    use crate::parse::Stmt;
+    let Some((Stmt::Expr(Expr::Path(None, p), false), stmts)) = b.stmts.split_last() else { return Err("unsupported array constant".to_string()) };
+    let name = ident(p).ok_or("unsupported array constant")?;
+    array_block_local(prog, stmts, name, et, n)
+}
+
+fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, et: Ty, n: u32) -> R<Vec<i128>> {
     use crate::parse::{Arm, Block, Pat, Stmt};
     let mut env: Vec<(String, CVal)> = vec![];
     let mut steps = 0u32;
@@ -855,6 +923,13 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
                 } else {
                     expr
                 }
+            }
+            Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty()
+                && let Expr::Path(None, p) = &**x
+                && let Some(name) = ident(p)
+                && let Some((_, CVal::Arr(items, ..))) = env.iter().rev().find(|(n, _)| n == name) =>
+            {
+                lit(items.len() as i128, It::of_ty(Ty::Usize))
             }
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
@@ -1190,8 +1265,6 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
         }
         Ok(ArrayFlow::Next)
     }
-    let Some((Stmt::Expr(Expr::Path(None, p), false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
-    let name = ident(p).ok_or_else(unsupported)?;
     if run(prog, stmts, &mut env, &mut steps, It::of_ty(et), Some((name, et)))? != ArrayFlow::Next {
         return Err(unsupported());
     }
