@@ -1,14 +1,9 @@
-import { compile } from "./compiler.mjs";
+import { compile, loadCompiler } from "./compiler.mjs";
 
 let compiler;
 self.onmessage = async ({ data: source }) => {
   try {
-    if (!compiler) {
-      const response = await fetch(new URL("./zustc.wasm", import.meta.url));
-      if (!response.ok) throw new Error(`Could not load zustc (HTTP ${response.status}).`);
-      const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
-      compiler = instance;
-    }
+    compiler ??= await loadCompiler();
     const start = performance.now();
     const result = compile(compiler, source);
     const compileMs = performance.now() - start;
