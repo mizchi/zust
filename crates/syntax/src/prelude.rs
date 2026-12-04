@@ -429,20 +429,56 @@ fn open_range(src: &str) -> bool {
     })
 }
 
-/// Look for `..` with neither bound. Keep ambiguous contexts so selection never drops a needed type.
-fn full_range(src: &str) -> bool {
-    src.contains("..") && src.match_indices("..").any(|(i, _)| {
+/// Select the types of range expressions with no lower bound, including `..` itself.
+fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
+    if !src.contains("..") {
+        return;
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    for (i, _) in src.match_indices("..") {
         let before = src[..i].trim_end();
         let after = src[i + 2..].trim_start();
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
-        if !upper.is_empty() && !matches!(upper, "else" | "as") || after.starts_with(['=', '.']) {
-            return false;
+        if after.starts_with('.') {
+            continue;
         }
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
-        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in" | "mut")
-            || before[..before.len() - lower.len()].ends_with('\'')
-    })
+        if !lower.is_empty() && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
+            && !before[..before.len() - lower.len()].ends_with('\'')
+        {
+            continue;
+        }
+        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
+        let ends_range = matches!(upper, "else" | "as");
+        if (upper.is_empty() || ends_range) && !after.starts_with('=') && !names.contains(&"RangeFull") {
+            names.push("RangeFull");
+        }
+        let (name, end) = if let Some(end) = after.strip_prefix('=') {
+            ("RangeToInclusive", end.trim_start())
+        } else {
+            ("RangeTo", after)
+        };
+        if ends_range || end.is_empty() || end.starts_with(['.', ')', ']', '}', ',', ';', '>']) || names.contains(&name) {
+            continue;
+        }
+        // Index expressions already lower their ranges directly. An array of ranges needs the type.
+        let prefix = if let Some(open) = before.strip_suffix('[') {
+            let preceding = open.trim_end();
+            let word = preceding.rsplit(|c| !ident(c)).next().unwrap_or("");
+            if preceding.ends_with([')', ']', '}', '?'])
+                || !word.is_empty() && !matches!(word, "return" | "break" | "yield" | "in")
+            {
+                continue;
+            }
+            preceding
+        } else {
+            before
+        };
+        if prefix.is_empty() || prefix.ends_with(['(', '[', ',', '=', '{', ';', ':', '|', '!'])
+            || matches!(prefix.rsplit(|c| !ident(c)).next().unwrap_or(""), "return" | "break" | "yield" | "in")
+        {
+            names.push(name);
+        }
+    }
 }
 
 /// Whether a format string has an exponent spec such as `{:e}` / `{:.2E}`
@@ -1937,9 +1973,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // An iterator chain appears only inside an item
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
-        // A bare range needs its unit struct even if no identifier spells its name.
-        if may_have_range && full_range(&user_src[it.start..it.end]) {
-            names.push("RangeFull");
+        // A prefix range needs its type even when the source only spells the literal.
+        if may_have_range {
+            add_prefix_range_types(&user_src[it.start..it.end], &mut names);
         }
         need.extend(names.iter().copied());
         chain |= c;
