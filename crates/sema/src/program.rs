@@ -14362,6 +14362,10 @@ impl Program {
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
+                ("fs", "hard_link" | "soft_link" | "canonicalize") if n == 3 && name(0) == "std"
+                    || !self.index.contains_key(&format!("fs::{}", name(n - 1))) => {
+                    return self.index.get(&format!("__core_{}", name(n - 1))).copied();
+                }
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
                 // (an OsStr is a str: its encoded bytes are the text's own)
