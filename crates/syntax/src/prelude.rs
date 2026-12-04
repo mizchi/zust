@@ -858,10 +858,8 @@ pub const STD_VEC_DRAIN: &str = "__vecDrain";
 /// a path is read by its last name
 pub const UNIX_ADDR: &str = "__UnixAddr";
 
-/// The program's paths to `std::os::unix::net::SocketAddr`, `.. os::unix::net::SocketAddr`, written with the prelude's
-/// name for it (UNIX_ADDR, of the same length: no position moves). The lexer writes a name a `use` brings from that
-/// module as the path (std_shadows_in), so each use of it is one. Not a path through a module of the program's,
-/// `sys::unix::net::SocketAddr`, which is its own type. None if there is nothing to write
+/// Use the prelude's name for `std::os::unix::net::SocketAddr`, keeping the original token length.
+/// Import resolution writes a name brought in by `use` as a path.
 pub fn unix_socket_addr(src: &str) -> Option<String> {
     if !src.contains("SocketAddr") || !src.contains("unix") {
         return None;
@@ -871,8 +869,10 @@ pub fn unix_socket_addr(src: &str) -> Option<String> {
     let word = |k: usize, w: &[u8]| toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
     let colons = |k: usize| toks[k].0 == 1 && toks[k + 1].0 == 1 && &b[toks[k].1..toks[k].2] == b":" && &b[toks[k + 1].1..toks[k + 1].2] == b":";
     let mut out: Option<Vec<u8>> = None;
-    for k in 9..toks.len() {
-        if word(k, b"SocketAddr") && colons(k - 2) && word(k - 3, b"net") && colons(k - 5) && word(k - 6, b"unix") && colons(k - 8) && word(k - 9, b"os") {
+    for k in 12..toks.len() {
+        if word(k, b"SocketAddr") && colons(k - 2) && word(k - 3, b"net") && colons(k - 5) && word(k - 6, b"unix")
+            && colons(k - 8) && word(k - 9, b"os") && colons(k - 11) && word(k - 12, b"std")
+        {
             out.get_or_insert_with(|| b.to_vec())[toks[k].1..toks[k].2].copy_from_slice(UNIX_ADDR.as_bytes());
         }
     }
@@ -2195,7 +2195,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "DirEntry", "ReadDir", "fs::rename"]
+    if need.contains(UNIX_ADDR) && sc.has("as_pathname")
+        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "DirEntry", "ReadDir", "fs::rename"]
         .iter()
         .any(|n| sc.has(n))
     {
@@ -2963,7 +2964,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (std::os::fd's descriptors and std::net's sockets convert into each other, and the sockets iterate a Vec of
     // addresses)
-    if need.contains("OwnedFd") {
+    if need.contains("OwnedFd") || need.contains(UNIX_ADDR) {
         op_impls.push("From");
     }
     if need.contains("ToSocketAddrs") {

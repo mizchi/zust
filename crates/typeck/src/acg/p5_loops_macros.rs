@@ -3368,15 +3368,7 @@ impl Cx<'_> {
                 return Ok((Some(v), t));
             }
         }
-        // (through its modules too, `libc::c_uint::MAX` (socket2): the alias by its own name, as a type path's is)
-        let mods = segs.len() - 2.min(segs.len());
-        let through_mods = mods > 0
-            && q.is_none()
-            && p.segs.iter().all(|s| s.args.is_empty())
-            && Ty::prim(&segs[mods]).is_none()
-            && segs[..mods].iter().all(|m| matches!(m.as_str(), "crate" | "self" | "super") || m.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(m.as_str()));
-        if segs.len() == 2 || through_mods {
-            let segs = &segs[mods..];
+        if segs.len() == 2 {
             // (through an alias of a primitive too: `type Mask = u16;` and `Mask::BITS`)
             // (a type alias is not hidden by a value binding of the name: another namespace)
             // (an alias of a primitive, or one of core::ffi's C types: `c_int::MAX` in libc 0.2's types.rs)
@@ -3385,15 +3377,28 @@ impl Cx<'_> {
                 // (the integer ones: `c_float::MAX` / `c_double::MAX` are not integer bounds)
                 Ty::from_suffix(&prim).or_else(|| crate::ast_types::ffi_alias(&prim).filter(|t| t.is_int() && !self.prog.struct_index.contains_key(prim.as_str())))
             };
-            // (a primitive's own name is not reached through modules, but for std's deprecated ones, read above)
-            let own = if through_mods { None } else { Ty::from_suffix(&segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) };
-            if let Some(t) = own.or_else(alias) {
+            if let Some(t) = Ty::from_suffix(&segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }).or_else(alias) {
                 if let Some(v) = crate::program::prim_assoc_const(t, &segs[1]) {
                     let t = if segs[1] == "BITS" { Ty::U32 } else { t };
                     let c = self.int_const(t, v);
                     return Ok((Some(c), t));
                 }
             }
+        }
+        // These built-in C aliases can also be named through their standard-library modules.
+        let ffi_alias = match segs.as_slice() {
+            [root, ffi, alias, _] if matches!(root.as_str(), "std" | "core") && ffi == "ffi" => Some(alias),
+            [root, os, raw, alias, _] if root == "std" && os == "os" && raw == "raw" => Some(alias),
+            _ => None,
+        };
+        if let Some(t) = ffi_alias.and_then(|alias| crate::ast_types::ffi_alias(alias)).filter(|t| t.is_int())
+            && q.is_none()
+            && p.segs.iter().all(|segment| segment.args.is_empty())
+            && let Some(item) = segs.last()
+            && let Some(value) = crate::program::prim_assoc_const(t, item)
+        {
+            let ty = if item == "BITS" { Ty::U32 } else { t };
+            return Ok((Some(self.int_const(ty, value)), ty));
         }
         // `m::S` / `crate::m::S` (a module's static): the static itself, by its index (a local of the same name must not answer)
         if self.static_of(e).is_some() {
@@ -3418,14 +3423,6 @@ impl Cx<'_> {
                     self.lets.insert(ne as *const Expr as usize, t);
                 }
                 return self.expr(ne, _expected);
-            }
-        }
-        // (`libc::c_uint::MAX` / `crate::m::Alias::MIN`: a type alias through its modules, the alias's own item)
-        if q.is_none() && segs.len() >= 3 {
-            let alias = |np: &Path| np.segs.len() == 2 && np.segs[0].args.is_empty() && self.prog.aliases.contains_key(np.segs[0].name.as_str());
-            if let Some(np) = self.strip_mods_path(p).filter(alias) {
-                let e: &Expr = self.keep_expr(Expr::Path(None, np));
-                return self.expr(e, _expected);
             }
         }
         // `crate::...::NAME` (const / static) by its last segment
