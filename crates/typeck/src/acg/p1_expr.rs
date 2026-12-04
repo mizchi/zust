@@ -2222,6 +2222,7 @@ impl Cx<'_> {
             Expr::Call(..) => self.call(e, expected),
             Expr::Closure(..) => self.closure_value(e, expected),
             Expr::Range(..) => self.range_value(e, expected),
+            Expr::StructRest(pos) => Err(self.at(*pos, "base expression required after `..` (E0797)".into())),
             Expr::Tuple(t) if t.is_empty() => Ok((None, Ty::Unit)),
             Expr::Tuple(_) => {
                 let r = self.tuple_lit(e, expected);

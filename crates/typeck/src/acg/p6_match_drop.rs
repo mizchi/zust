@@ -1726,7 +1726,7 @@ impl Cx<'_> {
                         Ok(())
                     }
                     Pat::Tuple(elems) => {
-                        let fields = self.tuple_pat_fields(p, elems.len(), SP)?;
+                        let fields = self.tuple_pat_fields(p, elems, SP)?;
                         for (fi, sub) in Self::tuple_fields(elems.iter(), fields.len(), SP)? {
                             let (_, fty, off) = fields[fi];
                             let fp = self.field_place(p, fty, off)?;
@@ -1780,12 +1780,11 @@ impl Cx<'_> {
     }
 
     /// タプルパターンのフィールド (match 対象はタプルのインスタンス)
-    pub(crate) fn tuple_pat_fields(&self, p: Place, n_pat: usize, span: Sp) -> R<Vec<(String, Ty, u32)>> {
+    pub(crate) fn tuple_pat_fields(&self, p: Place, pattern: &[Pat], span: Sp) -> R<Vec<(String, Ty, u32)>> {
         match p.ty() {
             Ty::Struct(x) if self.prog.is_tuple(x) => Ok(self.prog.structs[x as usize].fields.clone()),
-            // `()` のパターン (`Ok(())`)
-            Ty::Unit if n_pat == 0 => Ok(vec![]),
-            t => err(span, format!("mismatched types: expected a tuple of {n_pat} elements, found `{}`", self.prog.tn(t))),
+            Ty::Unit if matches!(pattern, [] | [Pat::Rest]) => Ok(vec![]),
+            t => err(span, format!("mismatched types: expected a tuple of {} elements, found `{}`", pattern.len(), self.prog.tn(t))),
         }
     }
 
@@ -1957,11 +1956,16 @@ impl Cx<'_> {
 
     /// 判定に通った後で、パターン中の名前を束縛する
     pub(crate) fn pat_bind(&mut self, pat: &Pat, p: Place, mode: BindMode) -> R<()> {
-        // (a destructuring assignment, `(x, y) = &(1, 2);` (parse::destructure_assign's `let` of `__exr_da` names): no
-        // default binding mode takes a reference off its right side (E0308))
-        if let (Pat::Tuple(_) | Pat::Slice(_), Ty::Ref(..)) = (pat, p.ty()) {
-            if destructure_assign_pat(pat) {
-                let shape = if matches!(pat, Pat::Tuple(_)) { "a tuple" } else { "an array" };
+        // Destructuring assignments do not use the implicit dereference of a let or match pattern.
+        if self.in_destructuring_assignment && matches!(p.ty(), Ty::Ref(..)) {
+            let shape = match pat {
+                Pat::Tuple(_) => Some("a tuple"),
+                Pat::Slice(_) => Some("an array"),
+                Pat::TupleStruct(..) => Some("a tuple struct or variant"),
+                Pat::Struct(..) => Some("a struct or variant"),
+                _ => None,
+            };
+            if let Some(shape) = shape {
                 return err(SP, format!("mismatched types: expected `{}`, found {shape}", self.prog.tn(p.ty())));
             }
         }
@@ -2373,7 +2377,7 @@ impl Cx<'_> {
             Pat::Tuple(elems) => {
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
-                let fields = self.tuple_pat_fields(p, elems.len(), SP)?;
+                let fields = self.tuple_pat_fields(p, elems, SP)?;
                 let deref = matches!(mode, BindMode::Ref(_));
                 for (fi, sub) in Self::tuple_fields(elems.iter(), fields.len(), SP)? {
                     let (fname, fty, off) = fields[fi].clone();
@@ -4588,13 +4592,4 @@ fn e0023(m: String, variant: bool) -> String {
     let (Ok(a), Ok(b)) = (n.parse::<usize>(), r.parse::<usize>()) else { return m };
     let f = |k: usize| if k == 1 { "field" } else { "fields" };
     format!("this pattern has {a} {}, but the corresponding tuple {} has {b} {} (E0023)", f(a), if variant { "variant" } else { "struct" }, f(b))
-}
-
-/// The pattern of a destructuring assignment's `let` (parse::destructure_assign): its names are `__exr_da..`
-fn destructure_assign_pat(p: &Pat) -> bool {
-    match p {
-        Pat::Tuple(ps) | Pat::Slice(ps) => ps.iter().any(destructure_assign_pat),
-        Pat::Ident(_, _, n, _) => n.starts_with("__exr_da"),
-        _ => false,
-    }
 }
