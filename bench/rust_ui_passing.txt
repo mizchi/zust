@@ -6586,9 +6586,11 @@ compile-fail	parser/removed-syntax/removed-syntax-with-1.rs
 compile-fail	parser/removed-syntax/removed-syntax-with-2.rs
 compile-fail	parser/require-parens-for-chained-comparison.rs
 check-pass	parser/return-without-semicolon-in-match.rs
+compile-fail	parser/self-in-function-arg.rs
 compile-fail	parser/self-param-semantic-fail.rs
 check-pass	parser/self-param-syntactic-pass.rs
 compile-fail	parser/semi-in-let-chain.rs
+compile-fail	parser/several-carriage-returns-in-doc-comment.rs
 compile-fail	parser/shebang/issue-71471-ignore-tidy.rs
 check-pass	parser/shebang/multiline-attrib.rs
 check-pass	parser/shebang/regular-attrib.rs
@@ -6645,6 +6647,7 @@ compile-fail	parser/tuple-index-suffix.rs
 compile-fail	parser/tuple-pattern-type-ascription.rs
 compile-fail	parser/type-ascription-in-pattern.rs
 compile-fail	parser/type-parameters-in-field-exprs.rs
+compile-fail	parser/typed-self-param.rs
 compile-fail	parser/typod-const-in-const-param-def.rs
 run-pass	parser/ufcs-return-unused-parens.rs
 compile-fail	parser/unbalanced-doublequote-2.rs
@@ -7730,6 +7733,7 @@ compile-fail	self/self-infer.rs
 run-pass	self/self-re-assign.rs
 run-pass	self/self-shadowing-import.rs
 check-pass	self/self-type-in-inherent-fn.rs
+compile-fail	self/self-vs-path-ambiguity.rs
 check-pass	self/self_lifetime-async.rs
 check-pass	self/self_lifetime.rs
 compile-fail	self/self_type_keyword-2.rs
