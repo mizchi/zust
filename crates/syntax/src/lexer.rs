@@ -1368,6 +1368,18 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
         assert!(out.contains("core::stringify!(ONE)"), "{out}");
     }
 
+    /// A local const named as a member of a type keeps the member's path, also after the crate's items took the
+    /// crate's name (zmij's `const EXTRA_SHIFT: usize = ExpShiftTable::EXTRA_SHIFT;` beside another fn's
+    /// `EXTRA_SHIFT`): `zmij__Table` is a type's name, though its first letter is the crate's
+    #[test]
+    fn a_renamed_local_const_keeps_a_crate_types_member_path() {
+        let src = "struct dep__Table; impl dep__Table { const SHIFT: usize = 6; }\nfn dep__a(x: u64) -> u64 { const SHIFT: usize = dep__Table::SHIFT; x >> SHIFT }\nfn dep__b(x: u64) -> u64 { const SHIFT: usize = 34; x >> (SHIFT - dep__Table::SHIFT) }\n";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("const SHIFT__h0: usize = dep__Table::SHIFT;"), "{out}");
+        assert!(out.contains("x >> (SHIFT__h1 - dep__Table::SHIFT)"), "{out}");
+        assert!(!out.contains("dep__Table::SHIFT__h"), "{out}");
+    }
+
     #[test]
     fn hoisted_names_leave_existing_identifiers_in_scope() {
         let src = "const N__h0: u8 = 10; const N__h0_: u8 = 5; struct A; const _: () = { const N: u8 = 7; impl A { fn get() -> u8 { N + N__h0 + N__h0_ } } };";
@@ -4531,6 +4543,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
         };
         // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
         // name. A module's `inner::len` is the nested item still)
+        // (a type's name, also as a crate's sources have it after their items took the crate's name, `zmij__Table`
+        // (`const EXTRA_SHIFT: usize = ExpShiftTable::EXTRA_SHIFT;` in a fn of zmij's): a part of it starts in upper case)
+        let type_name = |n: &[u8]| (0..n.len()).any(|i| n[i].is_ascii_uppercase() && (i == 0 || (i >= 2 && &n[i - 2..i] == b"__")));
         let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
         let member_ref = |k: usize| {
             !members.is_empty()
@@ -4539,7 +4554,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut s
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
                 && toks[k - 3].0 == 0
-                && (tok(k - 3) == b"Self" || tok(k - 3).first().is_some_and(|c| c.is_ascii_uppercase()))
+                && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
         };
         for (ri, r) in renames.iter().enumerate() {
             let anon_local = lifted_anons.contains(&r.0);

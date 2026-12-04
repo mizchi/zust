@@ -4537,6 +4537,20 @@ impl Cx<'_> {
         match e {
             // (`(&raw mut s).drop_in_place()`: a raw pointer to what the place is)
             Expr::RawRef(m, x) => Some(Ty::Ptr(*m, intern(self.peek(x)?))),
+            // (a float's const of a trait of the program's, `f64::EXP_OFFSET` (zmij's FloatTraits, an i32): as declared,
+            // where std's floats have none of the name)
+            Expr::Path(None, p)
+                if p.segs.len() == 2
+                    && matches!(p.segs[0].name.as_str(), "f32" | "f64")
+                    && !matches!(
+                        p.segs[1].name.as_str(),
+                        "NAN" | "INFINITY" | "NEG_INFINITY" | "EPSILON" | "MIN" | "MAX" | "MIN_POSITIVE" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS"
+                            | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP"
+                    )
+                    && self.const_of(e).is_some() =>
+            {
+                Some(self.prog.consts[self.const_of(e)? as usize].ty)
+            }
             // `f64::NAN` / `std::f64::consts::PI`
             Expr::Path(None, p)
                 if p.segs.len() >= 2

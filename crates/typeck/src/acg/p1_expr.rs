@@ -6038,6 +6038,17 @@ impl Cx<'_> {
         let (qty, m, bounds): (String, &crate::parse::Seg, Vec<String>) = match (q, p.segs.as_slice()) {
             (None, [t, m]) if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
             (None, [s, a, m]) if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
+            // (`F::Sig::m(..)`, F a parameter one of whose bounds, a trait of the program's written with no arguments,
+            // declares `Sig`)
+            (None, [t, a, m]) if plain(t) && plain(a) && param(&t.name).is_some() => {
+                let of = param(&t.name)?;
+                let mut hits = of.iter().filter(|b| !b.contains('<')).filter_map(|b| self.prog.assoc_bounds.get(&(b.trim().to_string(), a.name.clone())));
+                let bs = hits.next()?.clone();
+                if hits.next().is_some() {
+                    return None;
+                }
+                (format!("{}::{}", t.name, a.name), m, bs)
+            }
             (Some(qt), [m]) => match &**qt {
                 PTy::Path(None, qp) => match qp.segs.as_slice() {
                     [t] if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
@@ -6073,11 +6084,60 @@ impl Cx<'_> {
             let tr = head.rsplit("::").next().unwrap_or(head);
             !self.prog.tdb.user.contains(tr) && std_trait(&m.name).contains(&tr)
         };
-        let mut hits = bounds.iter().filter(declares);
-        let b = hits.next()?;
-        if hits.next().is_some() {
-            return None;
+        // (and the supertraits of the program's traits among them, `T: UInt` with `trait UInt: From<u8> + From<bool>`
+        // (zmij's `Self::SigType::from(0)`): of a trait with no parameters, whose supertraits name none)
+        let mut bounds = bounds;
+        let mut k = 0;
+        while k < bounds.len() && bounds.len() < 64 {
+            let b = bounds[k].trim();
+            if !b.contains('<') {
+                // (as written where they take arguments (`From < u8 >`, which trait_supers keeps as `From`))
+                let head = |s: &str| s.split('<').next().unwrap_or(s).trim().to_string();
+                let written: Vec<String> = match self.prog.trait_super_args.get(b) {
+                    Some((tps, sups)) if tps.is_empty() => sups.clone(),
+                    Some(_) => return None,
+                    None => vec![],
+                };
+                let plain = self.prog.trait_supers.get(b).into_iter().flatten().filter(|s| !written.iter().any(|w| head(w) == head(s))).cloned();
+                for sup in written.iter().cloned().chain(plain).collect::<Vec<_>>() {
+                    // Self in a supertrait's arguments refers to the type bounded by that trait.
+                    let sup = if sup.contains("Self") {
+                        crate::parse::rewrite_tokens(&sup, &mut |i, tokens| (tokens[i].text == "Self").then(|| qty.clone()))
+                            .unwrap_or(sup)
+                    } else {
+                        sup
+                    };
+                    if !bounds.contains(&sup) {
+                        bounds.push(sup);
+                    }
+                }
+            }
+            k += 1;
         }
+        let hits: Vec<&String> = bounds.iter().filter(declares).collect();
+        let b = match hits.as_slice() {
+            [] => return None,
+            [one] => *one,
+            // (several, `From<u8>` beside `From<bool>`: the one whose argument is the call's, an integer type's for
+            // an unsuffixed integer literal, as rustc chooses among the bounds' impls)
+            many => {
+                let [x] = cargs else { return None };
+                let int_lit = matches!(strip_paren(x), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()));
+                let xt = self.peek(x);
+                let fits = |b: &&&String| {
+                    let Some((_, args)) = crate::ast_summary::bound_args(b) else { return false };
+                    let [a] = args.as_slice() else { return false };
+                    let Ok(t) = self.prog.resolve_env(a, &self.env) else { return false };
+                    if int_lit { t.is_int() } else { xt == Some(t) }
+                };
+                let mut of = many.iter().filter(fits);
+                let b = *of.next()?;
+                if of.next().is_some() {
+                    return None;
+                }
+                b
+            }
+        };
         let turbofish = if m.args.is_empty() { String::new() } else { format!("::<{}>", m.args.iter().map(|a| match a {
             crate::parse::GArg::Ty(t) => crate::parse::ty_text(t),
             crate::parse::GArg::Lifetime(l) => l.clone(),
@@ -6271,6 +6331,20 @@ impl Cx<'_> {
         }
         if let Some(r) = self.default_call(c, expected)? {
             return Ok(r);
+        }
+        // The reflexive std From impl, including `<T as From<T>>::from(x)` from an inherited bound.
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let (crate::parse::Ty::Path(None, target), crate::parse::Ty::Path(None, source)) = (&**q, source)
+            && let ([to], [from]) = (target.segs.as_slice(), source.segs.as_slice())
+            && !target.global && !source.global && to.name == from.name
+            && to.args.is_empty() && to.fn_args.is_none() && from.args.is_empty() && from.fn_args.is_none()
+            && let Ok(ty) = self.parse_ty(q)
+        {
+            return self.expr_with_fixed_type(x, ty);
         }
         // (`T::A::m(..)` / `<T as Tr>::A::m(..)` / `<u16 as From<u8>>::from(..)` that no fn of the program answers: the
         // call on the type the path names, `<u16>::m(..)`, which reaches the builtins too)
