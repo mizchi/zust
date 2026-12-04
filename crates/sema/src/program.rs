@@ -782,6 +782,8 @@ pub struct Program {
     /// The crate enables `fn_traits` (`#![feature(fn_traits)]`): a call of a closure's `call` / `call_mut` /
     /// `call_once` is allowed
     pub fn_traits: bool,
+    /// The crate enables the `const_trait_impl` feature.
+    pub const_trait_impl: bool,
     /// `#[allow(dangerous_implicit_autorefs)]` (or warn / expect) somewhere in the program: the deny lint is not an error
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
@@ -2087,6 +2089,7 @@ impl Program {
             use_prefixes: Vec::new(),
             imported_variants: vec![],
             fn_traits: false,
+            const_trait_impl: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
             deny_late_bound_args: false,

@@ -319,6 +319,47 @@ fn main() { let _ = (GOOD, make_fn()()); }
 }
 
 #[test]
+fn const_deref_requires_a_const_impl_with_or_without_the_feature() {
+    let source = r#"use std::ops::Deref;
+struct Num(i32);
+impl Deref for Num {
+    type Target = i32;
+    fn deref(&self) -> &i32 { &self.0 }
+}
+const BAD: &i32 =
+    &Num(7);
+fn main() { assert_eq!(*BAD, 7); }
+"#;
+    let feature = format!("#![feature(const_trait_impl)]\n{source}");
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    for (source, line, code) in [
+        (source, 8, "(E0015)"),
+        (&feature, 9, "(E0277)"),
+        (source, 8, "(E0015)"),
+    ] {
+        let diagnostics = session.check(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with(code), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn const_call_errors_keep_both_initializers_on_the_same_line() {
+    let source = r#"struct S;
+impl S { fn make() -> u32 { 1 } const A: u32 = S::make(); } const B: u32 = S::make();
+fn main() { let _ = (S::A, B); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    let columns: Vec<_> = source.lines().nth(1).unwrap().match_indices("S::make()").map(|(col, _)| col + 1).collect();
+    assert_eq!(diagnostics.iter().map(|d| (d.line, d.col)).collect::<Vec<_>>(),
+        columns.into_iter().map(|col| (2, col)).collect::<Vec<_>>(), "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.msg.ends_with("(E0015)")), "{diagnostics:?}");
+}
+
+#[test]
 fn constant_evaluation_rejects_function_pointer_calls() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let diagnostics = session.check(r#"const fn make_fn() -> fn() { || {} }

@@ -1413,7 +1413,7 @@ impl Cx<'_> {
             let base = self.prog.base_of(*sid0);
             let md = self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
             if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.method(*sid0, "deref").is_some() {
-                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
             }
@@ -1455,7 +1455,7 @@ impl Cx<'_> {
                 // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
                 || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
-                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
             }
@@ -1477,8 +1477,10 @@ impl Cx<'_> {
 
     /// The address of what `&W`'s derefs reach where a `&want` is wanted: W's `deref` (`deref_mut` for a `&mut`), then the
     /// target's, up to 8, and a String's / Vec's str / slice last. None where they do not reach it
-    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
+    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool, span: Sp) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
+        let check_const = self.user_code && (self.const_fn || self.const_initializer);
+        let mut non_const = None;
         for _ in 0..8 {
             // (the prelude's CString, whose Deref to CStr is its `as_c_str`)
             let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
@@ -1502,19 +1504,36 @@ impl Cx<'_> {
                 self.prog.method(s, name)
             };
             let Some(did) = did else { return Ok(None) };
+            if check_const && non_const.is_none() && !self.prog.sigs[did as usize].is_const
+                && self.prog.item_of.get(did as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+            {
+                non_const = Some((s, did));
+            }
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
             let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
-            if *inner == want {
-                return Ok(Some(r));
+            let matched = if *inner == want {
+                Some(r)
+            } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
+                self.deref_to_slice(r, s2, m).and_then(|(fat, ty)| {
+                    matches!(ty, Ty::Ref(_, i) if *i == want).then_some(fat)
+                })
+            } else {
+                None
+            };
+            if let Some(value) = matched {
+                if let Some((owner, did)) = non_const {
+                    if self.prog.const_trait_impl {
+                        let sig = &self.prog.sigs[did as usize];
+                        let trait_name = sig.impl_trait.as_deref().unwrap_or(if m { "DerefMut" } else { "Deref" });
+                        let ty = self.prog.tn(Ty::Struct(owner));
+                        return err(span, format!("the trait bound `{ty}: const {trait_name}` is not satisfied (E0277)"));
+                    }
+                    let context = if self.const_initializer { "constants" } else { "constant functions" };
+                    return err(span, format!("cannot perform non-const deref coercion in {context} (E0015)"));
+                }
+                return Ok(Some(value));
             }
             let Ty::Struct(s2) = *inner else { return Ok(None) };
-            if matches!(want, Ty::Str | Ty::Slice(_)) {
-                if let Some((fat, ft)) = self.deref_to_slice(r, s2, m) {
-                    if matches!(ft, Ty::Ref(_, i) if *i == want) {
-                        return Ok(Some(fat));
-                    }
-                }
-            }
             if self.prog.method(s2, "deref").is_none() {
                 return Ok(None);
             }

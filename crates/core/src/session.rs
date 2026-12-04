@@ -2745,8 +2745,13 @@ impl Session {
                 (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
             })
         });
-        // (`#![feature(fn_traits)]`, from the crate's attributes)
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
+        prog.const_trait_impl = items[..user_src].iter()
+            .take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr)
+            .any(|it| {
+                let attr = &src[it.start..it.end];
+                attr.contains("const_trait_impl") && enabled_features(attr).iter().any(|feature| feature == "const_trait_impl")
+            });
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
         // name may be in scope)
         for it in &items[..user] {
@@ -15156,6 +15161,8 @@ impl Session {
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let m = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("cannot call non-const "))
+                                        .or_else(|| e.find("cannot perform non-const deref coercion"))
+                                        .or_else(|| e.find("the trait bound ").filter(|&start| e[start..].contains(": const Deref")))
                                         .or_else(|| e.find("function pointer calls are not allowed in "))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
@@ -15280,6 +15287,7 @@ impl Session {
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         collect_const_errors(&a, src, &mut errs);
+        merge_const_call_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
@@ -15410,6 +15418,57 @@ fn place_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef, msg:
         return format!("{written}:1: in constant `{}`: {msg}", c.name);
     }
     unhoist_err(a, format!("{line}:1: in constant `{}`: {msg}", c.name))
+}
+
+fn wrapped_const_call_error<'a>(e: &'a str, a: &Analysis, src: &str) -> Option<(std::ops::Range<(usize, usize)>, &'a str)> {
+    let (name, raw) = e.strip_prefix("0:1: in constant `")?.split_once("`: ")?;
+    let mut msg = raw;
+    while let Some((pos, text)) = msg.split_once(": ") {
+        let Some((line, col)) = pos.split_once(':') else { break };
+        if line.parse::<usize>().is_err() || col.parse::<usize>().is_err() {
+            break;
+        }
+        msg = text;
+    }
+    let const_call = msg.starts_with("cannot call non-const method ")
+        || msg.starts_with("cannot call non-const associated function ")
+        || msg.starts_with("cannot perform non-const deref coercion")
+        || msg.starts_with("the trait bound ") && msg.contains(": const Deref");
+    if !const_call {
+        return None;
+    }
+    let c = &a.prog.consts[*a.prog.const_index.get(name)? as usize];
+    let eq = const_init_eq(src, name, Some(a.items[c.item as usize].line), Some(&c.expr))?;
+    let start = skip_space(src.as_bytes(), eq + 1);
+    let end = scope_end(src.as_bytes(), start);
+    let position = |offset| {
+        let pos = crate::parse::pos_at(src, offset, crate::parse::Pos { line: 1, col: 0 });
+        (pos.line as usize, pos.col as usize + 1)
+    };
+    Some((position(start)..position(end), msg))
+}
+
+/// Prefer a probe's diagnostic at the initializer when lowering a use also produced a locationless error.
+fn merge_const_call_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+    let mut index = 0;
+    while index < errors.len() {
+        let Some((initializer, msg)) = wrapped_const_call_error(&errors[index], a, src) else {
+            index += 1;
+            continue;
+        };
+        let found_probe = errors.iter().filter_map(|e| e.strip_suffix(msg)).filter_map(|pos| pos.strip_suffix(": ")).any(|pos| {
+            let Some((l, c)) = pos.split_once(':') else { return false };
+            let (Ok(l), Ok(c)) = (l.parse::<usize>(), c.parse::<usize>()) else { return false };
+            initializer.contains(&(l, c))
+        });
+        if found_probe {
+            errors.remove(index);
+        } else {
+            let (line, col) = initializer.start;
+            errors[index] = format!("{line}:{col}: {msg}");
+            index += 1;
+        }
+    }
 }
 
 /// An error of a constant's evaluation that has no place (`0:1: in constant `X`: overflow in constant`): at the line
@@ -20830,6 +20889,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
         | (p.deny_deprecated_safe as u16) << 11
+        | (p.const_trait_impl as u16) << 12
 }
 
 /// The attributes behind a feature gate, and the feature

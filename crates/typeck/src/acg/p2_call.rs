@@ -7070,7 +7070,7 @@ impl Cx<'_> {
                 if self.prog.is_prelude_rc(self.prog.base_of(*sid)) && self.prog.has_param(want) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
                     if let Some(&u) = self.prog.structs[*sid as usize].args.first() {
                         if self.prog.match_ty(*pi, u, &mut sol.clone()) {
-                            if let Some(r) = self.deref_coerce_user(val, *sid, u, false)? {
+                            if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
                                 v = Some(r);
                                 t = Ty::Ref(false, intern(u));
                             }
@@ -7360,17 +7360,10 @@ impl Cx<'_> {
             self.push_arg(&mut cv, v, t);
         }
         if self.user_code && (self.const_fn || self.const_initializer)
-            && !sig0.is_const && sig0.self_ty.is_none() && sig0.trait_of.is_none()
+            && !sig0.is_const && sig0.impl_trait.is_none() && sig0.trait_of.is_none()
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
         {
-            let callee = if self.prog.closures.contains_key(&id) {
-                "closure".to_string()
-            } else {
-                let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
-                format!("function `{name}`")
-            };
-            let context = if self.const_initializer { "constants" } else { "constant functions" };
-            return err(span, format!("cannot call non-const {callee} in {context} (E0015)"));
+            return self.non_const_call(id, &sig0, span);
         }
         let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
@@ -7436,6 +7429,25 @@ impl Cx<'_> {
         }
         let r = self.b.inst_results(call).first().copied();
         Ok((r, result))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn non_const_call(&self, id: u32, sig: &FnSig, span: Sp) -> R<V> {
+        let callee = if self.prog.closures.contains_key(&id) {
+            "closure".to_string()
+        } else {
+            let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
+            match sig.self_ty {
+                Some(ty) => {
+                    let kind = if sig.has_self { "method" } else { "associated function" };
+                    format!("{kind} `{}::{name}`", self.prog.tn(ty))
+                }
+                None => format!("function `{name}`"),
+            }
+        };
+        let context = if self.const_initializer { "constants" } else { "constant functions" };
+        err(span, format!("cannot call non-const {callee} in {context} (E0015)"))
     }
 
     /// The scalars at the leaves of a C struct: (offset, float, size). None: a type C cannot take by value (an enum ..)
