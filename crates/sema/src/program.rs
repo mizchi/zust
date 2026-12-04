@@ -8024,6 +8024,26 @@ impl Program {
             }
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, sp) => {
+                // The array literal is initialized before its index is evaluated.
+                if let Expr::Array(elements) = strip_parens(b) {
+                    let element_ty = want.or_else(|| elements.iter().find_map(|element| self.static_ty(element)));
+                    let mut values = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        let value = self.eval_t(element, depth + 1, element_ty);
+                        // Keep checking later elements if this evaluator does not
+                        // handle one. A definite const error applies even when
+                        // its element is not selected.
+                        if let Err(error) = &value && const_eval_err(error) {
+                            return value;
+                        }
+                        values.push(value);
+                    }
+                    let index = usize::try_from(self.eval_t(i, depth, None)?.0).map_err(|_| "invalid array index in constant")?;
+                    return values.into_iter().nth(index).unwrap_or_else(|| Err(placed_at(
+                        format!("index out of bounds: the length is {} but the index is {index} (E0080)", elements.len()),
+                        sp.start,
+                    )));
+                }
                 let (part, other, ty) = self.const_index_part(b, i, *sp, depth)?;
                 // (an element of a typed constant array is its element type: `const A: [u8; 1] = [!0]`)
                 let et = match ty {
@@ -8465,7 +8485,14 @@ impl Program {
             Expr::Unary(op, x, _) if op == "-" || op == "!" => self.static_ty(x),
             Expr::Cast(_, t) => It::of_name(&self.cast_prim(t)),
             // (`u32::max_value()`, as `u32::MAX`)
-            Expr::Call(f, args) if crate::parse::int_bound_call(f, args).is_some() => It::of_ty(crate::parse::int_bound_call(f, args)?.0),
+            Expr::Call(f, args) => {
+                if let Some((ty, _)) = crate::parse::int_bound_call(f, args) {
+                    return It::of_ty(ty);
+                }
+                let Expr::Path(None, path) = &**f else { return None };
+                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                It::of_name(&self.prim_of_name(ret))
+            }
             Expr::Binary(op, l, r, _) => match op.as_str() {
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => None,
                 "<<" | ">>" => self.static_ty(l),
@@ -14350,6 +14377,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Cast(x, t) => Expr::Cast(r(x), t.clone()),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
+        Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
         Expr::If(c, t, els) => {
