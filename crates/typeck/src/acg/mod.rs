@@ -2911,9 +2911,15 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        // The return of `impl Fn` has a callable representation before opaque type inference.
+        let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
+            if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)
+                if path.segs.last().is_some_and(|seg| seg.fn_args.is_some()
+                    && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))))
+            && !self.prog.opaque.contains(&self.rg.base);
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
-            && self.prog.opaque.contains(&self.rg.base)
+            && (self.prog.opaque.contains(&self.rg.base) || callable_opaque)
             && self.edition() < 2024
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
@@ -2945,6 +2951,31 @@ impl Cx<'_> {
                     // (`&'static String`): the regions are the codes but those marks, as many as the type has)
                     let codes: Vec<u8> = s.iter().copied().filter(|&c| c != crate::types::R_ELIDED_ADT).collect();
                     let pt = sig.params.get(j).copied();
+                    if callable_opaque {
+                        // For a callable trait object, only its object lifetime and the explicit lifetimes
+                        // in its arguments reach the hidden closure type. Owned values and unrelated
+                        // struct fields require capture analysis at their individual projections.
+                        let direct_object = match pt {
+                            Some(Ty::Box(Ty::Dyn(_))) => true,
+                            Some(Ty::Struct(sid)) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                                matches!(self.prog.structs[sid as usize].args.as_slice(), [Ty::Dyn(_)])
+                            }
+                            _ => false,
+                        };
+                        let mut slots = codes.iter().copied();
+                        let object = slots.next();
+                        let named = slots.next() == Some(crate::types::R_DYN_ARGS);
+                        let arguments = slots.next().unwrap_or(0) as usize;
+                        let non_static = |c| (c as usize) < r.lts.len() && !st(c);
+                        if let Some(&local) = self.bk.params.get(j) {
+                            if direct_object && (object.is_some_and(non_static) || named && slots.take(arguments).any(non_static)) {
+                                self.bk.inner_params.push(local);
+                            } else {
+                                self.bk.static_params.push(local);
+                            }
+                        }
+                        continue;
+                    }
                     let fits = pt.is_some_and(|t| regionck::count(self.prog, t, 0) == Some(codes.len()));
                     if !codes.is_empty() && fits && codes.iter().all(|&c| st(c)) {
                         if let Some(&l) = self.bk.params.get(j) {
@@ -2961,6 +2992,9 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if callable_opaque && self.bk.inner_params.is_empty() {
+            self.bk.ret_no_capture = false;
         }
         self.rg.static_opaque = self.rg.on
             && self.rg.closure.is_none()
@@ -4347,7 +4381,7 @@ impl Cx<'_> {
                     self.bk_unwatch(&watch);
                     if tail {
                         let srcs = self.bk_frame_end();
-                        if self.bk_ty(self.ret).1 {
+                        if self.bk.ret_no_capture || self.bk_ty(self.ret).1 {
                             { let _ = &srcs; self.bk_ret(e); }
                         }
                     }

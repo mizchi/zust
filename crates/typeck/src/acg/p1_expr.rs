@@ -2189,7 +2189,7 @@ impl Cx<'_> {
                         if t == Ty::Never {
                             return Ok((None, Ty::Never));
                         }
-                        if self.bk_ty(ret).1 {
+                        if self.bk.ret_no_capture || self.bk_ty(ret).1 {
                             { let _ = &srcs; self.bk_ret(e); }
                         }
                         self.rg_ret(e);

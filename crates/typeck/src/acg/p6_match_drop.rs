@@ -588,7 +588,7 @@ impl Cx<'_> {
             // (the fn's tail: what an arm returns by naming one of its bindings is returned here, while the binding is
             // in scope (`S(&mut ref mut r) => r`: E0713 through a `Drop` value); after the match, the return of the
             // match no longer finds it)
-            if self.bk.tail == m as *const Expr as usize && self.bk_on() && self.bk_ty(self.ret).1 {
+            if self.bk.tail == m as *const Expr as usize && self.bk_on() && (self.bk.ret_no_capture || self.bk_ty(self.ret).1) {
                 self.bk_ret(&arm.body);
             }
             self.rg_keep(&arm.body);
