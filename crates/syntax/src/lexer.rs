@@ -5147,6 +5147,46 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
     out
 }
 
+/// The qualifier and partial name at the cursor in an unfinished `use` tree.
+pub fn use_completion_path(source: &str, cursor: usize) -> Option<(Vec<String>, &str)> {
+    let before = source.get(..cursor)?;
+    if !before.contains("use") {
+        return None;
+    }
+    let mut toks = tokenize(before.as_bytes());
+    let token = |(_, start, end)| &before[start..end];
+    let start = match toks.last().copied() {
+        Some((0, start, end)) if end == cursor && &before[start..end] != "use" => {
+            toks.pop();
+            start
+        }
+        _ => cursor,
+    };
+    let last = *toks.last()?;
+    if !matches!(token(last), "use" | ":" | "{" | ",")
+        || !before[last.2..start].chars().all(char::is_whitespace)
+    {
+        return None;
+    }
+    if token(last) == ":" && !before[..last.1].ends_with(':') {
+        return None;
+    }
+    let use_token = toks.iter().rposition(|&t| matches!(token(t), "use" | ";"))?;
+    if token(toks[use_token]) != "use" {
+        return None;
+    }
+    // Model the slot as an empty identifier so the import walker reads incomplete groups.
+    toks.push((0, start, start));
+    let mut imports = Vec::new();
+    use_walk(&toks, before.as_bytes(), use_token + 1, toks.len(), vec![], &mut imports);
+    let (mut path, _) = imports.pop()?;
+    if !path.pop()?.is_empty() {
+        return None;
+    }
+    let path = path.into_iter().map(String::from_utf8).collect::<Result<_, _>>().ok()?;
+    Some((path, &before[start..]))
+}
+
 /// The names a `use` tree brings in: (the path, the name used). `*` for a glob. (a tree walk: the current prefix,
 /// the position)
 pub(crate) fn use_walk(
