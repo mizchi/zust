@@ -44,76 +44,135 @@ fn split_top(s: &str, sep: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
-/// The operands of an `asm!` whose template is comments alone (`asm!("/*{0}*/", inout(reg) x)`, zmij's barriers
-/// against the optimizer): it assembles to nothing, so no instruction reads or writes them. None for any other
-/// template, and for an operand an instruction would have to give its value (`out`, `inout(reg) a => b`) or that
-/// changes the control flow (`options(noreturn)`, a label), and for an option that is not one of the stable ones
-/// that only say what the code leaves alone
-fn asm_of_comments(g: &str) -> Option<Vec<Expr>> {
-    let parts = split_top(strip_delims(g)?, ",")?;
-    let (mut templates, mut ops) = (0, vec![]);
-    for part in &parts {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(t) = crate::parse::parse_expr(part).ok().as_ref().and_then(str_lit) {
-            // (only before the operands)
-            if !ops.is_empty() {
-                return None;
-            }
-            let mut rest = t.as_str();
-            while let Some(i) = rest.find("/*") {
-                if !rest[..i].trim().is_empty() {
-                    return None;
-                }
-                rest = &rest[i + 2..];
-                rest = &rest[rest.find("*/")? + 2..];
-            }
-            if !rest.trim().is_empty() {
-                return None;
-            }
-            templates += 1;
-            continue;
-        }
-        let toks = tokenize(part).ok()?;
-        // (`name = in(reg) x`)
-        let k = if toks.len() > 2 && toks[0].kind == TokKind::Ident && toks[1].text == "=" { 2 } else { 0 };
-        let dir = toks.get(k)?;
-        match dir.text.as_str() {
-            // (the options that say what the code leaves alone: `noreturn` changes the control flow, `pure` asks
-            // for an output, and the others are unstable or of one target)
-            "options" => {
-                let named = |o: &str| toks[k + 1..].iter().any(|t| t.text == o);
-                let known = toks[k + 1..].iter().all(|t| t.kind != TokKind::Ident || matches!(t.text.as_str(), "nomem" | "readonly" | "nostack" | "preserves_flags"));
-                if !known || named("nomem") && named("readonly") {
-                    return None;
-                }
+struct AsmOperand {
+    name: Option<String>,
+    inout: bool,
+    value: Expr,
+}
+
+/// Whether each register operand is mentioned by a template placeholder. Escaped braces are literal text.
+fn asm_operands_used(templates: &[String], operands: &[AsmOperand]) -> Option<()> {
+    let mut used = vec![false; operands.len()];
+    let mut implicit = 0;
+    for template in templates {
+        let mut rest = template.as_str();
+        while let Some(i) = rest.find(['{', '}']) {
+            rest = &rest[i..];
+            if rest.starts_with("{{") || rest.starts_with("}}") {
+                rest = &rest[2..];
                 continue;
             }
-            "in" | "inout" | "inlateout" => {}
-            _ => return None,
-        }
-        // (the register class or name in parentheses, then the expression)
-        if toks.get(k + 1)?.kind != TokKind::Open {
-            return None;
-        }
-        let mut depth = 0;
-        let close = toks[k + 1..].iter().position(|t| {
-            match t.kind {
-                TokKind::Open => depth += 1,
-                TokKind::Close => depth -= 1,
-                _ => {}
+            let close = rest.strip_prefix('{')?.find('}')? + 1;
+            let reference = &rest[1..close];
+            let name = match reference.split_once(':') {
+                Some((name, modifier)) if matches!(modifier, "l" | "x" | "e" | "r") => name,
+                Some(_) => return None,
+                None => reference,
+            };
+            let idx = if name.is_empty() {
+                let idx = implicit;
+                implicit += 1;
+                idx
+            } else if let Ok(idx) = name.parse::<usize>() {
+                idx
+            } else {
+                operands.iter().position(|operand| operand.name.as_deref() == Some(name))?
+            };
+            if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
+                if operands.get(idx)?.name.is_some() {
+                    return None;
+                }
             }
-            depth == 0
-        })? + k + 1;
-        let from = toks.get(close + 1)?.lo as usize;
-        if toks[close + 1..].iter().any(|t| t.text == "=>") {
+            *used.get_mut(idx)? = true;
+            rest = &rest[close + 1..];
+        }
+    }
+    used.iter().all(|&v| v).then_some(())
+}
+
+/// The grammar for comment-only assembly with `reg` inputs and tied register outputs.
+fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> {
+    let inner = strip_delims(g)?;
+    let parts = split_top(inner, ",")?;
+    let mut templates = vec![];
+    let mut operands: Vec<AsmOperand> = vec![];
+    let mut options = vec![];
+    let mut offset = g.find(inner)?;
+    let mut template_done = false;
+    for (index, part) in parts.iter().enumerate() {
+        let original = offset;
+        offset += part.len() + 1;
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            if index + 1 != parts.len() {
+                return None;
+            }
+            continue;
+        }
+        if matches!(trimmed.as_bytes().first(), Some(b'"' | b'r'))
+            && let Some(template) = crate::parse::parse_expr(trimmed).ok().as_ref().and_then(str_lit)
+        {
+            if template_done {
+                return None;
+            }
+            let mut rest = template.trim();
+            while let Some(comment) = rest.strip_prefix("/*") {
+                rest = comment[comment.find("*/")? + 2..].trim();
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            templates.push(template);
+            continue;
+        }
+        if templates.is_empty() {
             return None;
         }
-        ops.push(crate::parse::parse_expr(&part[from..]).ok()?);
+        template_done = true;
+        let toks = tokenize(part).ok()?;
+        let k = if toks.len() > 2 && toks[0].kind == TokKind::Ident && toks[1].text == "=" { 2 } else { 0 };
+        let dir = toks.get(k)?.text.as_str();
+        if dir == "options" && k == 0 {
+            let [_, open, list @ .., close] = toks.as_slice() else { return None };
+            if open.text != "(" || close.text != ")" {
+                return None;
+            }
+            for entry in list.chunks(2) {
+                let option = entry[0].text.as_str();
+                if !matches!(option, "nomem" | "readonly" | "nostack" | "preserves_flags")
+                    || entry.get(1).is_some_and(|t| t.text != ",") || options.contains(&option.to_owned())
+                {
+                    return None;
+                }
+                options.push(option.to_owned());
+            }
+            continue;
+        }
+        let inout = match dir {
+            "in" => false,
+            "inout" | "inlateout" => true,
+            _ => return None,
+        };
+        let name = (k == 2).then(|| toks[0].text.clone());
+        if operands.iter().any(|operand| operand.name.is_some() && (name.is_none() || operand.name == name)) {
+            return None;
+        }
+        if toks.get(k + 1)?.text != "(" || toks.get(k + 2)?.text != "reg" || toks.get(k + 3)?.text != ")" {
+            return None;
+        }
+        let from = toks.get(k + 4)?.lo as usize;
+        if toks[k + 4..].windows(2).any(|pair| pair[0].text == "=" && pair[1].text == ">") {
+            return None;
+        }
+        let at = crate::parse::pos_at(g, original + from, base);
+        let value = crate::parse::parse_expr_at(&part[from..], at).ok()?;
+        operands.push(AsmOperand { name, inout, value });
     }
-    (templates > 0).then_some(ops)
+    if templates.is_empty() || options.iter().any(|x| x == "nomem") && options.iter().any(|x| x == "readonly") {
+        return None;
+    }
+    asm_operands_used(&templates, &operands)?;
+    Some(operands)
 }
 
 /// The text of `stringify!(tokens)` / `concat!("a", 1, 'c', true, stringify!(x))`, unquoted
@@ -1980,15 +2039,61 @@ impl Cx<'_> {
                 let v = self.b.ins().iconst(types::I8, matches!(f.as_str(), "sse" | "sse2" | "fxsr") as i64);
                 Ok((Some(v), Ty::Bool))
             }
-            // (`asm!("/*{0}*/", inout(reg) x)`: a template of comments alone assembles to nothing, so its operands are
-            // only checked (an integer, a float or a pointer, as rustc takes them); any other asm! is not supported)
-            "asm" if asm_of_comments(g).is_some() => {
-                for x in asm_of_comments(g).unwrap_or_default() {
-                    let e: &Expr = self.keep_expr(x);
-                    let (_, t) = self.expr(e, None)?;
-                    if !(t.is_int() || t.is_float() || matches!(t, Ty::Ptr(..) | Ty::Fn(_))) {
-                        return err(expr_start(e), format!("cannot use value of type `{}` for inline assembly", self.prog.tn(t)));
+            "asm" => {
+                let Some(operands) = asm_of_comments(g, self.mbase) else {
+                    return err(self.mstart, "macro `asm!` is not supported");
+                };
+                if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
+                    return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
+                }
+                if self.const_fn || self.const_initializer {
+                    let place = if self.const_fn { "constant functions" } else { "constant initializers" };
+                    return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
+                }
+                let mut outputs = vec![];
+                for operand in operands {
+                    let e: &Expr = self.keep_expr(operand.value);
+                    let at = expr_start(e);
+                    let (place, value, ty) = if operand.inout {
+                        let constant = self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none());
+                        if !is_place_expr(e) || constant {
+                            return err(at, "invalid asm output");
+                        }
+                        if let Some(message) = self.immutable_static(e) {
+                            return err(at, message);
+                        }
+                        self.bk.place_depth += 1;
+                        let mutable = std::mem::replace(&mut self.bk.place_mut, true);
+                        let place = self.place(e);
+                        self.bk.place_mut = mutable;
+                        self.bk.place_depth -= 1;
+                        let place = place?;
+                        self.bk_acc(e, borrowck::Acc::Modify);
+                        let (value, ty) = self.read(place);
+                        (Some(place), value, ty)
+                    } else {
+                        let (value, ty) = self.expr(e, None)?;
+                        (None, value, ty)
+                    };
+                    if ty == Ty::Never {
+                        return Ok((None, Ty::Never));
                     }
+                    let legal = ty.is_int() && (16..=64).contains(&ty.bits()) || ty.is_float() || matches!(ty, Ty::Fn(_))
+                        || matches!(ty, Ty::Ptr(_, inner) | Ty::Ref(_, inner) if !inner.is_fat());
+                    if !legal {
+                        return err(self.mstart, format!("cannot use value of type `{}` for inline assembly", self.prog.tn(ty)));
+                    }
+                    if let Some(place) = place {
+                        let saved = Place::Mem(self.temp(ty), 0, ty);
+                        self.write(saved, value);
+                        outputs.push((place, saved));
+                    }
+                }
+                // Keep the compiler barrier even when the template contains no machine instructions.
+                self.b.ins().fence();
+                for (place, saved) in outputs {
+                    let (value, _) = self.read(saved);
+                    self.write(place, value);
                 }
                 Ok((None, Ty::Unit))
             }

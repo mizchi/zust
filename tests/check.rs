@@ -5776,3 +5776,24 @@ fn standalone_const_and_static_need_sized_storage() {
         assert!(diagnostics.iter().any(|error| error.msg.contains("cannot be known at compilation time")), "{source}: {diagnostics:?}");
     }
 }
+
+#[test]
+fn comment_only_asm_checks_unsafety_and_inout_places() {
+    for (source, message) in [
+        (
+            "fn main() { let mut x = 1u64; core::arch::asm!(\"/*{0}*/\", inout(reg) x); }",
+            "use of inline assembly is unsafe",
+        ),
+        (
+            "fn main() { let x = 1u64; unsafe { core::arch::asm!(\"/*{0}*/\", inout(reg) x); } }",
+            "cannot assign twice to immutable variable",
+        ),
+        (
+            "fn main() { unsafe { core::arch::asm!(\"/*{0}*/\", inout(reg) 1u64); } }",
+            "invalid asm output",
+        ),
+    ] {
+        let errors = Session::new(Options::default()).check(source);
+        assert!(errors.iter().any(|e| e.msg.contains(message)), "{errors:?}");
+    }
+}

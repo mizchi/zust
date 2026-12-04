@@ -6100,6 +6100,13 @@ impl Cx<'_> {
                 };
                 let plain = self.prog.trait_supers.get(b).into_iter().flatten().filter(|s| !written.iter().any(|w| head(w) == head(s))).cloned();
                 for sup in written.iter().cloned().chain(plain).collect::<Vec<_>>() {
+                    // Self in a supertrait's arguments refers to the type bounded by that trait.
+                    let sup = if sup.contains("Self") {
+                        crate::parse::rewrite_tokens(&sup, &mut |i, tokens| (tokens[i].text == "Self").then(|| qty.clone()))
+                            .unwrap_or(sup)
+                    } else {
+                        sup
+                    };
                     if !bounds.contains(&sup) {
                         bounds.push(sup);
                     }
@@ -6120,7 +6127,7 @@ impl Cx<'_> {
                 let fits = |b: &&&String| {
                     let Some((_, args)) = crate::ast_summary::bound_args(b) else { return false };
                     let [a] = args.as_slice() else { return false };
-                    let Ok(t) = self.prog.resolve_g(a, &[]) else { return false };
+                    let Ok(t) = self.prog.resolve_env(a, &self.env) else { return false };
                     if int_lit { t.is_int() } else { xt == Some(t) }
                 };
                 let mut of = many.iter().filter(fits);
@@ -6324,6 +6331,20 @@ impl Cx<'_> {
         }
         if let Some(r) = self.default_call(c, expected)? {
             return Ok(r);
+        }
+        // The reflexive std From impl, including `<T as From<T>>::from(x)` from an inherited bound.
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let (crate::parse::Ty::Path(None, target), crate::parse::Ty::Path(None, source)) = (&**q, source)
+            && let ([to], [from]) = (target.segs.as_slice(), source.segs.as_slice())
+            && !target.global && !source.global && to.name == from.name
+            && to.args.is_empty() && to.fn_args.is_none() && from.args.is_empty() && from.fn_args.is_none()
+            && let Ok(ty) = self.parse_ty(q)
+        {
+            return self.expr_with_fixed_type(x, ty);
         }
         // (`T::A::m(..)` / `<T as Tr>::A::m(..)` / `<u16 as From<u8>>::from(..)` that no fn of the program answers: the
         // call on the type the path names, `<u16>::m(..)`, which reaches the builtins too)

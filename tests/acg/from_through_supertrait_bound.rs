@@ -25,10 +25,20 @@ impl Fl for f64 {
 fn c<F: Fl>() -> F::Sig {
     F::Sig::from(9)
 }
+trait Identity: Sized + From<Self> {}
+struct Value(u8);
+impl Identity for Value {}
+struct Caller;
+impl Caller {
+    fn apply<T: Identity>(x: T) -> T {
+        T::from(x)
+    }
+}
 fn main() {
     println!("{} {}", a::<u32>(), a::<u64>());
     println!("{} {}", b::<u32>(), b::<u64>());
     println!("{} {}", <f32 as Fl>::zero(), <f64 as Fl>::zero());
     println!("{} {}", <f32 as Fl>::is_zero(3), <f64 as Fl>::is_zero(0));
     println!("{} {}", c::<f32>(), c::<f64>());
+    println!("{}", Caller::apply(Value(4)).0);
 }

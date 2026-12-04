@@ -1900,6 +1900,9 @@ impl Parser<'_> {
             let q = self.eat_punct("?");
             let binder = self.bound_binder(q)?;
             let at = self.i;
+            if !self.fragment && self.outer_bounds == 1 && self.is_ident("use") && self.punct_at(1, "<") {
+                self.defer(at, "precise capturing lists may not be parenthesized");
+            }
             let p = self.hr_path(&binder)?;
             self.hr_output_check(&binder, &p, at, None)?;
             v.push(Bound::Trait(q, p));
@@ -1909,6 +1912,9 @@ impl Parser<'_> {
             let binder = self.bound_binder(q)?;
             if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) || self.is_punct("::") {
                 let at = self.i;
+                if !self.fragment && self.outer_bounds == 1 && self.in_params && self.is_ident("use") && self.punct_at(1, "<") {
+                    self.defer(at, "`use<...>` precise capturing syntax not allowed in argument-position `impl Trait`");
+                }
                 let p = self.hr_path(&binder)?;
                 self.hr_output_check(&binder, &p, at, None)?;
                 v.push(Bound::Trait(q, p));
