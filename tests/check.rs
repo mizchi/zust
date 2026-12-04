@@ -5937,3 +5937,41 @@ fn main() {
     let errors = session.check(source);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn an_explicit_crate_forbid_applies_to_active_item_lint_levels() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (source, line, message) in [
+        (
+            "#![forbid(/* keep this lint */ deprecated)]\n#[allow(deprecated)]\nfn main() {}\n",
+            2,
+            "allow(deprecated) incompatible with previous forbid (E0453)",
+        ),
+        (
+            "#![forbid(unused_variables)]\n#[allow(unused)]\nfn main() {}\n",
+            2,
+            "allow(unused) incompatible with previous forbid (E0453)",
+        ),
+        (
+            "#![forbid(overflowing_literals)]\n#[allow(overflowing_literals)]\nfn main() {}\n",
+            2,
+            "allow(overflowing_literals) incompatible with previous forbid (E0453)",
+        ),
+        (
+            "#![forbid(non_snake_case)]\n#[allow(bad_style)]\nfn main() {}\n",
+            2,
+            "allow(bad_style) incompatible with previous forbid (E0453)",
+        ),
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|diagnostic| diagnostic.line == line && diagnostic.msg == message), "{errors:?}");
+    }
+    for source in [
+        "#![forbid(deprecated)]\n#[cfg(any())]\n#[allow(deprecated)]\nfn disabled() {}\nfn main() {}\n",
+        "#![forbid(deprecated)]\n#[deny(deprecated)]\nfn main() {}\n",
+        "#![forbid(unused)]\n#[allow(unused_variables)]\nfn main() {}\n",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
