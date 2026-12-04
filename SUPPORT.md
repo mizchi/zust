@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-04, 311df01<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-04, 335b791<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -534,19 +534,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>proc-macro</code>: 14 failing (pass tests 2 / 5 · compile-fail 12 / 23)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 5 | [export-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/export-macro.rs), [exports.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/exports.rs), [issue-83469-global-alloc-invalid-stmt.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/issue-83469-global-alloc-invalid-stmt.rs) |
-| fail, wrong line | cannot find type `…` | 4 | [attribute.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/attribute.rs), [define-two.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/define-two.rs), [invalid-attributes.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/invalid-attributes.rs) |
-| check | cannot find type `…` | 2 | [allowed-signatures.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/allowed-signatures.rs), [proc-macro-deprecated-attr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/proc-macro-deprecated-attr.rs) |
-| fail, wrong line | cannot find associated type `…` for `…` | 1 | [bad-projection.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/bad-projection.rs) |
-| fail, wrong line | function `…` is private (E0603) | 1 | [test-same-crate.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/test-same-crate.rs) |
-| run | cannot find type `…` | 1 | [derive-test.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/derive-test.rs) |
-
-</details>
-
 <details><summary><code>rust-2018</code>: 14 failing (pass tests 10 / 10 · compile-fail 4 / 18)</summary>
 
 | kind | reason | tests | examples |
@@ -727,6 +714,18 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | a returned closure can only capture parameters and locals with an obvious type (`…`; annotate it: `…`) | 1 | [mir-build-2021-closure-capture-ice-110453-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/mir/mir-build-2021-closure-capture-ice-110453-1.rs) |
 | fail, wrong line | not an integer constant | 1 | [issue-67947.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/mir/issue-67947.rs) |
 | | 2 other reasons | 2 | |
+
+</details>
+
+<details><summary><code>proc-macro</code>: 9 failing (pass tests 2 / 5 · compile-fail 17 / 23)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail, wrong line | cannot find type `…` | 4 | [attribute.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/attribute.rs), [define-two.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/define-two.rs), [invalid-attributes.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/invalid-attributes.rs) |
+| check | cannot find type `…` | 2 | [allowed-signatures.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/allowed-signatures.rs), [proc-macro-deprecated-attr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/proc-macro-deprecated-attr.rs) |
+| fail | accepted: no error reported | 1 | [issue-83469-global-alloc-invalid-stmt.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/issue-83469-global-alloc-invalid-stmt.rs) |
+| fail, wrong line | function `…` is private (E0603) | 1 | [test-same-crate.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/test-same-crate.rs) |
+| run | cannot find type `…` | 1 | [derive-test.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/proc-macro/derive-test.rs) |
 
 </details>
 
@@ -1091,7 +1090,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x308472a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x1ad162a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
