@@ -722,7 +722,7 @@ impl Cx<'_> {
             // (`v[sid]` of a Vec / slice / array by an index type of the program's, its own `impl<T> Index<StateID> for
             // Vec<T>` (aho-corasick, #259): `*v.index_mut(sid)` / `*v.index(sid)` through a shared reference, not the
             // builtin indexing by usize)
-            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
+            Expr::Index(b, k, span) if !matches!(&**k, Expr::Range(..)) && self.user_index_ty(b, k) => {
                 // Reading and mutably borrowing the same indexed place can call different impls.
                 let base_t = self.peek(b).map(|t| self.strip_refs(t));
                 let reading = std::mem::take(&mut self.index_read) == e as *const Expr as usize;
@@ -734,7 +734,8 @@ impl Cx<'_> {
                     Some(Ty::Box(_)) if !shared => Expr::Paren(Box::new(Expr::Ref(true, Box::new(Expr::Unary("*".to_string(), b.clone(), Default::default()))))),
                     _ => Expr::Paren(b.clone()),
                 };
-                let e = self.keep_expr(mcall(recv, if shared { "index" } else { "index_mut" }, vec![(**k).clone()]));
+                let method = if shared { "index" } else { "index_mut" };
+                let e = self.keep_expr(Expr::MethodCall(Box::new(recv), method.to_string(), vec![], vec![(**k).clone()], *span));
                 // The synthetic call clones the key, which may have a type only in the original inference result.
                 if let (Some(key), Expr::MethodCall(_, _, _, args, _)) = (self.peek(k), e) {
                     self.lets.insert(&args[0] as *const Expr as usize, key);
@@ -758,7 +759,7 @@ impl Cx<'_> {
                 }
             }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
-            Expr::Index(b, k, _)
+            Expr::Index(b, k, span)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
                     Some(Ty::Struct(sid)) if self.vec_fields(sid).is_none()
                         && (self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some())) =>
@@ -768,7 +769,7 @@ impl Cx<'_> {
                 // (and a place only read or borrowed shared, `items[k].get()` with `get(&self)`: Index's too)
                 let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.method(sid, "index").is_some();
                 let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
-                let e = self.keep_expr(mcall(Expr::Paren(b.clone()), m, vec![(**k).clone()]));
+                let e = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(b.clone())), m.to_string(), vec![], vec![(**k).clone()], *span));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
                 // place itself)
                 self.bk.shared_recv = e as *const Expr as usize;
@@ -4757,8 +4758,10 @@ impl Cx<'_> {
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
-    pub(crate) fn dyn_call(&mut self, fat: Value, idx: usize, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp) -> R<V> {
-        self.indirect_call(Indirect::Vtable(fat, idx), params, ret, args, span)
+    pub(crate) fn dyn_call(
+        &mut self, fat: Value, idx: usize, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp, caller: Option<Sp>,
+    ) -> R<V> {
+        self.indirect_call(Indirect::Vtable(fat, idx, caller), params, ret, args, span)
     }
 
     /// A call through a function pointer / vtable
@@ -4773,7 +4776,7 @@ impl Cx<'_> {
         sig.is_main = false;
         sig.is_extern = false;
         let data = match callee {
-            Indirect::Vtable(fat, _) => Some(self.b.ins().load(PTR, mf(), fat, 0)),
+            Indirect::Vtable(fat, ..) => Some(self.b.ins().load(PTR, mf(), fat, 0)),
             Indirect::Ptr(_) => None,
         };
         let mut vals = vec![];
@@ -4814,7 +4817,7 @@ impl Cx<'_> {
         }
         self.bk.fnptr_reborrows = reborrows;
         let fp = match callee {
-            Indirect::Vtable(fat, idx) => {
+            Indirect::Vtable(fat, idx, _) => {
                 let vt = self.b.ins().load(PTR, mf(), fat, 8);
                 self.b.ins().load(PTR, mf(), vt, 8 * idx as i32)
             }
@@ -4835,6 +4838,10 @@ impl Cx<'_> {
             }
         }
         let sr = self.b.import_signature(clif_sig(&sig));
+        if let Indirect::Vtable(_, _, Some(pos)) = callee {
+            let (line, column) = self.loc(pos);
+            self.store_tc_caller(((line as i64) << 16) | column as i64);
+        }
         let call = self.b.ins().call_indirect(sr, fp, &cv);
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
@@ -4993,7 +5000,7 @@ impl Cx<'_> {
     /// A call of `&dyn Fn(A) -> B` (vtable entry 0 is the closure body)
     pub(crate) fn dyn_fn_call(&mut self, fat: Value, s: &str, args: &[&Expr], span: Sp) -> R<V> {
         let (ps, r) = self.dyn_fn_sig(s).or_else(|e| err(span, e))?;
-        self.dyn_call(fat, 0, &ps, r, args, span)
+        self.dyn_call(fat, 0, &ps, r, args, span, None)
     }
 
     /// A call through a trait object to a method of an impl for the object (`impl dyn Tr`, `impl X for dyn Tr`, or a
@@ -5039,7 +5046,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn dyn_method_call_on(&mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, expected: Option<Ty>) -> R<V> {
-        let Expr::MethodCall(_, name, _, margs, _) = mc else { return err(SP, "internal: expected a method call") };
+        let Expr::MethodCall(_, name, _, margs, span) = mc else { return err(SP, "internal: expected a method call") };
         let tr_full = tr;
         let (trn, targs) = self.dyn_trait_args(tr);
         let binds = if tr.contains('=') { self.dyn_bindings(tr) } else { vec![] };
@@ -5242,7 +5249,8 @@ impl Cx<'_> {
                 }
             }
         }
-        let r = self.dyn_call(fat, idx, &ps, ret, &args, SP);
+        let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let r = self.dyn_call(fat, idx, &ps, ret, &args, SP, caller);
         if let Some((recv, flows, t0)) = two_phase {
             // (the arguments' loans live to the call, where the `&mut` loan is taken; what they borrow may flow on)
             let srcs = self.bk_frame_end();

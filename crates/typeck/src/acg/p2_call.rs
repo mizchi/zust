@@ -1056,7 +1056,7 @@ impl Cx<'_> {
                     let f = self.prog.names[c].clone();
                     let mut args = vec![(**recv).clone()];
                     args.extend(margs.iter().cloned());
-                    let call: &Expr = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(&f), gargs)), args));
+                    let call: &Expr = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(&f), gargs, msp.at)), args));
                     if self.prog.index.get(f.split('#').next().unwrap_or(&f)).copied() != Some(c as u32) {
                         self.keep_overload.set(Some(c as u32));
                     }
@@ -2768,7 +2768,7 @@ impl Cx<'_> {
                             let mut args = vec![recv.clone()];
                             args.extend(margs.iter().cloned());
                             let id = self.prog.index.get(f.split('#').next().unwrap_or(f)).copied();
-                            let c = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(f), gargs)), args));
+                            let c = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(f), gargs, msp.at)), args));
                             // (the overload chosen: the call of its name resolves to it)
                             let chosen = self.prog.names.iter().position(|n| n == f).map(|i| i as u32);
                             if chosen != id {
@@ -4354,7 +4354,7 @@ impl Cx<'_> {
     /// `&&X` beside it, a call that names its trait, a `self` method where X has a method of the name of its own)
     #[cold]
     #[inline(never)]
-    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+    fn deep_ref_impl_call(&mut self, recv: &Expr, t: Ty, method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, at: Sp) -> R<Option<V>> {
         let (mut n, mut x) = (0usize, t);
         while let Ty::Ref(_, i) = x {
             x = *i;
@@ -4407,7 +4407,7 @@ impl Cx<'_> {
         }
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
-        let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
+        let c = Expr::Call(Box::new(with_targs(&f, gargs, at)), args);
         self.keep_overload.set(Some(id));
         let r = self.expr(&c, expected).map(Some);
         self.keep_overload.set(None);
@@ -4466,7 +4466,7 @@ impl Cx<'_> {
                 let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
                 let mut args = vec![slice];
                 args.extend(margs.iter().cloned());
-                let c = Expr::Call(Box::new(with_targs(&name, gargs)), args);
+                let c = Expr::Call(Box::new(with_targs(&name, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
             }
         }
@@ -4494,7 +4494,7 @@ impl Cx<'_> {
                 };
                 let mut args = vec![a0];
                 args.extend(margs.iter().cloned());
-                let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
+                let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
             }
         }
@@ -4522,7 +4522,7 @@ impl Cx<'_> {
             };
             let outer = lookup("__ref___ref_").and_then(of_named);
             // (the method's own type arguments, `rr.size::<u16>()`, go with the call)
-            let callee = |f: &str| with_targs(f, gargs);
+            let callee = |f: &str| with_targs(f, gargs, msp.at);
             // (`impl Tr for &str`'s `&self` method: its self is the receiver as it is)
             // (with a trait named, only that trait's)
             let shadow = lookup("__ref_")
@@ -4566,7 +4566,7 @@ impl Cx<'_> {
         // &X` takes it as it is, `rr.f()` of `rr: &&&str` (its `&self` one at `&&str`), `(&x).g()` of `x: &S` (a `self`
         // one at `&S`, where a method of X's own of the name would come first, which is left to the lookup))
         if matches!(t, Ty::Ref(_, Ty::Ref(..))) {
-            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected)? {
+            if let Some(r) = self.deep_ref_impl_call(recv, t, method, gargs, margs, expected, msp.at)? {
                 return Ok(Some(r));
             }
         }
@@ -4609,7 +4609,7 @@ impl Cx<'_> {
                     };
                     let mut args = vec![a0];
                     args.extend(margs.iter().cloned());
-                    let c = Expr::Call(Box::new(with_targs(&f, gargs)), args);
+                    let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                     if id != id0 {
                         self.keep_overload.set(Some(id));
                     }
@@ -7770,7 +7770,11 @@ impl Cx<'_> {
         // and the formatted panic of a `#[track_caller]` fn (assert_eq!), which reads it)
         let tc = self.prog.track_caller.contains(&id) && self.prog.panic_handler.is_none();
         let at = match self.caller_locs.last() {
-            Some((m, at, tc_only)) if (tc || !tc_only) && self.prog.names.get(id as usize).is_some_and(|n| n.rsplit("::").next().map(|s| s.split('#').next()) == Some(Some(m.as_str()))) => {
+            Some((m, at, tc_only)) if (tc || !tc_only)
+                && self.prog.names.get(id as usize).is_some_and(|n| {
+                    n.rsplit("::").next().map(|s| s.split('#').next()) == Some(Some(m.as_str()))
+                        || tc && n == m
+                }) => {
                 Some(*at)
             }
             _ => None,
@@ -8549,7 +8553,8 @@ impl Cx<'_> {
         let args: Vec<&Expr> = margs.iter().collect();
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP)
+        let call_pos = if self.prog.track_caller.contains(&f) { msp.at } else { SP };
+        self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos)
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to
@@ -8590,7 +8595,8 @@ impl Cx<'_> {
         let targs = &p.segs[p.segs.len() - 1].args;
         let tf: Option<&[GArg]> = (!targs.is_empty()).then_some(&targs[..]);
         self.keep_overload.set(Some(f));
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP).map(Some)
+        let call_pos = if self.prog.track_caller.contains(&f) { p.pos } else { SP };
+        self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos).map(Some)
     }
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などを
@@ -9506,8 +9512,9 @@ fn mentions_param0(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
 const MUT_SLICE_METHODS: &[&str] = crate::program::MUT_SLICE_METHODS;
 
 /// A call's path to the function f with the method call's own type arguments (`r.size::<u16>()` as `T::__ref_size::<u16>`)
-fn with_targs(f: &str, gargs: &[crate::parse::GArg]) -> Expr {
+fn with_targs(f: &str, gargs: &[crate::parse::GArg], at: Sp) -> Expr {
     let mut p = crate::acg::path_of(f);
+    p.pos = at;
     p.segs[0].args = gargs.to_vec();
     Expr::Path(None, p)
 }

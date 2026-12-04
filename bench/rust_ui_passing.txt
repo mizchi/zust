@@ -4099,6 +4099,7 @@ compile-fail	indexing/index-with-wrong-type.rs
 compile-fail	indexing/index_message.rs
 compile-fail	indexing/indexing-integral-types.rs
 compile-fail	indexing/indexing-requires-a-uint.rs
+run-pass	indexing/indexing-spans-caller-location.rs
 compile-fail	indexing/point-at-index-for-obligation-failure.rs
 run-pass	indexing/ref-array-indexing.rs
 compile-fail	inference/ambiguity-errors-single-diagnostic.rs

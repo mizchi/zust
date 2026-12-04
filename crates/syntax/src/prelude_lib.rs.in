@@ -16976,9 +16976,11 @@ pub trait BitXor {
 }
 pub trait Index {
     type Output;
+    #[track_caller]
     fn index(&self, i: Self) -> &Self::Output;
 }
 pub trait IndexMut {
+    #[track_caller]
     fn index_mut(&mut self, i: Self) -> &mut Self;
 }
 pub trait AddAssign {
