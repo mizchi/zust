@@ -14566,7 +14566,8 @@ impl<T> Debug for RefCell<T> {
     }
 }
 
-pub struct Cell<T> {
+#[repr(transparent)]
+pub struct Cell<T: ?Sized> {
     val: T,
 }
 
@@ -15180,12 +15181,22 @@ impl<T> OnceLock<T> {
     }
 }
 
-// (a cell has its value's layout: `Cell::from_mut(&mut n)` is the same place as a cell; of a slice,
-// `Cell::from_mut(s).as_slice_of_cells()` (miniz_oxide's inflate) is `__exr_cell_slice_of(s)`, zustc having no
-// `Cell<[T]>`)
-impl<T> Cell<T> {
+// A Cell has the same layout as its value, including the metadata for unsized values.
+impl<T: ?Sized> Cell<T> {
     pub fn from_mut(t: &mut T) -> &Cell<T> {
         unsafe { &*(t as *mut T as *const Cell<T>) }
+    }
+}
+
+impl<T> Cell<[T]> {
+    pub fn as_slice_of_cells(&self) -> &[Cell<T>] {
+        unsafe { &*(self as *const Cell<[T]> as *const [Cell<T>]) }
+    }
+}
+
+impl<T, const N: usize> Cell<[T; N]> {
+    pub fn as_array_of_cells(&self) -> &[Cell<T>; N] {
+        unsafe { &*(self as *const Cell<[T; N]> as *const [Cell<T>; N]) }
     }
 }
 pub fn __exr_cell_slice_of<T>(s: &mut [T]) -> &[Cell<T>] {
