@@ -458,6 +458,32 @@ fn extern_crate_alias_reaches_modules_like_rustc() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn changing_a_raw_extern_crate_alias_rebuilds_its_users() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_raw_alias_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |name, source| std::fs::write(dir.join(name), source).unwrap();
+    put("dep_a.rs", "pub fn value() -> u32 { 11 }");
+    put("dep_b.rs", "pub fn value() -> u32 { 22 }");
+    put("main.rs", "fn main() { println!(\"{}\", bridge::child::value::<u32>()); }");
+    put("child.rs", "pub fn value<T>() -> u32 { api::value() }");
+    put("bridge.rs", "extern crate dep_a as r#api; pub mod child;");
+    put("ws.txt", "lib dep_a dep_a.rs\nlib dep_b dep_b.rs\nlib bridge bridge.rs dep_a dep_b\nbin app main.rs bridge\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let out = dir.join("target");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    for (source, stdout) in [
+        ("extern crate dep_a as r#api; pub mod child;", "11\n"),
+        ("extern crate dep_b as r#api; pub mod child;", "22\n"),
+    ] {
+        put("bridge.rs", source);
+        session.build_workspace(&crates, &out).unwrap();
+        assert_eq!(run(&out.join("app"), &dir, 0), (stdout.into(), String::new(), Some(0)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A workspace's crates built by rustc into rs, as zustc builds them: `--extern` for each dependency, a renamed one
 /// under its name (`--extern common=libcrypto_common.rlib`)
 fn rustc_build(crates: &[zustc::session::CrateSpec], rs: &Path) {

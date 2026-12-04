@@ -1365,7 +1365,7 @@ pub fn std_renames(src: &str) -> Option<String> {
                 t = t[nl + 1..].trim_start();
             }
             let Some(u) = t.strip_prefix("use ").or_else(|| t.strip_prefix("pub use ")) else { continue };
-            let (from_m, elsewhere) = classify_use(u, m, name);
+            let (from_m, elsewhere) = classify_use(u, m, name, |_| {});
             imported |= from_m;
             other |= elsewhere;
         }
@@ -1404,7 +1404,9 @@ pub fn std_renames(src: &str) -> Option<String> {
                 let k = t.partition_point(|x| x.1 < at);
                 t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at)
             };
-            if word && (after_m || (bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::") || cur[..at].ends_with("btree_map::")))) && code() {
+            let rename = scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
+                .unwrap_or_else(|| after_m || bare && (!qualified || cur[..at].ends_with("mpsc::") || cur[..at].ends_with("atomic::") || cur[..at].ends_with("fmt::") || cur[..at].ends_with("btree_map::")));
+            if word && rename && code() {
                 out.push_str(to);
                 changed = true;
             } else {
@@ -1426,9 +1428,17 @@ struct UseScopes {
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
     super_globs: Vec<bool>,
+    imports: Vec<(usize, usize)>,
+    from_module: Vec<usize>,
 }
 
 impl UseScopes {
+    /// Inside an import, resolve a path segment from its own use-tree path.
+    fn rename_in_import(&self, i: usize) -> Option<bool> {
+        self.imports.iter().any(|&(start, end)| start <= i && i < end)
+            .then(|| self.from_module.contains(&i))
+    }
+
     /// The innermost block at byte i (0: none)
     fn block_at(&self, i: usize) -> usize {
         let mut best: Option<usize> = None;
@@ -1462,7 +1472,7 @@ impl UseScopes {
 /// What a `use` tree (the text after `use`, to its `;`) imports of a name: (from module m, from elsewhere), by each leaf's
 /// own path: `std::{fmt, io::Write}` imports io's `Write`; `fmt::*` counts as m's; `Write as W` binds W, not the name,
 /// and `IoWrite as Write` binds the name to another item
-fn classify_use(u: &str, m: &str, name: &str) -> (bool, bool) {
+fn classify_use<'a>(u: &'a str, m: &str, name: &str, mut from_module: impl FnMut(&'a str)) -> (bool, bool) {
     // (the tokens: identifiers, `::`, `{`, `}`, `,`, `*`)
     let mut toks: Vec<&str> = vec![];
     let b = u.as_bytes();
@@ -1556,6 +1566,11 @@ fn classify_use(u: &str, m: &str, name: &str) -> (bool, bool) {
     trees(&toks, 0, &[], &mut leaves);
     let (mut from_m, mut other) = (false, false);
     for (p, alias) in &leaves {
+        for (previous, segment) in p.iter().zip(p.iter().skip(1)) {
+            if *previous == m && *segment == name {
+                from_module(segment);
+            }
+        }
         // (`Write::{self}` imports `Write`)
         let p = if p.len() > 1 && p.last() == Some(&"self") { &p[..p.len() - 1] } else { &p[..] };
         let Some((&last, pre)) = p.split_last() else { continue };
@@ -1613,7 +1628,13 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
             }
         }
     }
-    let mut sc = UseScopes { uses: vec![(false, false); blocks.len() + 1], super_globs: vec![false; blocks.len() + 1], blocks };
+    let mut sc = UseScopes {
+        uses: vec![(false, false); blocks.len() + 1],
+        super_globs: vec![false; blocks.len() + 1],
+        blocks,
+        imports: vec![],
+        from_module: vec![],
+    };
     let mut k = 0;
     while k < toks.len() {
         if toks[k].0 == 0 && tk(k) == "use" {
@@ -1622,8 +1643,12 @@ fn use_scopes(src: &str, toks: &[(u8, usize, usize)], m: &str, name: &str) -> Us
             while j < toks.len() && !sym(j, ";") {
                 j += 1;
             }
-            let tree = &src[start..toks.get(j).map_or(b.len(), |t| t.1)];
-            let (from_m, elsewhere) = classify_use(tree, m, name);
+            let end = toks.get(j).map_or(b.len(), |t| t.1);
+            let tree = &src[start..end];
+            sc.imports.push((start, end));
+            let (from_m, elsewhere) = classify_use(tree, m, name, |segment| {
+                sc.from_module.push(segment.as_ptr().addr() - src.as_ptr().addr());
+            });
             let slot = sc.block_at(toks[k].1);
             sc.uses[slot].0 |= from_m;
             sc.uses[slot].1 |= elsewhere;

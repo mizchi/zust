@@ -21,6 +21,18 @@ impl Drop for D {
     }
 }
 
+fn traced_map() -> BTreeMap<D, D> {
+    let mut map = BTreeMap::new();
+    for k in 1..=3 {
+        map.insert(D(k), D(k + 10));
+    }
+    map
+}
+
+fn remaining<I: ExactSizeIterator>(iter: &I) {
+    println!("{:?} {}", iter.size_hint(), iter.len());
+}
+
 fn main() {
     let mut m = BTreeMap::new();
     m.insert("b".to_string(), vec![2u8, 3]);
@@ -45,6 +57,16 @@ fn main() {
     e.insert(D(1), D(11));
     let vs: Vec<D> = e.into_values().collect();
     println!("got {}", vs.len());
+
+    let mut keys = traced_map().into_keys();
+    drop(keys.next());
+    remaining(&keys);
+    drop(keys);
+
+    let mut values = traced_map().into_values();
+    drop(values.next());
+    remaining(&values);
+    drop(values);
 }
 impl PartialEq for D { fn eq(&self, o: &D) -> bool { self.0 == o.0 } }
 impl Eq for D {}

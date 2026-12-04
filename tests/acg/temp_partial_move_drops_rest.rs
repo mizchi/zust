@@ -74,4 +74,14 @@ fn main() {
         };
         println!("10");
     }
+    {
+        let (moved, ref borrowed) = tup(110);
+        println!("borrowed {}", borrowed.0);
+        drop(moved);
+        println!("leave ref");
+    }
+    let _ = (
+        if let Some((moved, _)) = pair(120) { drop(moved); } else {},
+        println!("after if let"),
+    );
 }

@@ -165,9 +165,12 @@ pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Resul
 fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for &(a, b) in externs {
-        let toks = crate::lexer::tokenize(src[a..b].as_bytes());
-        let t = |k: usize| toks.get(k).map_or("", |&(_, s, e)| &src[a + s..a + e]);
-        if toks.len() != 6 || t(3) != "as" || t(4) == "_" || matches!(t(2), "self" | "std" | "core" | "alloc") {
+        let code = &src[a..b];
+        let toks = crate::lexer::tokenize(code.as_bytes());
+        let Some((name, Some(alias), _)) = crate::cfg::extern_crate_names(code.as_bytes(), &toks, 0) else { continue };
+        let spelled = |i: usize| &code[toks[i].1..toks[i].2];
+        let (name, alias) = (spelled(name), spelled(alias));
+        if alias == "_" || matches!(name, "self" | "std" | "core" | "alloc") {
             continue;
         }
         let before = crate::lexer::tokenize(src[..a].as_bytes());
@@ -177,7 +180,7 @@ fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)>
             _ => d,
         });
         if depth == 0 {
-            out.push((t(4).to_string(), t(2).to_string()));
+            out.push((alias.to_string(), name.to_string()));
         }
     }
     out

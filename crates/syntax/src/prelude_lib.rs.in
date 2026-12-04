@@ -17512,10 +17512,27 @@ pub struct BtIntoIter<K, V> {
 
 impl<K, V> Iterator for BtIntoIter<K, V> {
     type Item = (K, V);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.k.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<(K, V)> {
         match self.k.next() {
             Some(k) => Some((k, self.v.next().unwrap())),
             None => None,
+        }
+    }
+}
+
+impl<K, V> ExactSizeIterator for BtIntoIter<K, V> {
+    fn len(&self) -> usize { self.k.len() }
+}
+
+impl<K, V> Drop for BtIntoIter<K, V> {
+    fn drop(&mut self) {
+        while let Some((key, value)) = self.next() {
+            drop(key);
+            drop(value);
         }
     }
 }
@@ -17526,6 +17543,10 @@ pub struct __BtIntoKeys<K, V> {
 
 impl<K, V> Iterator for __BtIntoKeys<K, V> {
     type Item = K;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.it.k.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<K> {
         match self.it.next() {
             Some((k, _)) => Some(k),
@@ -17534,18 +17555,30 @@ impl<K, V> Iterator for __BtIntoKeys<K, V> {
     }
 }
 
+impl<K, V> ExactSizeIterator for __BtIntoKeys<K, V> {
+    fn len(&self) -> usize { self.it.k.len() }
+}
+
 pub struct __BtIntoValues<K, V> {
     it: BtIntoIter<K, V>,
 }
 
 impl<K, V> Iterator for __BtIntoValues<K, V> {
     type Item = V;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.it.k.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<V> {
         match self.it.next() {
             Some((_, v)) => Some(v),
             None => None,
         }
     }
+}
+
+impl<K, V> ExactSizeIterator for __BtIntoValues<K, V> {
+    fn len(&self) -> usize { self.it.k.len() }
 }
 
 impl<K, V> __FromIter for BTreeMap<K, V> {

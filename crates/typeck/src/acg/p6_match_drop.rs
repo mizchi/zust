@@ -640,7 +640,6 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
         let sflag = self.last_scrut;
-        let t1 = self.temps.len();
         let else_blk = self.b.create_block();
         let merge = self.b.create_block();
         let mut result_ty: Option<Ty> = None;
@@ -663,6 +662,7 @@ impl Cx<'_> {
         } else if self.bk.pat_moves > pm {
             self.deref_move_check(lexpr)?;
         }
+        let t1 = self.temps.len();
         let (tv, tt) = self.block(then_branch, expected)?;
         // (the pattern's bindings first: one may borrow from a temporary, a guard of a cell the temporary owns)
         self.pop_scope();
@@ -3961,19 +3961,21 @@ impl Cx<'_> {
         self.temps.extend(keep);
     }
 
-    /// The temporaries of a statement from t: the one whose flag is `value` (the value a `ref` binding refers to) lives
-    /// to the block's end, the others are dropped now
-    pub(crate) fn extend_value_temp(&mut self, t: usize, value: Option<StackSlot>) {
-        let ts: Vec<Owned> = self.temps.drain(t.min(self.temps.len())..).collect();
+    /// Extend the initializer a `ref` binding borrows, including remainder owners added by a partial move.
+    pub(crate) fn extend_value_temp(&mut self, t: usize, value: Option<StackSlot>, remainder_start: usize) {
+        let start = t.min(self.temps.len());
+        let ts: Vec<Owned> = self.temps.drain(start..).collect();
         let depth = self.scopes.len() - 1;
-        let (keep, rest): (Vec<Owned>, Vec<Owned>) = ts.into_iter().partition(|o| value == Some(o.flag));
-        for o in rest.into_iter().rev() {
-            self.emit_owned_drop(o);
+        let first_owner = self.owned.len();
+        for (i, mut owner) in ts.into_iter().enumerate().rev() {
+            if value == Some(owner.flag) || start + i >= remainder_start {
+                owner.depth = depth;
+                self.owned.push(owner);
+            } else {
+                self.emit_owned_drop(owner);
+            }
         }
-        for mut o in keep {
-            o.depth = depth;
-            self.owned.push(o);
-        }
+        self.owned[first_owner..].reverse();
     }
 
     /// let の初期化式の一時値は、ブロックの終わりまで延ばす (rustc の一時値の寿命延長の近似)

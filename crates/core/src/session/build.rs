@@ -1819,6 +1819,9 @@ impl Session {
         h.add(&(c.lib as u8));
         add_crate_cfg(&mut h, c, &self.opts);
         h.add(own);
+        if !own_map.crate_aliases.is_empty() {
+            h.add(&own_map.crate_aliases);
+        }
         if let Some(spans) = &own_map.macro_spans {
             h.add(spans);
         }
@@ -1831,7 +1834,11 @@ impl Session {
             // another crate when they change, the text the same)
             h.add(&crates[j].aliases);
             h.add(&crates[j].edition.unwrap_or(self.opts.edition));
-            if let Some(spans) = &prepared[j].as_ref().unwrap().1.macro_spans {
+            let map = &prepared[j].as_ref().unwrap().1;
+            if !map.crate_aliases.is_empty() {
+                h.add(&map.crate_aliases);
+            }
+            if let Some(spans) = &map.macro_spans {
                 h.add(spans);
             }
             for f in &loaded[j].as_ref().unwrap().1.files {
@@ -2009,6 +2016,10 @@ impl Session {
             h.add(&cfg_keys[i]);
             let (text, map) = loaded[i].as_mut().unwrap();
             h.add(text);
+            // Configuration blanks root extern declarations. Their aliases still affect resolution.
+            if !map.crate_aliases.is_empty() {
+                h.add(&map.crate_aliases);
+            }
             for f in &map.files {
                 h.add(f);
             }
@@ -2023,7 +2034,11 @@ impl Session {
                 h.add(&ifaces[j]);
                 // (and the dependency's: what its generic code expands to)
                 h.add(&cfg_keys[j]);
-                for f in &loaded[j].as_ref().unwrap().1.files {
+                let map = &loaded[j].as_ref().unwrap().1;
+                if !map.crate_aliases.is_empty() {
+                    h.add(&map.crate_aliases);
+                }
+                for f in &map.files {
                     h.add(f);
                 }
             }

@@ -3714,6 +3714,7 @@ impl Cx<'_> {
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
                     }
+                    let remainder_start = self.temps.len();
                     if self.owned_binds > ob {
                         match pre {
                             Some((loc, t, f)) => {
@@ -3745,7 +3746,7 @@ impl Cx<'_> {
                     } else if format!("{pat:?}").contains("Ident(true") {
                         // (a `ref` binding keeps the value it refers to, not the statement's other temporaries:
                         // `let ref x = f(&t());` drops t()'s at the `;`)
-                        self.extend_value_temp(t0, value_flag);
+                        self.extend_value_temp(t0, value_flag, remainder_start);
                     } else {
                         self.drop_temps(t0);
                     }

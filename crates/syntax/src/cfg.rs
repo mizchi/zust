@@ -804,6 +804,23 @@ fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, extern
     }
 }
 
+/// The crate name, its optional alias and the terminating semicolon of an extern crate item.
+pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start: usize) -> Option<(usize, Option<usize>, usize)> {
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, b)| &src[a..b]);
+    let identifier = |mut k: usize| {
+        if let Some(&[(_, _, r_end), (_, hash, hash_end), (0, name, _)]) = toks.get(k..k + 3)
+            && t(k) == b"r" && t(k + 1) == b"#" && r_end == hash && hash_end == name
+        {
+            k += 2;
+        }
+        toks.get(k).filter(|tok| tok.0 == 0).map(|_| k)
+    };
+    let name = identifier(start + 2)?;
+    let alias = if t(name + 1) == b"as" { Some(identifier(name + 2)?) } else { None };
+    let end = alias.unwrap_or(name) + 1;
+    (t(end) == b";").then_some((name, alias, end))
+}
+
 fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
@@ -867,40 +884,36 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
         }
         // `extern crate x [as y];`
-        if t(i) == b"extern" && t(i + 1) == b"crate" && toks.get(i + 2).is_some_and(|x| x.0 == 0) {
-            let mut e = i + 3;
-            while e < toks.len() && t(e) != b";" && e < i + 6 {
-                e += 1;
-            }
-            if t(e) == b";" {
-                externs.push((toks[i].1, toks[e].2));
-                blank(&mut out, toks[i].1, toks[e].2);
-                // (its visibility too: `pub extern crate alloc;`, `pub(crate) extern crate core;`. A path through it
-                // (`rt::alloc::vec::Vec`) is the crate's path. `pub(in path)` stays: its path is checked)
-                let renamed = e == i + 5 && t(i + 3) == b"as" && t(i + 4) != b"_" && !matches!(t(i + 2), b"std" | b"core" | b"alloc");
-                if !renamed && i >= 1 {
-                    let vs = if t(i - 1) == b"pub" {
-                        Some(i - 1)
-                    } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
-                        Some(i - 4)
-                    } else {
-                        None
-                    };
-                    if let Some(vs) = vs {
-                        blank(&mut out, toks[vs].1, toks[i].1);
-                    }
+        if t(i) == b"extern" && t(i + 1) == b"crate"
+            && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
+        {
+            externs.push((toks[i].1, toks[e].2));
+            blank(&mut out, toks[i].1, toks[e].2);
+            // (its visibility too: `pub extern crate alloc;`, `pub(crate) extern crate core;`. A path through it
+            // (`rt::alloc::vec::Vec`) is the crate's path. `pub(in path)` stays: its path is checked)
+            let renamed = alias.is_some_and(|alias| t(alias) != b"_") && !matches!(t(name), b"std" | b"core" | b"alloc");
+            if !renamed && i >= 1 {
+                let vs = if t(i - 1) == b"pub" {
+                    Some(i - 1)
+                } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
+                    Some(i - 4)
+                } else {
+                    None
+                };
+                if let Some(vs) = vs {
+                    blank(&mut out, toks[vs].1, toks[i].1);
                 }
-                // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
-                // was, and `util as u;` where it was, so a line break in the item stays where it is)
-                if renamed {
-                    out[toks[i].1..toks[i].1 + 3].copy_from_slice(b"use");
-                    let (a, b) = (toks[i + 2].1, toks[e].2);
-                    out[a..b].copy_from_slice(&s[a..b]);
-                }
-                changed = true;
-                i = e + 1;
-                continue;
             }
+            // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
+            // was, and `util as u;` where it was, so a line break in the item stays where it is)
+            if renamed {
+                out[toks[i].1..toks[i].1 + 3].copy_from_slice(b"use");
+                let (a, b) = (toks[i + 2].1, toks[e].2);
+                out[a..b].copy_from_slice(&s[a..b]);
+            }
+            changed = true;
+            i = e + 1;
+            continue;
         }
         if t(i) != b"#" {
             i += 1;
