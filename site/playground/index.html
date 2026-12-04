@@ -12,57 +12,50 @@
 </head>
 <body>
   <header class="masthead">
-    <div class="wrap masthead-inner">
+    <div class="masthead-inner">
       <a class="brand" href="../">zust<span>.</span></a>
+      <h1>Rust Playground</h1>
       <a class="repository" href="https://github.com/mizchi/zust">GitHub</a>
     </div>
   </header>
-  <main class="wrap playground">
-    <div class="intro">
-      <h1>Zust(Rust) Playground</h1>
-      <p>Compile and run a single Rust file with zustc in your browser.</p>
-    </div>
-    <div class="workspace">
-      <section class="pane editor" aria-labelledby="source-title">
-        <div class="pane-bar">
-          <h2 id="source-title">main.rs</h2>
-          <span id="diagnostics" role="status">Checking…</span>
-          <select id="example" aria-label="Load an example">
-            <option value="routes" selected>Shortest route</option>
-            <option value="hello">Hello, Wasm</option>
-            <option value="collections">Collections</option>
-            <option value="error">Type error</option>
-          </select>
+  <main class="workspace">
+    <section class="pane editor" aria-label="Rust source">
+      <div class="pane-bar">
+        <span id="diagnostics" role="status">Checking…</span>
+        <select id="example" aria-label="Load an example">
+          <option value="routes" selected>Shortest route</option>
+          <option value="hello">Hello, Wasm</option>
+          <option value="collections">Collections</option>
+          <option value="error">Type error</option>
+        </select>
+      </div>
+      <div id="source"></div>
+      <div class="pane-footer">
+        <button id="run" type="button" title="Ctrl or Command + Enter">Run</button>
+        <button id="stop" type="button" disabled>Stop</button>
+        <kbd>Ctrl / ⌘ Enter</kbd>
+      </div>
+    </section>
+    <section class="pane terminal" aria-label="Output">
+      <div class="pane-bar">
+        <span id="status" role="status">Ready</span>
+      </div>
+      <div id="console" class="console" aria-live="polite">
+        <pre id="stdout">Run the program to see its output.</pre>
+        <pre id="stderr" hidden></pre>
+      </div>
+      <section id="wasm-artifact" aria-labelledby="wasm-name" hidden>
+        <div class="wasm-artifact-bar">
+          <strong id="wasm-name">main.wasm</strong>
+          <span id="wasm-size"></span>
+          <a id="wasm-download" download="main.wasm">Download .wasm</a>
         </div>
-        <div id="source"></div>
-        <div class="pane-footer">
-          <button id="run" type="button" title="Ctrl or Command + Enter">Run</button>
-          <button id="stop" type="button" disabled>Stop</button>
-          <kbd>Ctrl / ⌘ Enter</kbd>
-        </div>
+        <details open>
+          <summary id="wasm-preview-label">Hex preview</summary>
+          <pre id="wasm-preview" tabindex="0" aria-labelledby="wasm-preview-label"></pre>
+        </details>
       </section>
-      <section class="pane terminal" aria-labelledby="output-title">
-        <div class="pane-bar">
-          <h2 id="output-title">Output</h2>
-          <span id="status" role="status">Ready</span>
-        </div>
-        <div id="console" class="console" aria-live="polite">
-          <pre id="stdout">Run the program to see its output.</pre>
-          <pre id="stderr" hidden></pre>
-        </div>
-        <section id="wasm-artifact" aria-labelledby="wasm-name" hidden>
-          <div class="wasm-artifact-bar">
-            <h3 id="wasm-name">main.wasm</h3>
-            <span id="wasm-size"></span>
-            <a id="wasm-download" download="main.wasm">Download .wasm</a>
-          </div>
-          <details open>
-            <summary id="wasm-preview-label">Hex preview</summary>
-            <pre id="wasm-preview" tabindex="0" aria-labelledby="wasm-preview-label"></pre>
-          </details>
-        </section>
-      </section>
-    </div>
+    </section>
   </main>
 </body>
 </html>
