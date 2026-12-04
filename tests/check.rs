@@ -5708,3 +5708,28 @@ fn type_alias_cycles_are_errors() {
     // (an alias of a std type of its own name is that type, not the alias again)
     assert_eq!(first("use std::fmt;\ntype Error = Box<fmt::Error>;\ntype Result<T> = Option<std::result::Result<T, Error>>;\nfn f() -> Result<u8> {\n    Some(Err(Box::new(fmt::Error)))\n}\nfn main() {\n    println!(\"{:?}\", f());\n}\n"), None);
 }
+
+#[test]
+fn competing_reference_trait_defaults_are_ambiguous() {
+    let source = "struct Value;\n\
+        trait First: Sized { fn which(self) -> u8 { 1 } }\n\
+        trait Second: Sized { fn which(self) -> u8 { 2 } }\n\
+        impl First for &Value {}\n\
+        impl Second for &Value {}\n\
+        fn main() { let value = Value; let _ = (&value).which(); }";
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
+fn poll_clone_requires_a_clonable_payload() {
+    let source = "use std::task::Poll;\n\
+        struct NotClone;\n\
+        fn needs_clone<T: Clone>(_: T) {}\n\
+        fn main() { needs_clone(Poll::Ready(NotClone)); }";
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Clone")), "{diagnostics:?}");
+    let valid = source.replace("Ready(NotClone)", "Ready(1u8)");
+    let diagnostics = Session::new(Options::default()).check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

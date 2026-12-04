@@ -30,4 +30,12 @@ fn main() {
     let r = &mut n;
     r.clone_from(&9);
     println!("{} {} {:?} {:?} {:?}", n, s, v, o, t);
+    n.clone_from(&n.saturating_add(1));
+    s.clone_from(&s.clone());
+    println!("{} {}", n, s);
+    let one = 1u32;
+    let two = 2u32;
+    let mut a = &one;
+    a.clone_from(&&two);
+    println!("{} {}", *a, one);
 }

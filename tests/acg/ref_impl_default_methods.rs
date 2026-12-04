@@ -144,6 +144,15 @@ impl io::Write for WriterFormatter {
         Ok(())
     }
 }
+struct MethodReceiver;
+impl MethodReceiver {
+    fn selected(&mut self) -> u8 { 1 }
+}
+trait ReferenceDefault: Sized {
+    fn selected(self) -> u8 { 2 }
+}
+impl ReferenceDefault for &MethodReceiver {}
+
 fn main() {
     forms();
     let mut wf = WriterFormatter { out: vec![] };
@@ -155,4 +164,6 @@ fn main() {
         vec![vec![5u8], vec![]].serialize(&mut ser).unwrap();
     }
     println!("{}", String::from_utf8(wf.out).unwrap());
+    let mut receiver = MethodReceiver;
+    println!("{} {}", (&receiver).selected(), (&mut receiver).selected());
 }

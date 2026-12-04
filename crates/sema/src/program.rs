@@ -4496,7 +4496,9 @@ impl Program {
                     && base_name(t).is_some_and(fieldwise_clone) =>
             {
                 let need = if base_name(t) == Some("Cell") { "Copy" } else { tr };
-                Some(self.structs[sid as usize].fields.iter().all(|f| self.implements(f.1, need)))
+                let definition = &self.structs[sid as usize];
+                Some(definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields))
+                    .all(|f| self.implements(f.1, need)))
             }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
@@ -9249,13 +9251,13 @@ impl Program {
     /// The default method m of a trait implemented for the reference type t itself and not for what it refers to,
     /// which the impl leaves out: `collect_seq` of serde's Serializer for a `&mut Ser<W>` (`impl<W: io::Write>
     /// Serializer for &mut Ser<W>`). Of the trait `named`, when the call names one
-    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Option<u32> {
+    pub fn ref_self_default(&self, t: Ty, m: &str, named: Option<&str>) -> Result<Option<u32>, ()> {
         if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
-            return None;
+            return Ok(None);
         }
         let exact = self.ref_impls.iter().filter(|(rt, _)| *rt == t).map(|(_, tr)| tr);
         let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
-        exact
+        let candidates = exact
             .chain(by_pat)
             .filter(|tr| named.is_none_or(|n| n == tr.as_str()))
             .filter_map(|tr| {
@@ -9264,8 +9266,23 @@ impl Program {
                     sg.has_body && sg.has_self && self.names[d as usize].rsplit("::").next() == Some(m)
                 })?;
                 (self.ref_impls.contains(&(t, tr.clone())) || self.ref_impl_pat_holds(t, tr)).then_some(d)
-            })
-            .min()
+            });
+        let (mut selected, mut ambiguous) = (None, false);
+        for d in candidates {
+            let rank = match self.sigs[d as usize].params.first() {
+                Some(Ty::Ref(false, _)) => 1,
+                Some(Ty::Ref(true, _)) => 2,
+                _ => 0,
+            };
+            match selected {
+                Some((first_rank, first)) if first_rank <= rank => ambiguous |= first_rank == rank && first != d,
+                _ => {
+                    selected = Some((rank, d));
+                    ambiguous = false;
+                }
+            }
+        }
+        if ambiguous { Err(()) } else { Ok(selected.map(|(_, d)| d)) }
     }
 
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for

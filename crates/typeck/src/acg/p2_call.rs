@@ -795,19 +795,19 @@ impl Cx<'_> {
     }
 
     /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
-    /// Clone's default, `*a = b.clone()`, as the prelude's `__exr_clone_from(&mut a, &b)`. None: the ordinary lookup
-    /// (the type's own `clone_from`, a trait's of the program's, a type parameter)
+    /// Clone's default through a prelude helper, with the normal two-phase borrow of a method receiver.
     #[cold]
     #[inline(never)]
-    fn clone_from_method(&mut self, recv: &Expr, src: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+    fn clone_from_method(&mut self, recv: &Expr, src: &Expr, expected: Option<Ty>, span: crate::parse::Span) -> R<Option<V>> {
         let Some(t) = self.peek(recv) else { return Ok(None) };
         let mut refs = 0;
         let mut base = t;
-        while let Ty::Ref(_, i) = base {
+        while let Ty::Ref(true, i) = base {
             refs += 1;
             base = *i;
         }
-        if self.prog.has_param(base) || matches!(base, Ty::Dyn(..) | Ty::Slice(_) | Ty::Str) || !self.prog.index.contains_key("__exr_clone_from") {
+        let Some(&helper) = self.prog.index.get("__exr_clone_from") else { return Ok(None) };
+        if self.prog.has_param(base) || matches!(base, Ty::Dyn(..) | Ty::Slice(_) | Ty::Str) {
             return Ok(None);
         }
         let own = match base {
@@ -826,9 +826,42 @@ impl Cx<'_> {
         for _ in 0..refs {
             place = Expr::Unary("*".to_string(), Box::new(place), Default::default());
         }
-        let call = Expr::Call(Box::new(path_expr("__exr_clone_from")), vec![Expr::Ref(true, Box::new(place)), src.clone()]);
-        let call: &Expr = self.keep_expr(call);
-        self.expr(call, expected).map(Some)
+        // Evaluate the receiver's address before the source. The borrow activates at the call.
+        let raw: &Expr = self.keep_expr(Expr::RawRef(true, Box::new(place.clone())));
+        let (address, ty) = self.expr(raw, None)?;
+        let Some(address) = address else { return Ok(Some((None, ty))) };
+        let Ty::Ptr(true, target) = ty else { return err(span.at, "invalid clone_from receiver") };
+        let receiver = Ty::Ref(true, target);
+        let temps = self.bk.call_temps.len();
+        if self.bk_on() {
+            // The receiver's dereferences are already explicit in the place.
+            let deref = std::mem::replace(&mut self.bk.recv_deref, false);
+            let loan = self.bk_loan_only(&place, true);
+            self.bk.recv_deref = deref;
+            if let Some(id) = loan {
+                let loan = &mut self.bk.loans[id as usize];
+                loan.quiet = false;
+                let ev = borrowck::Ev::Acc(loan.place.clone(), borrowck::Acc::Borrow(id), loan.sp);
+                if let Some(temp) = self.reserve_method_receiver(&ev) {
+                    self.bk.activate = Some((ev, temp));
+                }
+            }
+        }
+        let result = self.call_fn(helper, Some((address, receiver)), &[src], None, expected, span.at);
+        self.bk_call_temps_end(temps);
+        result.map(Some)
+    }
+
+    fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
+        let borrowck::Ev::Acc(place, borrowck::Acc::Borrow(loan), pos) = ev else { return None };
+        let original = &self.bk.loans[*loan as usize];
+        let reservation = borrowck::Loan { place: original.place.clone(), mutable: false, sp: original.sp, at: original.at, quiet: original.quiet, capture: original.capture };
+        let id = self.bk.loans.len() as u32;
+        self.bk.loans.push(reservation);
+        self.bk.reserved.push(id);
+        self.bk_push(Some(borrowck::Ev::Acc(place.clone(), borrowck::Acc::Borrow(id), *pos)));
+        self.bk_call_temp(&[borrowck::Src::Loan(id)], true);
+        self.bk.call_temps.last().copied()
     }
 
     /// `fmt::Pointer::fmt(p, f)` of a reference / raw pointer / Box: written as `{:p}` writes it, with the formatter's
@@ -1159,7 +1192,7 @@ impl Cx<'_> {
             }
         }
         if method == "clone_from" && margs.len() == 1 && gargs.is_empty() {
-            if let Some(r) = self.clone_from_method(recv, &margs[0], expected)? {
+            if let Some(r) = self.clone_from_method(recv, &margs[0], expected, msp)? {
                 return Ok(r);
             }
         }
@@ -2880,7 +2913,8 @@ impl Cx<'_> {
                 let st = Ty::Struct(sid);
                 let key = format!("{}::__ref_{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
                 let own: Vec<u32> = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).collect();
-                let pick = [false, true].into_iter().find(|&m| {
+                let mut pick = None;
+                for m in [false, true] {
                     let rt = Ty::Ref(m, intern(st));
                     let takes = |c: &u32| {
                         let sig = &self.prog.sigs[*c as usize];
@@ -2891,8 +2925,13 @@ impl Cx<'_> {
                         };
                         self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
                     };
-                    own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref()).is_some()
-                });
+                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref())
+                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?.is_some()
+                    {
+                        pick = Some(m);
+                        break;
+                    }
+                }
                 if let Some(m) = pick {
                     let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(recv.clone()))), name.clone(), gargs.clone(), margs.clone(), msp);
                     let ne: &Expr = self.keep_expr(ne);
@@ -3160,7 +3199,7 @@ impl Cx<'_> {
             } else if matches!(bk_recv_ty, Ty::Ref(true, _)) && self.bk.op_call != e as *const Expr as usize {
                 // (an argument that names the receiver (`v.push(v.pop().unwrap())`): the two-phase borrow's
                 // reservation, a shared loan of the place, lasts while the arguments are evaluated)
-                if let (Some(borrowck::Ev::Acc(place, borrowck::Acc::Borrow(ln), sp)), Some(n)) = (&ev, borrowck::root_local(recv)) {
+                if let (Some(ev @ borrowck::Ev::Acc(_, borrowck::Acc::Borrow(_), _)), Some(n)) = (&ev, borrowck::root_local(recv)) {
                     // (or a local that may hold a loan of it (`let w = &v; v.ext(w)`): what it holds is held until the
                     // `&mut` is taken)
                     let mut holds = false;
@@ -3180,15 +3219,8 @@ impl Cx<'_> {
                         }
                     }
                     if holds || margs.iter().any(|a| borrowck::mentions(a, n)) {
-                        let l = &self.bk.loans[*ln as usize];
-                        let res = borrowck::Loan { place: l.place.clone(), mutable: false, sp: l.sp, at: l.at, quiet: l.quiet, capture: l.capture };
-                        let rs = self.bk.loans.len() as u32;
-                        self.bk.loans.push(res);
-                        self.bk.reserved.push(rs);
-                        self.bk_push(Some(borrowck::Ev::Acc(place.clone(), borrowck::Acc::Borrow(rs), *sp)));
-                        self.bk_call_temp(&[borrowck::Src::Loan(rs)], true);
+                        res_tid = self.reserve_method_receiver(ev);
                         bk_op_temp = true;
-                        res_tid = self.bk.call_temps.last().copied();
                     }
                 }
                 // (the `&mut` loan is taken at the call, while the arguments' values are live (call_fn): one that
@@ -4438,12 +4470,21 @@ impl Cx<'_> {
                     return r;
                 }
             } else if let Ty::Struct(sid) = *inner {
-                // (a default method the impl for the reference leaves out, `serializer.collect_seq(self)` of serde's
-                // Serializer with `impl Serializer for &mut Ser<W>`: the trait's, with the reference as Self. X's
-                // own method of the name comes first, unless the call names the trait)
+                // The reference impl's default uses the reference as Self. A referent method takes precedence
+                // when its receiver already matches this reference, unless the call names the trait.
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.clone());
-                let own = |s: &Self| s.prog.self_method(sid, method).or_else(|| s.prog.impl_default_method(sid, method)).is_some();
-                if let Some(d) = self.prog.ref_self_default(t, method, named.as_deref()).filter(|_| named.is_some() || !own(self)) {
+                let wrap = match t { Ty::Ref(m, _) => Some(m), _ => None };
+                let same_receiver = self.prog.self_method_at(sid, method, wrap)
+                    .or_else(|| self.prog.impl_default_method(sid, method))
+                    .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(),
+                        Some(Ty::Ref(m, inner)) if Some(*m) == wrap && !matches!(**inner, Ty::Ref(..))));
+                let default = if named.is_some() || !same_receiver {
+                    self.prog.ref_self_default(t, method, named.as_deref())
+                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?
+                } else {
+                    None
+                };
+                if let Some(d) = default {
                     self.check_unsafe_call(d, msp.start)?;
                     let a0 = match self.prog.sigs[d as usize].params.first() {
                         Some(Ty::Ref(m, _)) => Expr::Ref(*m, Box::new(recv.clone())),

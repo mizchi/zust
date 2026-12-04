@@ -2847,6 +2847,22 @@ impl Cx<'_> {
     /// `f64::MANTISSA_DIGITS` (u32) / `f32::MAX_EXP` (i32) ..
     #[cold]
     #[inline(never)]
+    fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
+        if !matches!(t, Ty::F32 | Ty::F64) {
+            return None;
+        }
+        match name {
+            "MAX" => Some(if t == Ty::F32 { f32::MAX as f64 } else { f64::MAX }),
+            "MIN" => Some(if t == Ty::F32 { f32::MIN as f64 } else { f64::MIN }),
+            "MIN_POSITIVE" => Some(if t == Ty::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE }),
+            "EPSILON" => Some(if t == Ty::F32 { f32::EPSILON as f64 } else { f64::EPSILON }),
+            "INFINITY" => Some(f64::INFINITY),
+            "NEG_INFINITY" => Some(f64::NEG_INFINITY),
+            "NAN" => Some(f64::NAN),
+            _ => None,
+        }
+    }
+
     fn float_int_const(&mut self, t: Ty, name: &str) -> Option<V> {
         let f32t = t == Ty::F32;
         let (v, it): (i64, Ty) = match name {
@@ -3034,7 +3050,8 @@ impl Cx<'_> {
         }
         // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
         if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
-            if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char) && crate::program::prim_assoc_const(*t, &segs[1]).is_some()) {
+            if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char)
+                && (crate::program::prim_assoc_const(*t, &segs[1]).is_some() || Self::float_inherent_const(*t, &segs[1]).is_some())) {
                 let mut np = p.clone();
                 np.segs[0].name = self.prog.tn(t);
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
@@ -3046,14 +3063,7 @@ impl Cx<'_> {
         if let Some(i) = fl {
             let t = if segs[i] == "f32" { Ty::F32 } else { Ty::F64 };
             let name = segs.last().unwrap().as_str();
-            let x: Option<f64> = match name {
-                "MAX" => Some(if t == Ty::F32 { f32::MAX as f64 } else { f64::MAX }),
-                "MIN" => Some(if t == Ty::F32 { f32::MIN as f64 } else { f64::MIN }),
-                "MIN_POSITIVE" => Some(if t == Ty::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE }),
-                "EPSILON" => Some(if t == Ty::F32 { f32::EPSILON as f64 } else { f64::EPSILON }),
-                "INFINITY" => Some(f64::INFINITY),
-                "NEG_INFINITY" => Some(f64::NEG_INFINITY),
-                "NAN" => Some(f64::NAN),
+            let x = Self::float_inherent_const(t, name).or_else(|| match name {
                 "PI" => Some(std::f64::consts::PI),
                 "E" => Some(std::f64::consts::E),
                 "TAU" => Some(std::f64::consts::TAU),
@@ -3074,7 +3084,7 @@ impl Cx<'_> {
                 "LOG2_10" => Some(std::f64::consts::LOG2_10),
                 "LOG10_2" => Some(std::f64::consts::LOG10_2),
                 _ => None,
-            };
+            });
             // (the integer constants of a float type: `f64::MANTISSA_DIGITS` is a u32, `f64::MAX_EXP` an i32)
             if x.is_none() {
                 if let Some(r) = self.float_int_const(t, name) {
@@ -3441,7 +3451,7 @@ impl Cx<'_> {
             // constant or an enum's variant of the name, only when one trait has it, and not when an impl of no
             // named type has one of the name: a blanket impl's own `impl<T> Tr for T { const N }`, whose value
             // is not the default's)
-            if let Some(t) = ty.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
+            if let Some(t) = ty.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none() && Self::float_inherent_const(t, &n).is_none()) {
                 if let Ty::Struct(sid) = t {
                     if self.prog.structs[sid as usize].variants.iter().any(|v| v.name == n) {
                         return None;

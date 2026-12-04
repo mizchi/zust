@@ -34,6 +34,20 @@ mod error {
         }
     }
 }
+mod shadow {
+    use std::io as imp;
+    enum Choice { Error }
+
+    pub fn probe() -> bool {
+        use self::Choice as imp;
+        use imp::Error;
+        use self::imp::Error as IoError;
+        let _: Option<IoError> = None;
+        let _: Choice = Error;
+        true
+    }
+}
+
 fn main() {
     let e: std::io::Error = error::Error { code: 0 }.into();
     println!("{} {:?}", e, e.kind());
@@ -41,4 +55,5 @@ fn main() {
     println!("{} {:?}", e, e.kind());
     let r: io::Result<u8> = Err(e);
     println!("{}", r.is_err());
+    println!("{}", shadow::probe());
 }

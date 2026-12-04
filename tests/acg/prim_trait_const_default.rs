@@ -13,6 +13,9 @@ trait FloatTraits: Float {
 impl FloatTraits for f64 {
     const NUM_BITS: i32 = 64;
 }
+trait Limits { const EPSILON: f64 = 7.0; }
+impl Limits for f64 {}
+
 fn main() {
     println!("{}", f64::NUM_BITS);
     println!("{}", <f64 as FloatTraits>::EXP_MASK);
@@ -20,4 +23,5 @@ fn main() {
     println!("{}", f64::SIG);
     let a = f64::EXP_MASK + 1;
     println!("{}", a);
+    println!("{} {}", f64::EPSILON < 1.0, <f64 as Limits>::EPSILON == 7.0);
 }

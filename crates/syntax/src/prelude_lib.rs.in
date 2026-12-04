@@ -1924,6 +1924,7 @@ fn __exr_slice_copy_from<T: Copy>(d: &mut [T], s: &[T]) {
 fn __exr_clone_from<T: Clone>(d: &mut T, s: &T) {
     *d = s.clone();
 }
+
 fn __exr_slice_clone_from<T: Clone>(d: &mut [T], s: &[T]) {
     if d.len() != s.len() {
         panic!("destination and source slices have different lengths");
@@ -14446,10 +14447,8 @@ impl<T> RefCell<T> {
     where
         T: Clone,
     {
-        if unsafe { *self.__flag() } < 0 {
-            panic!("RefCell already mutably borrowed");
-        }
-        RefCell { flag: 0, val: self.val.clone() }
+        let value = self.borrow();
+        RefCell::new((*value).clone())
     }
     fn __flag(&self) -> *mut isize {
         &self.flag as *const isize as *mut isize
@@ -17787,7 +17786,8 @@ impl<K: PartialEq, V: PartialEq> BTreeMap<K, V> {
         }
         let mut i = 0;
         while i < self.ks.len {
-            if unsafe { *self.ks.ptr.add(i) != *other.ks.ptr.add(i) || *self.vs.ptr.add(i) != *other.vs.ptr.add(i) } {
+            let equal = unsafe { *self.ks.ptr.add(i) == *other.ks.ptr.add(i) && *self.vs.ptr.add(i) == *other.vs.ptr.add(i) };
+            if !equal {
                 return false;
             }
             i += 1;

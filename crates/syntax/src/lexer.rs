@@ -7765,6 +7765,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         }
         v
     };
+    let mut uses = vec![];
     let mut k = 0;
     while k < toks.len() {
         // (`use a::b::m as x;`, in a tree too: `use crate::{arch::m as x, y};`)
@@ -7775,13 +7776,17 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let Some(e) = (k + 1..toks.len()).find(|&j| is_sym(j, b';')) else { break };
         let mut binds = vec![];
         use_walk(&toks, s, k + 1, e, vec![], &mut binds);
-        let sc = scope(k);
+        uses.push((k, e, scope(k), binds));
+        k = e + 1;
+    }
+    let mut bindings = None;
+    for &(k, e, sc, ref binds) in &uses {
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
         let inner: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(o, c)| lo <= o && c < hi && Some((o, c)) != sc).collect();
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
-            if path.len() < 2 || alias == b"*" || alias == b"_" {
+            if path.len() < 2 || matches!(alias.as_slice(), b"*" | b"_") {
                 continue;
             }
             // Leave repeated crate names to module resolution. The last name in `pub use quote::quote`
@@ -7790,7 +7795,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
             let declared = declared_in.iter().any(|&(n, _)| n == last.as_slice());
-            let facade = !declared && alias != *last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
+            let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;
             }
@@ -7811,6 +7816,24 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             if in_tree.is_empty() {
                 in_tree = use_trees();
             }
+            let shadows = bindings.get_or_insert_with(|| {
+                let mut by_name: LMap<&[u8], Vec<(usize, usize)>> = LMap::default();
+                for &(_, _, scope, ref imports) in &uses {
+                    if let Some(scope) = scope {
+                        for (_, name) in imports {
+                            if !matches!(name.as_slice(), b"*" | b"_") {
+                                by_name.entry(name.as_slice()).or_default().push(scope);
+                            }
+                        }
+                    }
+                }
+                for &(name, scope) in &declared_in {
+                    if let Some((open, close)) = scope.and_then(|open| close_of.get(&open).map(|&close| (open, close))) {
+                        by_name.entry(name).or_default().push((open, close));
+                    }
+                }
+                by_name
+            }).get(alias.as_slice());
             // (the `use` is a module's own, not a function body's: `self::imp::..` in that module names it)
             let in_module = sc.is_none_or(|x| ranges.contains(&x));
             for t in lo..hi {
@@ -7824,6 +7847,9 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
                 let after_path = t >= 2 && is_sym(t - 1, b':') && is_sym(t - 2, b':');
                 let self_form = after_path && in_module && t >= 3 && is_id(t - 3) && tk(t - 3) == b"self" && !(t >= 5 && is_sym(t - 4, b':') && is_sym(t - 5, b':'));
                 if after_path && !self_form {
+                    continue;
+                }
+                if !self_form && shadows.is_some_and(|inner| inner.iter().any(|&(o, c)| lo <= o && c < hi && o < t && t < c)) {
                     continue;
                 }
                 if facade {
@@ -7846,7 +7872,6 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
                 }
             }
         }
-        k = e + 1;
     }
     if reps.is_empty() {
         return None;
