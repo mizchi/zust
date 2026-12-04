@@ -1929,8 +1929,30 @@ impl Cx<'_> {
         // 値としての `[a, b].into_iter()`: Vec にしてから (配列の変数で要素が Copy なら iter().copied())
         if method == "into_iter" && margs.is_empty() {
             if let Expr::Array(es) = strip_paren(recv) {
-                let e = mcall(vec_of(es), "into_iter", vec![]);
-                return self.expr(&e, expected);
+                let inferred = self.lets.get(&(e as *const Expr as usize)).copied().or(expected);
+                let lowered: &Expr = self.keep_expr(mcall(vec_of(es), "into_iter", vec![]));
+                if let (Some(Ty::Struct(iter)), Expr::MethodCall(vector, ..)) = (inferred, lowered)
+                    && self.prog.struct_index.get("IntoIter") == Some(&self.prog.base_of(iter))
+                    && let [element] = self.prog.structs[iter as usize].args.as_slice()
+                    && !self.prog.has_param(*element)
+                    && let Some(&vec_base) = self.prog.struct_index.get("Vec")
+                {
+                    let element = *element;
+                    let vector_ty = Ty::Struct(self.prog.instantiate(vec_base, vec![element])?);
+                    let vector = strip_paren(vector);
+                    self.lets.insert(vector as *const Expr as usize, vector_ty);
+                    // vec_of evaluates complex elements in bindings before the vec! invocation.
+                    if let Expr::Block(_, _, block) = vector {
+                        for stmt in &block.stmts {
+                            match stmt {
+                                Stmt::Let(..) => { self.lets.insert(crate::ast_infer::stmt_key(stmt), element); }
+                                Stmt::Expr(expr, false) => { self.lets.insert(expr as *const Expr as usize, vector_ty); }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                return self.expr(lowered, expected);
             }
             if let Some(Ty::Array(el, _)) = self.peek(recv) {
                 if !self.needs_drop(*el) && self.prog.struct_index.contains_key("Copied") {

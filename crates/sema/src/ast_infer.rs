@@ -3975,6 +3975,11 @@ impl Inf<'_> {
             }
             if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
                 let r = self.expr(recv);
+                let root = self.find(r);
+                if let Some(Shape::Arr(element, _)) = self.shape[root as usize] {
+                    let ib = self.prog.struct_index["IntoIter"];
+                    return self.adt(ib, vec![element]);
+                }
                 if let Some(Ty::Array(e, _)) = self.resolve(r) {
                     let ib = self.prog.struct_index["IntoIter"];
                     let el = self.known(*e);
