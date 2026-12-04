@@ -146,6 +146,8 @@ compile-fail	associated-consts/associated-const-private-impl.rs
 run-pass	associated-consts/associated-const-public-impl.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
+compile-fail	associated-consts/associated-const-type-parameter-arrays-2.rs
+compile-fail	associated-consts/associated-const-type-parameter-arrays.rs
 run-pass	associated-consts/associated-const-type-parameters.rs
 run-pass	associated-consts/associated-const-ufcs-infer-trait.rs
 run-pass	associated-consts/associated-const-use-default.rs
@@ -1859,8 +1861,10 @@ check-pass	const-generics/early/trivial-const-arg-macro.rs
 compile-fail	const-generics/early/trivial-const-arg-nested-braces.rs
 check-pass	const-generics/enum-variants.rs
 compile-fail	const-generics/exhaustive-value.rs
+compile-fail	const-generics/failing_goal_with_repeat_expr_anon_const.rs
 compile-fail	const-generics/foreign-item-const-parameter.rs
 compile-fail	const-generics/gca/suggest-const-item-for-generic-expr.rs
+compile-fail	const-generics/generic-parameter-in-const-expression-39211.rs
 check-pass	const-generics/generic_arg_infer/array-repeat-expr-lib.rs
 compile-fail	const-generics/generic_arg_infer/in-signature.rs
 compile-fail	const-generics/generic_arg_infer/infer-arg-test.rs
@@ -1901,6 +1905,7 @@ check-pass	const-generics/issues/issue-70273-assoc-fn.rs
 check-pass	const-generics/issues/issue-71986.rs
 check-pass	const-generics/issues/issue-74906.rs
 compile-fail	const-generics/issues/issue-76701-ty-param-in-const.rs
+compile-fail	const-generics/issues/issue-80062.rs
 compile-fail	const-generics/issues/issue-80375.rs
 compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-87493.rs
@@ -2072,6 +2077,7 @@ compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 run-pass	consts/const-eval/ptr_fragments.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
+compile-fail	consts/const-eval/size-of-t.rs
 check-pass	consts/const-eval/stable-metric/dominators-edge-case.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/unwind-abort.rs

@@ -1206,10 +1206,11 @@ impl<T> Vec<T> {
         if mid > self.len {
             panic!("mid > len");
         }
+        let data = self.as_ptr();
         unsafe {
             (
-                core::slice::from_raw_parts(self.ptr, mid),
-                core::slice::from_raw_parts(self.ptr.add(mid), self.len - mid),
+                core::slice::from_raw_parts(data, mid),
+                core::slice::from_raw_parts(data.add(mid), self.len - mid),
             )
         }
     }
@@ -1410,20 +1411,28 @@ impl<T> Vec<T> {
         __exr_slice_chunks_exact_mut(self.as_mut_slice(), n)
     }
     pub fn as_ptr(&self) -> *const T {
-        self.ptr as *const T
+        if self.ptr.is_null() {
+            core::mem::align_of::<T>() as *const T
+        } else {
+            self.ptr as *const T
+        }
     }
     pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr
+        self.as_ptr() as *mut T
     }
     pub fn as_slice(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr as *const T };
+        unsafe { core::slice::from_raw_parts(data, self.len) }
     }
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        unsafe { core::slice::from_raw_parts_mut(data, self.len) }
     }
     // (`v.spare_capacity_mut()`: the capacity past the length, as slots not written yet (flate2's mem))
     pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.len) as *mut MaybeUninit<T>, self.cap - self.len) }
+        let len = self.len;
+        let spare = self.cap - len;
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().add(len) as *mut MaybeUninit<T>, spare) }
     }
 }
 
@@ -4654,7 +4663,8 @@ impl<T> Iter<T> {
         (self.len - self.i, Some(self.len - self.i))
     }
     pub fn as_slice(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.len - self.i) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr };
+        unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
     pub fn next_back(&mut self) -> Option<&T> {
         if self.i < self.len {

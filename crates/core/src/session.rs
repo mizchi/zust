@@ -21469,10 +21469,13 @@ fn gated_declarations(
         if imported[i] {
             continue;
         }
-        if has_const_parameters(i, item, sums) {
+        let text = &src[item.start..item.end];
+        if has_const_parameters(i, item, sums)
+            || const_generic_parameters(i, item, sums).any(|(name, bounds)| !name.starts_with('#') && !const_parameter_bound(bounds))
+                && has_type_dependent_const_syntax(text)
+        {
             const_items.push(i);
         }
-        let text = &src[item.start..item.end];
         let (feature, message) = match item.kind {
             ItemKind::TraitMember(_) if text.contains('=') => {
                 let (declaration, _) = after_attrs(text);
@@ -21505,6 +21508,16 @@ fn gated_declarations(
     gated_const_arguments(original, src, items, sums, &const_items, marks)
 }
 
+/// A type-dependent const path in an array length or a braced const argument is
+/// worth reading again after summarizing its enclosing item.
+fn has_type_dependent_const_syntax(text: &str) -> bool {
+    if !text.contains("::") {
+        return false;
+    }
+    text.find('[').is_some_and(|start| text[start + 1..].contains(';'))
+        || text.match_indices('<').any(|(start, _)| text[start + 1..].trim_start().starts_with('{'))
+}
+
 #[inline]
 fn has_const_parameters(i: usize, item: &SrcItem, sums: &[Summary]) -> bool {
     let sm = &sums[i];
@@ -21519,6 +21532,12 @@ fn const_parameter_bound(bounds: &[String]) -> bool {
 }
 
 fn const_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl Iterator<Item = &'a str> {
+    const_generic_parameters(i, item, sums)
+        .filter_map(|(name, bounds)| const_parameter_bound(bounds).then_some(name.as_str()))
+}
+
+/// The enclosing parameters of types and consts that a const argument could mention.
+fn const_generic_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl Iterator<Item = &'a (String, Vec<String>)> {
     fn header_params(summary: &Summary) -> impl Iterator<Item = &(String, Vec<String>)> {
         summary.impl_generics.iter().chain(&summary.trait_generics).chain(&summary.adt_bounds)
     }
@@ -21530,8 +21549,16 @@ fn const_parameters<'a>(i: usize, item: &SrcItem, sums: &'a [Summary]) -> impl I
     };
     sm.fns.iter().flat_map(|(_, sig)| sig.generics.iter())
         .chain(header_params(sm)).chain(owner.into_iter().flat_map(header_params))
-        .filter_map(|(name, bounds)| const_parameter_bound(bounds).then_some(name.as_str()))
 }
+
+#[derive(Clone, Copy)]
+struct ConstArgumentParameters<'a> {
+    values: &'a [&'a str],
+    types: &'a [&'a str],
+}
+
+const GENERIC_CONST_OPERATION: &str = "generic parameters may not be used in const operations";
+const GENERIC_REPEAT_LENGTH: &str = "constant expression depends on a generic parameter";
 
 /// A stable const argument can use a const parameter on its own, including inside one pair of braces.
 fn gated_const_arguments(
@@ -21541,9 +21568,19 @@ fn gated_const_arguments(
     use crate::parse::ItemKind as Parsed;
     for &i in const_items {
         let item = &items[i];
-        let mut names: Vec<&str> = const_parameters(i, item, sums).collect();
-        names.sort_unstable();
-        names.dedup();
+        let (mut values, mut types) = (Vec::new(), Vec::new());
+        for (name, bounds) in const_generic_parameters(i, item, sums).filter(|(name, _)| !name.starts_with('#')) {
+            if const_parameter_bound(bounds) {
+                values.push(name.as_str());
+            } else {
+                types.push(name.as_str());
+            }
+        }
+        values.sort_unstable();
+        values.dedup();
+        types.sort_unstable();
+        types.dedup();
+        let names = ConstArgumentParameters { values: &values, types: &types };
         let text = &src[item.start..item.end];
         let header;
         let text = if matches!(item.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
@@ -21555,23 +21592,27 @@ fn gated_const_arguments(
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         let Some(parsed) = file.items.first() else { continue };
         let at = match &parsed.kind {
-            Parsed::Fn(sig, body) => sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, &names))
-                .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, &names)))
-                .or_else(|| const_argument_in_generics(&sig.generics, &names))
-                .or_else(|| body.as_ref().and_then(|b| const_argument_in_block(b, &names))),
-            Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, &names)
-                .or_else(|| const_argument_in_fields(fields, &names)),
-            Parsed::Enum(_, g, variants) => const_argument_in_generics(g, &names)
-                .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, &names))),
-            Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, &names))
-                .or_else(|| const_argument_in_type(ty, &names)).or_else(|| const_argument_in_generics(g, &names)),
-            Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, &names)
-                .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, &names))),
-            Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, &names).or_else(|| const_argument_in_type(ty, &names)),
-            Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, &names),
+            Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
+                .or_else(|| sig.params.iter().find_map(|(_, t)| const_argument_in_type(t, names)))
+                .or_else(|| sig.ret.as_ref().and_then(|t| const_argument_in_type(t, names)))
+                .or_else(|| const_argument_in_generics(&sig.generics, names)),
+            Parsed::Struct(_, g, fields) | Parsed::Union(_, g, fields) => const_argument_in_generics(g, names)
+                .or_else(|| const_argument_in_fields(fields, names)),
+            Parsed::Enum(_, g, variants) => const_argument_in_generics(g, names)
+                .or_else(|| variants.iter().find_map(|(_, fields, _)| const_argument_in_fields(fields, names))),
+            Parsed::Impl(g, tr, ty, _) => tr.as_ref().and_then(|(_, path)| const_argument_in_path(path, names))
+                .or_else(|| const_argument_in_type(ty, names)).or_else(|| const_argument_in_generics(g, names)),
+            Parsed::Trait(_, g, bounds, _) | Parsed::Type(_, g, bounds, None) => const_argument_in_generics(g, names)
+                .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names))),
+            Parsed::Type(_, g, _, Some(ty)) => const_argument_in_generics(g, names).or_else(|| const_argument_in_type(ty, names)),
+            Parsed::Const(_, Some(ty), _) => const_argument_in_type(ty, names),
             _ => None,
         };
-        let Some(at) = at else { continue };
+        let issue = at.map(|at| (at, GENERIC_CONST_OPERATION)).or_else(|| match &parsed.kind {
+            Parsed::Fn(_, Some(body)) => const_argument_in_block(body, names),
+            _ => None,
+        });
+        let Some((at, message)) = issue else { continue };
         let line = item.line + at.line.saturating_sub(1) as usize;
         let written = crate::prep::hoisted_at(marks, line).unwrap_or(line);
         // Macro preprocessing can group an expanded expression with synthetic parentheses.
@@ -21584,12 +21625,12 @@ fn gated_const_arguments(
         }) {
             continue;
         }
-        return Some(relocate(format!("{}:{}: generic parameters may not be used in const operations", at.line, at.col + 1), item, src));
+        return Some(relocate(format!("{}:{}: {message}", at.line, at.col + 1), item, src));
     }
     None
 }
 
-fn const_argument_expression(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_expression(e: &Expr, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     let value = match e {
         Expr::Block(None, false, block) => match block.stmts.as_slice() {
             [Stmt::Expr(Expr::Path(None, path), false)] => Some(path),
@@ -21598,14 +21639,19 @@ fn const_argument_expression(e: &Expr, names: &[&str]) -> Option<crate::parse::P
         Expr::Path(None, path) => Some(path),
         _ => None,
     };
-    if value.is_some_and(|p| !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()) {
+    if !names.types.is_empty() {
+        if let Some(at) = const_expr_type_parameter(e, names.types) {
+            return Some(at);
+        }
+    }
+    if names.values.is_empty() || value.is_some_and(|p| !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()) {
         return None;
     }
     crate::ast_closure::used_vars_at(e).into_iter()
-        .find_map(|(name, pos)| names.contains(&name.as_str()).then_some(pos))
+        .find_map(|(name, pos)| names.values.contains(&name.as_str()).then_some(pos))
 }
 
-fn const_argument_in_generics(g: &crate::parse::Generics, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_generics(g: &crate::parse::Generics, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     use crate::parse::GParam;
     g.params.iter().find_map(|p| match p {
         GParam::Ty(_, bounds, default) => bounds.iter().find_map(|b| const_argument_in_bound(b, names))
@@ -21617,7 +21663,7 @@ fn const_argument_in_generics(g: &crate::parse::Generics, names: &[&str]) -> Opt
         .or_else(|| bounds.iter().find_map(|b| const_argument_in_bound(b, names)))))
 }
 
-fn const_argument_in_fields(fields: &crate::parse::Fields, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_fields(fields: &crate::parse::Fields, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     use crate::parse::Fields;
     match fields {
         Fields::Unit => None,
@@ -21626,14 +21672,14 @@ fn const_argument_in_fields(fields: &crate::parse::Fields, names: &[&str]) -> Op
     }
 }
 
-fn const_argument_in_bound(bound: &crate::parse::Bound, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_bound(bound: &crate::parse::Bound, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     match bound {
         crate::parse::Bound::Trait(_, path) => const_argument_in_path(path, names),
         crate::parse::Bound::Lifetime(_) => None,
     }
 }
 
-fn const_argument_in_path(path: &crate::parse::Path, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_path(path: &crate::parse::Path, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     path.segs.iter().find_map(|seg| const_argument_in_args(&seg.args, names).or_else(|| {
         let (params, ret) = seg.fn_args.as_ref()?;
         params.iter().find_map(|t| const_argument_in_type(t, names))
@@ -21641,7 +21687,7 @@ fn const_argument_in_path(path: &crate::parse::Path, names: &[&str]) -> Option<c
     }))
 }
 
-fn const_argument_in_args(args: &[crate::parse::GArg], names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_args(args: &[crate::parse::GArg], names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     use crate::parse::GArg;
     args.iter().find_map(|arg| match arg {
         GArg::Ty(t) | GArg::Bind(_, t) => const_argument_in_type(t, names),
@@ -21650,7 +21696,7 @@ fn const_argument_in_args(args: &[crate::parse::GArg], names: &[&str]) -> Option
     })
 }
 
-fn const_argument_in_type(t: &crate::parse::Ty, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_type(t: &crate::parse::Ty, names: ConstArgumentParameters<'_>) -> Option<crate::parse::Pos> {
     use crate::parse::Ty;
     match t {
         Ty::Path(q, path) => q.as_deref().and_then(|t| const_argument_in_type(t, names))
@@ -21665,9 +21711,10 @@ fn const_argument_in_type(t: &crate::parse::Ty, names: &[&str]) -> Option<crate:
     }
 }
 
-fn const_argument_in_block(block: &Block, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_block(block: &Block, names: ConstArgumentParameters<'_>) -> Option<(crate::parse::Pos, &'static str)> {
     block.stmts.iter().find_map(|st| match st {
         Stmt::Let(_, ty, val, els, _) => ty.as_ref().and_then(|t| const_argument_in_type(t, names))
+            .map(|at| (at, GENERIC_CONST_OPERATION))
             .or_else(|| val.as_ref().and_then(|e| const_argument_in_expr(e, names)))
             .or_else(|| els.as_ref().and_then(|b| const_argument_in_block(b, names))),
         Stmt::Expr(e, _) => const_argument_in_expr(e, names),
@@ -21675,22 +21722,76 @@ fn const_argument_in_block(block: &Block, names: &[&str]) -> Option<crate::parse
     })
 }
 
-fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos> {
+fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Option<(crate::parse::Pos, &'static str)> {
     let found = match e {
         Expr::Path(q, path) => q.as_deref().and_then(|t| const_argument_in_type(t, names))
             .or_else(|| const_argument_in_path(path, names)),
         Expr::Struct(path, ..) => const_argument_in_path(path, names),
         Expr::MethodCall(_, _, args, ..) => const_argument_in_args(args, names),
         Expr::Cast(_, t) => const_argument_in_type(t, names),
+        Expr::Repeat(_, len) => {
+            if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
+                return Some((at, GENERIC_REPEAT_LENGTH));
+            }
+            const_argument_expression(len, names)
+        }
         Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return const_argument_in_block(b, names),
         _ => None,
     };
-    let mut at = found;
+    let mut at = found.map(|at| (at, GENERIC_CONST_OPERATION));
     crate::ast_closure::each_child_pub(e, &mut |x| {
         if at.is_none() {
             at = const_argument_in_expr(x, names);
         }
     });
+    at
+}
+
+/// Find an enclosing type parameter named inside a const expression, including
+/// well-formed qualified paths like `<T as Trait>::N` or `size_of::<T>()`.
+fn const_expr_type_parameter(e: &Expr, types: &[&str]) -> Option<crate::parse::Pos> {
+    use crate::parse::{GArg, Path, Pos, Ty};
+    fn in_type(t: &Ty, types: &[&str]) -> Option<Pos> {
+        match t {
+            Ty::Path(q, p) => q.as_deref().and_then(|t| in_type(t, types)).or_else(|| in_path(p, types, true)),
+            Ty::Ref(_, _, inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => in_type(inner, types),
+            Ty::Tuple(args) => args.iter().find_map(|t| in_type(t, types)),
+            Ty::Fn(args, ret) => args.iter().find_map(|t| in_type(t, types)).or_else(|| in_type(ret, types)),
+            Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| match b {
+                crate::parse::Bound::Trait(_, p) => in_path(p, types, false),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    fn in_args(args: &[GArg], types: &[&str]) -> Option<Pos> {
+        args.iter().find_map(|arg| match arg {
+            GArg::Ty(t) | GArg::Bind(_, t) => in_type(t, types),
+            GArg::Const(e) => const_expr_type_parameter(e, types),
+            GArg::Lifetime(_) => None,
+        })
+    }
+    fn in_path(p: &Path, types: &[&str], type_namespace: bool) -> Option<Pos> {
+        if !p.global && (type_namespace || p.segs.len() > 1) && p.segs.first().is_some_and(|s| types.contains(&s.name.as_str())) {
+            return Some(p.pos);
+        }
+        p.segs.iter().find_map(|seg| in_args(&seg.args, types))
+    }
+
+    let mut at = match e {
+        Expr::Path(q, p) => q.as_deref().and_then(|t| in_type(t, types)).or_else(|| in_path(p, types, false)),
+        Expr::Struct(p, ..) => in_path(p, types, true),
+        Expr::MethodCall(_, _, args, ..) => in_args(args, types),
+        Expr::Cast(_, t) => in_type(t, types),
+        _ => None,
+    };
+    if at.is_none() {
+        crate::ast_closure::each_child_pub(e, &mut |child| {
+            if at.is_none() {
+                at = const_expr_type_parameter(child, types);
+            }
+        });
+    }
     at
 }
 
