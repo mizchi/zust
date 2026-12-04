@@ -1311,6 +1311,8 @@ const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("mpsc", "Receiver", "__Rcvr__"),
     // (`std::fmt::Write`, not `std::io::Write`)
     ("fmt", "Write", "__FWr"),
+    ("env", "vars_os", "__vrsos"),
+    ("env", "var_os", "__vros"),
     // (a BTreeMap's entry types, not a HashMap's: those have std's names in the prelude)
     ("btree_map", "Entry", "__BtE"),
     ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
@@ -1335,7 +1337,8 @@ pub fn std_renames(src: &str) -> Option<String> {
     let has_mpsc = src.contains("mpsc");
     let has_fmt_write = src.contains("Write") && src.contains("fmt");
     let has_bt_entry = src.contains("btree_map") && src.contains("Entry");
-    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry {
+    let has_env = src.contains("env") && (src.contains("vars_os") || src.contains("var_os"));
+    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env {
         return None;
     }
     let b = src.as_bytes();
@@ -1345,7 +1348,7 @@ pub fn std_renames(src: &str) -> Option<String> {
     // (src's tokens, when a name is to be renamed or a `use` is read)
     let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
     for &(m, name, to) in STD_RENAMES {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, _ => has_mpsc }) || !src.contains(name) {
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc }) || !src.contains(name) {
             continue;
         }
         // (nothing is renamed without a `m::name` path or a `use` that may import the name from m (imports_from

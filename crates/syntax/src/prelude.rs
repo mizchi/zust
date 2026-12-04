@@ -2634,7 +2634,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["resize", "new", "__exr_clone"]);
     }
     // (`&*s` / `&**s` / `&s[..]` with s a String / &String: acg rewrites it to `s.as_str()`)
-    if need.contains("String") && (sc.has("&*") || sc.has("[..]")) {
+    if (need.contains("String") || need.contains("__vrsos") || need.contains("__vros"))
+        && (sc.has("&*") || sc.has("[..]"))
+    {
         need.insert("as_str");
     }
     if need.contains("String") && (need.contains("escape_debug") || need.iter().any(|name| str_method_name(name) != *name)) {
@@ -2729,6 +2731,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let env_path = sc.has("env::");
     if env_path {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
+    }
+    if need.contains("__vrsos") || env_path && sc.has("vars_os") {
+        need.insert("__vrsos");
     }
     // A declarative macro can write the path as `std :: env :: set_var`.
     let env_mutation = (env_path || sc.has("env"))
