@@ -5338,6 +5338,9 @@ fn renames_std(src: &str) -> bool {
     if src.contains("sync") && (src.contains("spin_loop_hint") || src.contains("atomic")) {
         return true;
     }
+    if src.contains("unix") && src.contains("SocketAddr") {
+        return true;
+    }
     let b = src.as_bytes();
     let mut off = 0;
     for line in src.split('\n') {
@@ -5460,7 +5463,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
-        (b"unix", b"net") => NS_TYPE,
+        (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
@@ -5792,12 +5795,17 @@ fn rename_module_collisions_pass(
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    let module_consts: LSet<(usize, &[u8])> = defs.iter()
-        .filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
-        .map(|d| (d.1, d.0.as_slice()))
-        .collect();
+    let mut module_consts = LSet::default();
+    let mut module_aliases = LSet::default();
+    for d in defs.iter().filter(|d| d.1 != usize::MAX) {
+        if is_id(d.2 - 1, b"const") {
+            module_consts.insert((d.1, d.0.as_slice()));
+        } else if is_id(d.2 - 1, b"type") {
+            module_aliases.insert((d.1, d.0.as_slice()));
+        }
+    }
     if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
-        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
+        && !(std_renames || renames_std(src) || (!module_aliases.is_empty() || !module_consts.is_empty()) && src.contains("::"))
     {
         return None;
     }
@@ -7118,6 +7126,11 @@ fn rename_module_collisions_pass(
     let mut repl: Vec<(usize, usize, Vec<u8>)> = vec![]; // (開始トークン, 終了トークン (含む), 新しいテキスト)
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
+    let libc_crate = if crates.iter().any(|name| name == "libc") {
+        mod_of_path.get(&vec![b"libc".to_vec()]).copied()
+    } else {
+        None
+    };
     let mut k = 0;
     let source_start = |k: usize| {
         let start = toks[k].1;
@@ -7331,6 +7344,22 @@ fn rename_module_collisions_pass(
                     if let Some(nn) = names.lookup_from(sc, m, &segs[cut], w) {
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
+                        done = true;
+                    } else if cut + 2 == segs.len() && !module_aliases.is_empty()
+                        && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
+                        && let GlobHit::Own(owner) = names.item_at(sc, m, &segs[cut], NS_TYPE)
+                        && module_aliases.contains(&(owner, segs[cut].as_slice()))
+                    {
+                        // The module really defines or re-exports this alias. Rewrite its path before flattening.
+                        repl.push((start, k + 3 * cut, segs[cut].clone()));
+                        done = true;
+                    } else if libc_crate == Some(m) && cut + 2 == segs.len()
+                        && segs[cut].starts_with(b"c_") && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
+                    {
+                        // libc re-exports these aliases from core::ffi through its platform modules.
+                        let mut path = b"core::ffi::".to_vec();
+                        path.extend_from_slice(&segs[cut]);
+                        repl.push((start, k + 3 * cut, path));
                         done = true;
                     } else if cut + 1 == segs.len() && w & NS_VALUE != 0 && !module_consts.is_empty()
                         && let GlobHit::Own(owner) = names.item_at(m, m, &segs[cut], NS_VALUE)
