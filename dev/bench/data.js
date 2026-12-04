@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796346238170,
+  "lastUpdate": 1796346242462,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -258016,6 +258016,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5826,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2bdb388d8d50074843a1b7ce1551d39a6eea892b",
+          "message": "#80: Check inherent calls and deref coercions in constants (#763)\n\n* Check inherent calls and deref coercions in constants\n\n* Require const Deref with the const trait feature enabled\n\n* Report const call errors once at the initializer\n\n* Keep const call diagnostics within their initializer spans",
+          "timestamp": "2026-12-04T09:57:44+09:00",
+          "tree_id": "d94d4d67b6d2c360a5766e375aced842b3972485",
+          "url": "https://github.com/mizchi/zust/commit/2bdb388d8d50074843a1b7ce1551d39a6eea892b"
+        },
+        "date": 1796346241706,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 86.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2079,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1635,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 78.91,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5828,
             "unit": "tests"
           }
         ]
