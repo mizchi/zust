@@ -5797,3 +5797,40 @@ fn comment_only_asm_checks_unsafety_and_inout_places() {
         assert!(errors.iter().any(|e| e.msg.contains(message)), "{errors:?}");
     }
 }
+
+#[test]
+fn unchecked_slice_split_checks_unsafety_on_each_receiver_path() {
+    for source in [
+        "fn main() { let x = [1, 2]; let _ = x.split_at_unchecked(1); }",
+        "fn main() { let mut x = [1, 2]; let _ = x[..].split_at_mut_unchecked(1); }",
+        "fn main() { let mut x = vec![1, 2]; let _ = x.split_at_mut_unchecked(1); }",
+    ] {
+        let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+        let errors = session.check(source);
+        assert!(errors.iter().any(|diagnostic| diagnostic.msg.contains("E0133")), "{source}");
+    }
+}
+
+#[test]
+fn closure_coherence_keeps_nested_header_parameters_generic() {
+    let source = "struct F; struct W<T>(T); trait Tr {} impl<T: Fn()> Tr for W<T> {} impl<F> Tr for W<Box<F>> {} fn main() {}";
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(source);
+    assert!(errors.iter().any(|diagnostic| diagnostic.msg.contains("conflicting implementations")));
+}
+
+#[test]
+fn compound_assignment_method_requires_an_import() {
+    let source = "fn main() { let mut v = 7u32; v.bitand_assign(5); }";
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(source);
+    assert!(errors.iter().any(|diagnostic| diagnostic.msg.contains("no method") && diagnostic.msg.contains("bitand_assign")));
+}
+
+#[test]
+fn compound_assignment_method_reserves_its_receiver() {
+    let source = "use std::ops::BitAndAssign; fn main() { let mut n = 7u32; n.bitand_assign(n + 1); n.bitand_assign({ n = 5; 1 }); }";
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(source);
+    assert!(errors.iter().any(|diagnostic| diagnostic.msg.contains("cannot assign to") && diagnostic.msg.contains("because it is borrowed")));
+}

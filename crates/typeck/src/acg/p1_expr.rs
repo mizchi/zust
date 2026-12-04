@@ -1543,6 +1543,32 @@ impl Cx<'_> {
         Ok(None)
     }
 
+    /// Lower a compound assignment, or its explicit trait method with method-call evaluation order.
+    pub(crate) fn assign_op(&mut self, e: &Expr, left: &Expr, expected: Option<Ty>, receiver_first: bool) -> R<V> {
+        if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
+            return err(expr_start(left), m);
+        }
+        if let Some(m) = self.const_ptr_write(left).filter(|_| self.bk.level >= 1) {
+            return err(expr_start(left), m);
+        }
+        // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
+        if let Expr::Index(b, _, _) = strip_paren(left) {
+            if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
+                if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                    let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
+                }
+            }
+        }
+        // (an overloaded `+=` is a call of `add_assign(&mut self, ..)`: no access of its own)
+        let builtin = !matches!(self.peek(left), Some(Ty::Struct(_) | Ty::Ref(_, Ty::Struct(_))));
+        let r = self.binary(e, expected, receiver_first)?;
+        if builtin {
+            self.bk_acc(left, borrowck::Acc::Modify);
+        }
+        Ok(r)
+    }
+
     pub(crate) fn expr_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // Without an expected type, use the type that type inference chose from later uses
         // (the syn version re-looked up pos_key under in_fmt_args; our own syntax tree has no pos_key, so it is skipped)
@@ -1873,37 +1899,14 @@ impl Cx<'_> {
             }
             Expr::Struct(..) => self.struct_lit(e, expected),
             Expr::Binary(op, l, r, _) if self.rg.on => {
-                let v = self.binary(e, expected);
+                let v = self.binary(e, expected, false);
                 if v.is_ok() && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
                     self.rg_cmp(l, r, e);
                 }
                 v
             }
-            Expr::Binary(..) => self.binary(e, expected),
-            Expr::AssignOp(_, left, _, _) => {
-                if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
-                    return err(expr_start(left), m);
-                }
-                if let Some(m) = self.const_ptr_write(left).filter(|_| self.bk.level >= 1) {
-                    return err(expr_start(left), m);
-                }
-                // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
-                if let Expr::Index(b, _, _) = strip_paren(left) {
-                    if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
-                        if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
-                            let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-                            return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
-                        }
-                    }
-                }
-                // (an overloaded `+=` is a call of `add_assign(&mut self, ..)`: no access of its own)
-                let builtin = !matches!(self.peek(left), Some(Ty::Struct(_) | Ty::Ref(_, Ty::Struct(_))));
-                let r = self.binary(e, expected)?;
-                if builtin {
-                    self.bk_acc(left, borrowck::Acc::Modify);
-                }
-                Ok(r)
-            }
+            Expr::Binary(..) => self.binary(e, expected, false),
+            Expr::AssignOp(_, left, _, _) => self.assign_op(e, left, expected, false),
             Expr::Assign(left, right) => {
                 if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
                     return err(expr_start(left), m);
@@ -6128,7 +6131,14 @@ impl Cx<'_> {
                     let Some((_, args)) = crate::ast_summary::bound_args(b) else { return false };
                     let [a] = args.as_slice() else { return false };
                     let Ok(t) = self.prog.resolve_env(a, &self.env) else { return false };
-                    if int_lit { t.is_int() } else { xt == Some(t) }
+                    // (an unsuffixed literal takes a bound written with an integer type, `From<u8>`: not the
+                    // bounded type or another parameter, `From<Self>`, which is an integer only in this instance)
+                    let opaque = match a {
+                        crate::types::TySyn::Named(n) => *n == qty || param(n).is_some(),
+                        crate::types::TySyn::Assoc(..) => true,
+                        _ => false,
+                    };
+                    if int_lit { t.is_int() && !opaque } else { xt == Some(t) }
                 };
                 let mut of = many.iter().filter(fits);
                 let b = *of.next()?;
