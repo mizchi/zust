@@ -1187,6 +1187,9 @@ impl Session {
         // (ファイルから読んだもの (load_crate) は読むときに cfg を評価してある)
         let stripped;
         let src0 = if self.ctx.map.inputs.is_empty() {
+            if let Some(error) = crate::lexer::raw_string_delimiter_error(src0, self.edition()) {
+                return Err(error);
+            }
             let cfg = self.opts.cfg_with(&self.opts.features);
             let mut ext = vec![];
             let mut cfg_syntax_error = None;

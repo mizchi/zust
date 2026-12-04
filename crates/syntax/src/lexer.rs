@@ -8121,6 +8121,44 @@ fn in_macro_args(s: &[u8], p: usize) -> bool {
     false
 }
 
+/// The Rust lexer permits at most 255 hashes on either end of a raw string.
+pub fn raw_string_delimiter_error(src: &str, edition: u16) -> Option<String> {
+    const MAX_HASHES: usize = 255;
+    if !src.contains(concat!(
+        "################################################################",
+        "################################################################",
+        "################################################################",
+        "################################################################",
+    )) {
+        return None;
+    }
+    for (kind, start, end) in tokenize(src.as_bytes()) {
+        if kind != 2 {
+            continue;
+        }
+        let literal = &src.as_bytes()[start..end];
+        let after_prefix = match literal {
+            [b'r', rest @ ..] | [b'b', b'r', rest @ ..] => rest,
+            [b'c', b'r', rest @ ..] if edition >= 2021 => rest,
+            _ => continue,
+        };
+        let hashes = after_prefix.iter().take_while(|&&c| c == b'#').count();
+        if hashes <= MAX_HASHES || after_prefix.get(hashes) != Some(&b'"') {
+            continue;
+        }
+        // An unterminated raw string has its own lexer diagnostic.
+        let Some(body) = after_prefix.get(hashes + 1..) else { continue };
+        if body.len() <= hashes || body[body.len() - hashes - 1] != b'"' || !body[body.len() - hashes..].iter().all(|&c| c == b'#') {
+            continue;
+        }
+        let before = &src[..start];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+        return Some(format!("{line}:{column}: too many `#` symbols: raw strings may be delimited by up to {MAX_HASHES} `#` symbols, but found {hashes}"));
+    }
+    None
+}
+
 /// An outer doc comment the source ends in, with only whitespace and plain comments after it: rustc's "expected item
 /// after doc comment", at the last doc comment (`///`, not `////`; or a `/** .. */`). Read from the source as written,
 /// after its last token: the expansion takes `macro_rules!` definitions out of the text, which leaves their doc comments last

@@ -962,6 +962,27 @@ fn associated_type_feature_gates() {
     }
 }
 
+#[test]
+fn raw_string_delimiters_allow_at_most_255_hashes() {
+    let mut session = Session::new(Options { edition: 2024, ..Options::default() });
+    let valid = "#".repeat(255);
+    let excess = "#".repeat(256);
+    for prefix in ["r", "br"] {
+        let source = format!("fn main() {{ let _ = {prefix}{valid}\"hello\"{valid}; }}");
+        let errors = session.check(&source);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    for prefix in ["r", "br", "cr"] {
+        let source = format!("fn main() {{ let _ = {prefix}{excess}\"hello\"{excess}; }}");
+        let errors = session.check(&source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!((errors[0].line, errors[0].col), (1, 21));
+        assert!(errors[0].msg.contains("up to 255 `#` symbols, but found 256"), "{errors:?}");
+    }
+    let source = format!("// r{excess}\"hello\"{excess}\nfn main() {{}}");
+    assert!(session.check(&source).is_empty());
+}
+
 /// E0658 for the attributes and ABIs behind a feature gate the source does not enable, with rustc's messages; none
 /// when the source enables it
 #[test]

@@ -292,6 +292,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         Some(o) => o.1.clone(),
         None => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
     };
+    if let Some(error) = crate::lexer::raw_string_delimiter_error(&src, cfg.edition) {
+        return Err(format!("{display}:{error}"));
+    }
     // (edition 2021's reserved prefixes, before any macro takes the tokens as its input: `m!(foo#bar)`)
     let mut attrs = cfg.edition < 2021;
     if cfg.edition >= 2021 {
