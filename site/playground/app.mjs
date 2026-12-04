@@ -1,3 +1,5 @@
+import { createRustEditor } from "./editor.mjs";
+
 const source = document.querySelector("#source");
 const example = document.querySelector("#example");
 const run = document.querySelector("#run");
@@ -6,7 +8,9 @@ const status = document.querySelector("#status");
 const stdout = document.querySelector("#stdout");
 const stderr = document.querySelector("#stderr");
 const examples = {
-  hello: source.value,
+  hello: `fn main() {
+    println!("Hello from zust!");
+}`,
   collections: `fn main() {
     let mut squares = Vec::new();
     for n in 1..=5 {
@@ -19,6 +23,7 @@ const examples = {
     println!("{}", count);
 }`,
 };
+const editor = createRustEditor(source, examples.hello, document.querySelector("#diagnostics"), runProgram);
 
 let compiler;
 let runner;
@@ -73,17 +78,21 @@ function runProgram() {
     runner.postMessage(data.wasm, [data.wasm]);
     timeout = setTimeout(() => cancel("Run timed out"), 5000);
   };
-  compiler.postMessage(source.value);
+  compiler.postMessage(editor.getValue());
   timeout = setTimeout(() => cancel("Compile timed out"), 30000);
 }
 
 example.addEventListener("change", () => {
-  if (example.value) source.value = examples[example.value];
+  if (example.value) {
+    editor.setValue(examples[example.value]);
+    editor.focus();
+  }
   example.value = "";
 });
 run.addEventListener("click", runProgram);
 stop.addEventListener("click", () => cancel("Stopped"));
 document.addEventListener("keydown", (event) => {
+  if (source.contains(event.target)) return;
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
     runProgram();

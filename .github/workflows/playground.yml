@@ -40,6 +40,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+      - name: Bundle Monaco Editor
+        run: |
+          npm ci --prefix playground
+          npm run build --prefix playground
       - name: Build and test the WebAssembly compiler
         run: |
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path playground/wasm/Cargo.toml

@@ -1,0 +1,11 @@
+{
+  "name": "zust-playground",
+  "private": true,
+  "scripts": {
+    "build": "esbuild editor=monaco.mjs editor-worker=node_modules/monaco-editor/esm/vs/editor/editor.worker.js --bundle --format=esm --minify --loader:.ttf=file --outdir=../site/playground/monaco --legal-comments=eof && cp node_modules/monaco-editor/LICENSE node_modules/monaco-editor/ThirdPartyNotices.txt ../site/playground/monaco/"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "monaco-editor": "0.58.0"
+  }
+}

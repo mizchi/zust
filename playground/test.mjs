@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { compile } from "../site/playground/compiler.mjs";
+import { check, compile, complete } from "../site/playground/compiler.mjs";
 import { runModule } from "../site/playground/runtime.mjs";
 
 const [file] = process.argv.slice(2);
@@ -21,9 +21,21 @@ assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
 assert.equal(stdout, "Hello Wasm!\n");
 assert.deepEqual(diagnostics, []);
 
-const bad = compile(instance, "fn main() { let wrong: u32 = true; }");
+const invalid = "fn main() { let wrong: u32 = true; }";
+const bad = compile(instance, invalid);
 assert.match(bad.diagnostic, /^1:\d+: mismatched types/);
 assert.equal(bad.wasm, undefined);
+
+const [diagnostic] = check(instance, invalid);
+assert.equal(diagnostic.line, 1);
+assert.ok(diagnostic.column > 1);
+assert.match(diagnostic.message, /mismatched types/);
+assert.deepEqual(check(instance, "fn main() {}"), []);
+
+const local = 'fn main() { let answer = 42; let _ = "🦀"; ans';
+assert.ok(complete(instance, local, local.length).items.some((item) => item.label === "answer" && item.kind === "Variable"));
+const member = "struct Counter; impl Counter { fn increment(&self) {} } fn main() { let c: Counter = Counter; c.inc";
+assert.ok(complete(instance, member, member.length).items.some((item) => item.label === "increment" && item.kind === "Method"));
 
 assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
   maxOutput: 1,
@@ -32,4 +44,4 @@ assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
 }), 125);
 assert.ok(cappedBytes <= 1);
 assert.match(diagnostics.at(-1), /output limit/);
-console.log("Playground compiler, diagnostics and runtime passed");
+console.log("Playground compiler, live diagnostics, completion and runtime passed");

@@ -1,5 +1,7 @@
+use serde_json::json;
 use std::cell::RefCell;
 use zust_core::session::{Options, Session};
+use zust_ide::navigate::{self, FileIndex};
 
 thread_local! {
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -20,21 +22,22 @@ pub extern "C" fn output() -> *const u8 {
     OUTPUT.with(|p| p.borrow().as_ptr())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile() -> i32 {
-    let opts = Options {
+fn session() -> Session {
+    Session::new(Options {
         jobs: 1,
         no_cache: true,
         backend: Some(zust_wasm::compile),
         module_writer: Some(zust_wasm::write_module),
         edition: 2024,
         ..Options::default()
-    };
-    let mut session = Session::new(opts);
+    })
+}
+
+fn respond(f: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> i32 {
     let result = INPUT.with(|data| {
         let input = data.borrow();
         let src = std::str::from_utf8(&input).map_err(|e| e.to_string())?;
-        session.build_module(src)
+        f(src)
     });
     OUTPUT.with(|p| {
         let mut data = p.borrow_mut();
@@ -48,5 +51,42 @@ pub extern "C" fn compile() -> i32 {
                 -(data.len() as i32)
             }
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compile() -> i32 {
+    respond(|src| session().build_module(src))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check() -> i32 {
+    respond(|src| {
+        let diagnostics: Vec<_> = session().check(src).into_iter().map(|d| {
+            json!({ "line": d.line, "column": d.col, "message": d.msg })
+        }).collect();
+        serde_json::to_vec(&diagnostics).map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn complete(offset: usize) -> i32 {
+    respond(|src| {
+        if !src.is_char_boundary(offset) {
+            return Err("Invalid completion offset".into());
+        }
+        let index = FileIndex::new(src.to_owned(), vec![]);
+        let (items, incomplete) = navigate::complete(&[&index], 0, offset);
+        let items: Vec<_> = items.into_iter().map(|item| {
+            let kind = if item.local {
+                "Variable".into()
+            } else if item.detail == "keyword" {
+                "Keyword".into()
+            } else {
+                item.kind.map_or_else(|| "Text".into(), |kind| format!("{kind:?}"))
+            };
+            json!({ "label": item.label, "detail": item.detail, "kind": kind })
+        }).collect();
+        serde_json::to_vec(&json!({ "items": items, "incomplete": incomplete })).map_err(|e| e.to_string())
     })
 }
