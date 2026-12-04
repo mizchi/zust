@@ -4439,12 +4439,34 @@ impl Cx<'_> {
                 return Ok(Some(r));
             }
         }
-        // (a Vec's receiver for an `impl Tr for &[T]` method the Vec has none of, syn's `self.attrs.outer()`: through its
-        // deref to the slice, `recv.as_slice().m()`)
-        if let Ty::Struct(vs) = self.strip_refs(t) {
-            let vec = self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec";
-            if vec && gargs.is_empty() && self.prog.method(vs, method).is_none() && self.prog.index.contains_key(&format!("__slice::__ref_{method}")) {
+        // A Vec receiver can call a method of `&[T]` through its dereference and a shared borrow.
+        if let Ty::Struct(vs) = self.strip_refs(t)
+            && self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec"
+            && gargs.is_empty()
+            && self.prog.method(vs, method).is_none()
+        {
+            let name = format!("__slice::__ref_{method}");
+            if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
+                // The slice call resolves overloaded methods using the concrete receiver type.
                 let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
+                return self.expr(&c, expected).map(Some);
+            }
+            let slice_ty = Ty::Slice(&Ty::Unit);
+            if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
+                && let Some(&id) = self.prog.index.get(&name)
+                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
+                && self.vec_fields(vs).is_some()
+            {
+                let mut place = recv.clone();
+                let mut source = t;
+                while let Ty::Ref(_, inner) = source {
+                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                    source = *inner;
+                }
+                let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
+                let mut args = vec![slice];
+                args.extend(margs.iter().cloned());
+                let c = Expr::Call(Box::new(with_targs(&name, gargs)), args);
                 return self.expr(&c, expected).map(Some);
             }
         }
