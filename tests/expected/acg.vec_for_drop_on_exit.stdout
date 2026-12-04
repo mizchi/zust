@@ -1,0 +1,12 @@
+drop 1
+drop 2
+drop 3
+drop 11
+drop 12
+drop 13
+value exit 12
+reversed 0 23
+drop 23
+drop 21
+drop 22
+reversed exit

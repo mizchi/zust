@@ -4234,6 +4234,7 @@ impl Cx<'_> {
                 let p = match loc {
                     Loc::Var(v) => Place::Var(v, t),
                     Loc::Zst(_) => Place::Zst(t),
+                    Loc::ForTail(_) => unreachable!("loop tail is not a binding"),
                     l => Place::Mem(self.loc_addr(l).unwrap(), 0, t),
                 };
                 let (v, _) = self.read(p);
@@ -4263,6 +4264,7 @@ impl Cx<'_> {
             } else {
                 let addr = match loc {
                     Loc::Zst(_) => self.b.ins().iconst(PTR, 0),
+                    Loc::ForTail(_) => unreachable!("loop tail cannot be captured"),
                     Loc::Var(_) => {
                         return err(SP, "internal: captured variable is not in memory");
                     }
