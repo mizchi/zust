@@ -139,6 +139,8 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "Any",
             // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
             "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
+            // (std::os::unix::process's trait, whose impl for Command comes only with its name in the program)
+            "CommandExt",
         ]);
     let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
     for name in names {
@@ -171,6 +173,8 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     let converted = |w: &str| match w {
         "File" => before.iter().any(|x| word(x) == "OwnedFd"),
         "OwnedFd" => before.iter().any(|x| !matches!(word(x), "impl" | "From" | "for" | "File")),
+        // (nor a child's stream setting when it is made of one of a child's pipes: with the pipe's type)
+        "__Stdio" => before.iter().any(|x| word(x).starts_with("__Child")),
         _ => false,
     };
     let number = |w: &str| from > 0 && (matches!(w, "u128" | "i128" | "f64" | "f32") || converted(w));
@@ -188,6 +192,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "SipHasher" | "VarError"
             | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
+            | "__Stdio" | "__Child" | "__ChildStdin" | "__ChildStdout" | "__ChildStderr"
             | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
             | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
@@ -212,7 +217,9 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
-            | "AsFd" | "ToSocketAddrs" | "SocketAddrExt")
+            | "AsFd" | "ToSocketAddrs" | "SocketAddrExt"
+            // (std::os::unix::process's: `exec()` / `uid()` of a Command without the trait's name is no method)
+            | "CommandExt")
             || matches!(*w, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer")
     })
 }
@@ -228,6 +235,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // prelude type, so with the trait's name only)
         ["impl", t, "for", "i32"] if matches!(*t, "AsRawFd" | "FromRawFd" | "IntoRawFd") => Some(*t),
         ["impl", "T", "AsFd", "Sized", "AsFd", "for", ..] => Some("AsFd"),
+        // (std::os::unix::process's methods of a Command: with the trait's name only, so that `cmd.exec()` without
+        // it is no method, as rustc says)
+        ["impl", "CommandExt", "for", "Command"] => Some("CommandExt"),
         // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
         // every one that opens a file or a socket and converts something else)
         ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),

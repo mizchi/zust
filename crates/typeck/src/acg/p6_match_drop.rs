@@ -1025,7 +1025,7 @@ impl Cx<'_> {
     }
 
     /// Calls the drop entry of the vtable vt (trait tr) on data, if it has one
-    fn vtable_drop_call(&mut self, vt: Value, tr: &str, data: Value) {
+    pub(super) fn vtable_drop_call(&mut self, vt: Value, tr: &str, data: Value) {
         let idx = self.vtable_drop_index(tr);
         let dfn = self.b.ins().load(PTR, mf(), vt, 8 * idx as i32);
         let call = self.b.create_block();

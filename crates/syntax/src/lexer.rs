@@ -5460,7 +5460,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
-        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
@@ -5785,6 +5785,8 @@ fn rename_module_collisions_pass(
     for d in &defs {
         if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone()))
             && (in_crate(d.1) || colliding(&d.0)
+                // Flatten a qualified alias to its declaration even where another alias shadows its name.
+                || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
                 || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
         {
@@ -5795,17 +5797,10 @@ fn rename_module_collisions_pass(
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    let mut module_consts = LSet::default();
-    let mut module_aliases = LSet::default();
-    for d in defs.iter().filter(|d| d.1 != usize::MAX) {
-        if is_id(d.2 - 1, b"const") {
-            module_consts.insert((d.1, d.0.as_slice()));
-        } else if is_id(d.2 - 1, b"type") {
-            module_aliases.insert((d.1, d.0.as_slice()));
-        }
-    }
+    let module_consts: LSet<_> = defs.iter().filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
+        .map(|d| (d.1, d.0.as_slice())).collect();
     if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
-        && !(std_renames || renames_std(src) || (!module_aliases.is_empty() || !module_consts.is_empty()) && src.contains("::"))
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
     {
         return None;
     }
@@ -7126,6 +7121,9 @@ fn rename_module_collisions_pass(
     let mut repl: Vec<(usize, usize, Vec<u8>)> = vec![]; // (開始トークン, 終了トークン (含む), 新しいテキスト)
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
+    // (what a path names of an alias: an integer's bounds, or a function of the aliased type, `libc::c_int::try_from(x)`
+    // (mio's epoll selector))
+    let alias_item = |w: &[u8]| matches!(w, b"MAX" | b"MIN" | b"BITS") || w.first().is_some_and(|c| c.is_ascii_lowercase());
     let libc_crate = if crates.iter().any(|name| name == "libc") {
         mod_of_path.get(&vec![b"libc".to_vec()]).copied()
     } else {
@@ -7345,16 +7343,8 @@ fn rename_module_collisions_pass(
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
                         done = true;
-                    } else if cut + 2 == segs.len() && !module_aliases.is_empty()
-                        && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
-                        && let GlobHit::Own(owner) = names.item_at(sc, m, &segs[cut], NS_TYPE)
-                        && module_aliases.contains(&(owner, segs[cut].as_slice()))
-                    {
-                        // The module really defines or re-exports this alias. Rewrite its path before flattening.
-                        repl.push((start, k + 3 * cut, segs[cut].clone()));
-                        done = true;
                     } else if libc_crate == Some(m) && cut + 2 == segs.len()
-                        && segs[cut].starts_with(b"c_") && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
+                        && segs[cut].starts_with(b"c_") && alias_item(&segs[cut + 1])
                     {
                         // libc re-exports these aliases from core::ffi through its platform modules.
                         let mut path = b"core::ffi::".to_vec();

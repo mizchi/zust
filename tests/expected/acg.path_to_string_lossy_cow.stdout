@@ -1,0 +1,7 @@
+/tmp/a b.txt 12 "/tmp/a b.txt"
+/tmp/a b.txt /tmp/a b.txt 12
+x/y true
+y true
+true
+["/tmp/a b.txt", "x/y"] /tmp/a_b.txt
+os z

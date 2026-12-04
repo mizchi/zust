@@ -1,0 +1,24 @@
+deep 11
+drop Fd(11)
+drop Fd(12)
+boxed 13
+drop Fd(13)
+drop Fd(14)
+thread 14
+back 1
+ran 2
+drop Fd(2)
+got 3
+drop Fd(3)
+held 4
+drop Fd(4)
+made 5
+drop Fd(5)
+pair 6
+drop Fd(6)
+job 7
+drop Fd(7)
+job 8
+drop Fd(8)
+end
+drop Fd(1)

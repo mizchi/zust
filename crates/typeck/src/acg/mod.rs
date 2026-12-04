@@ -544,6 +544,7 @@ impl<'p> Cx<'p> {
             lets: Default::default(),
             addr_taken: Default::default(),
             caps: vec![],
+            once_env: false,
             fake_reads: vec![],
             root: u32::MAX,
             edition: prog.edition,
@@ -1521,6 +1522,9 @@ pub struct Cx<'p> {
     pub vtables: Vec<Vec<u32>>,
     pub cmp_depth: u32,
     pub caps: Vec<(String, Ty, bool, u32)>,
+    /// A closure's body that owns its environment (the instance an `FnOnce` call by value runs): the captures held
+    /// by value are its locals, each with its drop flag
+    pub once_env: bool,
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
     pub root: u32,
@@ -3195,6 +3199,7 @@ impl Cx<'_> {
             let env = env.ok_or("closure without environment")?;
             let first_capture = self.owned.len();
             let owns_env = sig.symbol.ends_with("#once");
+            self.once_env = owns_env;
             let mut offs: Vec<u32> = vec![];
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 // (captures of size 0 held by value share an offset, and their addresses are distinct values: each is a

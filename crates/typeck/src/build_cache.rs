@@ -13,7 +13,7 @@ use crate::program::{CloFact, CloRg, Insts, Program};
 
 pub use crate::key::{Key, KeyHasher};
 
-const MAGIC: &[u8; 8] = b"CRCD0003";
+const MAGIC: &[u8; 8] = b"CRCD0004";
 
 unsafe extern "C" {
     #[link_name = "rename"]
@@ -296,7 +296,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
     put_uv(out, b.clo_facts.len() as u64);
     for f in &b.clo_facts {
         put_bytes(out, prog.names[f.body as usize].as_bytes());
-        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1);
+        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2);
         if let Some(rg) = &f.rg {
             put_uv(out, rg.codes.len() as u64);
             for c in &rg.codes {
@@ -354,7 +354,7 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
     } else {
         None
     };
-    Some(CloFact { body, kind_free: fl & 1 != 0, rg })
+    Some(CloFact { body, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg })
 }
 
 /// The inverse of encode_blob. Callee instances are requested again from insts
