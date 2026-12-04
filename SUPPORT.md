@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-04, 6ad7de4<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-04, 8864bfb<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -323,7 +323,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>typeck</code>: 36 failing (pass tests 24 / 27 · compile-fail 156 / 189)</summary>
+<details><summary><code>typeck</code>: 35 failing (pass tests 25 / 27 · compile-fail 156 / 189)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -332,8 +332,8 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | cannot find value `…` | 2 | [issue-87181/tuple-field.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/issue-87181/tuple-field.rs), [issue-87181/tuple-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/issue-87181/tuple-method.rs) |
 | fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [issue-116473-ice-wrong-span-variant-args.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/issue-116473-ice-wrong-span-variant-args.rs), [suggestions/macro-shorthand-issue-140659.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/suggestions/macro-shorthand-issue-140659.rs) |
 | fail, wrong line | return type cannot be a trait object without pointer indirection (E0746) | 2 | [return-dyn-type-mismatch-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/return-dyn-type-mismatch-2.rs), [return-dyn-type-mismatch.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/return-dyn-type-mismatch.rs) |
-| check | unsupported path pattern (only enum variants) | 1 | [match-boxed-fn-entry-type-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/match-boxed-fn-entry-type-inference.rs) |
-| | 10 other reasons | 10 | |
+| fail, wrong line | array length must be a literal or a const | 1 | [issue-114529-illegal-break-with-value.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/issue-114529-illegal-break-with-value.rs) |
+| | 9 other reasons | 9 | |
 
 </details>
 
@@ -678,19 +678,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>destructuring-assignment</code>: 10 failing (pass tests 2 / 9 · compile-fail 8 / 11)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| run | expression is not assignable | 4 | [nested_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/nested_destructure.rs), [slice_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/slice_destructure.rs), [tuple_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_destructure.rs) |
-| fail, wrong line | cannot infer the type of this `…`; annotate it | 2 | [tuple_destructure_fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_destructure_fail.rs), [tuple_struct_destructure_fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_struct_destructure_fail.rs) |
-| check | unsupported path | 1 | [struct-or-enum-variant-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/struct-or-enum-variant-path.rs) |
-| fail, wrong line | expression is not assignable | 1 | [dont-suggest-wrong-expect-suggestion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/dont-suggest-wrong-expect-suggestion.rs) |
-| run | expected an expression (found `…`) | 1 | [struct_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/struct_destructure.rs) |
-| run | run: panicked: assertion `…` failed | 1 | [drop-order.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/drop-order.rs) |
-
-</details>
-
 <details><summary><code>generics</code>: 10 failing (pass tests 40 / 42 · compile-fail 46 / 54)</summary>
 
 | kind | reason | tests | examples |
@@ -719,6 +706,18 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | expression is not assignable | 2 | [false-binop-caused-by-missing-semi.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binop/false-binop-caused-by-missing-semi.rs), [nested-assignment-may-be-deref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binop/nested-assignment-may-be-deref.rs) |
 | run | mismatched types: expected `…`, found `…` | 2 | [binops-issue-22743.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binop/binops-issue-22743.rs), [operator-multidispatch.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binop/operator-multidispatch.rs) |
 | fail, wrong line | cannot multiply `…` by `…` (E0369) | 1 | [multiply-is-deref-on-rhs.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/binop/multiply-is-deref-on-rhs.rs) |
+
+</details>
+
+<details><summary><code>destructuring-assignment</code>: 9 failing (pass tests 3 / 9 · compile-fail 8 / 11)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| run | expression is not assignable | 4 | [nested_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/nested_destructure.rs), [slice_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/slice_destructure.rs), [tuple_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_destructure.rs) |
+| fail, wrong line | cannot infer the type of this `…`; annotate it | 2 | [tuple_destructure_fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_destructure_fail.rs), [tuple_struct_destructure_fail.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/tuple_struct_destructure_fail.rs) |
+| check | unsupported path | 1 | [struct-or-enum-variant-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/struct-or-enum-variant-path.rs) |
+| fail, wrong line | expression is not assignable | 1 | [dont-suggest-wrong-expect-suggestion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/dont-suggest-wrong-expect-suggestion.rs) |
+| run | expected an expression (found `…`) | 1 | [struct_destructure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/destructuring-assignment/struct_destructure.rs) |
 
 </details>
 
@@ -1156,7 +1155,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x74b32a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x2330d2a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
