@@ -387,7 +387,13 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let fi = map.files.len() as u32;
     map.files.push(display.to_string());
     map.segs.push((start, fi, 1));
-    let (blanked, kids) = blank_mod_decls(&src, cfg).map_err(|e| format!("{display}: {e}"))?;
+    let (blanked, kids) = blank_mod_decls(src, cfg).map_err(|e| {
+        if e.split_once(':').is_some_and(|(line, _)| line.parse::<u32>().is_ok()) {
+            format!("{display}:{e}")
+        } else {
+            format!("{display}: {e}")
+        }
+    })?;
     let end_line = 1 + line_count(&src);
     if kids.is_empty() {
         return hoist_macro_mods(blanked, path, mod_dir, disp_dir, start, map, cfg, open, fi, end_line);
@@ -784,6 +790,56 @@ fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, 
     }
 }
 
+/// Diagnose malformed metadata in a module's written path attributes before using any path.
+#[cold]
+fn module_path_meta_error(src: &str, tokens: &[(u8, usize, usize)], start: usize, end: usize) -> Option<String> {
+    let token = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    let error = |at: usize, message: String| {
+        let before = &src[..tokens[at].1];
+        let line = line_count(before) + 1;
+        let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+        format!("{line}:{column}: {message}")
+    };
+    let mut cursor = start;
+    while cursor + 2 < end && token(cursor) == "#" && token(cursor + 1) == "[" {
+        let mut depth = 1;
+        let close = (cursor + 2..end).find(|&i| {
+            match token(i) {
+                "[" => depth += 1,
+                "]" => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        if token(cursor + 2) == "path" {
+            let input = cursor + 3;
+            match token(input) {
+                "=" if input + 1 == close => return Some(error(close, "expected expression, found `]`".into())),
+                "(" | "[" | "{" => {
+                    let mut nesting = 1;
+                    let group_end = (input + 1..close).find(|&i| {
+                        match token(i) {
+                            "(" | "[" | "{" => nesting += 1,
+                            ")" | "]" | "}" => nesting -= 1,
+                            _ => {}
+                        }
+                        nesting == 0
+                    })?;
+                    if group_end + 1 < close {
+                        let found = token(group_end + 1);
+                        return Some(error(group_end + 1, format!("expected `]`, found `{found}`")));
+                    }
+                }
+                "]" | "=" => {}
+                ":" if token(input + 1) == ":" => {}
+                found => return Some(error(input, format!("expected one of `(`, `::`, `=`, `[`, `]`, or `{{`, found `{found}`"))),
+            }
+        }
+        cursor = close + 1;
+    }
+    None
+}
+
 /// The first token of a module's visibility, or `mod` if none was written.
 fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], module: usize) -> usize {
     let token = |i: usize| &src[tokens[i].1..tokens[i].2];
@@ -873,7 +929,14 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             depth -= 1;
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let start = module_attr_start(s, &toks, k);
-            let (_, disabled, mut pa) = attrs_before(src, s, &toks, start, cfg);
+            let (attr, disabled, mut pa) = attrs_before(src, s, &toks, start, cfg);
+            if attr < start && !disabled && !inline.iter().any(|(_, _, disabled)| *disabled)
+                && !not_taken.iter().any(|&(a, e)| a <= toks[k].1 && toks[k].1 < e)
+                && src[toks[attr].1..toks[start].1].contains("path")
+                && let Some(error) = module_path_meta_error(src, &toks, attr, start)
+            {
+                return Err(error);
+            }
             // (an inner `#![path = "d"]` right inside the braces)
             if let Some(r) = src[toks[k + 2].2..].trim_start().strip_prefix("#![") {
                 if let Some(r) = r.trim_start().strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) {
@@ -907,6 +970,11 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             if !cfg_test && !inline.iter().any(|(_, _, disabled)| *disabled)
                 && !not_taken.iter().any(|&(a, e)| a <= at && at < e)
             {
+                if b < k && src[toks[b].1..toks[k].1].contains("path")
+                    && let Some(error) = module_path_meta_error(src, &toks, b, k)
+                {
+                    return Err(error);
+                }
                 let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
                 kids.push((name, path_attr, nested, private));
             }
@@ -1060,6 +1128,24 @@ fn main() {}
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("chosen_fn"), "{src}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_module_path_metadata_keeps_source_positions() {
+        let cfg = crate::cfg::CfgSet::default();
+        for (src, diagnostic) in [
+            ("#[path*] mod child;", "1:7: expected one of"),
+            ("// module path\n#[path = ] mod child {}", "2:10: expected expression, found `]`"),
+            ("#[path(foo) bar] pub mod child;", "1:13: expected `]`, found `bar`"),
+        ] {
+            let error = super::blank_mod_decls(src, &cfg).unwrap_err();
+            assert!(error.starts_with(diagnostic), "{error}");
+        }
+        let (_, modules) = super::blank_mod_decls(
+            "#[cfg(any())] mod hidden { #[path*] mod child; }",
+            &cfg,
+        ).unwrap();
+        assert!(modules.is_empty());
     }
 
     #[test]

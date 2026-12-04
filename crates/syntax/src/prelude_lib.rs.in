@@ -9470,6 +9470,7 @@ pub trait __PathExt {
     fn as_os_str(&self) -> &str;
     fn to_path_buf(&self) -> PathBuf;
     fn exists(&self) -> bool;
+    fn try_exists(&self) -> Result<bool, IoError>;
     fn is_file(&self) -> bool;
     fn is_dir(&self) -> bool;
     fn read_dir(&self) -> Result<ReadDir, IoError>;
@@ -9555,6 +9556,16 @@ impl __PathExt for str {
     }
     fn exists(&self) -> bool {
         __exr_path_mode::<()>(self) != 0
+    }
+    // (an error that is not the file's absence is the caller's: a directory on the way that cannot be searched)
+    fn try_exists(&self) -> Result<bool, IoError> {
+        let c = __exr_c_path::<()>(self.as_bytes());
+        let mut buf = [0u64; 32];
+        if unsafe { __exr_stat(c.as_ptr(), buf.as_mut_ptr() as *mut u8) } == 0 {
+            return Ok(true);
+        }
+        let e = IoError::last_os_error();
+        if e.raw_os_error() == Some(2) { Ok(false) } else { Err(e) }
     }
     fn is_file(&self) -> bool {
         __exr_path_mode::<()>(self) == 0o100000
@@ -11041,6 +11052,17 @@ impl StdinLock {
     }
     pub fn lines(self) -> StdinLines {
         StdinLines { _x: 0 }
+    }
+}
+
+// (the lock's `io::Read`, through the same buffer as Stdin's)
+impl Read for StdinLock {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let lock = &raw mut __EXR_STDIN_LOCK;
+        __exr_lock(lock);
+        let result = unsafe { (*__exr_stdin_buffer()).read(buf) };
+        __exr_unlock(lock);
+        result
     }
 }
 
@@ -15434,6 +15456,7 @@ impl<P: Display> Display for Pin<P> {
 
 // (std::task: futures run at once (see `async`), so nothing here is polled by zustc itself; these let a program
 // implement Future and poll by hand)
+#[derive(Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Poll<T> {
     Ready(T),
     Pending,
@@ -15449,7 +15472,56 @@ impl<T> Poll<T> {
     pub fn is_pending(&self) -> bool {
         !self.is_ready()
     }
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<U> {
+        match self {
+            Poll::Ready(t) => Poll::Ready(f(t)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
+
+// (`Ok(()).into()` as a poll fn's result, std's `impl<T> From<T> for Poll<T>`)
+impl<T> From<T> for Poll<T> {
+    fn from(t: T) -> Poll<T> {
+        Poll::Ready(t)
+    }
+}
+impl<T, E> Poll<Result<T, E>> {
+    pub fn map_ok<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<Result<U, E>> {
+        match self {
+            Poll::Ready(Ok(t)) => Poll::Ready(Ok(f(t))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Poll<Result<T, U>> {
+        match self {
+            Poll::Ready(Ok(t)) => Poll::Ready(Ok(t)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(f(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T, E> Poll<Option<Result<T, E>>> {
+    pub fn map_ok<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<Option<Result<U, E>>> {
+        match self {
+            Poll::Ready(Some(Ok(t))) => Poll::Ready(Some(Ok(f(t)))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Poll<Option<Result<T, U>>> {
+        match self {
+            Poll::Ready(Some(Ok(t))) => Poll::Ready(Some(Ok(t))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(f(e)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 
 // (`std::task::RawWaker` / `RawWakerVTable`: a waker is a data pointer and a table of the four functions, as std's;
 // the no-op one has no table)
@@ -23253,6 +23325,22 @@ impl<T: AsFd + ?Sized> AsFd for Box<T> {
 impl AsRawFd for i32 {
     fn as_raw_fd(&self) -> RawFd {
         *self
+    }
+}
+// (the process's three streams, tokio's `io::stdin()` / `stdout()` / `stderr()`)
+impl AsRawFd for Stdin {
+    fn as_raw_fd(&self) -> RawFd {
+        0
+    }
+}
+impl AsRawFd for Stdout {
+    fn as_raw_fd(&self) -> RawFd {
+        1
+    }
+}
+impl AsRawFd for Stderr {
+    fn as_raw_fd(&self) -> RawFd {
+        2
     }
 }
 impl IntoRawFd for i32 {
