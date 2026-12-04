@@ -21160,16 +21160,7 @@ fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos>
 /// Check attributes on declarations that preprocessing removes.
 #[cold]
 fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<String> {
-    let bytes = src.as_bytes();
-    let possible = src.match_indices('#').any(|(hash, _)| {
-        let open = skip_space(bytes, hash + 1);
-        if bytes.get(open) != Some(&b'[') {
-            return false;
-        }
-        let name = &bytes[skip_space(bytes, open + 1)..];
-        name.starts_with(b"export_stable") || name.starts_with(b"allow_internal_")
-    });
-    if !possible {
+    if !has_byte(src.as_bytes(), b'#') || !(src.contains("export_stable") || src.contains("allow_internal_")) {
         return None;
     }
     let mut feats = None;
