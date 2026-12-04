@@ -1074,7 +1074,11 @@ impl Cx<'_> {
         if self.user_code && !super::plainly_irrefutable(p) {
             self.lit_pat_type_check(p, t)?;
             if let Some(w) = self.non_exhaustive_pats(&[p], t) {
-                return err(SP, format!("refutable pattern in `for` loop binding: `{w}` not covered (E0005)"));
+                let pos = match p {
+                    Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(path, _, _) => path.pos,
+                    _ => SP,
+                };
+                return Err(self.at(pos, format!("refutable pattern in `for` loop binding: `{w}` not covered (E0005)")));
             }
         }
         Ok(())

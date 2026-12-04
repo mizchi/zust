@@ -1,0 +1,1 @@
+3:9: refutable pattern in `for` loop binding: `Option::None` not covered (E0005)

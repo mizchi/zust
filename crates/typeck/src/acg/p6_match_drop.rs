@@ -725,6 +725,17 @@ impl Cx<'_> {
         let Some(place) = ({ let ex = self.bare_none_ty(e, &[pat])?; self.scrut_place(e, ex, &[pat])? }) else {
             return Ok((None, Ty::Never));
         };
+        // An iterator loop is lowered to `while let Some(item) = next()`, but the item pattern must be irrefutable.
+        if kind == "for"
+            && self.user_code
+            && let Pat::TupleStruct(_, items) = pat
+            && let [item] = items.as_slice()
+            && !super::plainly_irrefutable(item)
+            && let Some((sid, variant)) = self.pat_variant(pat, place.ty())
+            && let [(_, ty, _)] = self.prog.structs[sid as usize].variants[variant].fields.as_slice()
+        {
+            self.for_pat_check(item, *ty)?;
+        }
         let sflag = self.last_scrut;
         self.pat_test(pat, place, exit)?;
         self.scopes.push(vec![]);
