@@ -2250,7 +2250,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if need.contains("current_exe") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
+    if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
         .iter()
         .any(|n| sc.has(n))
