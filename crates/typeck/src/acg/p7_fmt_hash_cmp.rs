@@ -297,6 +297,11 @@ impl Cx<'_> {
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
+            // (a raw pointer inside a value, `[*const u8; 2]` / a derived Debug's field: its address, with the helper
+            // the prelude brings where the program writes a raw pointer type)
+            Ty::Ptr(_, i) => debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some(),
+            // (core::arch's vectors: std's `__m128i(a, b)`)
+            Ty::Vec(_) => debug,
             Ty::Struct(sid) => {
                 let b = self.prog.base_of(sid);
                 let tr = if debug { "Debug" } else { "Display" };
@@ -308,6 +313,19 @@ impl Cx<'_> {
             }
             _ => false,
         }
+    }
+
+    /// The prelude's helper that writes a raw pointer's `{:?}` (thin: its address; to a slice / str or a `dyn`: std's
+    /// `Pointer { addr, metadata }`), if this program's prelude has it.
+    pub(crate) fn ptr_debug_helper(&self, fat: bool, dyn_: bool) -> Option<&'static str> {
+        let h = if dyn_ {
+            "__exr_fmt_dyn_ptr"
+        } else if fat {
+            "__exr_fmt_fat_ptr"
+        } else {
+            "__exr_fmt_ptr"
+        };
+        (self.prog.index.contains_key(h) && self.prog.index.contains_key("__exr_fmt_ptr")).then_some(h)
     }
 
     /// The body of a formatting macro. If dest is Some, write! (writes to that Formatter / String)
@@ -846,6 +864,25 @@ impl Cx<'_> {
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
         match t {
+            // (core::arch's vector, as std's Debug of the integer form: `__m128i(lo, hi)`, its 64-bit lanes as i64.
+            // `__m128` / `__m128d` are the same type here, so they print as `__m128i` does)
+            Ty::Vec(bits) if debug => {
+                let nm = self.str_const(&format!("__m{bits}i"));
+                let kind = self.b.ins().iconst(types::I8, 1);
+                self.call_named("__exr_dbg_begin", vec![Ty::Unit], &[(f, fref), (nm, str_ref), (kind, Ty::U8)], span)?;
+                let lanes = bits as usize / 64;
+                for i in 0..lanes {
+                    let iv = self.b.ins().iconst(types::I64, i as i64);
+                    let key = self.str_const("");
+                    self.call_named("__exr_dbg_item", vec![Ty::Unit], &[(f, fref), (iv, Ty::Usize), (key, str_ref)], span)?;
+                    let a = self.addr_plus(x, 8 * i as i32);
+                    self.call_named("__exr_debug", vec![Ty::I64], &[(a, Ty::Ref(false, intern(Ty::I64))), (f, fref)], span)?;
+                    self.call_named("__exr_dbg_item_end", vec![Ty::Unit], &[(f, fref)], span)?;
+                }
+                let n = self.b.ins().iconst(types::I64, lanes as i64);
+                let tf = self.b.ins().iconst(types::I8, 0);
+                self.call_named("__exr_dbg_end", vec![Ty::Unit], &[(f, fref), (n, Ty::Usize), (kind, Ty::U8), (tf, Ty::Bool)], span)?;
+            }
             t if t.bits() == 128 => {
                 let v = self.b.ins().load(types::I128, mf(), x, 0);
                 let (mag, neg) = if t.signed() {
@@ -951,6 +988,16 @@ impl Cx<'_> {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
                 let n = self.b.ins().load(types::I64, mf(), x, 8);
                 self.fmt_list(f, p, n, *e, me)?;
+            }
+            // (a raw pointer that is a field or an element: what `{:?}` of the pointer itself writes)
+            Ty::Ptr(_, i) if debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some() => {
+                let h = self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).unwrap();
+                let a = self.b.ins().load(PTR, mf(), x, 0);
+                let mut args = vec![(f, fref), (a, Ty::Usize)];
+                if i.is_fat() {
+                    args.push((self.b.ins().load(types::I64, mf(), x, 8), Ty::Usize));
+                }
+                self.call_named(h, vec![Ty::Unit], &args, span)?;
             }
             Ty::Array(e, n) => {
                 let n = self.b.ins().iconst(types::I64, n as i64);

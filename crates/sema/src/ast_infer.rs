@@ -4683,6 +4683,11 @@ impl Inf<'_> {
                             self.unify(ev, k);
                         }
                     }
+                    // (the other way, the element known and the argument's items a literal's type still: `v.extend(0..3)`
+                    // / `v.extend(iter::repeat(0).take(n))` on a `Vec<u8>` are u8s, as `I: IntoIterator<Item = T>` says)
+                    if let (Some(ev), true) = (elem, known_elem) {
+                        self.extend_literal_items(avs[0], ev);
+                    }
                     return self.known(Ty::Unit);
                 }
             }
