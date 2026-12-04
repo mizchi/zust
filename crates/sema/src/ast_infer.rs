@@ -4216,6 +4216,20 @@ impl Inf<'_> {
             }
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
+        let slice_ty = Ty::Slice(&Ty::Unit);
+        if callee.is_none() && tf.is_empty()
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
+            && (!Program::std_inherent(slice_ty, n) || Program::mut_self_inherent(slice_ty, n))
+            && let Some(&id) = self.prog.index.get(&format!("__slice::__ref_{n}"))
+            && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            // A method taking `&[T]` by value can determine the element type of its Vec receiver.
+            let slice = self.with(Shape::Slc(elem));
+            let receiver = self.with(Shape::Ref(false, slice));
+            let args = self.argument_vars(args, Some(id), Some(receiver), tf, None, expected);
+            return self.apply_recv(Some(id), args, receiver);
+        }
         let mut rv = rv;
         let mut sid = sid;
         let mut hops = 0;
