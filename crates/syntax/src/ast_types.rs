@@ -436,7 +436,9 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     _ => None,
                 })
                 .collect();
-            if let (Some(tr), false, false, Some(lowered)) = (tr, targs.is_empty(), std_tr, lowered) {
+            // (an operator trait's too: Program::resolve leaves its arguments out again unless an impl of the program's
+            // gives the type by them, `impl<U> Add<U> for UTerm { type Output = U; }`)
+            if let (Some(tr), false, Some(lowered)) = (tr, targs.is_empty(), lowered) {
                 let mut parts = vec![tysyn(q, self_ty)?];
                 parts.extend(lowered);
                 return Ok(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{TARGS_PREFIX}{tr}#{name}")));
