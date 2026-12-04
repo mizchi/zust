@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796352209384,
+  "lastUpdate": 1796352213511,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -214769,6 +214769,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f36b3aefbcf447f3876fd62204d89d7d37df669f"
         },
         "date": 1796349404020,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 61.29,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.255,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01cab780b7f17d0df35df6cbbf6fa69002f80153",
+          "message": "#5: Preserve the layout of named and packed dynamically sized types (#766)\n\n* Track named DST tails and preserve packed dynamic layout\n\nUse runtime tail alignment for field offsets and drop, capped by repr(packed). Expose the data pointer when casting a fat raw pointer to a sized pointee.\n\n* Resolve nongeneric layouts without locking the struct table",
+          "timestamp": "2026-12-04T11:36:21+09:00",
+          "tree_id": "5f493b4c949f36bb9bc118cc43e657ea66e2cbc5",
+          "url": "https://github.com/mizchi/zust/commit/01cab780b7f17d0df35df6cbbf6fa69002f80153"
+        },
+        "date": 1796352212845,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
