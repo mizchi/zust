@@ -1,1 +1,1 @@
-[{"pr": 767, "title": "Support Cell views of slices and arrays", "head": "codex/ui-cell-slice-and-array", "base": "main", "draft": false, "commit": "35ee9201", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 769, "title": "Validate cfg arguments and match unspanned Rust UI errors", "head": "codex/ui-cli-cfg-arguments", "base": "main", "draft": false, "commit": "3f4a1f36", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
