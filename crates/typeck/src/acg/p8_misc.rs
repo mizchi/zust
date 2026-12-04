@@ -671,21 +671,15 @@ impl Cx<'_> {
             }
             // (`Box<str>` / `Box<[T]>`: the (pointer, length) pair's elements into a new allocation of that length (#315))
             Ty::Box(inner @ (Ty::Str | Ty::Slice(_))) => {
-                let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
-                    return Err("internal: the allocator is missing from the prelude".into());
-                };
                 let e = if let Ty::Slice(e) = inner { **e } else { Ty::U8 };
-                let (es, _) = self.prog.size_align(e);
+                let (es, align) = self.prog.size_align(e);
                 let op = self.b.ins().load(PTR, mf(), src, 0);
                 let n = self.b.ins().load(types::I64, mf(), src, 8);
                 // (no bytes for zero-sized elements: the allocation is one byte, at the least)
                 let bytes = self.b.ins().imul_imm_s(n, es as i64);
                 let one = self.b.ins().iconst(types::I64, 1);
                 let sz = self.b.ins().umax(bytes, one);
-                let asig = self.prog.sigs[alloc as usize].clone();
-                let fr = self.fref(alloc, &asig);
-                let call = self.b.ins().call(fr, &[sz]);
-                let np = self.b.inst_results(call)[0];
+                let np = self.alloc_box(sz, align)?;
                 if !self.clone_trivial(e, 0) {
                     let head = self.b.create_block();
                     let body = self.b.create_block();
@@ -714,15 +708,9 @@ impl Cx<'_> {
                 Ok(())
             }
             Ty::Box(inner) if !matches!(inner, Ty::Dyn(_)) => {
-                let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
-                    return Err("internal: the allocator is missing from the prelude".into());
-                };
-                let (size, _) = self.prog.size_align(*inner);
-                let asig = self.prog.sigs[alloc as usize].clone();
-                let fr = self.fref(alloc, &asig);
+                let (size, align) = self.prog.size_align(*inner);
                 let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
-                let call = self.b.ins().call(fr, &[sz]);
-                let np = self.b.inst_results(call)[0];
+                let np = self.alloc_box(sz, align)?;
                 let op = self.b.ins().load(PTR, mf(), src, 0);
                 self.clone_elem(op, np, *inner)?;
                 self.b.ins().store(mf(), np, dst, 0);
@@ -963,15 +951,9 @@ impl Cx<'_> {
                 }
             }
             Ty::Box(inner) => {
-                let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
-                    return Err("internal: the allocator is missing from the prelude".into());
-                };
-                let (size, _) = self.prog.size_align(*inner);
-                let asig = self.prog.sigs[alloc as usize].clone();
-                let fr = self.fref(alloc, &asig);
+                let (size, align) = self.prog.size_align(*inner);
                 let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
-                let call = self.b.ins().call(fr, &[sz]);
-                let np = self.b.inst_results(call)[0];
+                let np = self.alloc_box(sz, align)?;
                 self.default_into(np, *inner)?;
                 self.b.ins().store(mf(), np, dst, 0);
             }

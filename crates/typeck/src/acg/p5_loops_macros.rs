@@ -2562,7 +2562,7 @@ impl Cx<'_> {
                 return Ok(Some(r));
             }
         }
-        // `Box::new(x)`: puts x on the heap and returns it as an owning `&mut T` (never freed)
+        // `Box::new(x)`: puts x on the heap and returns an owning pointer.
         if name == "new" && n >= 2 && p.segs[n - 2].name == "Box" && !self.prog.struct_index.contains_key("Box") {
             if cargs.len() != 1 {
                 return err(SP, "`Box::new` takes 1 argument");
@@ -2604,15 +2604,9 @@ impl Cx<'_> {
             if let (Some(Ty::Box(Ty::Dyn(want))), true) = (expected, self.bk_on()) {
                 self.fn_kind_move_check(&cargs[0], want)?;
             }
-            let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
-                return err(SP, "internal: the allocator is missing from the prelude");
-            };
-            let (size, _) = self.prog.size_align(t);
-            let asig = self.prog.sigs[alloc as usize].clone();
-            let fr = self.fref(alloc, &asig);
+            let (size, align) = self.prog.size_align(t);
             let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
-            let call = self.b.ins().call(fr, &[sz]);
-            let ptr = self.b.inst_results(call)[0];
+            let ptr = self.alloc_box(sz, align).or_else(|e| err(SP, e))?;
             self.write(Place::Mem(ptr, 0, t), v);
             self.rg_box(c, &cargs[0], t);
             return Ok(Some((Some(ptr), Ty::Box(intern(t)))));
