@@ -2044,7 +2044,7 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        let loop_hints = has_attrs && src.contains("rustc_unroll");
+        let loop_hints = src.contains("rustc_unroll");
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
             return Err(e);
         }
@@ -2060,7 +2060,7 @@ impl Session {
                 }
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
-                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some("rustc_unroll"))
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it)))
             {
                 return Err(e);
             }
@@ -21453,7 +21453,7 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
-fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, only: Option<&str>) -> Option<String> {
+fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, loop_item: Option<(&str, &SrcItem)>) -> Option<String> {
     let b = src.as_bytes();
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
@@ -21483,6 +21483,9 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             j += 2;
         }
         let at = |i: usize| {
+            if let Some((orig, item)) = loop_item {
+                return item_pos(src, orig, &crate::prep::hoist_marks(src), item, i - item.start);
+            }
             let line = src[..i].matches('\n').count() + 1;
             let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
             (line, src[start..i].chars().count() + 1)
@@ -21491,11 +21494,15 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         if sym(j, ":") && sym(j + 1, ":") {
             j += 2;
         }
+        let qualified = path_start != j;
+        if loop_item.is_some() {
+            j = attribute_ident(&b[from..to], &toks, j);
+        }
         if j >= toks.len() || toks[j].0 != 0 {
             continue;
         }
         let name = tx(j);
-        if only.is_some_and(|only| name != only) {
+        if loop_item.is_some() && name != "rustc_unroll" {
             continue;
         }
         if sym(j + 1, ":") {
@@ -21509,7 +21516,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
             }
             continue;
         }
-        if path_start != j {
+        if qualified {
             continue;
         }
         let attr_start = from + toks[k].1;
