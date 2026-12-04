@@ -4594,6 +4594,23 @@ impl<T: Copy + Ord> RangeInclusive<T> {
 
 impl<T: Copy + Ord> Iterator for RangeInclusive<T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done || self.start > self.end {
+            return (0, Some(0));
+        }
+        // The wrapping difference also handles signed endpoints on opposite sides of zero.
+        let mut distance = (self.end as u128).wrapping_sub(self.start as u128);
+        if core::any::type_name::<T>() == "char" && (self.start as u32) < 0xd800 && (self.end as u32) >= 0xe000 {
+            // Unicode scalar values skip the surrogate code points.
+            distance -= 0x800;
+        }
+        if distance >= usize::MAX as u128 {
+            (usize::MAX, None)
+        } else {
+            let len = distance as usize + 1;
+            (len, Some(len))
+        }
+    }
     fn next(&mut self) -> Option<T> {
         if self.done || self.start > self.end {
             return None;

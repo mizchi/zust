@@ -2819,14 +2819,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
     }
-    // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
+    // ExactSizeIterator is in scope for ranges whose element type supports it.
     let mut range_len = false;
     if need.contains("len") && sc.has(".len()") {
         if sc.has("Range<") {
             need.insert("ExactSizeIterator");
-        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
-            // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`
-            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable. The ranges' impls alone)
+        } else if sc.has("..=") || sc.has("RangeInclusive") || sc.any_pre("range_field", &[".start", ".end"], &range_field) {
+            // Select just the range implementations when the source uses inclusive range syntax or reads a range's fields.
             need.insert("__range_len");
             range_len = true;
         }
