@@ -2192,12 +2192,7 @@ impl Cx<'_> {
                     // (a program's type renamed against the prelude's: its own name, crate::prelude::rename_user_collisions)
                     Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default())
                 } else {
-                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                    // (a vector's key is not its display name, which a program's `struct v128` may also have)
-                    let key = self.prog.type_key(t);
-                    for b in key.bytes() {
-                        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-                    }
+                    let h = self.prog.type_id_bits(t);
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                     Expr::Struct(crate::parse::Path { call_origin: None, global: false, segs: vec![seg("TypeId")], pos: Default::default() }, vec![("t".into(), Expr::Lit(format!("{h}u64"), Default::default()))], None)
                 };

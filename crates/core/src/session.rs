@@ -544,7 +544,7 @@ fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>,
         let r = r.strip_prefix("mut ").map_or(r, str::trim_start);
         let name: &str = &r[..r.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(r.len())];
         let Some(ty_from) = r[name.len()..].trim_start().strip_prefix(':') else { continue };
-        if name.is_empty() || name == "_" || name == "fn" {
+        if name.is_empty() || name == "fn" {
             continue;
         }
         // (the type, to the `=` outside its brackets (`&dyn Iterator<Item = u8>`); then the initializer to the `;`)
@@ -2749,12 +2749,20 @@ impl Session {
             })
         });
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
-        prog.const_trait_impl = items[..user_src].iter()
-            .take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr)
-            .any(|it| {
-                let attr = &src[it.start..it.end];
-                attr.contains("const_trait_impl") && enabled_features(attr).iter().any(|feature| feature == "const_trait_impl")
-            });
+        for it in items[..user_src].iter().take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr) {
+            let attr = &src[it.start..it.end];
+            if !attr.contains("const_") {
+                continue;
+            }
+            for feature in enabled_features(attr) {
+                match feature.as_str() {
+                    "const_trait_impl" => prog.const_trait_impl = true,
+                    "const_for" => prog.const_for = true,
+                    "const_try" => prog.const_try = true,
+                    _ => {}
+                }
+            }
+        }
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
         // name may be in scope)
         for it in &items[..user] {
@@ -15167,6 +15175,9 @@ impl Session {
                                         .or_else(|| e.find("cannot perform non-const deref coercion"))
                                         .or_else(|| e.find("the trait bound ").filter(|&start| e[start..].contains(": const Deref")))
                                         .or_else(|| e.find("function pointer calls are not allowed in "))
+                                        .or_else(|| e.find("cannot use `for` loop in a constant"))
+                                        .or_else(|| e.find("`?` is not allowed in a constant"))
+                                        .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");

@@ -2278,7 +2278,12 @@ impl Cx<'_> {
                 }
                 Ok(self.read(p))
             }
-            Expr::For(..) => self.for_(e),
+            Expr::For(_, _, iterable, _) => {
+                if self.user_code && (self.const_fn || self.const_initializer) && !self.prog.const_for {
+                    return err(expr_start(iterable), "cannot use `for` loop in a constant");
+                }
+                self.for_(e)
+            }
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
                 let to = self.parse_ty(ty)?;
@@ -2488,6 +2493,11 @@ impl Cx<'_> {
                         return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(from), self.prog.tn(to)));
                     }
                 }
+                if self.user_code && (self.const_fn || self.const_initializer) && to.is_int()
+                    && matches!(from, Ty::Ptr(_, _) | Ty::Fn(_)) && !from.is_fat()
+                {
+                    return err(expr_start(x), "pointers cannot be cast to integers during const eval");
+                }
                 // Reference → raw pointer, raw pointer ⇔ raw pointer / usize
                 if let (Some(value), Ty::Ref(m, Ty::Dyn(g)) | Ty::Ptr(m, Ty::Dyn(g)), Ty::Ptr(pm, Ty::Dyn(w))) = (v, from, to)
                     && (m || !pm) && let Some(fat) = self.dyn_upcast(value, g, w)
@@ -2691,6 +2701,9 @@ impl Cx<'_> {
                 r
             }
             Expr::Try(x) => {
+                if self.user_code && (self.const_fn || self.const_initializer) && !self.prog.const_try {
+                    return err(expr_start(x), "`?` is not allowed in a constant");
+                }
                 // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
                 // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
                 // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
