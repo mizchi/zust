@@ -2476,6 +2476,17 @@ impl Cx<'_> {
                         (_, Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) | Ty::Ptr(_, Ty::Slice(e) | Ty::Array(e, _))) if matches!(*i, Ty::Slice(Ty::Param(_))) => {
                             Ty::Ptr(m, intern(Ty::Slice(e)))
                         }
+                        // (`src as *const _ as *const [_; SIZE]` with src: &[u8] (bytes' `get_u16`), where no pointer type
+                        // is expected: the array the inference gave the cast, whose `_` the value's uses say
+                        // (`u16::from_be_bytes(*p)`); else of the source's elements)
+                        (ex, _) if matches!(*i, Ty::Array(Ty::Param(_), _)) && !ex.is_some_and(|x| matches!(x, Ty::Ptr(..)) && !has_hole(self.prog, x)) => {
+                            let Ty::Array(_, n) = *i else { unreachable!() };
+                            match (self.peek(e), from) {
+                                (Some(Ty::Ptr(_, a @ Ty::Array(_, pn))), _) if *pn == n && !has_hole(self.prog, *a) => Ty::Ptr(m, a),
+                                (_, Ty::Ref(_, Ty::Slice(el) | Ty::Array(el, _)) | Ty::Ptr(_, Ty::Slice(el) | Ty::Array(el, _))) => Ty::Ptr(m, intern(Ty::Array(el, n))),
+                                _ => to,
+                            }
+                        }
                         _ => match expected {
                             Some(e @ Ty::Ptr(..)) if !has_hole(self.prog, e) => e,
                             _ => to,
@@ -2809,6 +2820,12 @@ impl Cx<'_> {
     /// parameter; and a `[x; N]` the lowering rejects (a length that does not evaluate (E0435, E0080) or is not the
     /// type's, an x copied that is not Copy (E0277)). A part it does not read is judged by its type (promote_blocked)
     fn promote_blocked_val(&self, e: &Expr, t: Ty, depth: u32) -> bool {
+        self.promote_blocked_at(e, t, depth, false)
+    }
+
+    /// promote_blocked_val, in_const inside a named constant's value: there a `&SOME_STATIC` is a part of the value
+    /// (rustc reads it in a constant's initializer, and does not promote an rvalue that names a static)
+    fn promote_blocked_at(&self, e: &Expr, t: Ty, depth: u32, in_const: bool) -> bool {
         if depth > 32 || self.prog.has_param(t) {
             return true;
         }
@@ -2853,10 +2870,10 @@ impl Cx<'_> {
             (Expr::Lit(l, _), _) => self.lit_mismatch(l, false, t) || self.promote_blocked(t),
             (Expr::Unary(op, x, _), _) if op == "-" => match strip_paren(x) {
                 Expr::Lit(l, _) => self.lit_mismatch(l, true, t) || self.promote_blocked(t),
-                x => self.promote_blocked_val(x, t, depth + 1),
+                x => self.promote_blocked_at(x, t, depth + 1, in_const),
             },
-            (Expr::Array(xs), Ty::Array(et, n)) => xs.len() != n as usize || xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
-            (Expr::Array(xs), Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_val(x, *et, depth + 1)),
+            (Expr::Array(xs), Ty::Array(et, n)) => xs.len() != n as usize || xs.iter().any(|x| self.promote_blocked_at(x, *et, depth + 1, in_const)),
+            (Expr::Array(xs), Ty::Slice(et)) => xs.iter().any(|x| self.promote_blocked_at(x, *et, depth + 1, in_const)),
             (Expr::Array(_), _) => true,
             (Expr::Repeat(x, n), Ty::Array(et, len)) => {
                 // (a named constant is evaluated for each element, `[C; 4]`: no Copy needed, nor for fewer than two)
@@ -2864,16 +2881,35 @@ impl Cx<'_> {
                 let copy = super::borrowck::is_copy(self.prog, *et, 0) && !super::p3_ops::copy_mut_ref(self.prog, *et, 0);
                 // (an element whose own type is another than the expected element's, as inference saw it)
                 let other = self.own_ty(x).is_some_and(|o| o != *et && !has_hole(self.prog, o));
-                other || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_val(x, *et, depth + 1)
+                other || self.array_len(n).ok() != Some(len) || (len >= 2 && !constant && !copy) || self.promote_blocked_at(x, *et, depth + 1, in_const)
             }
             (Expr::Repeat(..), _) => true,
-            (Expr::Ref(false, x), Ty::Ref(_, i)) => self.promote_blocked_val(x, *i, depth + 1),
+            (Expr::Ref(false, x), Ty::Ref(_, i)) => {
+                let x = strip_paren(x);
+                // (`&SOME_STATIC` in a constant's value: the static's address, of its own type or its array as a slice)
+                let of_static = |want: Option<Ty>| {
+                    in_const
+                        && self.named_static(x).map(|ci| self.prog.consts[ci as usize].ty).is_some_and(|ty| {
+                            want.is_none_or(|w| ty == w || matches!((w, ty), (Ty::Slice(a), Ty::Array(b, _)) if a == b))
+                        })
+                };
+                match *i {
+                    // (a trait object of a constant value, `&7u8` as a `&dyn Debug`: the value at its own type, the
+                    // evaluator writing its vtable beside it)
+                    Ty::Dyn(_) if of_static(None) => false,
+                    Ty::Dyn(_) => match crate::ast_infer::const_pointee(self.prog, x) {
+                        Some(c) if !matches!(c, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && !has_hole(self.prog, c) => self.promote_blocked_at(x, c, depth + 1, in_const),
+                        _ => true,
+                    },
+                    i => !of_static(Some(i)) && self.promote_blocked_at(x, i, depth + 1, in_const),
+                }
+            }
             (Expr::Ref(..), _) => true,
             // (a tuple, or a struct of its fields where one is expected, as the evaluator writes it: probe ord_cross's
             // `r.partial_cmp(&(1, 4))` of an `impl PartialOrd<(i32, i32)> for Ver`)
             (Expr::Tuple(xs), Ty::Struct(sid)) if !self.prog.structs[sid as usize].is_enum => {
                 let fs = &self.prog.structs[sid as usize].fields;
-                own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1))
+                own(sid) || fs.len() != xs.len() || xs.iter().zip(fs).any(|(x, f)| self.promote_blocked_at(x, f.1, depth + 1, in_const))
             }
             (Expr::Tuple(_), _) => true,
             // (a struct literal of every field once and no other, as the lowering asks: a named constant's value is not
@@ -2884,7 +2920,7 @@ impl Cx<'_> {
                     || match fields_of(sid, p) {
                         Some(fs) => {
                             fs.iter().any(|f| xs.iter().filter(|(n, _)| *n == f.0).count() != 1)
-                                || xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_val(x, f.1, depth + 1)))
+                                || xs.iter().any(|(n, x)| fs.iter().find(|f| f.0 == *n).is_none_or(|f| self.promote_blocked_at(x, f.1, depth + 1, in_const)))
                         }
                         None => true,
                     }
@@ -2895,7 +2931,7 @@ impl Cx<'_> {
                 own(sid)
                     || !names_t(sid, p)
                     || match ctor_of(sid, p) {
-                        Some((fs, crate::types::VariantKind::Tuple)) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_val(x, f.1, depth + 1)),
+                        Some((fs, crate::types::VariantKind::Tuple)) => fs.len() != args.len() || args.iter().zip(fs).any(|(x, f)| self.promote_blocked_at(x, f.1, depth + 1, in_const)),
                         _ => true,
                     }
             }
@@ -2907,7 +2943,7 @@ impl Cx<'_> {
                     let as_struct = |t: Ty| matches!(t, Ty::Struct(s) if !self.prog.structs[s as usize].is_enum);
                     (c.ty != t && !has_hole(self.prog, c.ty) && !(as_struct(t) && as_struct(c.ty)))
                         || match crate::parse::parse_expr(&c.expr) {
-                            Ok(ce) => self.promote_blocked_val(&ce, t, depth + 1),
+                            Ok(ce) => self.promote_blocked_at(&ce, t, depth + 1, true),
                             Err(_) => self.promote_blocked(t),
                         }
                 }
@@ -3003,6 +3039,13 @@ impl Cx<'_> {
         }
     }
 
+    /// The static a constant's value names by its plain name (`&SOME_STATIC` there), as the evaluator reads it
+    fn named_static(&self, e: &Expr) -> Option<u32> {
+        let Expr::Path(None, p) = strip_paren(e) else { return None };
+        let ci = *self.prog.const_index.get(ident_of(p)?)?;
+        self.prog.consts[ci as usize].stat.is_some().then_some(ci)
+    }
+
     /// whether the constant expression e is made of parts the constant evaluator reads exactly (literals, struct /
     /// tuple / array / variant constructors, and constants that are such too): only those are promoted
     fn const_pure(&self, e: &Expr, depth: u32) -> bool {
@@ -3019,7 +3062,11 @@ impl Cx<'_> {
             // constant length that evaluates. An overflow in it (`[0; (i8::MAX + 1) as usize]`, E0080) is the lowering's
             // error)
             Expr::Repeat(x, n) => super::const_len(self, n) && self.array_len(n).is_ok() && self.const_pure(x, depth),
-            Expr::Ref(false, x) => self.const_pure(x, depth),
+            // (inside a named constant's value, a static's address too: `const C: P = P { p: &SOME_STATIC }`)
+            Expr::Ref(false, x) => {
+                self.const_pure(x, depth)
+                    || (depth > 0 && self.named_static(x).is_some())
+            }
             // (a field or an element of such a constant, `&O.s.tags`: borrowed out of the promoted constant, as
             // reference rewrites it, one projection at a time)
             Expr::Field(b, ..) => self.const_pure(b, depth),
@@ -3052,12 +3099,12 @@ impl Cx<'_> {
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
         let (dv, t) = self.promote_val(rexpr, inner_exp)?;
-        let a = self.data_addr_val(dv)?;
+        let a = self.data_addr_val(dv).ok()?;
         Some((Some(a), Ty::Ref(false, intern(t))))
     }
 
     /// promote's value and its type, nothing emitted yet: None when it is not promoted (a part blocks it, the
-    /// evaluator does not read it, it points to a static or a fn, or it has no bytes)
+    /// evaluator does not read it, or it has no bytes)
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -3078,9 +3125,9 @@ impl Cx<'_> {
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
         let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
-        // (what it points to (a string's bytes, the elements of a `&[..]` in it) is static data too, but not a static
-        // or a fn, which a function's data cannot name)
-        if dv.bytes.is_empty() || !super::p5_loops_macros::anon_only(&dv) {
+        // (what it points to is static data too: a string's bytes, the elements of a `&[..]` in it, the fns, statics
+        // and vtables it names (Cx::data_addr_val))
+        if dv.bytes.is_empty() {
             return None;
         }
         Some((dv, t))
@@ -3522,9 +3569,8 @@ impl Cx<'_> {
         if let Some(mark) = mark {
             if let Some((dv, pt)) = self.promote_val(rexpr, Some(t)) {
                 self.lower_rollback(mark);
-                if let Some(a) = self.data_addr_val(dv) {
-                    return Ok((Some(a), Ty::Ref(false, intern(pt))));
-                }
+                let a = self.data_addr_val(dv)?;
+                return Ok((Some(a), Ty::Ref(false, intern(pt))));
             }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {

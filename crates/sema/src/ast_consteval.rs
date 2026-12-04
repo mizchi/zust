@@ -953,6 +953,19 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                     body
                 }
             }
+            // (`if c { a } else { b }` as a value, zmij's `[0u8; if Self::ENABLE { 32 * 16 } else { 0 }]`: the arm
+            // the condition picks; the other is not read)
+            Expr::If(c, t, Some(els)) => {
+                if bool_from_bits(prog.eval_const(&put(prog, c, env)?, 0)?) {
+                    let [Stmt::Expr(x, false)] = t.stmts.as_slice() else { return Err("unsupported array constant".to_string()) };
+                    put(prog, x, env)?
+                } else {
+                    put(prog, els, env)?
+                }
+            }
+            // (a call's arguments, `let d = dec_exp(bin_exp, true);` in a table's loop: the callee is the integer
+            // evaluator's to run)
+            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, _)) => Expr::Call(f.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?),
             Expr::Lit(..) | Expr::Path(..) => e.clone(),
             _ => return Err("unsupported array constant".to_string()),
         })

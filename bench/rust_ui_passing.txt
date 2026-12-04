@@ -5319,6 +5319,7 @@ run-pass	mir/mir_fat_ptr.rs
 run-pass	mir/mir_heavy_promoted.rs
 run-pass	mir/mir_match_arm_guard.rs
 run-pass	mir/mir_match_test.rs
+run-pass	mir/mir_misc_casts.rs
 run-pass	mir/mir_small_agg_arg.rs
 run-pass	mir/mir_static_subtype.rs
 run-pass	mir/mir_struct_with_assoc_ty.rs
@@ -8850,6 +8851,7 @@ compile-fail	traits/object/vs-lifetime.rs
 run-pass	traits/object/with-lifetime-bound.rs
 compile-fail	traits/object/with-self-in-projection-output-bad.rs
 run-pass	traits/objects-owned-object-borrowed-method-headerless.rs
+build-pass	traits/operator-overloading-issue-52025.rs
 compile-fail	traits/param-without-lifetime-constraint.rs
 run-pass	traits/parameterized-with-bounds.rs
 compile-fail	traits/partialeq-ref-mismatch-diagnostic.rs

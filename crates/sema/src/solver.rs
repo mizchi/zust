@@ -893,6 +893,62 @@ impl Solver<'_> {
         }
     }
 
+    /// `v.extend(arg)` with v's element known (ev): where the argument's items (an iterator's Item, a collection's,
+    /// an array's or a `&[..]`'s elements, also by reference: std's `Extend<&T>`) still have a literal's type in
+    /// them, that is the element's there. Nothing else is learned here: an item of another kind is the call's to
+    /// check.
+    pub fn extend_literal_items(&mut self, av: u32, ev: u32) {
+        let Some(et) = self.resolve(ev) else { return };
+        let r = self.find(av) as usize;
+        let elems_of = |s: &mut Self, r: usize| match s.shape[r] {
+            Some(Shape::Arr(el, _)) | Some(Shape::Slc(el)) => Some(el),
+            Some(Shape::Adt(b, st, l)) if s.is_vec(b) || s.prog.structs[b as usize].name == "Option" => s.adt_vars_of(st, l).first().copied(),
+            _ => None,
+        };
+        let item = match self.shape[r] {
+            Some(Shape::Ref(_, i)) => {
+                let i = self.find(i) as usize;
+                elems_of(self, i)
+            }
+            Some(Shape::Adt(..)) => elems_of(self, r).or_else(|| self.assoc_var(av, "Item")),
+            Some(Shape::Arr(..)) => elems_of(self, r),
+            _ => None,
+        };
+        let Some(item) = item else { return };
+        let mut item = self.find(item);
+        // (items by reference, `a.iter()` of an array of literals: the element is what they point to)
+        if let Some(Shape::Ref(_, i)) = self.shape[item as usize]
+            && !matches!(et, Ty::Ref(..))
+        {
+            item = self.find(i);
+        }
+        self.literals_as(item, et, 0);
+    }
+
+    /// The literals' types in v, where v has the shape of the known type t: the types t has there (`(?int, ?int)`
+    /// as `(u8, u16)`). A part of another shape is left as it is.
+    fn literals_as(&mut self, v: u32, t: Ty, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let r = self.find(v) as usize;
+        match (self.shape[r], t) {
+            (None, t) if (self.int_lit[r] && t.is_int()) || (self.float_lit[r] && t.is_float()) => {
+                let k = self.known(t);
+                self.unify(r as u32, k);
+            }
+            (Some(Shape::Ref(_, i)), Ty::Ref(_, inner)) => self.literals_as(i, *inner, depth + 1),
+            (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) if self.prog.base_of(sid) == b => {
+                let vars = self.adt_vars_of(st, l);
+                let args = self.prog.structs[sid as usize].args.clone();
+                for (v, a) in vars.into_iter().zip(args) {
+                    self.literals_as(v, a, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 型パラメータの関連型の制約 (`Self: Iterator<Item = S>`) で単一化する
     pub fn unify_assoc_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();

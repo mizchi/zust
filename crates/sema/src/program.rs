@@ -420,6 +420,39 @@ fn anon_const(n: &str) -> bool {
     n == "_" || n.ends_with("::_") || (n.len() > 3 && n.ends_with("___"))
 }
 
+/// text with each `Self` that starts a path, a struct literal or a call (`Self::X`, `Self { .. }`, `Self(..)`) written
+/// as the type an associated item's owner names (`Data` of `Data::splat32`, `Mem` of `Mem<V>::new`; not a trait
+/// impl's `T as Tr`, nor a path). The text keeps its layout. None where there is nothing to write.
+fn self_paths_as(text: &str, owner: &str) -> Option<String> {
+    if !text.contains("Self") {
+        return None;
+    }
+    let base = owner.split('<').next()?.trim();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if base.is_empty() || !base.chars().all(word) || base == "Self" {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut any = false;
+    while let Some(i) = rest.find("Self") {
+        let before = rest[..i].chars().next_back();
+        let after = &rest[i + 4..];
+        let next = after.trim_start();
+        let starts = next.starts_with("::") || next.starts_with('{') || next.starts_with('(');
+        out.push_str(&rest[..i]);
+        if before.is_none_or(|c| !word(c)) && !after.starts_with(word) && starts {
+            out.push_str(base);
+            any = true;
+        } else {
+            out.push_str("Self");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    any.then_some(out)
+}
+
 /// The names of core::arch's vector type t (`Ty::Vec(128)`: `__m128i`, `__m128`, `__m128d`, `v128`), which an impl
 /// may use for it
 pub fn vector_names(t: Ty) -> &'static [&'static str] {
@@ -2366,7 +2399,10 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
-                p.const_fns.insert(n.clone(), (ps.clone(), b.clone()));
+                // (an associated const fn's `Self::f(..)` / `Self::C` / `Self { .. }`: its type's, by name, as the
+                // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
+                let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                p.const_fns.insert(n.clone(), (ps.clone(), body));
             }
             for (n, ps, r) in &sm.const_fn_tys {
                 p.const_fn_tys.insert(n.clone(), (ps.clone(), r.clone()));
@@ -7934,6 +7970,15 @@ impl Program {
             }
             None => text,
         };
+        // (and `Self::M` / `Self::f(..)` in it, of a type with parameters too: the owner's, by name)
+        let pathed;
+        let text = match name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(text, owner)) {
+            Some(t) => {
+                pathed = t;
+                &pathed
+            }
+            None => text,
+        };
         let e = crate::parse::parse_expr(text)?;
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
@@ -8520,6 +8565,11 @@ impl Program {
                         (k, u32t)
                     }
                     ("ilog2", []) if (unsigned && u != 0) || (!unsigned && v > 0) => ((127 - (if unsigned { u } else { v as u128 }).leading_zeros()) as i128, u32t),
+                    // (`e.unsigned_abs()`: the magnitude, as the unsigned type of the receiver's width (`i8::MIN`'s is 128))
+                    ("unsigned_abs", []) if t.is_some_and(|it| it.signed) => {
+                        let ut = It { signed: false, ..t.unwrap() };
+                        (ut.wrap(v.unsigned_abs() as i128), Some(ut))
+                    }
                     ("count_ones", []) => (u.count_ones() as i128, u32t),
                     ("count_zeros", []) => ((bits - u.count_ones()) as i128, u32t),
                     ("trailing_zeros", []) => (u.trailing_zeros().min(bits) as i128, u32t),

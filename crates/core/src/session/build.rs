@@ -2,15 +2,19 @@
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
 use super::*;
-use crate::acg::Target;
+use crate::acg::{DataSym, Target};
 use crate::minclif::{DataDef, Reloc};
 // (Fx hashing: deterministic and cheaper than the std map's random-seeded SipHash)
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
-/// The fns (and instances) a Blob refers to: its calls and address-takings, and its vtables' slots
+/// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
+/// in its data
 fn blob_fns(b: &Blob) -> Vec<u32> {
     let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
     v.extend(b.vtables.iter().flatten().copied());
+    if !b.data_syms.is_empty() {
+        v.extend(b.data_fns());
+    }
     v
 }
 
@@ -249,7 +253,7 @@ impl Session {
                 if let Some(b) = blobs.get(&id) {
                     let fs = b.relocs.iter().filter_map(|r| if let Target::Func(f) = r.target { Some(f) } else { None });
                     let vs = b.vtables.iter().flat_map(|v| v.iter().copied());
-                    for f in fs.chain(vs) {
+                    for f in fs.chain(vs).chain(b.data_fns()) {
                         if f != u32::MAX && acg::vt_lit(f).is_none() && (f as usize) < a.prog.names.len() && concrete(&a.prog, f as usize) && !a.is_ext(f) && !blobs.contains_key(&f) && !live[f as usize] {
                             live[f as usize] = true;
                             user_live.push(f);
@@ -502,6 +506,8 @@ impl ObjectGraph {
                 }
             }
             functions.extend(b.vtables.iter().flatten().copied().filter(|&f| f != u32::MAX && acg::vt_lit(f).is_none()));
+            functions.extend(b.data_fns());
+            statics.extend(b.data_statics());
         }
         for f in &missing {
             self.functions.remove(f);
@@ -561,7 +567,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let mut key = Vec::with_capacity(b.code.len() + 64);
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            key.extend_from_slice(format!("{:?}", acg::clif_sig(sig)).as_bytes());
+            sig_key(&acg::clif_sig(sig), &mut key);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);
@@ -682,6 +688,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 todo.push(c);
             }
         }
+        todo.extend(blobs[u].data_statics());
     }
     // (an executable always emits the unwrap location that the dependency crates use)
     if ctx.lib.is_none() && !ctx.deps.is_empty() {
@@ -772,9 +779,22 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
+        // (the vtables are named after the data, as they were, but where data points to one)
+        let mut vt_names: Vec<String> = match blob.data_syms.iter().any(|r| matches!(r.2, DataSym::Vtable(_))) {
+            true => blob.vtables.iter().map(|vt| vtable_name(vt, &mut datas)).collect(),
+            false => vec![],
+        };
         for (k, d) in blob.datas.iter().enumerate() {
-            // (data pointing to data: what it points to is before it, so it has its name)
-            let rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            // (data pointing to data: what it points to is before it, so it has its name. And to fns, statics and
+            // vtables, by theirs)
+            let mut rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            rs.extend(blob.data_syms.iter().filter(|r| r.0 as usize == k).map(|r| {
+                (r.1, match r.2 {
+                    DataSym::Func(f) => fname(f),
+                    DataSym::Static(c) => static_name(c),
+                    DataSym::Vtable(v) => vt_names[v as usize].clone(),
+                })
+            }));
             if rs.is_empty() {
                 data_names.push(anon_data(d, &mut datas));
                 continue;
@@ -786,7 +806,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             });
             data_names.push(n.clone());
         }
-        let vt_names: Vec<String> = blob.vtables.iter().map(|vt| vtable_name(vt, &mut datas)).collect();
+        if vt_names.is_empty() {
+            vt_names = blob.vtables.iter().map(|vt| vtable_name(vt, &mut datas)).collect();
+        }
         let relocs: Vec<Reloc> = blob
             .relocs
             .iter()
@@ -933,9 +955,33 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     }
 }
 
+/// A signature's part of a fold key: the number of its parameters and a byte for each one's type, then its results'
+/// alike. (It was the signature's Debug text, which took 8% of the instructions of the traits bench's edit build)
+fn sig_key(sig: &acg::clif::Signature, key: &mut Vec<u8>) {
+    use crate::ir::{Type, VBits};
+    let byte = |t: Type| match t {
+        Type::I8 => 0u8,
+        Type::I16 => 1,
+        Type::I32 => 2,
+        Type::I64 => 3,
+        Type::I128 => 4,
+        Type::F32 => 5,
+        Type::F64 => 6,
+        Type::Vec(VBits::B128) => 7,
+        Type::Vec(VBits::B256) => 8,
+        Type::Vec(VBits::B512) => 9,
+    };
+    for part in [&sig.params, &sig.returns] {
+        key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        key.extend(part.iter().map(|p| byte(p.value_type)));
+    }
+}
+
 /// ICF's key of the anonymous data k of b: its bytes after their length, then the number of pointers in it and, for
-/// each, its offset and the key of the data it points to (which is before it: the recursion ends). Each part says
-/// how long it is, so no two contents share a key
+/// each, its offset and the key of the data it points to (which is before it: the recursion ends), then the number
+/// of other pointers in it and, for each, its offset, its kind, and the fn or the static (as it is named: two tables
+/// of fns that fold together keep their functions apart) or the vtable's slots after their number. Each part says how
+/// long it is, so no two contents share a key
 fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
     let bytes = &b.datas[k as usize];
     key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -945,6 +991,29 @@ fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
     for &(_, o, t) in b.data_relocs.iter().filter(|r| r.0 == k) {
         key.extend_from_slice(&o.to_le_bytes());
         data_key(b, t, key);
+    }
+    let n = b.data_syms.iter().filter(|r| r.0 == k).count();
+    key.extend_from_slice(&(n as u32).to_le_bytes());
+    for &(_, o, t) in b.data_syms.iter().filter(|r| r.0 == k) {
+        key.extend_from_slice(&o.to_le_bytes());
+        match t {
+            DataSym::Func(f) => {
+                key.push(0);
+                key.extend_from_slice(&f.to_le_bytes());
+            }
+            DataSym::Static(c) => {
+                key.push(1);
+                key.extend_from_slice(&c.to_le_bytes());
+            }
+            DataSym::Vtable(v) => {
+                key.push(2);
+                let slots = &b.vtables[v as usize];
+                key.extend_from_slice(&(slots.len() as u32).to_le_bytes());
+                for f in slots {
+                    key.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
     }
 }
 
@@ -984,6 +1053,43 @@ mod data_key_tests {
         // (the same contents in another order of the list: one key)
         let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
         assert_eq!(k1, key(&reordered, 2));
+    }
+
+    /// Signatures that differ in a type, or in which side a type is on, have keys of their own
+    #[test]
+    fn a_signature_key_tells_parameters_from_results() {
+        use crate::acg::clif::{AbiParam, Signature, types};
+        let k = |params: &[crate::ir::Type], returns: &[crate::ir::Type]| {
+            let mut key = vec![];
+            sig_key(&Signature { params: params.iter().map(|&t| AbiParam::new(t)).collect(), returns: returns.iter().map(|&t| AbiParam::new(t)).collect() }, &mut key);
+            key
+        };
+        let all = [types::I8, types::I16, types::I32, types::I64, types::I128, types::F32, types::F64, types::V128, crate::ir::Type::Vec(crate::ir::VBits::B256), crate::ir::Type::Vec(crate::ir::VBits::B512)];
+        let mut keys: Vec<Vec<u8>> = all.iter().map(|&t| k(&[t], &[])).collect();
+        keys.extend(all.iter().map(|&t| k(&[], &[t])));
+        keys.extend([k(&[], &[]), k(&[types::I64, types::I64], &[]), k(&[types::I64], &[types::I64]), k(&[], &[types::I64, types::I64])]);
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
+
+    /// Data that differ only in the fn, static or vtable they name, or in its kind, have keys of their own
+    #[test]
+    fn what_data_names_is_in_its_key() {
+        let with = |syms: Vec<(u32, u32, DataSym)>, vtables: Vec<Vec<u32>>| Blob { datas: vec![vec![0; 16]], data_syms: syms, vtables, ..acg::Compiled::empty_blob() };
+        let plain = key(&with(vec![], vec![]), 0);
+        let f3 = key(&with(vec![(0, 0, DataSym::Func(3))], vec![]), 0);
+        assert_ne!(plain, f3);
+        assert_ne!(f3, key(&with(vec![(0, 0, DataSym::Func(4))], vec![]), 0));
+        assert_ne!(f3, key(&with(vec![(0, 8, DataSym::Func(3))], vec![]), 0));
+        // (the same number as a fn, a static and a vtable's index)
+        let s3 = key(&with(vec![(0, 0, DataSym::Static(3))], vec![]), 0);
+        let v0 = key(&with(vec![(0, 0, DataSym::Vtable(0))], vec![vec![3]]), 0);
+        assert!(f3 != s3 && f3 != v0 && s3 != v0);
+        // (a vtable is its slots, whatever its index in the blob)
+        assert_eq!(v0, key(&with(vec![(0, 0, DataSym::Vtable(1))], vec![vec![9], vec![3]]), 0));
+        assert_ne!(v0, key(&with(vec![(0, 0, DataSym::Vtable(0))], vec![vec![3, 4]]), 0));
     }
 }
 
