@@ -5285,6 +5285,7 @@ impl Program {
             // (the operators core implements for integers: `T: Add<Output = T>` with T = i32)
             t if t.is_int() && (NUM_OPS.contains(&tr) || INT_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString")) => true,
             Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor")) => true,
+            Ty::Unit if tr == "Debug" => true,
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
                 matches!(
                     tr,
