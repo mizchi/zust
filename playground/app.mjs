@@ -1,4 +1,5 @@
 import { createRustEditor } from "./editor.mjs";
+import { examples } from "./examples.mjs";
 
 const source = document.querySelector("#source");
 const example = document.querySelector("#example");
@@ -7,23 +8,7 @@ const stop = document.querySelector("#stop");
 const status = document.querySelector("#status");
 const stdout = document.querySelector("#stdout");
 const stderr = document.querySelector("#stderr");
-const examples = {
-  hello: `fn main() {
-    println!("Hello from zust!");
-}`,
-  collections: `fn main() {
-    let mut squares = Vec::new();
-    for n in 1..=5 {
-        squares.push(n * n);
-    }
-    println!("{:?}", squares);
-}`,
-  error: `fn main() {
-    let count: u32 = true;
-    println!("{}", count);
-}`,
-};
-const editor = createRustEditor(source, examples.hello, document.querySelector("#diagnostics"), runProgram);
+const editor = createRustEditor(source, examples.routes, document.querySelector("#diagnostics"), runProgram);
 
 let compiler;
 let runner;
