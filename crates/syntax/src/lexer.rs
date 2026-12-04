@@ -8124,12 +8124,10 @@ fn in_macro_args(s: &[u8], p: usize) -> bool {
 /// The Rust lexer permits at most 255 hashes on either end of a raw string.
 pub fn raw_string_delimiter_error(src: &str, edition: u16) -> Option<String> {
     const MAX_HASHES: usize = 255;
-    if !src.contains(concat!(
-        "################################################################",
-        "################################################################",
-        "################################################################",
-        "################################################################",
-    )) {
+    // Every run of 256 hashes covers a complete 128-byte chunk. Tokenize only files
+    // that can contain such a run.
+    const HASH_CHUNK: [u8; 128] = [b'#'; 128];
+    if !src.as_bytes().chunks_exact(HASH_CHUNK.len()).any(|chunk| chunk == HASH_CHUNK) {
         return None;
     }
     for (kind, start, end) in tokenize(src.as_bytes()) {
