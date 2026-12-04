@@ -6413,6 +6413,76 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     let inner: Vec<(&str, &str)> = inner_at.iter().map(|&(_, n, inp)| (n, inp)).collect();
     // (`#![crate_type = "proc-macro"]`)
     let proc_macro_crate = inner.iter().any(|&(n, inp)| n == "crate_type" && crate::cfg::blank_comments(inp).trim().strip_prefix('=').and_then(str_value).is_some_and(|v| v == "proc-macro"));
+    fn proc_macro_export_error(src: &str) -> Option<String> {
+        let at = |offset: usize, message: &str| {
+            let before = &src[..offset];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+            format!("{line}:{column}: {message}")
+        };
+        let mut modules = vec![(0, src)];
+        while let Some((base, module)) = modules.pop() {
+            let Ok(items) = lexer::split(module) else { continue };
+            for item in items {
+                if !matches!(item.kind, ItemKind::Normal | ItemKind::TraitHeader) {
+                    continue;
+                }
+                let text = &module[item.start..item.end];
+                let attrs = leading(text);
+                let decl = crate::cfg::trim_trivia(&text[leading_attrs(text).len()..]);
+                let offset = base + item.end - decl.len();
+                let public = after_word(decl, "pub").map(crate::cfg::trim_trivia);
+                let macro_kind = attrs.iter().find_map(|&(_, name, _)| match name {
+                    "proc_macro" => Some((1, "function-like")),
+                    "proc_macro_derive" => Some((1, "derive")),
+                    "proc_macro_attribute" => Some((2, "attribute")),
+                    _ => None,
+                });
+                if base == 0 && public.is_some_and(|rest| !rest.starts_with('(')) && macro_kind.is_none() {
+                    return Some(at(offset, "`proc-macro` crate types currently cannot export any items other than functions tagged with `#[proc_macro]`, `#[proc_macro_derive]`, or `#[proc_macro_attribute]`"));
+                }
+                if let Some((arity, kind)) = macro_kind
+                    && let Ok(file) = crate::parse::parse_file(text)
+                    && let Some(crate::parse::ItemKind::Fn(sig, _)) = file.items.first().map(|item| &item.kind)
+                    && (sig.params.len() != arity || sig.recv.is_some() || sig.quals.iter().any(|q| {
+                        matches!(q.as_str(), "unsafe" | "async") || q.strip_prefix("extern ").is_some_and(|abi| str_value(abi).as_deref() != Some("Rust"))
+                    }))
+                {
+                    return Some(at(offset, &format!("{kind} proc macro has incorrect signature")));
+                }
+                let unqualified = public.map_or(decl, |rest| {
+                    if let Some(restricted) = rest.strip_prefix('(') {
+                        restricted.split_once(')').map_or(rest, |(_, tail)| crate::cfg::trim_trivia(tail))
+                    } else {
+                        rest
+                    }
+                });
+                if after_word(unqualified, "macro_rules").is_some() && attrs.iter().any(|&(_, name, _)| name == "macro_export") {
+                    return Some(at(offset, "cannot export macro_rules! macros from a `proc-macro` crate type currently"));
+                }
+                if after_word(unqualified, "mod").is_some() && unqualified.ends_with('}')
+                    && let Some(open) = unqualified.find('{')
+                {
+                    let start = base + item.end - unqualified.len() + open + 1;
+                    modules.push((start, &unqualified[open + 1..unqualified.len() - 1]));
+                }
+            }
+        }
+        None
+    }
+    if proc_macro_crate {
+        let mixed = inner.iter().any(|&(name, input)| {
+            name == "crate_type" && crate::cfg::blank_comments(input).trim().strip_prefix('=').and_then(str_value)
+                .is_some_and(|value| matches!(value.as_str(), "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"))
+        });
+        if mixed {
+            return Some("cannot mix `proc-macro` crate type with others".into());
+        }
+        let configured = crate::cfg::strip(src0, cfg);
+        if let Some(error) = proc_macro_export_error(configured.as_deref().unwrap_or(src0)) {
+            return Some(error);
+        }
+    }
     let lint_level = |n, inp: &str, names: &[&str]| {
         if !matches!(n, "deny" | "forbid" | "warn" | "allow" | "expect") {
             return None;
