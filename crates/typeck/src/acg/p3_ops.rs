@@ -593,6 +593,11 @@ impl Cx<'_> {
         };
         // (string / byte string literals keep their own type (`v == b"crate"`: v's Vec<u8> is not the expected type))
         let lit_str = matches!(strip_paren(right), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::ByteStr(_) | Lit::Str(_))));
+        let rhint = match (op, lt) {
+            ("==" | "!=", Ty::Ref(_, Ty::Array(element, _))) => self.peek(right)
+                .filter(|t| matches!(t, Ty::Ref(_, Ty::Slice(rhs)) if element == rhs)).or(rhint),
+            _ => rhint,
+        };
         let rhint = if lit_str && matches!(self.strip_refs(lt), Ty::Struct(_)) { None } else { rhint.or(Some(lt)) };
         let (r, rt) = self.operand(right, rhint, cmp).map_err(|m| self.int_float_op(e, right, m))?;
         let Some(r) = r else {
@@ -822,6 +827,23 @@ impl Cx<'_> {
             // not called)
             if self.ph_cmp_bound(lt, rt, "PartialEq") {
                 return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
+            }
+            // An array reference and a slice reference compare the lengths and elements.
+            let slice = match (lt, rt) {
+                (Ty::Ref(_, Ty::Array(a, n)), Ty::Ref(_, Ty::Slice(b))) if a == b => {
+                    l = self.make_fat(l, *n as i64);
+                    Some(Ty::Ref(false, intern(Ty::Slice(a))))
+                }
+                (Ty::Ref(_, Ty::Slice(a)), Ty::Ref(_, Ty::Array(b, n))) if a == b => {
+                    r = self.make_fat(r, *n as i64);
+                    Some(Ty::Ref(false, intern(Ty::Slice(a))))
+                }
+                _ => None,
+            };
+            if let Some(t) = slice {
+                let equal = self.eq_at(l, r, t, SP)?;
+                let v = if op == "!=" { self.b.ins().bxor_imm_u(equal, 1) } else { equal };
+                return Ok((Some(v), Ty::Bool));
             }
         }
         // `&a == &b` (a, b structs and so on): peel the references and compare the contents
