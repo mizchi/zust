@@ -8,6 +8,11 @@ const stop = document.querySelector("#stop");
 const status = document.querySelector("#status");
 const stdout = document.querySelector("#stdout");
 const stderr = document.querySelector("#stderr");
+const wasmArtifact = document.querySelector("#wasm-artifact");
+const wasmSize = document.querySelector("#wasm-size");
+const wasmDownload = document.querySelector("#wasm-download");
+const wasmPreviewLabel = document.querySelector("#wasm-preview-label");
+const wasmPreview = document.querySelector("#wasm-preview");
 const editor = createRustEditor(source, examples[example.value], document.querySelector("#diagnostics"), runProgram);
 
 let compiler;
@@ -34,6 +39,29 @@ function cancel(message) {
   finish(message);
 }
 
+function clearWasmArtifact() {
+  const url = wasmDownload.getAttribute("href");
+  if (url) URL.revokeObjectURL(url);
+  wasmDownload.removeAttribute("href");
+  wasmArtifact.hidden = true;
+}
+
+function showWasmArtifact(wasm) {
+  const preview = new Uint8Array(wasm, 0, Math.min(256, wasm.byteLength));
+  const lines = [];
+  for (let offset = 0; offset < preview.length; offset += 16) {
+    const address = offset.toString(16).padStart(4, "0");
+    const hex = Array.from(preview.subarray(offset, offset + 16), byte => byte.toString(16).padStart(2, "0"));
+    lines.push(`${address}  ${hex.join(" ")}`);
+  }
+  wasmSize.textContent = `${wasm.byteLength.toLocaleString()} bytes`;
+  wasmPreviewLabel.textContent = preview.length < wasm.byteLength ? `Hex preview (first ${preview.length} bytes)` : "Hex preview";
+  wasmPreview.textContent = lines.join("\n");
+  // Capture the bytes before transferring the buffer to the execution worker.
+  wasmDownload.href = URL.createObjectURL(new Blob([wasm], { type: "application/wasm" }));
+  wasmArtifact.hidden = false;
+}
+
 function runProgram() {
   if (run.disabled) return;
   run.disabled = true;
@@ -42,6 +70,7 @@ function runProgram() {
   stdout.textContent = "";
   stderr.textContent = "";
   stderr.hidden = true;
+  clearWasmArtifact();
   compiler ??= new Worker(new URL("./compiler-worker.mjs", import.meta.url), { type: "module" });
   compiler.onerror = (event) => {
     compiler.terminate();
@@ -54,6 +83,7 @@ function runProgram() {
       finish("Compile error", { stderr: data.diagnostic });
       return;
     }
+    showWasmArtifact(data.wasm);
     status.textContent = "Running…";
     runner = new Worker(new URL("./run-worker.mjs", import.meta.url), { type: "module" });
     runner.onerror = (event) => finish("Runtime error", { stderr: event.message });
