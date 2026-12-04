@@ -5433,6 +5433,7 @@ check-pass	modules/pub-use-module-alias-5950.rs
 compile-fail	modules/special_module_name.rs
 run-pass	modules/special_module_name_ignore.rs
 compile-fail	modules/super-at-crate-root.rs
+run-pass	modules/use-keyword-reexport-type-alias.rs
 run-pass	modules/use-statement-duplicate-check-7663.rs
 compile-fail	moves/arc-consumed-in-looped-closure.rs
 compile-fail	moves/borrow-closures-instead-of-move.rs
