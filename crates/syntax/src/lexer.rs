@@ -5785,6 +5785,8 @@ fn rename_module_collisions_pass(
     for d in &defs {
         if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.clone()))
             && (in_crate(d.1) || colliding(&d.0)
+                // Flatten a qualified alias to its declaration even where another alias shadows its name.
+                || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
                 || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
         {
@@ -5795,17 +5797,10 @@ fn rename_module_collisions_pass(
     }
     // (ぶつかる名前も `use .. as X` の別名もなければ何もしない) (nor a `use` of std's that std_shadows names, or of
     // slice's `from_ref` / `from_mut`, whose name is its path: renames_std, asked only then)
-    let mut module_consts = LSet::default();
-    let mut module_aliases = LSet::default();
-    for d in defs.iter().filter(|d| d.1 != usize::MAX) {
-        if is_id(d.2 - 1, b"const") {
-            module_consts.insert((d.1, d.0.as_slice()));
-        } else if is_id(d.2 - 1, b"type") {
-            module_aliases.insert((d.1, d.0.as_slice()));
-        }
-    }
+    let module_consts: LSet<_> = defs.iter().filter(|d| d.1 != usize::MAX && is_id(d.2 - 1, b"const"))
+        .map(|d| (d.1, d.0.as_slice())).collect();
     if renamed.is_empty() && !variant_aliases && !src.contains(" as ")
-        && !(std_renames || renames_std(src) || (!module_aliases.is_empty() || !module_consts.is_empty()) && src.contains("::"))
+        && !(std_renames || renames_std(src) || !module_consts.is_empty() && src.contains("::"))
     {
         return None;
     }
@@ -7347,14 +7342,6 @@ fn rename_module_collisions_pass(
                     if let Some(nn) = names.lookup_from(sc, m, &segs[cut], w) {
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
-                        done = true;
-                    } else if cut + 2 == segs.len() && !module_aliases.is_empty()
-                        && alias_item(&segs[cut + 1])
-                        && let GlobHit::Own(owner) = names.item_at(sc, m, &segs[cut], NS_TYPE)
-                        && module_aliases.contains(&(owner, segs[cut].as_slice()))
-                    {
-                        // The module really defines or re-exports this alias. Rewrite its path before flattening.
-                        repl.push((start, k + 3 * cut, segs[cut].clone()));
                         done = true;
                     } else if libc_crate == Some(m) && cut + 2 == segs.len()
                         && segs[cut].starts_with(b"c_") && alias_item(&segs[cut + 1])

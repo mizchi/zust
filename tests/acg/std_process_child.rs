@@ -52,7 +52,7 @@ fn main() {
 
     // a file as a stream
     let path = std::env::temp_dir().join(format!("zust_proc_{}.txt", std::process::id()));
-    let f = File::create(&path).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
     let st = Command::new("echo").arg("to a file").stdout(Stdio::from(f)).status().unwrap();
     println!("{} {:?}", st.success(), std::fs::read_to_string(&path).unwrap());
     let f = File::open(&path).unwrap();
@@ -81,8 +81,17 @@ fn main() {
     println!("{:?}", String::from_utf8_lossy(&out.stdout));
     let mut c = Command::new("sh");
     c.arg("-c").arg("pwd");
+    unsafe extern "C" {
+        fn chdir(path: *const u8) -> i32;
+    }
     unsafe {
-        c.pre_exec(|| std::env::set_current_dir("/tmp"));
+        c.pre_exec(|| {
+            if chdir(b"/tmp\0".as_ptr()) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
     }
     let out = c.output().unwrap();
     println!("{:?}", String::from_utf8_lossy(&out.stdout));

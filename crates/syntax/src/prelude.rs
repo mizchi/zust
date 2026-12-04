@@ -1662,6 +1662,27 @@ fn box_of_slice_or_str(src: &str) -> bool {
     })
 }
 
+/// Whether the source refers to the standard environment module, including in a use tree.
+fn mentions_std_env(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let is = |i, kind, text: &[u8]| tokens.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
+    for i in 0..tokens.len() {
+        if is(i, 0, b"std") && is(i + 1, 1, b":") && is(i + 2, 1, b":") && is(i + 3, 0, b"env") {
+            return true;
+        }
+        if is(i, 0, b"use") {
+            let end = (i + 1..tokens.len()).find(|&k| is(k, 1, b";")).unwrap_or(tokens.len());
+            let mut imports = vec![];
+            crate::lexer::use_walk(&tokens, bytes, i + 1, end, vec![], &mut imports);
+            if imports.iter().any(|(path, _)| path.len() >= 2 && path[0] == b"std" && path[1] == b"env") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -3280,7 +3301,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
                     // brings neither function)
                     Some("current_dir" | "set_current_dir") => *env_text.get_or_insert_with(|| {
-                        ["std::env", "{env", ",env", " env,", " env}", " env\n", "env::{self", "env::self"].iter().any(|t| sc.has(t))
+                        sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
                     Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => *layout_text.get_or_insert_with(|| sc.has("Layout")),
                     _ => true,
@@ -3793,7 +3814,7 @@ fn process_child_types_come_only_by_use() {
     assert!(!out.contains("fn __core_current_dir"));
     let out = picked("use std::process::Command; fn main() { let _ = Command::new(\"true\").current_dir(\"/\").status(); }");
     assert!(!out.contains("fn __core_current_dir") && out.contains("pub fn current_dir<"));
-    for src in ["use std::env; fn main() { let _ = env::current_dir(); }", "use std::{fs, env}; fn main() { let _ = env::current_dir(); }", "use std::{\n    env,\n    fs,\n};\nfn main() { let _ = env::current_dir(); }"] {
+    for src in ["use std::env; fn main() { let _ = env::current_dir(); }", "use std::{fs, env}; fn main() { let _ = env::current_dir(); }", "use std::{ env }; fn main() { let _ = env::current_dir(); }", "use std::{\n    env,\n    fs,\n};\nfn main() { let _ = env::current_dir(); }"] {
         assert!(picked(src).contains("fn __core_current_dir"), "{src}");
     }
     let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
