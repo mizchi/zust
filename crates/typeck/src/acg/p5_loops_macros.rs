@@ -2652,7 +2652,14 @@ impl Cx<'_> {
             if cargs.len() != 2 {
                 return err(SP, format!("`{name}` takes 2 arguments"));
             }
-            let (pv, pt) = self.expr(&cargs[0], None)?;
+            // (the pointer's pointee from the slice expected, `from_raw_parts_mut(ptr as *mut _, len)` where a `&mut
+            // [MaybeUninit<u8>]` is (bytes' UninitSlice): the cast's `_` is the element, not the source's pointee)
+            let want = match expected {
+                Some(Ty::Ref(_, Ty::Slice(e)) | Ty::Ptr(_, Ty::Slice(e))) if !self.prog.has_param(**e) && !has_hole(self.prog, **e) => Some(Ty::Ptr(name.ends_with("_mut"), *e)),
+                _ => None,
+            };
+            let hole_ptr = matches!(strip_paren(&cargs[0]), Expr::Cast(_, t) if matches!(&**t, crate::parse::Ty::Ptr(_, i) if matches!(**i, crate::parse::Ty::Infer)));
+            let (pv, pt) = self.expr(&cargs[0], want.filter(|_| hole_ptr))?;
             let Ty::Ptr(_, e) = pt else {
                 return err(SP, "expected a raw pointer");
             };

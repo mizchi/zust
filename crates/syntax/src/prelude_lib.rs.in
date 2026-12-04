@@ -18242,6 +18242,46 @@ impl<T> VecDeque<T> {
             self.push_back(x);
         }
     }
+    // (`d.drain(a..b)`: the range's elements, front to back, taken out of the deque now; the deque is borrowed
+    // while the Drain lives, so no one sees it before std would have taken them out)
+    pub fn drain<R: RangeBounds<usize>>(&mut self, r: R) -> DqIntoIter<T> {
+        let n = self.len;
+        let lo = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
+        }
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
+        }
+        let mut head = VecDeque::new();
+        let mut out = VecDeque::new();
+        let mut i = 0;
+        while i < hi {
+            if let Some(x) = self.pop_front() {
+                if i < lo {
+                    head.push_back(x);
+                } else {
+                    out.push_back(x);
+                }
+            }
+            i += 1;
+        }
+        while let Some(x) = head.pop_back() {
+            self.push_front(x);
+        }
+        DqIntoIter { d: out }
+    }
     // (the elements past n, first to last, as std's)
     pub fn truncate(&mut self, n: usize) {
         let old = self.len;

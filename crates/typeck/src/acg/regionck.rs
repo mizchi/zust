@@ -2710,7 +2710,24 @@ impl Cx<'_> {
                 me.univ.push((v, "'_".to_string()));
                 v
             };
-            let tr = rg.instantiate(prog, t, codes(i), &lts, &targs, &mut el);
+            let mut tr = rg.instantiate(prog, t, codes(i), &lts, &targs, &mut el);
+            // (a receiver of an impl whose self type has regions its header does not name (`impl<T: Buf> Buf for &mut
+            // T`, whose `&'b self` is `&'b &'_ mut T`): `Self` is the receiver type's innermost, so its regions are
+            // the last ones, each one of the impl's unnamed)
+            if let (None, 0, true, Some(c)) = (&tr, i, gsig.has_self, codes(i)) {
+                if rs.is_some_and(|r| r.self_slots.is_empty()) && !c.is_empty() && !c.contains(&R_UNKNOWN) {
+                    let u0 = rg.univ.len();
+                    let mut padded = c.to_vec();
+                    for _ in 0..4 {
+                        padded.push(R_ELIDED);
+                        tr = rg.instantiate(prog, t, Some(&padded), &lts, &targs, &mut el);
+                        if tr.is_some() {
+                            break;
+                        }
+                        rg.univ.truncate(u0);
+                    }
+                }
+            }
             if let Some(tr) = &tr {
                 inputs.extend(tr.iter().copied().filter(|&v| v != STATIC && rg.univ.iter().any(|u| u.0 == v)));
             }

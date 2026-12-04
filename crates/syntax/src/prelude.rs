@@ -2498,6 +2498,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("drain") {
         need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
     }
+    // (VecDeque::drain takes any range of usize, as a value: a Vec's or a String's is lowered by its bounds)
+    if need.contains("drain") && need.contains("VecDeque") {
+        need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
+    }
     // (String::replace_range takes any range of usize)
     if need.contains("replace_range") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);

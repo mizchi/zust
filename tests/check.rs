@@ -5975,3 +5975,49 @@ fn an_explicit_crate_forbid_applies_to_active_item_lint_levels() {
         assert!(errors.is_empty(), "{errors:?}");
     }
 }
+
+/// A method of an impl for a reference (`impl<T: Buf> Buf for &mut T`): its `&'b self` is `&'b &'_ mut T`, so `T: 'b`
+/// holds in the body (bytes' forwarding `chunks_vectored`), and a real region error there is still reported
+#[test]
+fn receiver_of_an_impl_for_a_reference_implies_its_parameter_outlives() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let head = r#"trait Buf {
+    fn chunk(&self) -> &[u8];
+    fn chunks<'a>(&'a self, dst: &mut [&'a [u8]]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        dst[0] = self.chunk();
+        1
+    }
+    fn pick<'a, 'b>(&'a self, other: &'b u8) -> &'a u8;
+}
+"#;
+    let forwarding = |receiver: &str, body: &str| {
+        format!(
+            "{head}impl<T: Buf + ?Sized> Buf for {receiver} {{
+    fn chunk(&self) -> &[u8] {{
+        (**self).chunk()
+    }}
+    fn chunks<'b>(&'b self, dst: &mut [&'b [u8]]) -> usize {{
+        (**self).chunks(dst)
+    }}
+    fn pick<'a, 'b>(&'a self, other: &'b u8) -> &'a u8 {{
+        {body}
+    }}
+}}
+fn main() {{}}
+"
+        )
+    };
+    for receiver in ["&mut T", "&T", "Box<T>", "&mut &T"] {
+        let body = if receiver == "&mut &T" { "(***self).pick(other)" } else { "(**self).pick(other)" };
+        let source = forwarding(receiver, body).replace("(**self).ch", if receiver == "&mut &T" { "(***self).ch" } else { "(**self).ch" });
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{receiver}: {errors:?}");
+    }
+    for receiver in ["&mut T", "Box<T>"] {
+        let errors = check(&forwarding(receiver, "other"));
+        assert!(errors.iter().any(|d| d.line == 20 && d.msg.contains("lifetime may not live long enough")), "{receiver}: {errors:?}");
+    }
+}

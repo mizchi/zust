@@ -5664,10 +5664,75 @@ impl Cx<'_> {
 
     /// A call `f(x)` of a value that is not a function: a closure (or a reference to one) or `&dyn Fn`
     pub(crate) fn call_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        // (a callee behind std's Rc / Arc, `action(info)` with `action: &Arc<dyn Fn(&Info) + Send + Sync>`
+        // (signal-hook-registry's): the call derefs to what is called, as rustc's does)
+        if let Expr::Call(func, cargs) = c {
+            if let Some(f) = self.rc_callee(func) {
+                let call = self.keep_expr(Expr::Call(Box::new(f), cargs.clone()));
+                return self.call_value(call, expected);
+            }
+        }
         let t0 = self.bk.call_temps.len();
         let r = self.call_value_inner(c, expected);
         self.bk_call_temps_end(t0);
         r
+    }
+
+    /// The callee of a call through std's Rc / Arc (behind references too) with the derefs written: `(&**f)` for a
+    /// trait object of a `Fn` trait, `(**f)` for a closure, a fn pointer, or a Box or another Rc / Arc of one. None
+    /// when func is not one, or what it points to is not called
+    fn rc_callee(&self, func: &Expr) -> Option<Expr> {
+        let rc_arg = |t: Ty| match t {
+            Ty::Struct(sid) => {
+                let base = self.prog.base_of(sid);
+                let std = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                (std && matches!(self.prog.structs[base as usize].name.as_str(), "Rc" | "Arc")).then(|| self.prog.structs[sid as usize].args.first().copied()).flatten()
+            }
+            _ => None,
+        };
+        // (a path that names no local is an item: a function, a constructor)
+        if let Expr::Path(_, p) = strip_paren(func) {
+            if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none() {
+                return None;
+            }
+        }
+        let mut t = self.peek(func)?;
+        // (the deref written, `(*f)(x)` with `f: Rc<dyn Fn(X)>`: the trait object's place, called by its reference)
+        if let (Ty::Dyn(s), Expr::Unary(op, ..)) = (t, strip_paren(func)) {
+            return (op == "*" && crate::ast_summary::parse_fn_bound(s).is_some()).then(|| Expr::Paren(Box::new(Expr::Ref(false, Box::new(func.clone())))));
+        }
+        let mut derefs = 1;
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+            derefs += 1;
+        }
+        let inner = rc_arg(t)?;
+        // (what the pointer holds is called: through a Box, a reference or another Rc / Arc of it)
+        let mut x = inner;
+        for _ in 0..8 {
+            x = match x {
+                Ty::Ref(_, i) | Ty::Box(i) => *i,
+                t => match rc_arg(t) {
+                    Some(a) => a,
+                    None => break,
+                },
+            };
+        }
+        let called = match x {
+            Ty::Fn(_) => true,
+            Ty::Dyn(s) => crate::ast_summary::parse_fn_bound(s).is_some(),
+            Ty::Struct(sid) => self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)),
+            _ => false,
+        };
+        if !called {
+            return None;
+        }
+        let sp = crate::parse::Span { start: expr_start(func), at: expr_start(func) };
+        let mut e = func.clone();
+        for _ in 0..derefs {
+            e = Expr::Unary("*".into(), Box::new(e), sp);
+        }
+        Some(if matches!(inner, Ty::Dyn(_)) { Expr::Paren(Box::new(Expr::Ref(false, Box::new(e)))) } else { Expr::Paren(Box::new(e)) })
     }
 
     pub(crate) fn opaque_once_expr(&self, expr: &Expr) -> bool {
