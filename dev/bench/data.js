@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796375455862,
+  "lastUpdate": 1796375460915,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -267251,6 +267251,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1fdcb31119ad208ce63157196065651c62dc57f4"
         },
         "date": 1796374921605,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 87.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2099,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1636,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 79.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5886,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c4ef029f07fda318bbb098937f44566eb4c93d0a",
+          "message": "Evaluate associated const function bodies in static initializers (#794)\n\nPreserve parameter widths and support local array construction when a nongeneric inherent const function supplies a static struct.",
+          "timestamp": "2026-12-04T18:02:54+09:00",
+          "tree_id": "94589f9befc59e665ad732a02535d4f591bd6fd4",
+          "url": "https://github.com/mizchi/zust/commit/c4ef029f07fda318bbb098937f44566eb4c93d0a"
+        },
+        "date": 1796375459999,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
