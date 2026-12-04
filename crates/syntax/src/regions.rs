@@ -355,8 +355,10 @@ pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
     }
     fn path_ok(p: &crate::parse::Path, depth: u32) -> bool {
         p.segs.iter().all(|s| {
-            s.fn_args.is_none()
-                && s.args.iter().all(|a| match a {
+            s.fn_args.as_ref().is_none_or(|(params, ret)| {
+                params.iter().all(|t| ty_ok(t, depth + 1))
+                    && ret.as_deref().is_none_or(|t| ty_ok(t, depth + 1))
+            }) && s.args.iter().all(|a| match a {
                     GArg::Lifetime(_) => false,
                     GArg::Ty(t) | GArg::Bind(_, t) => ty_ok(t, depth + 1),
                     GArg::Const(_) => true,
