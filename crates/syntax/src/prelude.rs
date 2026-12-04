@@ -3165,6 +3165,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_panic_fmt");
     }
     let mut dur_ops = false;
+    let mut nonnull_from = false;
     let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
@@ -3282,6 +3283,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
+        }
+        // (NonNull's `impl From<&T>`: the trait's declaration, where NonNull comes only now, by another prelude
+        // item's body (VecDeque's `as_slices`), and a `from` is wanted by a third's (a pointer's `{:?}`). It was
+        // "cannot find trait `From`")
+        if !nonnull_from && need.contains("NonNull") {
+            nonnull_from = true;
+            if !op_impls.contains(&"From") {
+                changed = true;
+                op_impls.push("From");
+            }
         }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;

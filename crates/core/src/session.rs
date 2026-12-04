@@ -20273,6 +20273,9 @@ fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String,
                 let abs = (it.start + i).min(src.len());
                 (it.line + text[..i].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |n| n + 1) + 1)
             }
+            // (`<T as Outer<'b>>::Ty<dyn Inner + 'b>`: the qualified form names the trait's lifetime itself, and is the
+            // same application in a summary as the shorthand is)
+            None if text.contains(&format!("<{x} as ")) => continue,
             None => (it.line, 1),
         };
         return Some(format!("{line}:{col}: cannot use the associated type of a trait with uninferred generic parameters: `{x}::{a}` is of a bound whose binder's lifetimes are not known here (E0212)"));
