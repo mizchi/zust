@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796421634216,
+  "lastUpdate": 1796421639945,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -283966,6 +283966,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1638,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5933,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9a6e6630b6eb13e84ccd35af46d63dd098b3cf52",
+          "message": "Support prefix ranges as values (#837)\n\n* Support prefix ranges as values\n\n* Exercise range type selection through the prelude\n\n* Skip prelude range and Ref scans on unrelated source\n\n* Reuse prelude source checks across related helpers\n\n* Select prefix ranges through borrows, comments, and Debug bounds\n\n* Avoid scanning the upper side of infix ranges\n\n* Select open range Debug impls independently of bounded ranges",
+          "timestamp": "2026-12-05T06:49:40+09:00",
+          "tree_id": "5e931e017a15c9855fef37cef6df3188bb383f6d",
+          "url": "https://github.com/mizchi/zust/commit/9a6e6630b6eb13e84ccd35af46d63dd098b3cf52"
+        },
+        "date": 1796421638984,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 88.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2126,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1639,
             "unit": "tests"
           },
           {
