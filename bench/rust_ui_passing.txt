@@ -3406,6 +3406,7 @@ compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
 check-pass	generic-associated-types/bugs/issue-80626.rs
 check-pass	generic-associated-types/bugs/issue-88460.rs
 compile-fail	generic-associated-types/collectivity-regression.rs
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-2.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
