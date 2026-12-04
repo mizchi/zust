@@ -1,0 +1,1 @@
+3:5: cannot cast thin pointer `*const Holder<[u8; 2]>` to wide pointer `*mut Holder<[u8]>` (E0607)
