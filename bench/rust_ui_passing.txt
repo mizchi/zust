@@ -340,6 +340,7 @@ run-pass	associated-types/issue-18655.rs
 check-pass	associated-types/issue-19081.rs
 check-pass	associated-types/issue-19129-1.rs
 check-pass	associated-types/issue-19129-2.rs
+compile-fail	associated-types/issue-20005.rs
 check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
@@ -9433,6 +9434,7 @@ run-pass	unsized/nonnull-unsized-slice.rs
 compile-fail	unsized/param-mentioned-by-different-field.rs
 compile-fail	unsized/relaxed-bounds-invalid-places.rs
 compile-fail	unsized/thin-ptr-to-unsized-projection.rs
+compile-fail	unsized/trait-method-unsized-self-param.rs
 run-pass	unsized/unchanged-param.rs
 check-pass	unsized/unsize-coerce-multiple-adt-params.rs
 compile-fail	unsized/unsized-bare-typaram.rs
