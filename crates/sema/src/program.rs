@@ -8485,7 +8485,14 @@ impl Program {
             Expr::Unary(op, x, _) if op == "-" || op == "!" => self.static_ty(x),
             Expr::Cast(_, t) => It::of_name(&self.cast_prim(t)),
             // (`u32::max_value()`, as `u32::MAX`)
-            Expr::Call(f, args) if crate::parse::int_bound_call(f, args).is_some() => It::of_ty(crate::parse::int_bound_call(f, args)?.0),
+            Expr::Call(f, args) => {
+                if let Some((ty, _)) = crate::parse::int_bound_call(f, args) {
+                    return It::of_ty(ty);
+                }
+                let Expr::Path(None, path) = &**f else { return None };
+                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                It::of_name(&self.prim_of_name(ret))
+            }
             Expr::Binary(op, l, r, _) => match op.as_str() {
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => None,
                 "<<" | ">>" => self.static_ty(l),
@@ -14370,6 +14377,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Cast(x, t) => Expr::Cast(r(x), t.clone()),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
+        Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
         Expr::If(c, t, els) => {
