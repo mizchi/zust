@@ -2042,6 +2042,18 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(Expr::Try(Box::new(x)));
                 self.expr(e, expected)
             }
+            // `ready!(e)` (std::task): `match e { Poll::Ready(t) => t, Poll::Pending => return Poll::Pending }`, the
+            // tree type inference read where there is one
+            "ready" => {
+                let e: &Expr = match self.macro_args_of(g) {
+                    Some(v) if !v.is_empty() => v[0],
+                    _ => {
+                        let m = crate::ast_closure::ready_match_in(g, self.mbase).ok_or("`ready!` takes one expression")?;
+                        self.keep_expr(m)
+                    }
+                };
+                self.expr(e, expected)
+            }
             // `stringify!(tokens)` / `concat!("a", 1, 'c', true)` / `line!()` / `column!()`: literals
             "stringify" | "concat" | "line" | "column" => {
                 let text = match name.as_str() {
@@ -2327,11 +2339,33 @@ impl Cx<'_> {
         };
         // Failure side: build the None / Err of the function's return type and return
         self.b.switch_to_block(fail);
-        let ret = self.ret;
-        let rinst = match ret {
-            Ty::Struct(r) if self.prog.structs[self.prog.base_of(r) as usize].name == family => r,
+        let fn_ret = self.ret;
+        let family_of = |this: &Self, t: Ty| match t {
+            Ty::Struct(r) => Some((r, this.prog.structs[this.prog.base_of(r) as usize].name.clone())),
+            _ => None,
+        };
+        // (a Result's `?` in a fn that returns `Poll<Result<T, E>>` or `Poll<Option<Result<T, E>>>`: the error goes
+        // back as `Poll::Ready(Err(e))` / `Poll::Ready(Some(Err(e)))`, std's FromResidual impls of Poll. `wraps` are
+        // the variants around the Result, outermost first)
+        let mut wraps: Vec<(u32, usize)> = vec![];
+        let mut ret = fn_ret;
+        if family == "Result" {
+            for outer in ["Poll", "Option"] {
+                let Some((w, name)) = family_of(self, ret) else { break };
+                let inner = if outer == "Poll" { "Ready" } else { "Some" };
+                if name != outer || wraps.len() != (outer == "Option") as usize {
+                    continue;
+                }
+                let Some(vi) = vpos(self, w, inner) else { break };
+                let Some(&(_, fty, _)) = self.prog.structs[w as usize].variants[vi].fields.first() else { break };
+                wraps.push((w, vi));
+                ret = fty;
+            }
+        }
+        let rinst = match family_of(self, ret) {
+            Some((r, name)) if name == family => r,
             _ => {
-                return err(SP, format!("the `?` operator can only be used in a function that returns `{family}` (returns `{}`)", self.prog.tn(ret)));
+                return err(SP, format!("the `?` operator can only be used in a function that returns `{family}` (returns `{}`)", self.prog.tn(fn_ret)));
             }
         };
         let Some(r_err) = vpos(self, rinst, errn) else {
@@ -2382,6 +2416,19 @@ impl Cx<'_> {
             };
             self.write(Place::Mem(a, reoff as i32, rety), ev);
         }
+        // (the Result inside its `Some` / `Poll::Ready`, innermost first)
+        let mut a = a;
+        let mut inner = ret;
+        for &(w, vi) in wraps.iter().rev() {
+            let outer = self.temp(Ty::Struct(w));
+            self.store_tag(outer, w, vi);
+            let (_, fty, foff) = self.prog.structs[w as usize].variants[vi].fields[0];
+            debug_assert!(fty == inner);
+            self.write(Place::Mem(outer, foff as i32, fty), Some(a));
+            a = outer;
+            inner = Ty::Struct(w);
+        }
+        let _ = inner;
         self.bk_cap_escape();
         self.drop_for_exit(0, 0);
         self.emit_return(Some(a));

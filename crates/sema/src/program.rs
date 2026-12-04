@@ -743,6 +743,13 @@ pub struct Program {
     /// prelude_from as the build knows it (the session sets prelude_from after the build): the prelude's structs that
     /// std names with other arguments (std_adapter_args)
     pub std_items_from: u32,
+    /// The prelude's `AssertUnwindSafe`, where the program has it (unwind_safe_inner)
+    pub unwind_safe: Option<u32>,
+    /// By an associated type's index in assocs: the Fn bounds of its impl's parameters that the self type names,
+    /// `impl<T: FnOnce() -> R, R> Future for BlockingTask<T> { type Output = R; }` (tokio): the parameter, and the
+    /// bound's parameters and result, which solve the impl's parameters the self type does not say (R) from the
+    /// closure or fn that T is. Beside assocs and not in AssocDef: few impls have one, and the lookup walks them all
+    pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Vec<Ty>, Ty)>>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -1244,6 +1251,38 @@ fn impl_self_fn_bound(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usiz
     Some((ps, p.resolve_g(&r, gn).ok()?))
 }
 
+/// The Fn bounds of an impl's parameters (Program::assoc_param_fn_bounds), where its self type is no parameter itself
+/// (that one is impl_self_fn_bound's) and some parameter is one the self type does not name
+fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str], self_ty: Ty) -> Vec<(u8, Vec<Ty>, Ty)> {
+    if matches!(self_ty, Ty::Param(_)) || gn.len() < 2 {
+        return vec![];
+    }
+    let h = match items.get(ii).map(|it| it.kind) {
+        Some(crate::lexer::ItemKind::ImplMember(h)) => h as usize,
+        _ => ii,
+    };
+    let Some(sm) = sums.get(h) else { return vec![] };
+    // (most bounds are no Fn bound: by the text first. And only for an impl with a parameter its self type does not
+    // name, the one such a bound may say: an iterator adapter's `impl<I, F: FnMut(I::Item) -> B, B> .. for Map<I, F, B>`
+    // has none, and its associated types are looked up often)
+    if !sm.impl_generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn"))) {
+        return vec![];
+    }
+    // (by a walk of the self type: no instance is made for the question)
+    if (0..gn.len()).all(|k| p.names_param(self_ty, k as u8)) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (name, bs) in &sm.impl_generics {
+        let Some((_, ps, r)) = bs.iter().filter(|b| b.contains("Fn")).find_map(|b| parse_fn_bound(b)) else { continue };
+        let Some(k) = gn.iter().position(|g| g == name) else { continue };
+        let Some(ps) = ps.iter().map(|t| p.resolve_g(t, gn).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+        let Ok(r) = p.resolve_g(&r, gn) else { continue };
+        out.push((k as u8, ps, r));
+    }
+    out
+}
+
 fn impl_trait_of(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str]) -> (String, Option<Vec<Ty>>) {
     let h = match items.get(ii).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h)) => h as usize,
@@ -1608,6 +1647,25 @@ impl Insts {
                 // it is known to miss impls: std's blanket impls it does not model (`T: Borrow<T>`, `T: Any`), a Fn trait
                 // of a reference to a closure or a type parameter (`&F: Fn()`), and std's derivable traits of `()`, whose
                 // impls it does not know (the solver answers those))
+                // (`Self` in the bound of an inherent impl's method, `fn contains<T: Into<Self>>(self, other: T)` (tokio's
+                // Ready): the impl's type, which no parameter's name says)
+                let self_tr: Option<String> = if !own && b.self_ty.is_some() && pn != "Self" && tr.contains("Self") && !gn.contains(&"Self") {
+                    b.self_ty.map(|st| prog.subst(st, &args)).filter(|&st| !prog.has_param(st) && !prog.names_placeholder(st, 0)).map(|st| {
+                        let (name, word) = (prog.tn(st), |c: char| c.is_alphanumeric() || c == '_');
+                        let mut out = String::new();
+                        let mut rest = tr.as_str();
+                        while let Some(k) = rest.find("Self") {
+                            let whole = !rest[..k].chars().next_back().is_some_and(word) && !rest[k + 4..].chars().next().is_some_and(word);
+                            out.push_str(&rest[..k]);
+                            out.push_str(if whole { &name } else { "Self" });
+                            rest = &rest[k + 4..];
+                        }
+                        out + rest
+                    })
+                } else {
+                    None
+                };
+                let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.rsplit("::").next().unwrap_or(n);
@@ -2135,6 +2193,8 @@ impl Program {
             opaque: vec![],
             prelude_from: u32::MAX,
             std_items_from: user as u32,
+            unwind_safe: None,
+            assoc_param_fn_bounds: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
@@ -2756,7 +2816,11 @@ impl Program {
                         reread.push((p.assocs.len(), ii, k));
                     }
                     let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                    let param_fn_bounds = impl_param_fn_bounds(&p, items, sums, ii, &gn, self_ty);
                     p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
+                    if !param_fn_bounds.is_empty() {
+                        p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
+                    }
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -2810,7 +2874,11 @@ impl Program {
                         reread.push((p.assocs.len(), ii, k));
                     }
                     let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                    let param_fn_bounds = impl_param_fn_bounds(&p, items, sums, ii, &gn, self_ty);
                     p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
+                    if !param_fn_bounds.is_empty() {
+                        p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
+                    }
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -3035,6 +3103,7 @@ impl Program {
                     reread.push((p.assocs.len(), ii, k));
                 }
                 let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                let param_fn_bounds = impl_param_fn_bounds(&p, items, sums, ii, &gn, self_ty);
                 p.assocs.push(AssocDef {
                     name: a.name.clone(),
                     self_ty,
@@ -3045,6 +3114,9 @@ impl Program {
                     trait_args,
                     fn_bound,
                 });
+                if !param_fn_bounds.is_empty() {
+                    p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
+                }
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
             }
@@ -4440,6 +4512,7 @@ impl Program {
         p.multi_trait_methods = multi;
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         p.edition = edition;
+        p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
         Ok(p)
     }
 
@@ -4565,6 +4638,21 @@ impl Program {
                 if matches!(base_name(t), Some("Rc" | "Arc")) =>
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&a| self.implements(a, tr)))
+            }
+            // (`Box<F>` of a closure, a fn or another such Box: std's same impls, `impl<Args, F: FnOnce<Args>>
+            // FnOnce<Args> for Box<F>` and the two others (tokio's `spawn_blocking_inner(Box::new(func), ..)`))
+            (Ty::Box(i), _) if tr.starts_with("Fn") && !matches!(i, Ty::Dyn(_)) && (parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce")) => Some(self.implements(*i, tr)),
+            // (a reference to such a Box: `&F` is every Fn trait where F is `Fn`, `&mut F` is FnMut and FnOnce where F
+            // is `FnMut`)
+            (Ty::Ref(m, b @ Ty::Box(i)), _) if tr.starts_with("Fn") && !matches!(i, Ty::Dyn(_)) && parse_fn_bound(tr).is_some() => {
+                let (kind, rest) = tr.split_at(tr.find('(').unwrap_or(tr.len()));
+                let kind = kind.trim();
+                let needs = if m { "FnMut" } else { "Fn" };
+                Some((kind != "Fn" || !m) && matches!(kind, "Fn" | "FnMut" | "FnOnce") && self.implements(*b, &format!("{needs}{rest}")))
+            }
+            // (`AssertUnwindSafe<F>` is `FnOnce() -> R` where F is: std's one impl, of that trait without arguments)
+            (Ty::Struct(_), _) if self.unwind_safe.is_some() && tr.starts_with("FnOnce") && self.unwind_safe_inner(t).is_some() => {
+                Some(parse_fn_bound(tr).is_some_and(|(k, ps, _)| k == "FnOnce" && ps.is_empty()) && self.implements(self.unwind_safe_inner(t)?, tr))
             }
             (Ty::Box(_), "Deref" | "DerefMut") => Some(true),
             // (std's ExactSizeIterator of Copied: of one over an iterator that is one, as its impl's `I:
@@ -10633,6 +10721,11 @@ impl Program {
                         self.match_ty(*bret, f.ret, &mut sol);
                     }
                 }
+                // (and an impl whose self type names an Fn-bounded parameter, `impl<T: FnOnce() -> R, R> Future for
+                // BlockingTask<T>`: R from the closure or fn that T is)
+                if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
+                    self.solve_param_fn_bounds(a, &mut sol);
+                }
                 let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
                     continue;
                 };
@@ -10677,6 +10770,53 @@ impl Program {
             // (`<String as Deref>::Target` is str, `<Vec<T> as Deref>::Target` is [T]: their Deref is the compiler's)
             ("Target", Ty::Struct(sid)) if self.structs[sid as usize].name == "String" && self.structs[sid as usize].base.is_none() => Some(Ty::Str),
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
+            _ => None,
+        }
+    }
+
+    /// assoc_of0's step for assoc_param_fn_bounds: the parameters a matched impl's self type left open, from what
+    /// its Fn-bounded parameters are called as. Out of the lookup's loop, which few impls leave for it
+    #[cold]
+    #[inline(never)]
+    fn solve_param_fn_bounds(&self, a: &AssocDef, sol: &mut [Option<Ty>]) {
+        // (a is one of assocs: its index there is the table's key)
+        let at = (a as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        let Some(bounds) = self.assoc_param_fn_bounds.get(&(at as u32)).filter(|_| self.assocs.get(at).is_some_and(|x| std::ptr::eq(x, a))) else { return };
+        for (k, bps, bret) in bounds {
+            if sol.iter().all(Option::is_some) {
+                break;
+            }
+            let Some((ps, r)) = sol.get(*k as usize).copied().flatten().and_then(|ct| self.callable_sig(ct)) else { continue };
+            if bps.len() == ps.len() && bps.iter().zip(&ps).all(|(&b, &x)| self.match_ty(b, x, sol)) {
+                self.match_ty(*bret, r, sol);
+            }
+        }
+    }
+
+    /// The F of the prelude's `AssertUnwindSafe<F>`, which is callable as F is, without arguments (std's `impl<R, F:
+    /// FnOnce() -> R> FnOnce<()> for AssertUnwindSafe<F>`): `catch_unwind(AssertUnwindSafe(|| ..))`
+    pub fn unwind_safe_inner(&self, t: Ty) -> Option<Ty> {
+        // (most programs have none: nothing is read of the type then)
+        let us = self.unwind_safe?;
+        let Ty::Struct(sid) = t else { return None };
+        (self.base_of(sid) == us).then(|| self.structs[sid as usize].args.first().copied()).flatten()
+    }
+
+    /// The parameters and result of a value of type t called: a fn pointer's, a closure's (a struct's instance), and
+    /// those of a `Box` or (without arguments) an `AssertUnwindSafe` of one, as std's impls of the Fn traits say
+    pub fn callable_sig(&self, t: Ty) -> Option<(Vec<Ty>, Ty)> {
+        match t {
+            Ty::Fn(f) => Some((f.params.clone(), f.ret)),
+            Ty::Box(i) if !matches!(i, Ty::Dyn(_)) => self.callable_sig(*i),
+            Ty::Struct(sid) => {
+                if let Some(inner) = self.unwind_safe_inner(t) {
+                    return self.callable_sig(inner).filter(|(ps, _)| ps.is_empty());
+                }
+                let cid = *self.closure_of_struct.get(&self.base_of(sid))?;
+                let args = &self.structs[sid as usize].args;
+                let s0 = &self.sigs[cid as usize];
+                Some((s0.params[1..].iter().map(|&p| self.subst(p, args)).collect(), self.subst(s0.ret, args)))
+            }
             _ => None,
         }
     }
