@@ -1,1 +1,1 @@
-[{"pr": 817, "title": "Gate rustc_splat on function parameters", "head": "codex/rustc-splat-parameter-gate", "base": "main", "draft": false, "commit": "60b38c68", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 817, "title": "Gate rustc_splat on function parameters", "head": "codex/rustc-splat-parameter-gate", "base": "main", "draft": true, "commit": "a02413d7", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
