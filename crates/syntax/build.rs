@@ -39,7 +39,30 @@ fn main() {
 const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
+    let mut lookup_names = Vec::new();
     for it in &items {
+        let header = match it.kind {
+            lexer::ItemKind::ImplMember(h) => Some(&items[h as usize]),
+            _ => None,
+        };
+        let name = lexer::prelude_item_name(&src, &it.idents, matches!(it.kind, lexer::ItemKind::Normal), header.map(|it| it.idents.as_slice()));
+        lookup_names.extend(name);
+        let is_drop = |item: &lexer::SrcItem| {
+            matches!(item.kind, lexer::ItemKind::ImplHeader)
+                && item.idents.iter().any(|&(a, b)| &src[a as usize..b as usize] == "Drop")
+        };
+        let is_sequence_equality = |item: &lexer::SrcItem| {
+            let text = &src[item.start..item.end];
+            matches!(item.kind, lexer::ItemKind::ImplHeader)
+                && text.starts_with("impl<T, U") && text.contains("PartialEq<")
+        };
+        let special_name = matches!(name, Some("Option" | "Result" | "__exr_str_cmp" | "Range" | "RangeInclusive" | "__err_mark" | "eq"
+            | "__exr_malloc" | "__exr_free" | "__exr_drop_in_place"))
+            || name.is_some_and(|name| name.starts_with("__exr_fnptr"));
+        let more_than_name = special_name || header.is_some_and(|item| {
+            is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
+        });
+        let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
         let kind = match it.kind {
             lexer::ItemKind::Normal => "ItemKind::Normal".into(),
             lexer::ItemKind::ImplHeader => "ItemKind::ImplHeader".into(),
@@ -58,21 +81,17 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         // Use two u64 literals for the self-host.
         write!(
             out,
-            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
+            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, drop_impl: {drop_impl}, sequence_equality: {sequence_equality}, more_than_name: {more_than_name}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
             it.start, it.end, it.line,
         ).unwrap();
         for (x, y) in &it.idents {
             write!(out, "({x}, {y}),").unwrap();
         }
-        let header = match it.kind {
-            lexer::ItemKind::ImplMember(h) => Some(&items[h as usize].idents[..]),
-            _ => None,
-        };
-        let name = lexer::prelude_item_name(&src, &it.idents, matches!(it.kind, lexer::ItemKind::Normal), header);
         let core_only = it.idents.iter().any(|&(a, b)| src[a as usize..b as usize].starts_with("__core_"));
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
+    write_lookup_names(&mut out, lookup_names);
     // (the names the prelude gives a struct / enum / trait / union: prelude::rename_user_collisions)
     out.push_str("pub static PRELUDE_TYPE_NAMES: &[&str] = &[\n");
     for it in &items {
@@ -90,6 +109,52 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("prelude_source.rs.in"), src).unwrap();
     std::fs::write(out_dir.join("prelude_items.rs"), out).unwrap();
+}
+
+/// Index prelude names by first byte and length, including the extra names checked by prelude selection.
+fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
+    const NAME_BUCKETS_PER_FIRST_BYTE: usize = 32;
+    let helpers: Vec<_> = names.iter().filter_map(|name| {
+        let suffix = name.strip_prefix("__exr_str_").or_else(|| name.strip_prefix("__exr_char_"))?;
+        (!suffix.is_empty()).then_some(suffix.strip_suffix("_fn").unwrap_or(suffix))
+    }).collect();
+    names.extend(helpers);
+    names.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
+    names.extend([
+            "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",
+            "to_owned", "ToOwned", "Owned", "iter", "iter_mut", "chars", "into_iter", "next", "map", "filter",
+            "filter_map", "collect", "sum", "product", "count", "fold", "for_each", "any", "all",
+            "find", "position", "nth", "zip", "chain", "take", "skip", "take_while", "copied",
+            "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
+            "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
+            "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
+            "copy_from_slice", "clone_from_slice", "clone_from", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
+            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
+            "cast_mut", "cast_const",
+            "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
+            "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
+            // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
+            "bool",
+            // (the trait `Any`, a TraitHeader and so with no name of its own: `Box<dyn Any + Send>` alone needs it)
+            "Any",
+            // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .., TraitHeaders and so with no names of their own)
+            "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
+        ]);
+    let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
+    for name in names {
+        let index = name.as_bytes()[0] as usize * NAME_BUCKETS_PER_FIRST_BYTE
+            + name.len().min(NAME_BUCKETS_PER_FIRST_BYTE - 1);
+        let bucket = &mut buckets[index];
+        if !bucket.contains(&name) {
+            bucket.push(name);
+        }
+    }
+    writeln!(out, "const NAME_BUCKETS_PER_FIRST_BYTE: usize = {NAME_BUCKETS_PER_FIRST_BYTE};").unwrap();
+    out.push_str("static PRELUDE_LOOKUP_NAMES: &[&[&str]] = &[\n");
+    for bucket in buckets {
+        writeln!(out, "    &{bucket:?},").unwrap();
+    }
+    out.push_str("];\n");
 }
 
 /// The prelude type that owns an impl, used to select its methods together with it.
