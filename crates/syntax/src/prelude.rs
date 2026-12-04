@@ -442,27 +442,34 @@ fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
             let tokens = crate::lexer::tokenize(before.as_bytes());
             before = &before[..tokens.last().map_or(0, |&(_, _, end)| end)];
         }
-        let after = crate::cfg::trim_trivia(&src[i + 2..]);
-        if after.starts_with('.') {
-            continue;
-        }
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
         if !lower.is_empty() && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
             && !before[..before.len() - lower.len()].ends_with('\'')
         {
             continue;
         }
-        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
-        let ends_range = matches!(upper, "else" | "as");
-        if (upper.is_empty() || ends_range) && !after.starts_with('=') && !names.contains(&"RangeFull") {
-            names.push("RangeFull");
+        let after = src[i + 2..].trim_start();
+        let after = if after.starts_with('/') { crate::cfg::trim_trivia(after) } else { after };
+        let is_keyword = |name| after.strip_prefix(name).is_some_and(|rest| !rest.starts_with(ident));
+        let ends_range = match after.as_bytes().first() {
+            Some(b'.') => continue,
+            None | Some(b')' | b']' | b'}' | b',' | b';' | b'>') => true,
+            Some(b'a') => is_keyword("as"),
+            Some(b'e') => is_keyword("else"),
+            _ => false,
+        };
+        if ends_range {
+            if !names.contains(&"RangeFull") {
+                names.push("RangeFull");
+            }
+            continue;
         }
         let (name, end) = if let Some(end) = after.strip_prefix('=') {
             ("RangeToInclusive", end.trim_start())
         } else {
             ("RangeTo", after)
         };
-        if ends_range || end.is_empty() || end.starts_with(['.', ')', ']', '}', ',', ';', '>']) || names.contains(&name) {
+        if end.is_empty() || end.starts_with(['.', ')', ']', '}', ',', ';', '>']) || names.contains(&name) {
             continue;
         }
         // Index expressions already lower their ranges directly. An array of ranges needs the type.
