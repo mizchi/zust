@@ -963,6 +963,26 @@ fn associated_type_feature_gates() {
 }
 
 #[test]
+fn proc_macro_exports_respect_configuration() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let inactive = r#"#![crate_type = "proc-macro"]
+#[cfg(any())]
+pub fn disabled() {}
+#[cfg_attr(all(), cfg(any()))]
+pub fn disabled_by_attr() {}
+mod private_module { pub fn visible_inside() {} }
+"#;
+    let errors = check(inactive);
+    assert!(errors.is_empty(), "{errors:?}");
+    let active = r#"#![crate_type = "proc-macro"]
+#[cfg(all())]
+pub fn exported() {}
+"#;
+    let errors = check(active);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot export any items")), "{errors:?}");
+}
+
+#[test]
 fn raw_string_delimiters_allow_at_most_255_hashes() {
     let mut session = Session::new(Options { edition: 2024, ..Options::default() });
     let valid = "#".repeat(255);
