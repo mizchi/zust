@@ -5430,6 +5430,11 @@ impl Cx<'_> {
         }
         for (&pt, &at) in sig.params.iter().zip(arg_tys) {
             if !self.prog.match_ty(pt, at, &mut sol) {
+                // (a `*mut T` given where the parameter is already known as `*const T`: a closure's parameter that
+                // its type's instance says, `f(cell.get())` with `f: impl FnOnce(*const T) -> R`)
+                if let (Ty::Ptr(true, b), Ty::Ptr(false, a)) = (at, self.prog.partial_subst(pt, &sol)) && a == b {
+                    continue;
+                }
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
@@ -7180,6 +7185,40 @@ impl Cx<'_> {
             self.closure_bound = None;
             self.closure_prelude = false;
             self.closure_fn_only = false;
+            // (a `Box` of a closure, or a reference to one, where the bound wants more than the closure is: the Box
+            // is what its closure is (std's impls), so E0525 as for the closure passed by name)
+            if let Some(x) = &fbt {
+                let (by_ref, mut inner) = match t {
+                    Ty::Ref(m, i) if !matches!(pt, Ty::Ref(..)) => (Some(m), *i),
+                    _ => (None, t),
+                };
+                let mut boxed = false;
+                while let Ty::Box(i) = inner {
+                    inner = *i;
+                    boxed = true;
+                }
+                let want = x.2.trim_start();
+                let kind = if boxed { ["FnOnce", "FnMut", "Fn"].into_iter().find(|k| want.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('('))) } else { None };
+                if let (true, Ty::Struct(_), Some(kind)) = (boxed, inner, kind) {
+                    // (what the closure must be: behind `&` an `Fn`, behind `&mut` an `FnMut`)
+                    let need = match by_ref {
+                        Some(false) => "Fn",
+                        Some(true) => "FnMut",
+                        None => kind,
+                    };
+                    let has = if self.bk.fnonce.contains(&inner) && need != "FnOnce" {
+                        Some("FnOnce")
+                    } else if self.bk.fnmut.contains(&inner) && need == "Fn" {
+                        Some("FnMut")
+                    } else {
+                        None
+                    };
+                    if let Some(has) = has {
+                        let at = self.bk.clo_at.iter().find(|c| c.0 == inner).map(|c| c.1).unwrap_or(super::borrowck::pos(a));
+                        return Err(self.at(at, format!("expected a closure that implements the `{need}` trait, but this closure only implements `{has}` (E0525)")));
+                    }
+                }
+            }
             if let (Some((_, _, bound)), true) = (&fbt, self.user_code) {
                 if !self.rg_callable_accepts_any_borrow(a, t, bound) {
                     let kind = bound.split('(').next().unwrap_or("FnOnce").trim();

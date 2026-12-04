@@ -2559,6 +2559,24 @@ impl Inf<'_> {
             self.pos_record -= 1;
             return v;
         }
+        // (`ready!(e)` (std::task): the match it stands for, kept for the code generator as matches!'s parts are)
+        if name == "ready" {
+            let k = g.as_ptr() as usize;
+            if !self.margs.contains_key(&k) {
+                if let Some(m) = ast_closure::ready_match_in(g, self.mbase) {
+                    let ki = self.keep.len();
+                    self.keep.push(vec![m]);
+                    self.margs.insert(k, ki);
+                }
+            }
+            let Some(&ki) = self.margs.get(&k) else { return self.var() };
+            let x: *const Expr = &self.keep[ki][0];
+            self.pos_record += 1;
+            // SAFETY: keep の要素は推論の終わりまで動かさない
+            let v = self.expr(unsafe { &*x });
+            self.pos_record -= 1;
+            return v;
+        }
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;

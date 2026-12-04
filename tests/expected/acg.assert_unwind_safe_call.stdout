@@ -1,0 +1,19 @@
+Some(4) 2
+Some("owned!")
+5
+drop moved out
+9
+drop kept until the call ends
+24
+drop boxed
+5
+drop never called
+in
+true
+drop a
+1
+drop b
+2
+drop c
+3
+end

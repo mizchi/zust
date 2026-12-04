@@ -1,0 +1,11 @@
+Ready(3) Pending
+Ready(Ok(42))
+Ready(Err("boom"))
+Pending
+Ready(Some(Ok('x'))) Ready(Some(Err("e7"))) Ready(None) Pending
+true true true
+2
+Ready("text") Pending
+pending
+pending
+ready 30

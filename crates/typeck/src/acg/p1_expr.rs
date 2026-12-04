@@ -5538,6 +5538,10 @@ impl Cx<'_> {
             return Some((f.params.clone(), f.ret));
         }
         let Ty::Struct(sid) = t else { return None };
+        // (`AssertUnwindSafe<F>`: called as F, without arguments)
+        if let Some(inner) = self.prog.unwind_safe_inner(t) {
+            return self.closure_sig(inner).filter(|(ps, _)| ps.is_empty());
+        }
         let cid = *self.prog.closure_of_struct.get(&self.prog.base_of(sid))?;
         let args = &self.prog.structs[sid as usize].args;
         let s0 = &self.prog.sigs[cid as usize];
@@ -5851,6 +5855,40 @@ impl Cx<'_> {
         exposed_once || self.opaque_once_expr(func)
     }
 
+    /// A callee's value down to what is called: through references and Boxes, and, called without arguments, through
+    /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Also how many Boxes it went through, and
+    /// whether through a reference
+    fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, u32, bool) {
+        let (mut boxes, mut refs) = (0, false);
+        loop {
+            match t {
+                Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
+                Ty::Ref(_, i) | Ty::Box(i) => {
+                    if matches!(t, Ty::Box(_)) {
+                        boxes += 1;
+                    } else {
+                        refs = true;
+                    }
+                    if !i.is_agg() {
+                        v = self.b.ins().load(PTR, mf(), v, 0);
+                    }
+                    t = *i;
+                }
+                // (its one field, at the struct's start)
+                Ty::Struct(_) if no_args && self.prog.unwind_safe_inner(t).is_some() => {
+                    let inner = self.prog.unwind_safe_inner(t).unwrap();
+                    if !inner.is_agg() {
+                        let Some(ct) = clif_ty(inner) else { break };
+                        v = self.b.ins().load(ct, mf(), v, 0);
+                    }
+                    t = inner;
+                }
+                _ => break,
+            }
+        }
+        (v, t, boxes, refs)
+    }
+
     fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
@@ -5871,17 +5909,10 @@ impl Cx<'_> {
             return err(SP, "expected a function");
         };
         let raw_callee = (v, t);
-        loop {
-            match t {
-                Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
-                Ty::Ref(_, i) | Ty::Box(i) if i.is_agg() => t = *i,
-                Ty::Ref(_, i) | Ty::Box(i) => {
-                    v = self.b.ins().load(PTR, mf(), v, 0);
-                    t = *i;
-                }
-                _ => break,
-            }
-        }
+        let peeled = self.callee_peel(v, t, cargs.is_empty());
+        v = peeled.0;
+        t = peeled.1;
+        let (callee_boxes, callee_refs) = (peeled.2, peeled.3);
         let args: Vec<&Expr> = cargs.iter().collect();
         // (an `FnOnce` closure called by name: the call takes it (E0382 when it is called again))
         let consume = !matches!(raw_callee.1, Ty::Ref(..)) && self.consumes_closure(func, t);
@@ -6007,7 +6038,8 @@ impl Cx<'_> {
                     if raw_callee.1.is_agg() {
                         let tmp = self.temp(raw_callee.1);
                         self.copy(tmp, raw_callee.0, raw_callee.1);
-                        v = tmp;
+                        // (the closure in the copy: the copy itself, or what an `AssertUnwindSafe` in it holds)
+                        v = self.callee_peel(tmp, raw_callee.1, cargs.is_empty()).0;
                     }
                     self.mark_moved(func);
                     self.own_temp(if raw_callee.1.is_agg() { v } else { raw_callee.0 }, raw_callee.1);
@@ -6017,11 +6049,13 @@ impl Cx<'_> {
                 // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call
                 // cannot take the closure, rustc's E0507 (#823). No entry serves it: the one that borrows the
                 // environment stops where the capture goes)
-                if matches!(raw_callee.1, Ty::Ref(..)) && self.gives_capture_away(t) {
+                if callee_refs && self.gives_capture_away(t) {
                     return err(err_pos(func), "cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)");
                 }
-                let boxed_env = matches!(raw_callee.1, Ty::Box(inner) if *inner == t);
-                let owns_env = owner.is_some() && (boxed_env || matches!(raw_callee.1, Ty::Struct(_)));
+                // (the call takes the closure where the callee is it, or one Box of it (freed after the call), each
+                // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
+                let boxed_env = callee_boxes == 1 && !callee_refs;
+                let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
                 let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {

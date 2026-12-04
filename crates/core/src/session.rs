@@ -2858,8 +2858,18 @@ impl Session {
             let text = text.strip_prefix("pub ").unwrap_or(text);
             let Some(rest) = text.strip_prefix("use ") else { continue };
             let rest = rest.trim_start();
+            // (a macro's expansion writes its tokens apart, `use std :: future :: {poll_fn , Future } ;` (tokio's
+            // modules inside `cfg_net! { .. }`): read without the spaces around `::`)
+            let spaced;
+            let rest = if rest.contains(" ::") || rest.contains(":: ") {
+                spaced = rest.split("::").map(str::trim).collect::<Vec<_>>().join("::");
+                spaced.as_str()
+            } else {
+                rest
+            };
             let rest = rest.strip_prefix("::").unwrap_or(rest);
-            for m in ["fs", "env"] {
+            // (`future` / `iter`: `poll_fn`, `from_fn`, which the prelude has under names of its own)
+            for m in ["fs", "env", "future", "iter"] {
                 let Some(list) = ["std::", "core::"].iter().find_map(|k| rest.strip_prefix(k)).and_then(|r| r.strip_prefix(m)).and_then(|r| r.strip_prefix("::")) else { continue };
                 let list = list.trim_end().trim_end_matches(';').trim();
                 let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);

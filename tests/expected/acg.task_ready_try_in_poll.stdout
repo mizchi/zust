@@ -1,0 +1,14 @@
+pending
+pending
+done 3
+pending
+pending
+Ok(4)
+Err("too many: 4")
+true
+Ready(Some(Ok(42)))
+Pending
+Ready(Some(Err(MyErr("invalid digit found in string"))))
+Ready(None)
+Ready(Ok(())) Ready(Err(()))
+["first", "done 3"]
