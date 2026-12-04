@@ -10458,22 +10458,29 @@ impl Command {
         Ok((entries, envp))
     }
     // The program and its arguments as C strings, and the argv over them
-    fn __argv(&self) -> (Vec<Vec<u8>>, Vec<*const u8>) {
+    fn __argv(&self) -> Result<(Vec<Vec<u8>>, Vec<*const u8>), IoError> {
         let mut cs: Vec<Vec<u8>> = Vec::new();
-        cs.push(__exr_c_path::<()>(self.prog.as_bytes()));
-        match &self.__arg0 {
-            Some(a) => cs.push(__exr_c_path::<()>(a.as_bytes())),
-            None => cs.push(__exr_c_path::<()>(self.prog.as_bytes())),
-        }
+        cs.push(__exr_process_cstr::<()>(self.prog.as_str())?);
+        let arg0 = match &self.__arg0 {
+            Some(a) => a.as_str(),
+            None => self.prog.as_str(),
+        };
+        cs.push(__exr_process_cstr::<()>(arg0)?);
         for a in self.args.iter() {
-            cs.push(__exr_c_path::<()>(a.as_bytes()));
+            cs.push(__exr_process_cstr::<()>(a.as_str())?);
         }
         let mut argv: Vec<*const u8> = Vec::new();
         for c in cs.iter().skip(1) {
             argv.push(c.as_ptr());
         }
         argv.push(core::ptr::null());
-        (cs, argv)
+        Ok((cs, argv))
+    }
+    fn __exec_cwd(&self) -> Result<Vec<u8>, IoError> {
+        match &self.__cwd {
+            Some(directory) => __exr_process_cstr::<()>(directory.as_str()),
+            None => Ok(Vec::new()),
+        }
     }
     // Build the PATH search before forking, using the environment supplied to the program.
     fn __exec_files(&self, entries: &[Vec<u8>], file: &[u8]) -> Vec<Vec<u8>> {
@@ -10581,14 +10588,11 @@ impl Command {
     // Starts the child. A stream the Command says nothing of is a pipe if `piped`, else inherited. Returns the
     // child's pid and the parent's ends of the pipes made (-1: none)
     fn __spawn_io(&mut self, piped: bool) -> Result<(i32, [i32; 3]), IoError> {
-        let (cs, argv) = self.__argv();
+        let (cs, argv) = self.__argv()?;
+        let cwd = self.__exec_cwd()?;
         let (env_entries, envp) = self.__child_env()?;
         let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
         let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
-        let cwd: Vec<u8> = match &self.__cwd {
-            Some(d) => __exr_c_path::<()>(d.as_bytes()),
-            None => Vec::new(),
-        };
         // (the child's ends, the parent's ends, and which of the child's the parent closes after the fork)
         let mut cfd = [-1i32; 3];
         let mut pfd = [-1i32; 3];
@@ -10711,6 +10715,14 @@ impl Command {
     }
 }
 
+// An interior NUL is an error so that a command never uses a truncated string.
+fn __exr_process_cstr<G>(text: &str) -> Result<Vec<u8>, IoError> {
+    if __exr_has_nul::<()>(text.as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    Ok(__exr_c_path::<()>(text.as_bytes()))
+}
+
 // (std::os::unix::process's: a Command's methods only where the program names the trait, as rustc asks for its `use`)
 pub trait CommandExt {
     fn uid(&mut self, id: u32) -> &mut Command;
@@ -10743,17 +10755,20 @@ impl CommandExt for Command {
     }
     // (std::os::unix::process::CommandExt's: the program in place of this process. Returns only the error)
     fn exec(&mut self) -> IoError {
-        let (cs, argv) = self.__argv();
+        let (cs, argv) = match self.__argv() {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let cwd = match self.__exec_cwd() {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
         let (env_entries, envp) = match self.__child_env() {
             Ok(r) => r,
             Err(e) => return e,
         };
         let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
         let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
-        let cwd: Vec<u8> = match &self.__cwd {
-            Some(d) => __exr_c_path::<()>(d.as_bytes()),
-            None => Vec::new(),
-        };
         let mut cfd = [-1i32; 3];
         unsafe {
             for k in 0..3 {
@@ -24984,7 +24999,10 @@ pub fn __core_current_dir() -> Result<PathBuf, IoError> {
         if !unsafe { __exr_getcwd(buf.as_mut_ptr(), buf.len()) }.is_null() {
             let n = unsafe { __exr_strlen(buf.as_ptr()) };
             buf.truncate(n);
-            return Ok(PathBuf { s: String { vec: buf } });
+            return match String::from_utf8(buf) {
+                Ok(s) => Ok(PathBuf { s }),
+                Err(_) => Err(IoError { code: -1, os: false, cx: 0 }),
+            };
         }
         let e = IoError::last_os_error();
         if e.code != 34 {
