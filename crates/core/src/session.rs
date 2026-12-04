@@ -12289,7 +12289,12 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         let a = (close + 2 < toks.len() && tk(close + 1) == "-" && tk(close + 2) == ">").then_some(close + 3)?;
         return toks.get(a).map(|t| t.1);
     }
-    let (a, b) = *params.get(part.strip_prefix('p')?.parse::<usize>().ok()?)?;
+    let parameter = part.strip_prefix('m');
+    let index = parameter.or_else(|| part.strip_prefix('p'))?.parse::<usize>().ok()?;
+    let (a, b) = *params.get(index)?;
+    if parameter.is_some() {
+        return (a..b).find(|&k| tk(k) == "mut").map(|k| toks[k].1);
+    }
     // (the type after the pattern's `:`, not a path's `::`; a receiver without one (`&self`), itself)
     let colon = (a..b).find(|&c| tk(c) == ":" && (c + 1 >= b || tk(c + 1) != ":") && (c == a || tk(c - 1) != ":"));
     Some(toks[colon.filter(|&c| c + 1 < b).map_or(a, |c| c + 1)].1)
@@ -12322,6 +12327,16 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
     let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
     let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
         .map_err(|e| {
+            if let Some((part, message)) = e.strip_prefix('\u{6}').and_then(|parts| parts.split_once('\u{6}'))
+                && part.starts_with('m')
+            {
+                let text = &a.src[it.start..it.end];
+                let offset = it.start + sig_part(text, part).unwrap_or_default();
+                let before = &a.src[..offset];
+                let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                return format!("{line}:{column}: {message}");
+            }
             if acg::has_loc(&e) {
                 return untag_lines(&e, shift);
             }

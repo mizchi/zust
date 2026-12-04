@@ -1427,7 +1427,7 @@ impl Bk {
     }
 
     /// Run the analyses. `nblocks` is the number of blocks of the function (block 0 is the entry)
-    pub fn check(&self, nblocks: usize) -> Option<BkError> {
+    pub fn check(&self, nblocks: usize, has_written_parameters: bool) -> Option<BkError> {
         if self.level == 0 || self.evs.is_empty() {
             return None;
         }
@@ -1476,7 +1476,7 @@ impl Bk {
                 if used.binary_search(&l).is_ok() {
                     continue;
                 }
-                if bound.contains(&l) {
+                if bound.contains(&l) || self.params.contains(&l) {
                     if let Err(i) = used.binary_search(&l) {
                         used.insert(i, l);
                     }
@@ -1542,7 +1542,7 @@ impl Bk {
             }
         }
         if !(need_moves || need_loans || need_inited) {
-            self.unused_mut(&used, &mut errs);
+            self.unused_mut(&used, has_written_parameters, &mut errs);
             // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
             return errs.into_iter().next();
@@ -1826,18 +1826,31 @@ impl Bk {
         if self.lint_mut {
             used.extend(self.mut_flow.borrow().1.iter().copied());
             used.sort_unstable();
-            self.unused_mut(&used, &mut errs);
+            self.unused_mut(&used, has_written_parameters, &mut errs);
         }
         // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
         errs.into_iter().next()
     }
 
-    /// unused_mut: the `let mut` locals of the program's (declared where it is known, not a closure's capture, not a
-    /// name the lowering made) that nothing needs mutable (used, sorted)
-    fn unused_mut(&self, used: &[u32], errs: &mut Vec<BkError>) {
+    /// Report bindings that never need to be mutable, using the sorted set of bindings that do.
+    fn unused_mut(&self, used: &[u32], has_written_parameters: bool, errs: &mut Vec<BkError>) {
         if !self.lint_mut {
             return;
+        }
+        if has_written_parameters && errs.is_empty() {
+            for (index, &local) in self.params.iter().enumerate() {
+                let binding = &self.locals[local as usize];
+                if binding.mutable == Some(true) && binding.decl.line == 0 && !binding.via_ref
+                    && !binding.name.starts_with('_') && !binding.name.starts_with('#')
+                    && binding.name != TEMP && used.binary_search(&local).is_err()
+                {
+                    // The session resolves the parameter index to the written `mut` token.
+                    let msg = format!("\u{6}m{index}\u{6}variable does not need to be mutable: `{}` (unused_mut)", binding.name);
+                    errs.push(BkError { sp: super::SP, msg });
+                    break;
+                }
+            }
         }
         for (i, lo) in self.locals.iter().enumerate() {
             if lo.mutable == Some(true) && lo.decl.line != 0 && !lo.via_ref && !lo.name.starts_with("__") && !lo.name.starts_with('#') && lo.name != TEMP && !self.cap_vals.contains(&(i as u32)) && used.binary_search(&(i as u32)).is_err() {
@@ -5804,7 +5817,7 @@ impl Cx<'_> {
             hb.dedup_by_key(|x| x.0);
             bk.held_by = hb;
         }
-        let r = bk.check(self.b.n_blocks());
+        let r = bk.check(self.b.n_blocks(), self.rg.closure.is_none());
         self.bk = bk;
         match r {
             Some(e) => Err(self.at(e.sp, e.msg)),
