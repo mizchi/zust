@@ -1357,13 +1357,6 @@ pub fn std_renames(src: &str) -> Option<String> {
         if !src.contains(&format!("{m_path}{name}")) && !src.contains(&format!("{m_spaced}{name}")) && !has_imports {
             continue;
         }
-        let defined = ["struct", "enum", "trait", "type", "union"].iter().any(|k| {
-            let pat = format!("{k} {name}");
-            src.match_indices(&pat).any(|(i, _)| {
-                let e = i + pat.len();
-                e == b.len() || !is_id(b[e])
-            })
-        });
         let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
             let end = at + keyword.len();
             if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
@@ -1401,7 +1394,9 @@ pub fn std_renames(src: &str) -> Option<String> {
                             })
                         })
                     } else {
-                        !defined && !cur[..at].trim_end().ends_with("::")
+                        // (a definition of the name in the source is a binding of its own block (use_scopes): tokio's
+                        // `struct Write` in one module leaves `use std::fmt::Write; impl Write for X` in another's fn)
+                        !cur[..at].trim_end().ends_with("::")
                             && scoped.as_ref().is_some_and(|sc| sc.bare_at(at))
                     }
                 });
@@ -1698,12 +1693,15 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
     let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
     // (every brace block, with whether it is a module's body: a `use` in a fn body is that body's)
     let mut blocks: Vec<(usize, usize, bool)> = vec![];
+    // (a macro call's braces, `name! {` / `macro_rules! name {`: what they hold is the enclosing block's)
+    let mut macro_blocks: Vec<bool> = vec![];
     let mut open: Vec<usize> = vec![];
     for k in 0..toks.len() {
         if sym(k, "{") {
             let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
             open.push(blocks.len());
             blocks.push((toks[k].1, b.len(), is_mod));
+            macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
         } else if sym(k, "}") {
             if let Some(o) = open.pop() {
                 blocks[o].1 = toks[k].1;
@@ -1772,6 +1770,14 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         sc.from_module.extend(segments);
         sc.uses[slot].0 |= from_m;
         sc.uses[slot].1 |= elsewhere;
+    }
+    // (a definition of the name is its block's binding, and not from m: the name is the definition's there and in
+    // the blocks inside, and an import in another module or in a fn's body is still that scope's)
+    for k in 0..toks.len().saturating_sub(1) {
+        if toks[k].0 == 0 && toks[k + 1].0 == 0 && tk(k + 1) == name && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
+            let slot = sc.enclosing_blocks(toks[k].1).map(|(slot, _)| slot).find(|&slot| !macro_blocks[slot - 1]).unwrap_or(0);
+            sc.uses[slot].1 = true;
+        }
     }
     sc
 }

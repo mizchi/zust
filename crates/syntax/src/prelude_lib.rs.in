@@ -7133,6 +7133,7 @@ impl<const N: usize> Read for Cursor<[u8; N]> {
 }
 
 // std::io::SeekFrom and Seek: an offset from the start, the end or the current position
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SeekFrom {
     Start(u64),
     End(i64),
@@ -15494,9 +15495,17 @@ pub struct TypeId {
 }
 
 /// `std::ptr::NonNull`
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NonNull<T> {
     p: *mut T,
+}
+
+// (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
+impl<T: ?Sized> Debug for NonNull<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_ptr::<()>(f, self.p as *mut u8 as usize);
+        Ok(())
+    }
 }
 
 impl<T> NonNull<T> {

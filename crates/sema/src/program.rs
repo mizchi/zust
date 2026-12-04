@@ -4605,6 +4605,14 @@ impl Program {
                 Some(definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields))
                     .all(|f| self.implements(f.1, need)))
             }
+            // (the prelude's `NonNull<T>` is Copy for every T, as std's `impl<T: ?Sized> Copy for NonNull<T>`: tokio's
+            // `impl Copy for RawTask {}` over a `NonNull<Header>` was E0204. By std_items_from: the E0204 check runs
+            // in the build, before prelude_from is set)
+            (Ty::Struct(sid), "Copy")
+                if base_name(t) == Some("NonNull") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from) =>
+            {
+                Some(true)
+            }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
             (Ty::Struct(sid), "Copy")
