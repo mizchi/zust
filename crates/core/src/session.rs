@@ -6135,6 +6135,26 @@ fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::
     None
 }
 
+/// Groups used to compare explicit crate-level forbids with attributes on items.
+fn lint_forbid_group(name: &str) -> Option<&'static str> {
+    match name {
+        "dead_code" | "unused_attributes" | "unused_imports" | "unused_variables" | "unused_mut"
+        | "unused_parens" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
+        "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
+        "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
+        | "bare_trait_objects" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
+        | "unused" | "nonstandard_style" | "warnings" => Some(""),
+        _ => None,
+    }
+}
+
+/// An explicit forbid of a lint applies when a lower level names it directly or
+/// through one of its lint groups. The `warnings` group has separate rules.
+fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
+    lint_forbid_group(name).is_some()
+        && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
+}
+
 fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16) -> Option<String> {
     let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
@@ -6302,8 +6322,38 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         .map(|(at, name, input)| (at + shebang_end, name, input))
         .take_while(|&(at, _, _)| attribute_open(head.as_bytes(), at).is_some_and(|(_, inner)| inner))
         .collect();
+    let mut forbid = Vec::new();
+    let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
+        if !matches!(mode, "allow" | "expect" | "warn") || forbidden.is_empty() {
+            return None;
+        }
+        let input = crate::cfg::blank_comments(input);
+        let list = input.trim().strip_prefix('(')?.strip_suffix(')')?;
+        for lint in attr_entries(list) {
+            let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
+            if lint_override_forbidden(lint, forbidden) {
+                return Some(format!("{mode}({lint}) incompatible with previous forbid (E0453)"));
+            }
+        }
+        None
+    };
     let mut deprecated = false;
     for &(at, name, input) in &inner_at {
+        if let Some(message) = allow_lints(name, input, &forbid) {
+            let line = head[..at].matches('\n').count() + 1;
+            return Some(format!("{line}:1: {message}"));
+        }
+        if name == "forbid" {
+            let input = crate::cfg::blank_comments(input);
+            if let Some(list) = input.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                for lint in attr_entries(list) {
+                    let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
+                    if lint_forbid_group(lint).is_some() && !matches!(lint, "unused" | "nonstandard_style" | "warnings") {
+                        forbid.push(lint.to_owned());
+                    }
+                }
+            }
+        }
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
             let n = head[..at].matches('\n').count() + 1;
@@ -6482,6 +6532,9 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         let mut deprecated = false;
         for &(at, name, input) in &attrs {
             let line = || it.line + text[..at].matches('\n').count();
+            if let Some(message) = allow_lints(name, input, &forbid) {
+                return Some(format!("{}:1: {message}", line()));
+            }
             // An outer spelling of a crate-only attribute is an unused_attributes lint.
             if CRATE_ONLY_ATTRS.contains(&name) {
                 let mut levels = unused_levels;
