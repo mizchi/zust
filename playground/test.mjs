@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { check, compile, complete } from "../site/playground/compiler.mjs";
+import { examples } from "../site/playground/examples.mjs";
 import { runModule } from "../site/playground/runtime.mjs";
 
 const [file] = process.argv.slice(2);
@@ -20,6 +21,18 @@ assert.equal(runModule(new WebAssembly.Module(hello.wasm), {
 }), 0);
 assert.equal(stdout, "Hello Wasm!\n");
 assert.deepEqual(diagnostics, []);
+
+assert.deepEqual(check(instance, examples.routes), []);
+const routes = compile(instance, examples.routes);
+assert.ok(routes.wasm, routes.diagnostic);
+const output = { 1: "", 2: "" };
+const decoder = new TextDecoder();
+assert.equal(runModule(new WebAssembly.Module(routes.wasm), {
+  write: (fd, bytes) => { output[fd] += decoder.decode(bytes); },
+  diagnostics: (message) => { output[2] += message; },
+}), 0);
+assert.equal(output[1], "Harbor -> Market -> Station -> Park -> Museum (8 min)\nHarbor -> Observatory: no route\n");
+assert.equal(output[2], "");
 
 const invalid = "fn main() { let wrong: u32 = true; }";
 const bad = compile(instance, invalid);
