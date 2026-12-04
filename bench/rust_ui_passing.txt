@@ -6145,6 +6145,7 @@ compile-fail	parser/issues/issue-104367.rs
 compile-fail	parser/issues/issue-104867-inc-dec-2.rs
 compile-fail	parser/issues/issue-104867-inc-dec.rs
 compile-fail	parser/issues/issue-105366.rs
+check-pass	parser/issues/issue-105634.rs
 compile-fail	parser/issues/issue-10636-1.rs
 compile-fail	parser/issues/issue-10636-2.rs
 compile-fail	parser/issues/issue-108109-fn-missing-params.rs
@@ -7009,6 +7010,7 @@ compile-fail	range/issue-54505-no-literals.rs
 compile-fail	range/issue-54505.rs
 compile-fail	range/misleading-field-access-hint.rs
 compile-fail	range/range-1.rs
+run-pass	range/range-implement-clone.rs
 compile-fail	range/range-negative-literal-unsigned-type.rs
 compile-fail	range/range-pattern-out-of-bounds-issue-68972.rs
 compile-fail	range/range-to-iterator-suggestion-issue-147749.rs

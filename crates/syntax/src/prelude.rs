@@ -429,20 +429,68 @@ fn open_range(src: &str) -> bool {
     })
 }
 
-/// Look for `..` with neither bound. Keep ambiguous contexts so selection never drops a needed type.
-fn full_range(src: &str) -> bool {
-    src.contains("..") && src.match_indices("..").any(|(i, _)| {
-        let before = src[..i].trim_end();
-        let after = src[i + 2..].trim_start();
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        let upper = after.split(|c| !ident(c)).next().unwrap_or("");
-        if !upper.is_empty() && !matches!(upper, "else" | "as") || after.starts_with(['=', '.']) {
-            return false;
+/// Select the types of range expressions with no lower bound, including `..` itself.
+#[cold]
+fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    for (i, _) in src.match_indices("..") {
+        let left = &src[..i];
+        let mut before = left.trim_end();
+        if before.ends_with("*/") || left[before.len()..].contains('\n')
+            && before.rsplit('\n').next().is_some_and(|line| line.contains("//"))
+        {
+            let tokens = crate::lexer::tokenize(before.as_bytes());
+            before = &before[..tokens.last().map_or(0, |&(_, _, end)| end)];
         }
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
-        lower.is_empty() || matches!(lower, "return" | "break" | "yield" | "in" | "mut")
-            || before[..before.len() - lower.len()].ends_with('\'')
-    })
+        if !lower.is_empty() && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
+            && !before[..before.len() - lower.len()].ends_with('\'')
+        {
+            continue;
+        }
+        let after = src[i + 2..].trim_start();
+        let after = if after.starts_with('/') { crate::cfg::trim_trivia(after) } else { after };
+        let is_keyword = |name| after.strip_prefix(name).is_some_and(|rest| !rest.starts_with(ident));
+        let ends_range = match after.as_bytes().first() {
+            Some(b'.') => continue,
+            None | Some(b')' | b']' | b'}' | b',' | b';' | b'>') => true,
+            Some(b'a') => is_keyword("as"),
+            Some(b'e') => is_keyword("else"),
+            _ => false,
+        };
+        if ends_range {
+            if !names.contains(&"RangeFull") {
+                names.push("RangeFull");
+            }
+            continue;
+        }
+        let (name, end) = if let Some(end) = after.strip_prefix('=') {
+            ("RangeToInclusive", end.trim_start())
+        } else {
+            ("RangeTo", after)
+        };
+        if end.is_empty() || end.starts_with(['.', ')', ']', '}', ',', ';', '>']) || names.contains(&name) {
+            continue;
+        }
+        // Index expressions already lower their ranges directly. An array of ranges needs the type.
+        let prefix = if let Some(open) = before.strip_suffix('[') {
+            let preceding = open.trim_end();
+            let word = preceding.rsplit(|c| !ident(c)).next().unwrap_or("");
+            if preceding.ends_with([')', ']', '}', '?'])
+                || !word.is_empty() && !matches!(word, "return" | "break" | "yield" | "in")
+            {
+                continue;
+            }
+            preceding
+        } else {
+            before
+        };
+        if prefix.is_empty() || prefix.ends_with(['(', '[', ',', '=', '{', ';', ':', '|', '!', '&'])
+            || matches!(prefix.rsplit(|c| !ident(c)).next().unwrap_or(""), "return" | "break" | "yield" | "in" | "mut")
+        {
+            names.push(name);
+        }
+    }
 }
 
 /// Whether a format string has an exponent spec such as `{:e}` / `{:.2E}`
@@ -1937,9 +1985,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // An iterator chain appears only inside an item
         let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
-        // A bare range needs its unit struct even if no identifier spells its name.
-        if may_have_range && full_range(&user_src[it.start..it.end]) {
-            names.push("RangeFull");
+        // A prefix range needs its type even when the source only spells the literal.
+        if may_have_range {
+            let source = &user_src[it.start..it.end];
+            if source.contains("..") {
+                add_prefix_range_types(source, &mut names);
+            }
         }
         need.extend(names.iter().copied());
         chain |= c;
@@ -1968,12 +2019,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("CStr");
     }
     // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
-    if need.is_empty() && sc.has("no_std") {
+    let no_std = sc.has("no_std");
+    if need.is_empty() && no_std {
         return String::new();
     }
     // (whether the program has std: not `#![no_std]`, or a no_std crate that uses std all the same, as proc-macro2
     // does (`extern crate std;`, gone from the text by now, and its `std::` paths))
-    let uses_std = !sc.has("no_std") || sc.has("std::");
+    let uses_std = !no_std || sc.has("std::");
     // (Duration is not in std's prelude: without `time` written (`use std::time::Duration` / `time::Duration`),
     // `Duration` is the program's own or an error)
     // (a std path to it the program's own `Duration` shadows is `__p_Duration` by now (std_paths_to_shadowed): the
@@ -2034,6 +2086,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.extend(["IoError", "Result"]);
     }
+    if ["RangeFull", "RangeTo", "RangeToInclusive", "RangeFrom"].iter().any(|range| need.contains(range))
+        && sc.has("Debug")
+    {
+        need.extend(["__open_range_debug", "fmt"]);
+    }
     // Formatting macros: Formatter and the output functions (codegen calls them; the source never names them)
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
@@ -2045,11 +2102,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
         || ((sc.has("assert_eq!(") || sc.has("assert_ne!(")) && uses_std)
         // (a formatted panic of a no_std crate that uses std: it formats its message as a std program's does)
-        || (sc.has("no_std") && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
+        || (no_std && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
     {
         need.extend(FMT_NAMES.iter().copied());
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
-            need.insert("__range_debug");
+            need.extend(["__range_debug", "__open_range_debug"]);
         }
         // (`{:?}` of a raw pointer)
         if sc.has("*const") || sc.has("*mut") {
@@ -2076,7 +2133,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (iterator chains always start with a producer (iter / into_iter / chars / a range / a user impl Iterator).
     //  Option::map or a fold on the program's own type alone does not add them)
     let producer = ["iter", "iter_mut", "into_iter"].iter().any(|n| need.contains(n));
-    if sc.has("ptr::eq") {
+    let ptr_path = sc.has("ptr::");
+    if ptr_path && sc.has("ptr::eq") {
         need.insert("__exr_ptr_eq");
     }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
@@ -2086,7 +2144,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`__core_ptr_swap`, whose definition is looked up as `ptr_swap`)
-    if sc.has("ptr::swap") {
+    if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
     }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
@@ -2097,15 +2155,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(f);
         }
     }
-    for (path, f) in [
-        ("Ref::map", "__exr_ref_map"),
-        ("RefMut::map", "__exr_refmut_map"),
-        ("Ref::clone", "__exr_ref_clone"),
-        ("Ref::map_split", "__exr_ref_map_split"),
-        ("RefMut::map_split", "__exr_refmut_map_split"),
-    ] {
-        if sc.has(path) {
-            need.extend([f, "__core_forget", "forget"]);
+    // Skip the member scans when neither Ref nor RefMut appears in the source.
+    if sc.has_text("Ref") {
+        for (path, f) in [
+            ("Ref::map", "__exr_ref_map"),
+            ("RefMut::map", "__exr_refmut_map"),
+            ("Ref::clone", "__exr_ref_clone"),
+            ("Ref::map_split", "__exr_ref_map_split"),
+            ("RefMut::map_split", "__exr_refmut_map_split"),
+        ] {
+            if sc.has(path) {
+                need.extend([f, "__core_forget", "forget"]);
+            }
         }
     }
     if need.contains("spin_loop_hint") {
@@ -2199,7 +2260,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
-    if sc.has("process") {
+    let process_name = sc.has("process");
+    if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
         }
@@ -2235,7 +2297,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("decode_utf16") {
         need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
     }
-    if sc.has("process::id") {
+    if process_name && sc.has("process::id") {
         need.insert("__exr_process_id");
     }
     if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
@@ -2342,7 +2404,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
-            || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !sc.has("no_std")
+            || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !no_std
     };
     let found: Vec<&'static str> = need
         .iter()
@@ -2711,10 +2773,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
         need.extend(FMT_NAMES.iter().copied());
     }
-    if sc.has("process::exit") {
+    if process_name && sc.has("process::exit") {
         need.insert("process_exit");
     }
-    if need.contains("abort") && sc.has("process") {
+    if need.contains("abort") && process_name {
         need.insert("process_abort");
     }
     if sc.has("dbg!") {
@@ -2723,7 +2785,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`ptr::write(p, v)` / `ptr::read(p)`: `write` / `read` alone are not looked up as functions; one scan for
     // `ptr::` first: most programs have none)
-    if sc.has("ptr::") {
+    if ptr_path {
         for (pat, n) in [("ptr::write(", "write"), ("ptr::read(", "read"), ("ptr::drop_in_place(", "drop_in_place"), ("read_unaligned(", "read_unaligned"), ("write_unaligned(", "write_unaligned")] {
             if sc.has(pat) {
                 need.insert(n);
@@ -2846,12 +2908,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("ilog10") {
         need.extend(["__exr_ilog10", "__exr_udiv128"]);
     }
-    if sc.has("isqrt") {
+    let isqrt = sc.has("isqrt");
+    if isqrt {
         need.insert("__exr_isqrt");
     }
     // 128-bit integers: division and formatting (and `x.isqrt()` on one). Also in the loop below, for a 128-bit type
     // that another prelude item brings in (`NonZeroU128::get`, `impl FromStr for u128`) rather than the program's text
-    let isqrt = sc.has("isqrt");
     let wide = |need: &mut crate::fxhash::FxSet<&'static str>| {
         need.extend(["__exr_udiv128", "__exr_sdiv128", "__exr_fmt_int128", "__exr_u128_to_f", "__exr_f_to_u128"]);
         if isqrt {
@@ -3175,8 +3237,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
     // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`))
-    if (!sc.has("no_std") || sc.has("std::"))
-        && sc.has("[")
+    if uses_std && sc.has("[")
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
     {
         need.insert("__exr_seq_eq");
@@ -3641,8 +3702,22 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
         assert!(select(src, &items).contains("struct RangeFull"), "{src}");
     }
     for bounded in ["0..10", "from..", "..end", "..=10"] {
-        assert!(!full_range(bounded), "{bounded}");
+        let src = format!("fn f() {{ let r = {bounded}; }}");
+        let items = crate::lexer::split(&src).unwrap();
+        assert!(!select(&src, &items).contains("struct RangeFull"), "{bounded}");
     }
+    for (expr, name) in [
+        ("..end", "RangeTo"), ("..=10", "RangeToInclusive"), ("[..end]", "RangeTo"),
+        ("&..end", "RangeTo"), ("&mut ..=end", "RangeToInclusive"),
+        ("/* comment */ ..end", "RangeTo"), ("// comment\n ..=end", "RangeToInclusive"),
+    ] {
+        let src = format!("fn f() {{ let r = {expr}; }}");
+        let items = crate::lexer::split(&src).unwrap();
+        assert!(select(&src, &items).contains(&format!("struct {name}<")), "{expr}");
+    }
+    let src = "fn accept(_: impl std::fmt::Debug) {} fn f() { accept(..); }";
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("impl Debug for RangeFull"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
