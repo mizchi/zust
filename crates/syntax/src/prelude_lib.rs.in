@@ -9809,6 +9809,10 @@ unsafe extern "C" {
     fn __exr_setgid(id: u32) -> i32;
 }
 unsafe extern "C" {
+    #[link_name = "setgroups"]
+    fn __exr_setgroups(count: usize, groups: *const u32) -> i32;
+}
+unsafe extern "C" {
     #[link_name = "setpgid"]
     fn __exr_setpgid(pid: i32, pgid: i32) -> i32;
 }
@@ -10193,14 +10197,48 @@ fn __exr_proc_wait<G>(pid: i32, opts: i32) -> Result<(i32, i32), IoError> {
     }
 }
 
+// Keep the launch descriptors outside the standard stream numbers before any redirection.
+fn __exr_proc_own_descriptor<G>(fd: i32) -> Result<i32, IoError> {
+    if fd >= 3 {
+        return Ok(fd);
+    }
+    let new = unsafe { __exr_fcntl(fd, 1030, 3) };
+    let result = if new < 0 { Err(IoError::last_os_error()) } else { Ok(new) };
+    unsafe { __exr_close(fd); }
+    result
+}
+
+fn __exr_proc_pipe<G>() -> Result<[i32; 2], IoError> {
+    let mut pair = [0i32; 2];
+    if unsafe { __exr_pipe2(pair.as_mut_ptr(), 0x80000) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    let reader = match __exr_proc_own_descriptor::<()>(pair[0]) {
+        Ok(fd) => fd,
+        Err(error) => {
+            unsafe { __exr_close(pair[1]); }
+            return Err(error);
+        }
+    };
+    let writer = match __exr_proc_own_descriptor::<()>(pair[1]) {
+        Ok(fd) => fd,
+        Err(error) => {
+            unsafe { __exr_close(reader); }
+            return Err(error);
+        }
+    };
+    Ok([reader, writer])
+}
+
 // Reads the two pipes to their ends and closes them (-1: none). Both through poll, so the child does not block on
 // the one while the other is read
-fn __exr_proc_collect<G>(o: i32, e: i32) -> (Vec<u8>, Vec<u8>) {
+fn __exr_proc_collect<G>(o: i32, e: i32) -> Result<(Vec<u8>, Vec<u8>), IoError> {
     let mut so: Vec<u8> = Vec::new();
     let mut se: Vec<u8> = Vec::new();
     let mut open = [o >= 0, e >= 0];
     let mut buf = [0u8; 4096];
-    while open[0] || open[1] {
+    let mut error = None;
+    while error.is_none() && (open[0] || open[1]) {
         let mut fds = [o, if open[0] { 1 } else { 0 }, e, if open[1] { 1 } else { 0 }];
         if !open[0] {
             fds[0] = -1;
@@ -10208,8 +10246,12 @@ fn __exr_proc_collect<G>(o: i32, e: i32) -> (Vec<u8>, Vec<u8>) {
         if !open[1] {
             fds[2] = -1;
         }
-        unsafe {
-            __exr_poll(fds.as_mut_ptr(), 2, -1);
+        if unsafe { __exr_poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let failure = IoError::last_os_error();
+            if failure.code != 4 {
+                error = Some(failure);
+            }
+            continue;
         }
         for k in 0..2 {
             if !open[k] || (fds[k * 2 + 1] >> 16) == 0 {
@@ -10217,10 +10259,15 @@ fn __exr_proc_collect<G>(o: i32, e: i32) -> (Vec<u8>, Vec<u8>) {
             }
             let fd = if k == 0 { o } else { e };
             let n = unsafe { __exr_read(fd, buf.as_mut_ptr(), 4096) };
-            if n < 0 && unsafe { *__exr_errno_location() } == 4 {
-                continue;
+            if n < 0 {
+                let failure = IoError::last_os_error();
+                if failure.code == 4 {
+                    continue;
+                }
+                error = Some(failure);
+                break;
             }
-            if n <= 0 {
+            if n == 0 {
                 open[k] = false;
                 unsafe {
                     __exr_close(fd);
@@ -10232,7 +10279,14 @@ fn __exr_proc_collect<G>(o: i32, e: i32) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    (so, se)
+    if let Some(failure) = error {
+        unsafe {
+            if open[0] { __exr_close(o); }
+            if open[1] { __exr_close(e); }
+        }
+        return Err(failure);
+    }
+    Ok((so, se))
 }
 
 pub struct __Child {
@@ -10292,8 +10346,10 @@ impl __Child {
             Some(p) => p.into_raw_fd(),
             None => -1,
         };
-        let (so, se) = __exr_proc_collect::<()>(o, e);
-        let status = self.wait()?;
+        let output = __exr_proc_collect::<()>(o, e);
+        let status = self.wait();
+        let (so, se) = output?;
+        let status = status?;
         Ok(__ProcOutput { status, stdout: so, stderr: se })
     }
 }
@@ -10518,53 +10574,52 @@ impl Command {
         }
         shell_args
     }
-    // What the child does before the program takes over, and the exec: the three streams from `cfd` (-1: as they
-    // are), the directory, the ids, the environment, the pre_exec closures. Returns only when one of them failed,
-    // with its errno
-    unsafe fn __exec_here(&mut self, file: *const u8, argv: &[*const u8], envp: &[*const u8], files: &[Vec<u8>], shell_args: &mut [*const u8], cwd: &[u8], cfd: [i32; 3]) -> i32 {
+    // What the child does before the program takes over. This path also runs after fork.
+    unsafe fn __exec_here(&mut self, file: *const u8, argv: &[*const u8], envp: &[*const u8], files: &[Vec<u8>], shell_args: &mut [*const u8], cwd: &[u8], cfd: [i32; 3]) -> IoError {
         unsafe {
-            let mut cfd = cfd;
-            // (a descriptor that sits where another stream goes is moved above the three first)
-            for k in 0..3 {
-                if cfd[k] >= 0 && cfd[k] < 3 && cfd[k] != k as i32 {
-                    let d = __exr_fcntl(cfd[k], 1030, 3);
-                    if d < 0 {
-                        return *__exr_errno_location();
-                    }
-                    cfd[k] = d;
-                }
-            }
             for k in 0..3 {
                 if cfd[k] < 0 {
                     continue;
                 }
-                if cfd[k] == k as i32 {
-                    // (already in place: only kept open across the exec)
-                    __exr_fcntl(cfd[k], 2, 0);
-                } else if __exr_dup2(cfd[k], k as i32) < 0 {
-                    return *__exr_errno_location();
+                loop {
+                    if __exr_dup2(cfd[k], k as i32) >= 0 {
+                        break;
+                    }
+                    let error = IoError::last_os_error();
+                    if error.code != 4 {
+                        return error;
+                    }
+                }
+            }
+            if self.__ids[1] >= 0 && __exr_setgid(self.__ids[1] as u32) != 0 {
+                return IoError::last_os_error();
+            }
+            if self.__ids[0] >= 0 {
+                if __exr_setgroups(0, core::ptr::null()) != 0 {
+                    let error = IoError::last_os_error();
+                    // A process without CAP_SETGID may still set its UID.
+                    if error.code != 1 {
+                        return error;
+                    }
+                }
+                if __exr_setuid(self.__ids[0] as u32) != 0 {
+                    return IoError::last_os_error();
                 }
             }
             if !cwd.is_empty() && __exr_chdir(cwd.as_ptr()) != 0 {
-                return *__exr_errno_location();
+                return IoError::last_os_error();
             }
             if self.__ids[2] >= 0 && __exr_setpgid(0, self.__ids[2] as i32) != 0 {
-                return *__exr_errno_location();
-            }
-            if self.__ids[1] >= 0 && __exr_setgid(self.__ids[1] as u32) != 0 {
-                return *__exr_errno_location();
-            }
-            if self.__ids[0] >= 0 && __exr_setuid(self.__ids[0] as u32) != 0 {
-                return *__exr_errno_location();
+                return IoError::last_os_error();
             }
             for f in self.__pre.iter_mut() {
-                if let Err(e) = f() {
-                    return if e.os { e.code } else { 22 };
+                if let Err(error) = f() {
+                    return error;
                 }
             }
             if envp.is_empty() {
                 __exr_execvp(file, argv.as_ptr());
-                return *__exr_errno_location();
+                return IoError::last_os_error();
             }
             let mut denied = false;
             let mut last = 2;
@@ -10574,106 +10629,122 @@ impl Command {
                 if last == 8 {
                     shell_args[1] = candidate.as_ptr();
                     __exr_execve(shell_args[0], shell_args.as_ptr(), envp.as_ptr());
-                    return *__exr_errno_location();
+                    return IoError::last_os_error();
                 }
                 if last == 13 {
                     denied = true;
                 } else if last != 2 && last != 19 && last != 20 && last != 110 && last != 116 {
-                    return last;
+                    break;
                 }
             }
-            if denied { 13 } else { last }
+            IoError { code: if denied && (last == 2 || last == 13 || last == 19 || last == 20 || last == 110 || last == 116) { 13 } else { last }, os: true, cx: 0 }
         }
     }
-    // Starts the child. A stream the Command says nothing of is a pipe if `piped`, else inherited. Returns the
-    // child's pid and the parent's ends of the pipes made (-1: none)
-    fn __spawn_io(&mut self, piped: bool) -> Result<(i32, [i32; 3]), IoError> {
+    // The descriptor used for the child, its parent counterpart, and whether we own the child's end.
+    fn __stream_io(&self, stream: usize, capture: bool) -> Result<(i32, i32, bool), IoError> {
+        let kind = if capture && self.__io[stream] == 0 {
+            if stream == 0 { 2 } else { 3 }
+        } else {
+            self.__io[stream]
+        };
+        if kind == 3 {
+            let pipe = __exr_proc_pipe::<()>()?;
+            return Ok(if stream == 0 { (pipe[0], pipe[1], true) } else { (pipe[1], pipe[0], true) });
+        }
+        if kind == 2 {
+            let flags = if stream == 0 { 0 } else { 1 };
+            let fd = unsafe { __exr_open(b"/dev/null\0".as_ptr(), flags | 0x80000, 0) };
+            if fd < 0 {
+                return Err(IoError::last_os_error());
+            }
+            let fd = __exr_proc_own_descriptor::<()>(fd)?;
+            return Ok((fd, -1, true));
+        }
+        if kind == 4 {
+            let fd = self.__io_fd[stream];
+            if fd >= 3 {
+                return Ok((fd, -1, false));
+            }
+            let duplicate = unsafe { __exr_fcntl(fd, 1030, 3) };
+            if duplicate < 0 {
+                return Err(IoError::last_os_error());
+            }
+            return Ok((duplicate, -1, true));
+        }
+        Ok((-1, -1, false))
+    }
+    fn __prepare_io(&self, capture: bool) -> Result<([i32; 3], [i32; 3], [bool; 3]), IoError> {
+        let mut child = [-1i32; 3];
+        let mut parent = [-1i32; 3];
+        let mut owned = [false; 3];
+        for stream in 0..3 {
+            match self.__stream_io(stream, capture) {
+                Ok((c, p, own)) => {
+                    child[stream] = c;
+                    parent[stream] = p;
+                    owned[stream] = own;
+                }
+                Err(error) => {
+                    __exr_close_process_ends::<()>(child, owned);
+                    __exr_close_process_ends::<()>(parent, [true; 3]);
+                    return Err(error);
+                }
+            }
+        }
+        Ok((child, parent, owned))
+    }
+    // Returns the child's pid and any pipe ends belonging to the parent.
+    fn __spawn_io(&mut self, capture: bool) -> Result<(i32, [i32; 3]), IoError> {
         let (cs, argv) = self.__argv()?;
         let cwd = self.__exec_cwd()?;
         let (env_entries, envp) = self.__child_env()?;
         let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
         let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
-        // (the child's ends, the parent's ends, and which of the child's the parent closes after the fork)
-        let mut cfd = [-1i32; 3];
-        let mut pfd = [-1i32; 3];
-        let mut own = [false; 3];
-        let mut ex = [0i32; 2];
-        let mut failed: Option<IoError> = None;
+        let ex = __exr_proc_pipe::<()>()?;
+        let (cfd, pfd, owned) = match self.__prepare_io(capture) {
+            Ok(io) => io,
+            Err(error) => {
+                unsafe { __exr_close(ex[0]); __exr_close(ex[1]); }
+                return Err(error);
+            }
+        };
         unsafe {
-            for k in 0..3 {
-                let kind = if self.__io[k] == 0 { if piped { 3 } else { 1 } } else { self.__io[k] };
-                if kind == 3 {
-                    let mut p = [0i32; 2];
-                    if __exr_pipe2(p.as_mut_ptr(), 0x80000) != 0 {
-                        failed = Some(IoError::last_os_error());
-                        break;
-                    }
-                    if k == 0 {
-                        cfd[k] = p[0];
-                        pfd[k] = p[1];
-                    } else {
-                        cfd[k] = p[1];
-                        pfd[k] = p[0];
-                    }
-                    own[k] = true;
-                } else if kind == 2 {
-                    let d = __exr_open(b"/dev/null\0".as_ptr(), 2 | 0x80000, 0);
-                    if d < 0 {
-                        failed = Some(IoError::last_os_error());
-                        break;
-                    }
-                    cfd[k] = d;
-                    own[k] = true;
-                } else if kind == 4 {
-                    cfd[k] = self.__io_fd[k];
-                }
-            }
-            // (exec の失敗は close-on-exec の pipe で親に errno を送る)
-            if failed.is_none() && __exr_pipe2(ex.as_mut_ptr(), 0x80000) != 0 {
-                failed = Some(IoError::last_os_error());
-            }
-            let pid = if failed.is_none() { __exr_fork() } else { -1 };
-            if failed.is_none() && pid < 0 {
-                failed = Some(IoError::last_os_error());
+            let pid = __exr_fork();
+            if pid < 0 {
+                let error = IoError::last_os_error();
                 __exr_close(ex[0]);
                 __exr_close(ex[1]);
-            }
-            if let Some(e) = failed {
-                for k in 0..3 {
-                    if own[k] {
-                        __exr_close(cfd[k]);
-                    }
-                    if pfd[k] >= 0 {
-                        __exr_close(pfd[k]);
-                    }
-                }
-                return Err(e);
+                __exr_close_process_ends::<()>(cfd, owned);
+                __exr_close_process_ends::<()>(pfd, [true; 3]);
+                return Err(error);
             }
             if pid == 0 {
-                let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd);
-                __exr_write(ex[1], &e as *const i32 as *const u8, 4);
+                let error = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd);
+                let errno = if error.os { error.code } else { 22 };
+                while __exr_write(ex[1], &errno as *const i32 as *const u8, 4) < 0 && *__exr_errno_location() == 4 {}
                 __exr_exit_now(127);
             }
             __exr_close(ex[1]);
-            for k in 0..3 {
-                if own[k] {
-                    __exr_close(cfd[k]);
-                }
-            }
+            __exr_close_process_ends::<()>(cfd, owned);
             let mut e = 0i32;
             let mut n = __exr_read(ex[0], &mut e as *mut i32 as *mut u8, 4);
             while n < 0 && *__exr_errno_location() == 4 {
                 n = __exr_read(ex[0], &mut e as *mut i32 as *mut u8, 4);
             }
+            let failed = if n < 0 {
+                Some(IoError::last_os_error())
+            } else if n == 4 {
+                Some(IoError { code: e, os: true, cx: 0 })
+            } else if n != 0 {
+                Some(IoError { code: 5, os: true, cx: 0 })
+            } else {
+                None
+            };
             __exr_close(ex[0]);
-            if n == 4 {
+            if let Some(error) = failed {
+                __exr_close_process_ends::<()>(pfd, [true; 3]);
                 let _ = __exr_proc_wait::<()>(pid, 0);
-                for k in 0..3 {
-                    if pfd[k] >= 0 {
-                        __exr_close(pfd[k]);
-                    }
-                }
-                return Err(IoError { code: e, os: true, cx: 0 });
+                return Err(error);
             }
             Ok((pid, pfd))
         }
@@ -10709,9 +10780,19 @@ impl Command {
                 __exr_close(p[0]);
             }
         }
-        let (so, se) = __exr_proc_collect::<()>(p[1], p[2]);
-        let (_, st) = __exr_proc_wait::<()>(pid, 0)?;
+        let output = __exr_proc_collect::<()>(p[1], p[2]);
+        let status = __exr_proc_wait::<()>(pid, 0);
+        let (so, se) = output?;
+        let (_, st) = status?;
         Ok(__ProcOutput { status: __ExitStatus { raw: st }, stdout: so, stderr: se })
+    }
+}
+
+fn __exr_close_process_ends<G>(fds: [i32; 3], owned: [bool; 3]) {
+    for k in 0..3 {
+        if owned[k] && fds[k] >= 0 {
+            unsafe { __exr_close(fds[k]); }
+        }
     }
 }
 
@@ -10769,21 +10850,14 @@ impl CommandExt for Command {
         };
         let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
         let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
-        let mut cfd = [-1i32; 3];
-        unsafe {
-            for k in 0..3 {
-                if self.__io[k] == 2 {
-                    cfd[k] = __exr_open(b"/dev/null\0".as_ptr(), 2 | 0x80000, 0);
-                    if cfd[k] < 0 {
-                        return IoError::last_os_error();
-                    }
-                } else if self.__io[k] == 4 {
-                    cfd[k] = self.__io_fd[k];
-                }
-            }
-            let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd);
-            IoError { code: e, os: true, cx: 0 }
-        }
+        let (cfd, pfd, owned) = match self.__prepare_io(false) {
+            Ok(io) => io,
+            Err(error) => return error,
+        };
+        let result = unsafe { self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd) };
+        __exr_close_process_ends::<()>(cfd, owned);
+        __exr_close_process_ends::<()>(pfd, [true; 3]);
+        result
     }
 }
 
