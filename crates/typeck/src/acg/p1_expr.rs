@@ -1479,8 +1479,8 @@ impl Cx<'_> {
     /// target's, up to 8, and a String's / Vec's str / slice last. None where they do not reach it
     pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool, span: Sp) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
-        let check_const = self.user_code && (self.const_fn || self.const_initializer) && !self.prog.const_trait_impl;
-        let mut non_const = false;
+        let check_const = self.user_code && (self.const_fn || self.const_initializer);
+        let mut non_const = None;
         for _ in 0..8 {
             // (the prelude's CString, whose Deref to CStr is its `as_c_str`)
             let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
@@ -1504,8 +1504,11 @@ impl Cx<'_> {
                 self.prog.method(s, name)
             };
             let Some(did) = did else { return Ok(None) };
-            non_const |= check_const && !self.prog.sigs[did as usize].is_const
-                && self.prog.item_of.get(did as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from);
+            if check_const && non_const.is_none() && !self.prog.sigs[did as usize].is_const
+                && self.prog.item_of.get(did as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+            {
+                non_const = Some((s, did));
+            }
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
             let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
             let matched = if *inner == want {
@@ -1518,7 +1521,13 @@ impl Cx<'_> {
                 None
             };
             if let Some(value) = matched {
-                if non_const {
+                if let Some((owner, did)) = non_const {
+                    if self.prog.const_trait_impl {
+                        let sig = &self.prog.sigs[did as usize];
+                        let trait_name = sig.impl_trait.as_deref().unwrap_or(if m { "DerefMut" } else { "Deref" });
+                        let ty = self.prog.tn(Ty::Struct(owner));
+                        return err(span, format!("the trait bound `{ty}: const {trait_name}` is not satisfied (E0277)"));
+                    }
                     let context = if self.const_initializer { "constants" } else { "constant functions" };
                     return err(span, format!("cannot perform non-const deref coercion in {context} (E0015)"));
                 }

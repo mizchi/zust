@@ -782,7 +782,7 @@ pub struct Program {
     /// The crate enables `fn_traits` (`#![feature(fn_traits)]`): a call of a closure's `call` / `call_mut` /
     /// `call_once` is allowed
     pub fn_traits: bool,
-    /// The crate can use const trait implementations.
+    /// The crate enables the `const_trait_impl` feature.
     pub const_trait_impl: bool,
     /// `#[allow(dangerous_implicit_autorefs)]` (or warn / expect) somewhere in the program: the deny lint is not an error
     pub allow_implicit_autorefs: bool,
