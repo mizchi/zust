@@ -590,7 +590,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
+    "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -2170,6 +2170,26 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_utf8_lossy") {
         need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
     }
+    // (`std::rc::Weak` / `std::sync::Weak`: the word is no prelude item's name, and the path tells which of the two)
+    // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
+    if sc.has("Weak") {
+        // (the word next to a `::`, after whatever is no part of a name: `Option<rc::Weak<T>>`, `use std::{sync};`)
+        let segment = |m: &str| {
+            let b = sc.src.as_bytes();
+            let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            sc.src.match_indices(m).any(|(i, _)| {
+                let end = i + m.len();
+                (i == 0 || !is_id(b[i - 1])) && !b.get(end).is_some_and(|&c| is_id(c))
+                    && (sc.src[end..].trim_start().starts_with("::") || sc.src[..i].trim_end().ends_with("::"))
+            })
+        };
+        if segment("rc") {
+            need.insert("__RcWeak");
+        }
+        if segment("sync") {
+            need.insert("__ArcWeak");
+        }
+    }
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
     if sc.has("process") {
@@ -2972,8 +2992,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     ];
     // (the prelude's Reverse impls PartialOrd / Ord and SipHasher impls Default)
     let user_impls = user_impl_traits(user_src);
+    let weak_default = (need.contains("__RcWeak") || need.contains("__ArcWeak"))
+        && (need.contains("default") || need.contains("Default"));
+    if weak_default {
+        need.extend(["default", "Default", "__weak_default"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher");
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)
@@ -3155,6 +3180,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_panic_fmt");
     }
     let mut dur_ops = false;
+    let mut nonnull_from = false;
     let mut wrap_ops = false;
     let mut fmt_write = false;
     let mut any_trait = false;
@@ -3272,6 +3298,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             changed = true;
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
+        }
+        // (NonNull's `impl From<&T>`: the trait's declaration, where NonNull comes only now, by another prelude
+        // item's body (VecDeque's `as_slices`), and a `from` is wanted by a third's (a pointer's `{:?}`). It was
+        // "cannot find trait `From`")
+        if !nonnull_from && need.contains("NonNull") {
+            nonnull_from = true;
+            if !op_impls.contains(&"From") {
+                changed = true;
+                op_impls.push("From");
+            }
         }
         if !dur_ops && need.contains("Duration") {
             dur_ops = true;
@@ -3781,6 +3817,25 @@ fn unix_sockets_come_only_by_name() {
     );
     assert_eq!(unix_socket_addr("fn f(b: std::net::SocketAddr) {}"), None);
     assert_eq!(unix_socket_addr("mod unix {} fn f(b: std::net::SocketAddr) {}"), None);
+}
+
+/// `Weak` is rc's or sync's by the path that names it; a program's own `Weak` brings neither
+#[cfg(test)]
+#[test]
+fn weak_pointers_come_by_their_module() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let out = picked("use std::rc::{Rc, Weak}; fn main() { let r = Rc::new(1); let w: Weak<i32> = Rc::downgrade(&r); let _ = w.upgrade(); }");
+    assert!(out.contains("pub struct __RcWeak<") && !out.contains("pub struct __ArcWeak<"));
+    let out = picked("use std::sync::{Arc, Weak}; fn main() { let r = Arc::new(1); let w: Weak<i32> = Arc::downgrade(&r); let _ = w.upgrade(); }");
+    assert!(out.contains("pub struct __ArcWeak<") && !out.contains("pub struct __RcWeak<"));
+    let out = picked("struct Weak(u8); fn main() { let w = Weak(1); let _ = w.0; }");
+    assert!(!out.contains("pub struct __ArcWeak<") && !out.contains("pub struct __RcWeak<"));
+    let out = picked("use std::rc::Rc; fn main() { let r = Rc::new(1); let _ = Rc::strong_count(&r); }");
+    assert!(!out.contains("pub struct __RcWeak<"));
+    for src in ["use std::{cell::Cell, rc::Weak}; fn f(w: Weak<Cell<u8>>) {} fn main() {}", "use std::rc; fn f(w: rc::Weak<u8>) {} fn main() {}"] {
+        let out = picked(src);
+        assert!(out.contains("pub struct __RcWeak<") && !out.contains("pub struct __ArcWeak<"), "{src}");
+    }
 }
 
 /// std::process's child types come with what names them, not with every Command
