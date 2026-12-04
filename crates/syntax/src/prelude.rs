@@ -2005,12 +2005,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("CStr");
     }
     // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
-    if need.is_empty() && sc.has("no_std") {
+    let no_std = sc.has("no_std");
+    if need.is_empty() && no_std {
         return String::new();
     }
     // (whether the program has std: not `#![no_std]`, or a no_std crate that uses std all the same, as proc-macro2
     // does (`extern crate std;`, gone from the text by now, and its `std::` paths))
-    let uses_std = !sc.has("no_std") || sc.has("std::");
+    let uses_std = !no_std || sc.has("std::");
     // (Duration is not in std's prelude: without `time` written (`use std::time::Duration` / `time::Duration`),
     // `Duration` is the program's own or an error)
     // (a std path to it the program's own `Duration` shadows is `__p_Duration` by now (std_paths_to_shadowed): the
@@ -2082,7 +2083,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (a failing assert_eq! / assert_ne! prints left / right with {:?}; no_std only calls the panic_handler)
         || ((sc.has("assert_eq!(") || sc.has("assert_ne!(")) && uses_std)
         // (a formatted panic of a no_std crate that uses std: it formats its message as a std program's does)
-        || (sc.has("no_std") && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
+        || (no_std && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
     {
         need.extend(FMT_NAMES.iter().copied());
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
@@ -2113,7 +2114,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (iterator chains always start with a producer (iter / into_iter / chars / a range / a user impl Iterator).
     //  Option::map or a fold on the program's own type alone does not add them)
     let producer = ["iter", "iter_mut", "into_iter"].iter().any(|n| need.contains(n));
-    if sc.has("ptr::eq") {
+    let ptr_path = sc.has("ptr::");
+    if ptr_path && sc.has("ptr::eq") {
         need.insert("__exr_ptr_eq");
     }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
@@ -2123,7 +2125,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // (`__core_ptr_swap`, whose definition is looked up as `ptr_swap`)
-    if sc.has("ptr::swap") {
+    if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
     }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
@@ -2239,7 +2241,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
-    if sc.has("process") {
+    let process_name = sc.has("process");
+    if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
         }
@@ -2275,7 +2278,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("decode_utf16") {
         need.extend(["decode_utf16", "DecodeUtf16", "DecodeUtf16Error", "Iterator", "next", "into_iter", "IntoIter", "IntoIterator", "iter", "copied", "Copied", "Display", "Debug", "Error", "Result", "Option"]);
     }
-    if sc.has("process::id") {
+    if process_name && sc.has("process::id") {
         need.insert("__exr_process_id");
     }
     if need.contains("from_encoded_bytes_unchecked") || need.contains("r#from_encoded_bytes_unchecked") {
@@ -2382,7 +2385,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
-            || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !sc.has("no_std")
+            || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !no_std
     };
     let found: Vec<&'static str> = need
         .iter()
@@ -2751,10 +2754,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
         need.extend(FMT_NAMES.iter().copied());
     }
-    if sc.has("process::exit") {
+    if process_name && sc.has("process::exit") {
         need.insert("process_exit");
     }
-    if need.contains("abort") && sc.has("process") {
+    if need.contains("abort") && process_name {
         need.insert("process_abort");
     }
     if sc.has("dbg!") {
@@ -2763,7 +2766,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`ptr::write(p, v)` / `ptr::read(p)`: `write` / `read` alone are not looked up as functions; one scan for
     // `ptr::` first: most programs have none)
-    if sc.has("ptr::") {
+    if ptr_path {
         for (pat, n) in [("ptr::write(", "write"), ("ptr::read(", "read"), ("ptr::drop_in_place(", "drop_in_place"), ("read_unaligned(", "read_unaligned"), ("write_unaligned(", "write_unaligned")] {
             if sc.has(pat) {
                 need.insert(n);
@@ -2886,12 +2889,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("ilog10") {
         need.extend(["__exr_ilog10", "__exr_udiv128"]);
     }
-    if sc.has("isqrt") {
+    let isqrt = sc.has("isqrt");
+    if isqrt {
         need.insert("__exr_isqrt");
     }
     // 128-bit integers: division and formatting (and `x.isqrt()` on one). Also in the loop below, for a 128-bit type
     // that another prelude item brings in (`NonZeroU128::get`, `impl FromStr for u128`) rather than the program's text
-    let isqrt = sc.has("isqrt");
     let wide = |need: &mut crate::fxhash::FxSet<&'static str>| {
         need.extend(["__exr_udiv128", "__exr_sdiv128", "__exr_fmt_int128", "__exr_u128_to_f", "__exr_f_to_u128"]);
         if isqrt {
@@ -3215,8 +3218,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
     // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`))
-    if (!sc.has("no_std") || sc.has("std::"))
-        && sc.has("[")
+    if uses_std && sc.has("[")
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
     {
         need.insert("__exr_seq_eq");
