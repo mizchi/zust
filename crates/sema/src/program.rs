@@ -8024,6 +8024,26 @@ impl Program {
             }
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, sp) => {
+                // The array literal is initialized before its index is evaluated.
+                if let Expr::Array(elements) = strip_parens(b) {
+                    let element_ty = want.or_else(|| elements.iter().find_map(|element| self.static_ty(element)));
+                    let mut values = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        let value = self.eval_t(element, depth + 1, element_ty);
+                        // Keep checking later elements if this evaluator does not
+                        // handle one. A definite const error applies even when
+                        // its element is not selected.
+                        if let Err(error) = &value && const_eval_err(error) {
+                            return value;
+                        }
+                        values.push(value);
+                    }
+                    let index = usize::try_from(self.eval_t(i, depth, None)?.0).map_err(|_| "invalid array index in constant")?;
+                    return values.into_iter().nth(index).unwrap_or_else(|| Err(placed_at(
+                        format!("index out of bounds: the length is {} but the index is {index} (E0080)", elements.len()),
+                        sp.start,
+                    )));
+                }
                 let (part, other, ty) = self.const_index_part(b, i, *sp, depth)?;
                 // (an element of a typed constant array is its element type: `const A: [u8; 1] = [!0]`)
                 let et = match ty {
