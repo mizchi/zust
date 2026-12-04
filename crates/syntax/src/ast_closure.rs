@@ -429,7 +429,24 @@ pub fn fmt_inline_names(f: &str) -> Vec<String> {
                 j += 1;
             }
             if j > st && !b[st].is_ascii_digit() && matches!(b.get(j), Some(b'}') | Some(b':')) {
-                out.push(f[st..j].to_string());
+                out.push(crate::parse::fmt_capture_ident(&f[st..j]).into_owned());
+            }
+            if b.get(j) == Some(&b':') {
+                j += 1;
+                while j < b.len() && b[j] != b'}' {
+                    if !b[j].is_ascii_alphabetic() && b[j] != b'_' {
+                        j += 1;
+                        continue;
+                    }
+                    let start = j;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'$') {
+                        out.push(crate::parse::fmt_capture_ident(&f[start..j]).into_owned());
+                        j += 1;
+                    }
+                }
             }
             i = j;
         } else {
@@ -437,6 +454,17 @@ pub fn fmt_inline_names(f: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A named format argument supplies a value without referring to a binding by its label.
+fn format_named_arg(arg: &Expr) -> Option<(&str, &Expr)> {
+    let Expr::Assign(left, value) = arg else { return None };
+    let Expr::Path(None, path) = &**left else { return None };
+    let [segment] = path.segs.as_slice() else { return None };
+    if path.global || !segment.args.is_empty() {
+        return None;
+    }
+    Some((segment.name.strip_prefix("r#").unwrap_or(&segment.name), value))
 }
 
 /// The contents of a string literal (`"..."` / `r#"..."#`; escapes left as they are)
@@ -605,14 +633,29 @@ impl Free<'_> {
             }
             // (`stringify!(self)`: its tokens are text, no use of a variable)
             Expr::Macro(mp, ..) if mp.segs.last().is_some_and(|s| s.name == "stringify") => {}
-            Expr::Macro(_, g, sp) => {
+            Expr::Macro(path, g, sp) => {
                 if let Some(es) = macro_args_in(g, sp.at) {
-                    for x in &es {
-                        self.expr(x);
-                        if let Expr::Lit(t, at) = x {
+                    let format_start = path.segs.last().and_then(|s| match s.name.as_str() {
+                        "print" | "println" | "eprint" | "eprintln" | "format" | "format_args"
+                        | "format_args_nl" | "panic" | "unimplemented" | "unreachable" | "todo" => Some(0),
+                        "write" | "writeln" | "assert" | "debug_assert" => Some(1),
+                        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(2),
+                        _ => None,
+                    });
+                    for (idx, x) in es.iter().enumerate() {
+                        let explicit = format_start.is_some_and(|start| idx > start);
+                        self.expr(if explicit { format_named_arg(x).map_or(x, |(_, value)| value) } else { x });
+                    }
+                    if let Some(start) = format_start {
+                        if let Some(Expr::Lit(t, at)) = es.get(start) {
                             if let Some(body) = str_lit_body(t) {
                                 for n in fmt_inline_names(body) {
-                                    self.name(&n, *at);
+                                    let key = n.strip_prefix("r#").unwrap_or(&n);
+                                    if !es[start + 1..].iter().any(|arg| {
+                                        format_named_arg(arg).is_some_and(|(name, _)| name == key)
+                                    }) {
+                                        self.name(&n, *at);
+                                    }
                                 }
                             }
                         }

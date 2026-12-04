@@ -401,6 +401,17 @@ fn raw_kept(n: &str) -> bool {
     reserved_kw(n, true) || unused_kw(n) || matches!(n, "async" | "await" | "dyn" | "try" | "gen" | "union" | "macro_rules" | "default" | "auto" | "raw" | "safe")
 }
 
+/// The parser's spelling for a binding named in a format string.
+pub fn fmt_capture_ident(name: &str) -> std::borrow::Cow<'_, str> {
+    if !matches!(name, "self" | "super" | "Self" | "crate" | "_")
+        && (reserved_kw(name, true) || unused_kw(name))
+    {
+        format!("r#{name}").into()
+    } else {
+        name.into()
+    }
+}
+
 /// The name after `r#` at src[i..] when it is one no raw identifier can be, `r#self` / `r#_`
 #[cold]
 #[inline(never)]

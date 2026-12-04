@@ -383,7 +383,7 @@ impl Cx<'_> {
                     let Expr::Path(_, p) = &**left else {
                         return err(SP, "expected `name = value`");
                     };
-                    named.push(ident_of(p).map(|i| i.to_string()).unwrap_or_default());
+                    named.push(ident_of(p).map(|i| i.strip_prefix("r#").unwrap_or(i).to_string()).unwrap_or_default());
                     named_e.push(&**right);
                 }
                 e => pos.push(e),
@@ -412,7 +412,7 @@ impl Cx<'_> {
             _ => SP,
         };
         for n in &names[named.len()..] {
-            let mut pe = path_expr(n);
+            let mut pe = path_expr(&crate::parse::fmt_capture_ident(n));
             if let Expr::Path(_, p) = &mut pe {
                 p.pos = lit_pos;
             }
