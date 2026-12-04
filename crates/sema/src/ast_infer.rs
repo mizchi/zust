@@ -4220,7 +4220,8 @@ impl Inf<'_> {
         if callee.is_none() && tf.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && (!Program::std_inherent(slice_ty, n) || Program::mut_self_inherent(slice_ty, n))
-            && let Some(&id) = self.prog.index.get(&format!("__slice::__ref_{n}"))
+            && let Some((name, &id)) = self.prog.index.get_key_value(&format!("__slice::__ref_{n}"))
+            && self.prog.overloads.get(name).is_none_or(|group| group.len() == 1)
             && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
             && let Some(elem) = self.elem_of(rv)
         {

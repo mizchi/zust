@@ -4445,9 +4445,15 @@ impl Cx<'_> {
             && gargs.is_empty()
             && self.prog.method(vs, method).is_none()
         {
+            let name = format!("__slice::__ref_{method}");
+            if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
+                // The slice call resolves overloaded methods using the concrete receiver type.
+                let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
+                return self.expr(&c, expected).map(Some);
+            }
             let slice_ty = Ty::Slice(&Ty::Unit);
             if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
-                && let Some((method, &id)) = self.prog.index.get_key_value(&format!("__slice::__ref_{method}"))
+                && let Some(&id) = self.prog.index.get(&name)
                 && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
                 && self.vec_fields(vs).is_some()
             {
@@ -4460,7 +4466,7 @@ impl Cx<'_> {
                 let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
                 let mut args = vec![slice];
                 args.extend(margs.iter().cloned());
-                let c = Expr::Call(Box::new(with_targs(method, gargs)), args);
+                let c = Expr::Call(Box::new(with_targs(&name, gargs)), args);
                 return self.expr(&c, expected).map(Some);
             }
         }
