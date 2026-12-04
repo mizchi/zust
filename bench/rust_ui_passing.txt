@@ -4916,6 +4916,7 @@ compile-fail	macros/compile_error_macro.rs
 compile-fail	macros/concat.rs
 run-pass	macros/conditional-debug-macro-on.rs
 check-pass	macros/const-expr-invocations-issue-40136.rs
+compile-fail	macros/correct-meta-item-span.rs
 compile-fail	macros/cross-file-errors.rs
 compile-fail	macros/defined-later-issue-121061-2.rs
 compile-fail	macros/defined-later-issue-121061.rs
@@ -5110,6 +5111,8 @@ compile-fail	macros/vec-macro-in-pattern.rs
 compile-fail	macros/write-missing-destination.rs
 compile-fail	malformed/do-not-ice-on-note_and_explain.rs
 compile-fail	malformed/issue-107423-unused-delim-only-one-no-pair.rs
+compile-fail	malformed/issue-69341-malformed-derive-inert.rs
+compile-fail	malformed/malformed-derive-entry.rs
 compile-fail	malformed/malformed-regressions.rs
 compile-fail	malformed/malformed-special-attrs.rs
 compile-fail	match/borrowck-uninhabited.rs
