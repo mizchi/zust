@@ -7474,7 +7474,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code == -15 {
+        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -19 {
             "InvalidInput"
         } else if code == -14 {
             "TimedOut"
@@ -7693,6 +7693,14 @@ impl IoError {
             "connection timed out"
         } else if self.code == -15 {
             "no addresses to send data to"
+        } else if self.code == -16 {
+            "paths must not contain interior null bytes"
+        } else if self.code == -17 {
+            "path must be shorter than SUN_LEN"
+        } else if self.code == -18 {
+            "abstract socket name must be shorter than SUN_LEN"
+        } else if self.code == -19 {
+            "file descriptor did not correspond to a Unix socket"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -9668,6 +9676,11 @@ pub fn __exr_path_new<P: __AsPathStr>(p: &P) -> &str {
 
 // `OsStr::from_encoded_bytes_unchecked(b)`: the bytes as a str (an OsStr is a str here)
 pub unsafe fn __exr_os_from_bytes(b: &[u8]) -> &str {
+    unsafe { core::str::from_utf8_unchecked(b) }
+}
+
+// `OsStr::from_bytes(b)` (std::os::unix::ffi::OsStrExt's): the same, safe as std's is
+pub fn __exr_os_str_of_bytes(b: &[u8]) -> &str {
     unsafe { core::str::from_utf8_unchecked(b) }
 }
 
@@ -22968,6 +22981,594 @@ impl From<UdpSocket> for OwnedFd {
 impl From<OwnedFd> for UdpSocket {
     fn from(fd: OwnedFd) -> UdpSocket {
         UdpSocket { __us_fd: fd.into_raw_fd() }
+    }
+}
+
+// std::os::unix::net: the Unix domain sockets, over libc as std::net's above
+
+unsafe extern "C" {
+    #[link_name = "socketpair"]
+    fn __exr_socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
+}
+
+// (std::os::unix::net::SocketAddr, which a program's path names `__UnixAddr` (prelude::unix_socket_addr): which kind
+// it is (0 unnamed, 1 a pathname, 2 abstract) and its name's bytes, a pathname without its closing 0 and an abstract
+// name without the 0 before it)
+#[derive(Clone)]
+pub struct __UnixAddr {
+    __ua_kind: u8,
+    __ua_name: Vec<u8>,
+}
+
+// (a pathname's address, with std's checks: no 0 inside, and shorter than sun_path's 108 bytes)
+fn __exr_unix_addr<G>(p: &[u8]) -> Result<__UnixAddr, IoError> {
+    if __exr_has_nul::<()>(p) {
+        return Err(IoError { code: -16, os: false, cx: 0 });
+    }
+    if p.len() >= 108 {
+        return Err(IoError { code: -17, os: false, cx: 0 });
+    }
+    let mut name = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        name.push(p[i]);
+        i += 1;
+    }
+    Ok(__UnixAddr { __ua_kind: if p.is_empty() { 0 } else { 1 }, __ua_name: name })
+}
+
+// (the sockaddr_un in buf, AF_UNIX and then the path, and the length the kernel is given: a pathname with its
+// closing 0, an abstract name with the 0 before it, an unnamed address with neither)
+fn __exr_unix_put<G>(a: &__UnixAddr, buf: &mut [u8; 110]) -> u32 {
+    buf[0] = 1;
+    let at = if a.__ua_kind == 2 { 3 } else { 2 };
+    let mut i = 0;
+    while i < a.__ua_name.len() {
+        buf[at + i] = a.__ua_name[i];
+        i += 1;
+    }
+    (2 + a.__ua_name.len() + if a.__ua_kind == 0 { 0 } else { 1 }) as u32
+}
+
+fn __exr_unix_get<G>(buf: &[u8; 110], len: u32) -> Result<__UnixAddr, IoError> {
+    // (a datagram from an unnamed socket comes with no address at all on Linux)
+    if len == 0 {
+        return Ok(__UnixAddr { __ua_kind: 0, __ua_name: Vec::new() });
+    }
+    if buf[0] != 1 || buf[1] != 0 {
+        return Err(IoError { code: -19, os: false, cx: 0 });
+    }
+    let n = if len > 110 { 110 } else { len as usize };
+    if n <= 2 {
+        return Ok(__UnixAddr { __ua_kind: 0, __ua_name: Vec::new() });
+    }
+    let abs = buf[2] == 0;
+    let (from, to) = if abs { (3, n) } else { (2, n - 1) };
+    let mut name = Vec::new();
+    let mut i = from;
+    while i < to {
+        name.push(buf[i]);
+        i += 1;
+    }
+    Ok(__UnixAddr { __ua_kind: if abs { 2 } else { 1 }, __ua_name: name })
+}
+
+impl __UnixAddr {
+    pub fn from_pathname<P>(path: P) -> Result<__UnixAddr, IoError> {
+        __exr_unix_addr::<()>(path.__as_bytes())
+    }
+    pub fn is_unnamed(&self) -> bool {
+        self.__ua_kind == 0
+    }
+    pub fn as_pathname(&self) -> Option<&str> {
+        if self.__ua_kind != 1 {
+            return None;
+        }
+        Some(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.__ua_name.as_ptr(), self.__ua_name.len())) })
+    }
+}
+
+// (std::os::linux::net's: the abstract names)
+pub trait SocketAddrExt {
+    fn from_abstract_name<N>(name: N) -> Result<Self, IoError>;
+    fn as_abstract_name(&self) -> Option<&[u8]>;
+}
+impl SocketAddrExt for __UnixAddr {
+    fn from_abstract_name<N>(name: N) -> Result<__UnixAddr, IoError> {
+        let b = name.__as_bytes();
+        if b.len() + 1 > 108 {
+            return Err(IoError { code: -18, os: false, cx: 0 });
+        }
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            v.push(b[i]);
+            i += 1;
+        }
+        Ok(__UnixAddr { __ua_kind: 2, __ua_name: v })
+    }
+    fn as_abstract_name(&self) -> Option<&[u8]> {
+        if self.__ua_kind != 2 {
+            return None;
+        }
+        Some(unsafe { core::slice::from_raw_parts(self.__ua_name.as_ptr(), self.__ua_name.len()) })
+    }
+}
+
+// (std's: `(unnamed)`, `"/path" (pathname)`, `"name" (abstract)` with the name's bytes as escape_ascii writes them)
+impl Debug for __UnixAddr {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        if self.__ua_kind == 0 {
+            return f.write_str("(unnamed)");
+        }
+        if let Some(p) = self.as_pathname() {
+            return write!(f, "{:?} (pathname)", p);
+        }
+        let hex = b"0123456789abcdef";
+        let mut s = String::from("\"");
+        let mut i = 0usize;
+        while i < self.__ua_name.len() {
+            let c = self.__ua_name[i];
+            match c {
+                b'\t' => s.push_str("\\t"),
+                b'\r' => s.push_str("\\r"),
+                b'\n' => s.push_str("\\n"),
+                b'\\' => s.push_str("\\\\"),
+                b'\'' => s.push_str("\\'"),
+                b'"' => s.push_str("\\\""),
+                0x20..=0x7e => s.push(c as char),
+                _ => {
+                    s.push_str("\\x");
+                    s.push(hex[(c >> 4) as usize] as char);
+                    s.push(hex[(c & 15) as usize] as char);
+                }
+            }
+            i += 1;
+        }
+        s.push_str("\" (abstract)");
+        f.write_str(s.as_str())
+    }
+}
+
+// (a new close-on-exec socket of the type, bound or connected to the address; closed again when that fails)
+fn __exr_unix_open<G>(ty: i32, a: &__UnixAddr, bind: bool) -> Result<i32, IoError> {
+    let fd = unsafe { __exr_socket(1, ty | 0x80000, 0) };
+    if fd < 0 {
+        return Err(IoError::last_os_error());
+    }
+    if let Err(e) = __exr_unix_to::<()>(fd, a, bind) {
+        unsafe {
+            __exr_close(fd);
+        }
+        return Err(e);
+    }
+    Ok(fd)
+}
+
+fn __exr_unix_to<G>(fd: i32, a: &__UnixAddr, bind: bool) -> Result<(), IoError> {
+    let mut buf = [0u8; 110];
+    let len = __exr_unix_put::<()>(a, &mut buf);
+    let r = unsafe { if bind { __exr_bind(fd, buf.as_ptr(), len) } else { __exr_connect(fd, buf.as_ptr(), len) } };
+    if r != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+fn __exr_unix_name<G>(fd: i32, peer: bool) -> Result<__UnixAddr, IoError> {
+    let mut buf = [0u8; 110];
+    let mut n = [110u32];
+    let r = unsafe { if peer { __exr_getpeername(fd, buf.as_mut_ptr(), n.as_mut_ptr()) } else { __exr_getsockname(fd, buf.as_mut_ptr(), n.as_mut_ptr()) } };
+    if r != 0 {
+        return Err(IoError::last_os_error());
+    }
+    __exr_unix_get::<()>(&buf, n[0])
+}
+
+fn __exr_unix_pair<G>(ty: i32) -> Result<(i32, i32), IoError> {
+    let mut fds = [0i32; 2];
+    if unsafe { __exr_socketpair(1, ty | 0x80000, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn __exr_unix_recv_from<G>(fd: i32, buf: &mut [u8]) -> Result<(usize, __UnixAddr), IoError> {
+    let mut addr = [0u8; 110];
+    let mut len = [110u32];
+    let n = unsafe { __exr_recvfrom(fd, buf.as_mut_ptr(), buf.len(), 0, addr.as_mut_ptr(), len.as_mut_ptr()) };
+    if n < 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok((n as usize, __exr_unix_get::<()>(&addr, len[0])?))
+}
+
+fn __exr_unix_send_to<G>(fd: i32, buf: &[u8], to: &__UnixAddr) -> Result<usize, IoError> {
+    let mut addr = [0u8; 110];
+    let len = __exr_unix_put::<()>(to, &mut addr);
+    let n = unsafe { __exr_sendto(fd, buf.as_ptr(), buf.len(), 0x4000, addr.as_ptr(), len) };
+    if n < 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+pub struct UnixStream {
+    __xs_fd: i32,
+}
+
+impl UnixStream {
+    pub fn connect<P>(path: P) -> Result<UnixStream, IoError> {
+        let a = __exr_unix_addr::<()>(path.__as_bytes())?;
+        Ok(UnixStream { __xs_fd: __exr_unix_open::<()>(1, &a, false)? })
+    }
+    pub fn connect_addr(addr: &__UnixAddr) -> Result<UnixStream, IoError> {
+        Ok(UnixStream { __xs_fd: __exr_unix_open::<()>(1, addr, false)? })
+    }
+    pub fn pair() -> Result<(UnixStream, UnixStream), IoError> {
+        let p = __exr_unix_pair::<()>(1)?;
+        Ok((UnixStream { __xs_fd: p.0 }, UnixStream { __xs_fd: p.1 }))
+    }
+    pub fn try_clone(&self) -> Result<UnixStream, IoError> {
+        Ok(UnixStream { __xs_fd: __exr_sock_dup::<()>(self.__xs_fd)? })
+    }
+    pub fn local_addr(&self) -> Result<__UnixAddr, IoError> {
+        __exr_unix_name::<()>(self.__xs_fd, false)
+    }
+    pub fn peer_addr(&self) -> Result<__UnixAddr, IoError> {
+        __exr_unix_name::<()>(self.__xs_fd, true)
+    }
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<(), IoError> {
+        __exr_sock_set_timeout::<()>(self.__xs_fd, 20, dur)
+    }
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> Result<(), IoError> {
+        __exr_sock_set_timeout::<()>(self.__xs_fd, 21, dur)
+    }
+    pub fn read_timeout(&self) -> Result<Option<Duration>, IoError> {
+        __exr_sock_timeout::<()>(self.__xs_fd, 20)
+    }
+    pub fn write_timeout(&self) -> Result<Option<Duration>, IoError> {
+        __exr_sock_timeout::<()>(self.__xs_fd, 21)
+    }
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IoError> {
+        __exr_sock_nonblocking::<()>(self.__xs_fd, nonblocking)
+    }
+    pub fn take_error(&self) -> Result<Option<IoError>, IoError> {
+        __exr_sock_take_error::<()>(self.__xs_fd)
+    }
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), IoError> {
+        __exr_sock_shutdown::<()>(self.__xs_fd, how)
+    }
+}
+
+impl Read for UnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_sock_recv::<()>(self.__xs_fd, buf, 0)
+    }
+}
+impl Read for &UnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_sock_recv::<()>(self.__xs_fd, buf, 0)
+    }
+}
+impl Write for UnixStream {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_sock_send::<()>(self.__xs_fd, buf)
+    }
+}
+impl Write for &UnixStream {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_sock_send::<()>(self.__xs_fd, buf)
+    }
+}
+
+impl Drop for UnixStream {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__xs_fd);
+        }
+    }
+}
+
+impl Debug for UnixStream {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_struct("\x55nixStream");
+        d.field("fd", &self.__xs_fd);
+        if let Ok(a) = self.local_addr() {
+            d.field("local", &a);
+        }
+        if let Ok(a) = self.peer_addr() {
+            d.field("peer", &a);
+        }
+        d.finish()
+    }
+}
+
+impl AsRawFd for UnixStream {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__xs_fd
+    }
+}
+impl FromRawFd for UnixStream {
+    unsafe fn from_raw_fd(fd: RawFd) -> UnixStream {
+        UnixStream { __xs_fd: fd }
+    }
+}
+impl IntoRawFd for UnixStream {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__xs_fd;
+        __core_forget(self);
+        fd
+    }
+}
+impl AsFd for UnixStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: self.__xs_fd, __b_owner: PhantomData }
+    }
+}
+impl From<UnixStream> for OwnedFd {
+    fn from(s: UnixStream) -> OwnedFd {
+        OwnedFd { __o_fd: s.into_raw_fd() }
+    }
+}
+impl From<OwnedFd> for UnixStream {
+    fn from(fd: OwnedFd) -> UnixStream {
+        UnixStream { __xs_fd: fd.into_raw_fd() }
+    }
+}
+
+pub struct UnixListener {
+    __xl_fd: i32,
+}
+
+// (bound, then listening with the backlog std asks for on Linux, the system's maximum)
+fn __exr_unix_listen<G>(a: &__UnixAddr) -> Result<i32, IoError> {
+    let fd = __exr_unix_open::<()>(1, a, true)?;
+    if unsafe { __exr_listen(fd, -1) } != 0 {
+        let e = IoError::last_os_error();
+        unsafe {
+            __exr_close(fd);
+        }
+        return Err(e);
+    }
+    Ok(fd)
+}
+
+impl UnixListener {
+    pub fn bind<P>(path: P) -> Result<UnixListener, IoError> {
+        let a = __exr_unix_addr::<()>(path.__as_bytes())?;
+        Ok(UnixListener { __xl_fd: __exr_unix_listen::<()>(&a)? })
+    }
+    pub fn bind_addr(addr: &__UnixAddr) -> Result<UnixListener, IoError> {
+        Ok(UnixListener { __xl_fd: __exr_unix_listen::<()>(addr)? })
+    }
+    pub fn accept(&self) -> Result<(UnixStream, __UnixAddr), IoError> {
+        let mut addr = [0u8; 110];
+        let mut len = [110u32];
+        loop {
+            // (SOCK_CLOEXEC)
+            let fd = unsafe { __exr_accept4(self.__xl_fd, addr.as_mut_ptr(), len.as_mut_ptr(), 0x80000) };
+            if fd >= 0 {
+                let s = UnixStream { __xs_fd: fd };
+                let a = __exr_unix_get::<()>(&addr, len[0])?;
+                return Ok((s, a));
+            }
+            let e = IoError::last_os_error();
+            if e.code != 4 {
+                return Err(e);
+            }
+        }
+    }
+    pub fn try_clone(&self) -> Result<UnixListener, IoError> {
+        Ok(UnixListener { __xl_fd: __exr_sock_dup::<()>(self.__xl_fd)? })
+    }
+    pub fn local_addr(&self) -> Result<__UnixAddr, IoError> {
+        __exr_unix_name::<()>(self.__xl_fd, false)
+    }
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IoError> {
+        __exr_sock_nonblocking::<()>(self.__xl_fd, nonblocking)
+    }
+    pub fn take_error(&self) -> Result<Option<IoError>, IoError> {
+        __exr_sock_take_error::<()>(self.__xl_fd)
+    }
+    pub fn incoming(&self) -> __UnixIncoming<'_> {
+        __UnixIncoming { listener: self }
+    }
+}
+
+pub struct __UnixIncoming<'a> {
+    listener: &'a UnixListener,
+}
+
+impl<'a> Iterator for __UnixIncoming<'a> {
+    type Item = Result<UnixStream, IoError>;
+    fn next(&mut self) -> Option<Result<UnixStream, IoError>> {
+        Some(self.listener.accept().map(|p| p.0))
+    }
+}
+
+impl Drop for UnixListener {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__xl_fd);
+        }
+    }
+}
+
+impl Debug for UnixListener {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_struct("\x55nixListener");
+        d.field("fd", &self.__xl_fd);
+        if let Ok(a) = self.local_addr() {
+            d.field("local", &a);
+        }
+        d.finish()
+    }
+}
+
+impl AsRawFd for UnixListener {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__xl_fd
+    }
+}
+impl FromRawFd for UnixListener {
+    unsafe fn from_raw_fd(fd: RawFd) -> UnixListener {
+        UnixListener { __xl_fd: fd }
+    }
+}
+impl IntoRawFd for UnixListener {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__xl_fd;
+        __core_forget(self);
+        fd
+    }
+}
+impl AsFd for UnixListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: self.__xl_fd, __b_owner: PhantomData }
+    }
+}
+impl From<UnixListener> for OwnedFd {
+    fn from(s: UnixListener) -> OwnedFd {
+        OwnedFd { __o_fd: s.into_raw_fd() }
+    }
+}
+impl From<OwnedFd> for UnixListener {
+    fn from(fd: OwnedFd) -> UnixListener {
+        UnixListener { __xl_fd: fd.into_raw_fd() }
+    }
+}
+
+pub struct UnixDatagram {
+    __xd_fd: i32,
+}
+
+impl UnixDatagram {
+    pub fn bind<P>(path: P) -> Result<UnixDatagram, IoError> {
+        let a = __exr_unix_addr::<()>(path.__as_bytes())?;
+        Ok(UnixDatagram { __xd_fd: __exr_unix_open::<()>(2, &a, true)? })
+    }
+    pub fn bind_addr(addr: &__UnixAddr) -> Result<UnixDatagram, IoError> {
+        Ok(UnixDatagram { __xd_fd: __exr_unix_open::<()>(2, addr, true)? })
+    }
+    pub fn unbound() -> Result<UnixDatagram, IoError> {
+        let fd = unsafe { __exr_socket(1, 2 | 0x80000, 0) };
+        if fd < 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(UnixDatagram { __xd_fd: fd })
+    }
+    pub fn pair() -> Result<(UnixDatagram, UnixDatagram), IoError> {
+        let p = __exr_unix_pair::<()>(2)?;
+        Ok((UnixDatagram { __xd_fd: p.0 }, UnixDatagram { __xd_fd: p.1 }))
+    }
+    pub fn connect<P>(&self, path: P) -> Result<(), IoError> {
+        let a = __exr_unix_addr::<()>(path.__as_bytes())?;
+        __exr_unix_to::<()>(self.__xd_fd, &a, false)
+    }
+    pub fn connect_addr(&self, addr: &__UnixAddr) -> Result<(), IoError> {
+        __exr_unix_to::<()>(self.__xd_fd, addr, false)
+    }
+    pub fn try_clone(&self) -> Result<UnixDatagram, IoError> {
+        Ok(UnixDatagram { __xd_fd: __exr_sock_dup::<()>(self.__xd_fd)? })
+    }
+    pub fn local_addr(&self) -> Result<__UnixAddr, IoError> {
+        __exr_unix_name::<()>(self.__xd_fd, false)
+    }
+    pub fn peer_addr(&self) -> Result<__UnixAddr, IoError> {
+        __exr_unix_name::<()>(self.__xd_fd, true)
+    }
+    pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, __UnixAddr), IoError> {
+        __exr_unix_recv_from::<()>(self.__xd_fd, buf)
+    }
+    pub fn recv(&self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_sock_recv::<()>(self.__xd_fd, buf, 0)
+    }
+    pub fn send_to<P>(&self, buf: &[u8], path: P) -> Result<usize, IoError> {
+        let a = __exr_unix_addr::<()>(path.__as_bytes())?;
+        __exr_unix_send_to::<()>(self.__xd_fd, buf, &a)
+    }
+    pub fn send_to_addr(&self, buf: &[u8], addr: &__UnixAddr) -> Result<usize, IoError> {
+        __exr_unix_send_to::<()>(self.__xd_fd, buf, addr)
+    }
+    pub fn send(&self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_sock_send::<()>(self.__xd_fd, buf)
+    }
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<(), IoError> {
+        __exr_sock_set_timeout::<()>(self.__xd_fd, 20, dur)
+    }
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> Result<(), IoError> {
+        __exr_sock_set_timeout::<()>(self.__xd_fd, 21, dur)
+    }
+    pub fn read_timeout(&self) -> Result<Option<Duration>, IoError> {
+        __exr_sock_timeout::<()>(self.__xd_fd, 20)
+    }
+    pub fn write_timeout(&self) -> Result<Option<Duration>, IoError> {
+        __exr_sock_timeout::<()>(self.__xd_fd, 21)
+    }
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IoError> {
+        __exr_sock_nonblocking::<()>(self.__xd_fd, nonblocking)
+    }
+    pub fn take_error(&self) -> Result<Option<IoError>, IoError> {
+        __exr_sock_take_error::<()>(self.__xd_fd)
+    }
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), IoError> {
+        __exr_sock_shutdown::<()>(self.__xd_fd, how)
+    }
+}
+
+impl Drop for UnixDatagram {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__xd_fd);
+        }
+    }
+}
+
+impl Debug for UnixDatagram {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_struct("\x55nixDatagram");
+        d.field("fd", &self.__xd_fd);
+        if let Ok(a) = self.local_addr() {
+            d.field("local", &a);
+        }
+        if let Ok(a) = self.peer_addr() {
+            d.field("peer", &a);
+        }
+        d.finish()
+    }
+}
+
+impl AsRawFd for UnixDatagram {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__xd_fd
+    }
+}
+impl FromRawFd for UnixDatagram {
+    unsafe fn from_raw_fd(fd: RawFd) -> UnixDatagram {
+        UnixDatagram { __xd_fd: fd }
+    }
+}
+impl IntoRawFd for UnixDatagram {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__xd_fd;
+        __core_forget(self);
+        fd
+    }
+}
+impl AsFd for UnixDatagram {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: self.__xd_fd, __b_owner: PhantomData }
+    }
+}
+impl From<UnixDatagram> for OwnedFd {
+    fn from(s: UnixDatagram) -> OwnedFd {
+        OwnedFd { __o_fd: s.into_raw_fd() }
+    }
+}
+impl From<OwnedFd> for UnixDatagram {
+    fn from(fd: OwnedFd) -> UnixDatagram {
+        UnixDatagram { __xd_fd: fd.into_raw_fd() }
     }
 }
 

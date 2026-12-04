@@ -2457,6 +2457,11 @@ impl Cx<'_> {
                         // `*const T` is expected is the `*mut T` that coerces to it)
                         (Some(Ty::Ptr(em, e)), _) if matches!(*i, Ty::Param(_)) && (m || !em) && !has_hole(self.prog, *e) => Ty::Ptr(m, e),
                         (_, Ty::Ref(_, a) | Ty::Ptr(_, a)) if matches!(*i, Ty::Param(_)) => Ty::Ptr(m, a),
+                        // (`buf as *const [_]` with buf: &[MaybeUninit<u8>] (socket2), `&arr as *const [_]`: the
+                        // slice of the source's elements)
+                        (_, Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) | Ty::Ptr(_, Ty::Slice(e) | Ty::Array(e, _))) if matches!(*i, Ty::Slice(Ty::Param(_))) => {
+                            Ty::Ptr(m, intern(Ty::Slice(e)))
+                        }
                         _ => match expected {
                             Some(e @ Ty::Ptr(..)) if !has_hole(self.prog, e) => e,
                             _ => to,

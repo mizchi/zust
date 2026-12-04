@@ -163,6 +163,11 @@ pub fn with_prelude_with_spans(
     let orig = src;
     let pre = crate::prep::prep_with_spans(src, crates, fix, cfg, &mut cache.prep, spans.as_deref_mut())?;
     tm.lap("prep", String::new());
+    // (`std::os::unix::net::SocketAddr` by the prelude's name for it: a text of the same length)
+    let pre = match crate::prelude::unix_socket_addr(&pre) {
+        Some(r) => r,
+        None => pre,
+    };
     let mut items = split_inc(&pre, &mut cache.split)?;
     // (the program's types named as the prelude's: renamed, and split again)
     let pre = match crate::prelude::rename_user_collisions_with_spans(&pre, &items, orig, crates, spans.as_deref_mut()) {

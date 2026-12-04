@@ -4633,7 +4633,15 @@ impl Cx<'_> {
                     self.closure_sig(t).map(|(_, r)| r).filter(|&t| !self.prog.has_param(t))
                 }
             },
-            Expr::Cast(_, ty) => self.parse_ty(ty).ok(),
+            // (`s as *const [_]`: the slice of the source's elements, as the cast itself reads it; a `*const _`
+            // keeps its hole, which the expected type may fill)
+            Expr::Cast(x, ty) => match self.parse_ty(ty).ok()? {
+                Ty::Ptr(m, Ty::Slice(Ty::Param(h))) if *h == crate::program::HOLE => match self.peek(x) {
+                    Some(Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) | Ty::Ptr(_, Ty::Slice(e) | Ty::Array(e, _))) => Some(Ty::Ptr(m, intern(Ty::Slice(e)))),
+                    _ => None,
+                },
+                t => Some(t),
+            },
             // (`s[r]` / `&s[r]` with a Range value: the slice of its written range)
             Expr::Index(_, ix, _) | Expr::Ref(_, ix)
                 if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && !matches!(&**ix, Expr::Range(..)) && self.range_value_index(e).is_some() =>

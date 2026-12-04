@@ -1570,6 +1570,96 @@ fn is_mod_body(body: &[Pt], k: usize) -> bool {
     k >= 2 && matches!(&body[k], Pt::Group(Delimiter::Brace, _)) && matches!(&body[k - 1], Pt::Tok(TokenTree::Ident(_))) && matches!(&body[k - 2], Pt::Tok(TokenTree::Ident(m)) if m == "mod")
 }
 
+/// A macro call's arguments in a body, with the format strings among them naming the body's own `let`s as those are
+/// renamed: `{n}` / `{n:>3}` / `{:n$}` / `{:.n$}` of `write!(f, "{n}")` beside `let n` capture `n__mh`. The string
+/// literals written in the body, not a variable's: those are the caller's, and capture its names. None when no
+/// literal changes. Not the literals a macro of std's takes as text (`concat!`, `stringify!`), nor the values an
+/// assertion compares
+fn fmt_captures(mac: &str, args: &[Pt], lets: &[String]) -> Option<Vec<Pt>> {
+    let skip = match mac {
+        "concat" | "stringify" | "include_str" | "include_bytes" | "include" | "env" | "option_env" | "matches" | "vec" | "cfg" | "compile_error" => return None,
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
+        "assert" | "debug_assert" => 1,
+        _ => 0,
+    };
+    let mut commas = 0;
+    let mut out: Option<Vec<Pt>> = None;
+    for (j, p) in args.iter().enumerate() {
+        match p {
+            Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ',' => commas += 1,
+            Pt::Tok(TokenTree::Literal(l)) if commas >= skip => {
+                let text = l.to_string();
+                if !text.contains('{') || !(text.starts_with('"') || text.starts_with("r\"") || text.starts_with("r#")) {
+                    continue;
+                }
+                let Some(renamed) = rename_captures(&text, lets) else { continue };
+                if let Ok(mut lit) = proc_macro2::Literal::from_str(&renamed) {
+                    lit.set_span(l.span());
+                    out.get_or_insert_with(|| args.to_vec())[j] = Pt::Tok(TokenTree::Literal(lit));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A format string's text with the names of `lets` it captures given the hygiene suffix: the argument's name before
+/// `:` or `}`, and a width's or a precision's before `$`. `{{` is a brace. None when it captures none
+fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
+    let b = text.as_bytes();
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let own = |w: &str| !w.is_empty() && !w.as_bytes()[0].is_ascii_digit() && lets.iter().any(|l| l == w);
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut changed = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'{' {
+            // (the text between arguments, whole chars: only ASCII is looked at)
+            let e = (i + 1..b.len()).find(|&e| b[e] == b'{').unwrap_or(b.len());
+            out.push_str(&text[i..e]);
+            i = e;
+            continue;
+        }
+        // (`{{` is a brace, and `\u{61}` a char)
+        if b.get(i + 1) == Some(&b'{') || (i >= 2 && b[i - 1] == b'u' && b[i - 2] == b'\\' && !text.starts_with('r')) {
+            let e = if b.get(i + 1) == Some(&b'{') { i + 2 } else { i + 1 };
+            out.push_str(&text[i..e]);
+            i = e;
+            continue;
+        }
+        let end = (i + 1..b.len()).find(|&e| b[e] == b'}').unwrap_or(b.len());
+        // (the argument: a name, a position or nothing, up to `:` or the closing brace)
+        let colon = (i + 1..end).find(|&e| b[e] == b':').unwrap_or(end);
+        let name = text[i + 1..colon].trim();
+        out.push('{');
+        out.push_str(&text[i + 1..colon]);
+        if own(name) && name.bytes().all(is_id) {
+            out.push_str("__mh");
+            changed = true;
+        }
+        // (the spec: a name before `$` is a width or a precision)
+        let mut k = colon;
+        while k < end {
+            if is_id(b[k]) && !(k > colon && is_id(b[k - 1])) {
+                let e = (k..end).find(|&e| !is_id(b[e])).unwrap_or(end);
+                out.push_str(&text[k..e]);
+                if b.get(e) == Some(&b'$') && own(&text[k..e]) {
+                    out.push_str("__mh");
+                    changed = true;
+                }
+                k = e;
+            } else {
+                let e = (k + 1..=end).find(|&e| text.is_char_boundary(e)).unwrap_or(end);
+                out.push_str(&text[k..e]);
+                k = e;
+            }
+        }
+        i = end;
+    }
+    changed.then_some(out)
+}
+
 /// transcribe with hygiene for the body's own `let` names
 fn transcribe_h(body: &[Pt], binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>) -> Result<(), String> {
     let mut lets = vec![];
@@ -1663,6 +1753,13 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                 out.push_str(o);
                 // (a module's body in the expansion is no block: its names are items, not the body's `let`s)
                 let inner_lets: &[String] = if is_mod_body(body, k) { &[] } else { lets };
+                // (a format string's captures of the body's own names, `n => return write!(f, "{n}")`: renamed as the
+                // names are)
+                let captured = match (k.checked_sub(2).map(|m| &body[m]), inner_lets.is_empty()) {
+                    (Some(Pt::Tok(TokenTree::Ident(m))), false) if punct(k - 1, '!') => fmt_captures(&m.to_string(), inner, inner_lets),
+                    _ => None,
+                };
+                let inner: &[Pt] = captured.as_deref().unwrap_or(inner);
                 // (a struct literal's shorthand fields of the body's own names, `MutSlice { contents, js }`: the field
                 // keeps its name, the value is the renamed local, `contents: contents__mh`. A type's name before the
                 // braces, and a `,` among them: a block does not have that shape. Nor an item's body, `enum E { value,
@@ -5001,6 +5098,21 @@ mod env_tests {
         assert!(norm.contains("core__mh..core__mh"), "{norm}");
         assert!(norm.contains("r.core()"), "{norm}");
         assert!(norm.contains("fnh(core__mh:u8)->u8{core__mh}"), "{norm}");
+    }
+
+    /// A format string in a body captures the body's own names as they are renamed (socket2's `n => return write!(f,
+    /// "{n}")`): the argument's name and a width's, not `{{n}}`, a char's `\u{..}`, a position, the caller's string,
+    /// what `concat!` joins or an assertion compares
+    #[test]
+    fn hygiene_renames_format_captures() {
+        let src = "macro_rules! m { ($v:expr, $s:literal) => {{ let n = $v; let w = 3; let a = 1; println!(\"{n} {n:>w$} {{n}} {0} \\u{a} {n:?}\", n); assert_eq!(\"{n}\", $s, \"{n}\"); let _ = concat!(\"{n}\"); match n { 0 => String::new(), k => format!(\"{k:.w$}\") + &format!($s) } }} }\nfn main() { let n = 1; let _ = m!(2, \"{n}\"); }\n";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("println!(\"{n__mh}{n__mh:>w__mh$}{{n}}{0}\\u{a}{n__mh:?}\",n__mh)"), "{norm}");
+        assert!(norm.contains("assert_eq!(\"{n}\",\"{n}\",\"{n__mh}\")"), "{norm}");
+        assert!(norm.contains("concat!(\"{n}\")"), "{norm}");
+        assert!(norm.contains("k__mh=>format!(\"{k__mh:.w__mh$}\")+&format!(\"{n}\")"), "{norm}");
+        assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
     }
 
     /// A body's own `let ptr` is renamed for hygiene, but not the path `ptr::read` (yoke's `unsafe_complex_yoke_impl!`);
