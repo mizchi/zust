@@ -1166,8 +1166,12 @@ impl Cx<'_> {
                         _ => return err(SP, "`cast` needs a turbofish: `p.cast::<T>()`"),
                     },
                 };
+                if self.prog.maybe_unsized(to) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(to)));
+                }
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
-                (Some(p), Ty::Ptr(m, intern(to)))
+                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                (Some(address), Ty::Ptr(m, intern(to)))
             }
             // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
             "cast_mut" | "cast_const" => (Some(p), Ty::Ptr(name == "cast_mut", intern(elem))),

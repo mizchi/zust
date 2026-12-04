@@ -724,6 +724,8 @@ pub struct Program {
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
     pub tail_syn: FxMap<u32, (Vec<String>, TySyn)>,
+    /// A nongeneric definition's type ID, with its DST tag, indexed by the untagged definition ID.
+    nongeneric_struct_ids: Vec<Option<u32>>,
     /// the program's source declares modules (`mod m { .. }`), whose scopes are flattened away: a name's item may then
     /// be out of scope where the name is written
     pub has_mods: bool,
@@ -2146,6 +2148,7 @@ impl Program {
             fn_unsized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
+            nongeneric_struct_ids: Vec::new(),
             has_mods: false,
             field_priv: None,
             trait_clone_fns: false,
@@ -2526,12 +2529,13 @@ impl Program {
                 if !sm.adt_defaults.is_empty() {
                     p.struct_defaults.insert(sdefs.len() as u32, sm.adt_defaults.clone());
                 }
-                if !sm.adt_unsized.is_empty() {
-                    if let AdtShape::Struct(fs) = &shape {
-                        if let Some((_, last)) = fs.last() {
-                            p.tail_syn.insert(sdefs.len() as u32, (sm.adt_generics.clone(), last.clone()));
-                        }
-                    }
+                if let AdtShape::Struct(fs) = &shape
+                    && let Some((_, last)) = fs.last()
+                    && (!sm.adt_unsized.is_empty()
+                        || sm.adt_generics.is_empty() && !p.unions.contains(name)
+                            && matches!(last, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_) | TySyn::Named(_) | TySyn::App(..)))
+                {
+                    p.tail_syn.insert(sdefs.len() as u32, (sm.adt_generics.clone(), last.clone()));
                 }
                 sdefs.push((ii, name.clone(), shape, sm.adt_generics.clone()));
             }
@@ -2562,6 +2566,9 @@ impl Program {
             }
         }
         // 2. Resolve field types and lay the types out in dependency order
+        p.nongeneric_struct_ids = sdefs.iter().enumerate()
+            .map(|(id, (_, _, _, generics))| generics.is_empty().then_some(id as u32))
+            .collect();
         for (_, n, sh, g) in &sdefs {
             let mut d = StructDef::blank(n.clone(), matches!(sh, AdtShape::Enum(_)));
             if let AdtShape::Enum(vs) = sh {
@@ -2569,6 +2576,12 @@ impl Program {
             }
             d.generics = g.clone();
             p.structs.push(d);
+        }
+        // References in earlier declarations need to know whether their pointee is fat.
+        for (&id, (generics, _)) in &p.tail_syn {
+            if generics.is_empty() && p.tail_syn_unsized(id, &|_| false, 0) {
+                p.nongeneric_struct_ids[id as usize] = Some(id | DST_TAG);
+            }
         }
         // (associated types without generic structs, `impl Tr for i32 { type Ty = i32; }`, before the fields: a field
         // or a const may be `<i32 as Tr>::Ty`. The others below, once the definitions are laid out)
@@ -6889,20 +6902,22 @@ impl Program {
                         return r(&TySyn::App(n.clone(), vec![]));
                     }
                 }
-                match self.struct_index.get(n) {
-                    Some(&id) if self.structs[id as usize].generics.is_empty() => Ty::Struct(id),
+                if let Some(&id) = self.struct_index.get(n) {
+                    if let Some(ty_id) = self.nongeneric_struct_ids[id as usize] {
+                        return Ok(Ty::Struct(ty_id));
+                    }
                     // (every parameter with a default: `W` for `struct W<T = u8>`, as `W<>`)
-                    Some(&id) if self.struct_defaults.get(&id).is_some_and(|ds| ds.iter().all(Option::is_some)) => {
+                    if self.struct_defaults.get(&id).is_some_and(|ds| ds.iter().all(Option::is_some)) {
                         return r(&TySyn::App(n.clone(), vec![]));
                     }
-                    Some(_) => return Err(format!("missing generics for `{n}`")),
-                    // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
-                    None if self.const_index.contains_key(n) => Ty::Array(intern(Ty::Unit), self.const_usize(n)? as u32),
+                    return Err(format!("missing generics for `{n}`"));
+                }
+                // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
+                if self.const_index.contains_key(n) {
+                    Ty::Array(intern(Ty::Unit), self.const_usize(n)? as u32)
+                } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
-                    None => match crate::simd_sig::vector_name(n) {
-                        Some(t) => t,
-                        None => return Err(format!("cannot find type `{n}`")),
-                    },
+                    crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
                 }
             }
             // `Box<dyn Error>`: the prelude's __DynError (holds the Display and Debug strings). Also `+ Send + Sync`: it
@@ -9095,7 +9110,7 @@ impl Program {
 
     /// For an instance, its base definition
     pub fn base_of(&self, sid: u32) -> u32 {
-        self.structs[sid as usize].base.unwrap_or(sid)
+        self.structs[sid as usize].base.unwrap_or(sid & !DST_TAG)
     }
 
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
@@ -9270,7 +9285,18 @@ impl Program {
                 self.structs.replace(pid, d);
                 pid
             }
-            None => self.structs.push(d) | tag,
+            None => {
+                // An associated type can reveal an unsized field only after substitution.
+                let tag = if tag == 0
+                    && d.fields.last().is_some_and(|&(_, tail, _)| tail.is_unsized())
+                    && self.structs[base as usize].fields.last().is_some_and(|&(_, tail, _)| matches!(tail, Ty::Assoc(_)))
+                {
+                    DST_TAG
+                } else {
+                    tag
+                };
+                self.structs.push(d) | tag
+            }
         };
         g.insert(key, id);
         Ok(id)
@@ -9373,6 +9399,9 @@ impl Program {
                     let inner = |k: u8| args.get(k as usize).is_some_and(|a| syn_unsized(p, gens, a, may, pu, depth + 1));
                     syn_unsized(p, ag, body, &|_| true, &inner, depth + 1)
                 }
+                TySyn::Named(n) if depth < 64 => p.struct_index.get(n).is_some_and(|&sid| {
+                    p.nongeneric_struct_ids[sid as usize].is_some() && p.tail_syn_unsized(sid, &|_| false, depth + 1)
+                }),
                 TySyn::App(n, args) if depth < 64 => {
                     let Some(&sid) = p.struct_index.get(n) else { return false };
                     let inner = |k: u8| args.get(k as usize).is_some_and(|a| syn_unsized(p, gens, a, may, pu, depth + 1));
