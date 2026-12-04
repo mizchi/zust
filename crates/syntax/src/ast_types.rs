@@ -185,7 +185,7 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             out
         }
         Expr::Ref(false, x) => const_expr_text(x)?,
-        Expr::Unary(op, x, _) if op == "*" => const_expr_text(x)?,
+        Expr::Unary(op, x, _) if op == "*" => format!("(*{})", const_expr_text(x)?),
         Expr::Index(b, i, _) => format!("{}[{}]", const_expr_text(b)?, const_expr_text(i)?),
         // (a `const fn` call: `[i32; add(1, 2)]`)
         Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if single(p).is_some()) => {

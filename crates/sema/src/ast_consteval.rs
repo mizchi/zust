@@ -4,7 +4,7 @@
 
 use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R};
-use crate::types::Ty;
+use crate::types::{Ty, TySyn};
 
 /// A reference from within data to other data
 pub enum DRef {
@@ -188,6 +188,69 @@ pub fn str_lit(t: &str) -> Option<(bool, Vec<u8>)> {
     Some((byte, out))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstStringKind {
+    Str,
+    ByteArray,
+    ByteSlice,
+}
+
+/// Evaluate a string or byte string through literal and constant initializers.
+pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option<(ConstStringKind, Vec<u8>)> {
+    use ConstStringKind::{ByteArray, ByteSlice, Str};
+    if depth > 64 {
+        return None;
+    }
+    match e {
+        Expr::Lit(text, _) => str_lit(text).map(|(byte, contents)| (if byte { ByteArray } else { Str }, contents)),
+        Expr::Paren(e) => const_string_bytes(prog, e, depth + 1),
+        Expr::Ref(false, e) => {
+            let mut initializer = e.as_ref();
+            while let Expr::Paren(inner) = initializer {
+                initializer = inner;
+            }
+            let Expr::Array(values) = initializer else { return None };
+            let contents = values.iter().map(|value| {
+                let (value, _) = prog.eval_t(value, depth + 1, It::of_ty(Ty::U8)).ok()?;
+                u8::try_from(value).ok()
+            }).collect::<Option<Vec<_>>>()?;
+            Some((ByteArray, contents))
+        }
+        Expr::Path(None, path) => {
+            let id = ident(path).and_then(|name| prog.const_index.get(name).copied())
+                .or_else(|| assoc_const(prog, path).map(|(id, _)| id))?;
+            let constant = &prog.consts[id as usize];
+            if constant.stat.is_some() {
+                return None;
+            }
+            let kind = match constant.ty {
+                Ty::Ref(false, Ty::Str) => Str,
+                Ty::Ref(false, Ty::Array(Ty::U8, _)) => ByteArray,
+                Ty::Ref(false, Ty::Slice(Ty::U8)) => ByteSlice,
+                Ty::Unit => {
+                    // Array lengths can refer to constants before their types have been resolved.
+                    let TySyn::Ref(false, inner) = prog.early_syn.get(&id)? else { return None };
+                    match &**inner {
+                        TySyn::Str => Str,
+                        TySyn::Array(elem, _) if matches!(&**elem, TySyn::Prim(Ty::U8)) => ByteArray,
+                        TySyn::Slice(elem) if matches!(&**elem, TySyn::Prim(Ty::U8)) => ByteSlice,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            let initializer = crate::parse::parse_expr(&constant.expr).ok()?;
+            let (inferred, contents) = const_string_bytes(prog, &initializer, depth + 1)?;
+            (kind == inferred || (kind == ByteSlice && inferred == ByteArray)).then_some((kind, contents))
+        }
+        Expr::MethodCall(receiver, name, types, args, _) if name == "as_bytes" && types.is_empty() && args.is_empty() => {
+            let (kind, contents) = const_string_bytes(prog, receiver, depth + 1)?;
+            (kind == Str).then_some((ByteSlice, contents))
+        }
+        _ => None,
+    }
+}
+
 /// Resolve the type of a standard `needs_drop::<T>()` call in a data initializer.
 fn needs_drop_type(prog: &Program, e: &Expr) -> Option<Ty> {
     let Expr::Call(callee, args) = e else { return None };
@@ -313,18 +376,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 _ => Err("unsupported array constant".to_string()),
             }
         }
-        Ty::Ref(_, inner) => {
+        Ty::Ref(mutable, inner) => {
             // A reference: make the pointee anonymous data. &[T] / &str are (pointer, length)
             let lit = match e {
                 Expr::Lit(t, _) => str_lit(t),
+                Expr::MethodCall(_, name, _, _, _) if name == "as_bytes" && !mutable && matches!(inner, Ty::Slice(Ty::U8)) => {
+                    const_string_bytes(prog, e, depth + 1).map(|(_, contents)| (true, contents))
+                }
                 _ => None,
             };
             let (target, len) = match (e, *inner, lit) {
-                (Expr::Lit(_, _), Ty::Str, Some((false, b))) => {
+                (_, Ty::Str, Some((false, b))) => {
                     let n = b.len();
                     (DRef::Anon(DataVal { bytes: b, align: 1, relocs: vec![] }), Some(n))
                 }
-                (Expr::Lit(_, _), t, Some((true, b))) => {
+                (_, t, Some((true, b))) => {
                     let n = b.len();
                     let ok = matches!(t, Ty::Slice(Ty::U8)) || matches!(t, Ty::Array(Ty::U8, m) if m as usize == n);
                     if !ok {
