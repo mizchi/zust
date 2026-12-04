@@ -141,6 +141,19 @@ fn method_call_at(src: &[u8], a: usize, b: usize) -> bool {
     (i < a || j > b) && i > 0 && src[i - 1] == b'.' && (i < 2 || src[i - 2] != b'.') && j < src.len() && (src[j] == b'(' || src[j] == b':')
 }
 
+fn entry_key_use(src: &str) -> bool {
+    src.match_indices("key").any(|(at, name)| {
+        let before = src[..at].trim_end();
+        let after = &src[at + name.len()..];
+        if before.ends_with("::") {
+            return after.as_bytes().first().is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+        }
+        let after = after.trim_start();
+        after.starts_with('(') || after.starts_with("::<")
+            || before.ends_with('.') && (after.starts_with("/*") || after.starts_with("//"))
+    })
+}
+
 /// Keep the character-set iterator when a `split` argument might be a collection of chars.
 fn split_may_use_char_set(src: &str) -> bool {
     src.match_indices("split").any(|(i, name)| {
@@ -3126,9 +3139,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut layout_text: Option<bool> = None;
     // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
-    // (whether the program names a map entry's kind, as the match that gives it one does (`Entry::Occupied(e)`,
-    // `OccupiedEntry<..>`), and whether it calls a `key(..)` (by the text the source's index answers: a look at each
-    // `key` of a program costs more than the methods do): asked once, of a program that has an entry at all)
+    // Whether a program names an entry kind or refers to its `key` method. These checks run once for a program
+    // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
@@ -3409,6 +3421,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
                         if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| {
                             sc.has("key(") || sc.has("key (") || sc.has("::key") || sc.has(":: key")
+                                || sc.any_pre("entry_key_use", &["key"], &entry_key_use)
                         })) {
                             continue;
                         }
@@ -3657,6 +3670,18 @@ fn select_keeps_fs_copy_without_a_literal_call() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert!(select(source, &items).contains("fn __exr_fs_copy"), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_keeps_entry_key_across_line_breaks() {
+    for source in [
+        "use std::collections::BTreeMap; fn f() { let mut m = BTreeMap::new(); let _ = m.entry(1).key\n(); }",
+        "use std::collections::{HashMap, hash_map::Entry}; fn f() { let _ = HashMap::<u8, u8>::new(); let _ = Entry::\nkey; }",
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert!(select(source, &items).contains("pub fn key(&self) -> &K"), "{source}");
     }
 }
 

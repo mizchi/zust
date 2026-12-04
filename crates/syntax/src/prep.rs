@@ -1396,7 +1396,8 @@ pub fn std_renames(src: &str) -> Option<String> {
                         token().is_some_and(|(t, k)| {
                             let (start, absolute) = qualified_path_start(src, t, k);
                             absolute || scoped.as_ref().is_none_or(|sc| {
-                                !sc.local_path_at(at, t[start..=k].iter().step_by(3).map(|&(_, a, b)| &src[a..b]))
+                                let path = t[start..k].iter().step_by(3).map(|&(_, a, b)| &src[a..b]);
+                                !matches!(sc.module_path_at(at, path), Some(ModuleTarget::Local(_)))
                             })
                         })
                     } else {
@@ -1428,8 +1429,13 @@ fn qualified_path_start(src: &str, toks: &[(u8, usize, usize)], mut k: usize) ->
     (k, false)
 }
 
-/// The brace blocks of a source and, for each (the root first), whether its own `use`s import a name from module m
-/// and whether they import it from elsewhere
+#[derive(Clone, Copy)]
+enum ModuleTarget {
+    Local(Option<usize>),
+    Standard,
+}
+
+/// The brace blocks of a source and the module and type bindings visible in each.
 struct UseScopes<'a> {
     /// (start, end, a module's body) of each block, in the order they open
     blocks: Vec<(usize, usize, bool)>,
@@ -1439,7 +1445,7 @@ struct UseScopes<'a> {
     super_globs: Vec<bool>,
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
-    local_modules: Vec<(usize, &'a str)>,
+    modules: Vec<(usize, &'a str, ModuleTarget)>,
 }
 
 impl UseScopes<'_> {
@@ -1466,29 +1472,37 @@ impl UseScopes<'_> {
             .map(|(k, &(_, _, module))| (k + 1, module))
     }
 
-    fn local_module_at(&self, i: usize, name: &str) -> bool {
-        if !self.local_modules.iter().any(|&(_, module)| module == name) {
-            return false;
+    fn module_at(&self, slot: usize, name: &str) -> Option<ModuleTarget> {
+        self.modules.iter().find_map(|&(scope, module, target)| {
+            (scope == slot && module == name).then_some(target)
+        })
+    }
+
+    fn relative_module_at(&self, i: usize, name: &str) -> Option<ModuleTarget> {
+        if !self.modules.iter().any(|&(_, module, _)| module == name) {
+            return None;
         }
         for (slot, module) in self.enclosing_blocks(i).chain(std::iter::once((0, false))) {
-            if self.local_modules.contains(&(slot, name)) {
-                return true;
+            if let Some(target) = self.module_at(slot, name) {
+                return Some(target);
             }
             if module && !self.super_globs[slot] {
                 break;
             }
         }
-        false
+        None
     }
 
-    fn local_path_at<'a>(&self, i: usize, path: impl Iterator<Item = &'a str>) -> bool {
+    fn module_path_at<'a>(&self, i: usize, path: impl Iterator<Item = &'a str>) -> Option<ModuleTarget> {
         let mut path = path.peekable();
-        let slot = match path.next() {
-            Some("crate") => 0,
-            Some(root @ ("self" | "super")) => {
+        let root = path.next()?;
+        let mut target = match root {
+            "::" => ModuleTarget::Standard,
+            "crate" => ModuleTarget::Local(Some(0)),
+            "self" | "super" => {
                 let mut modules = self.enclosing_blocks(i).filter_map(|(slot, module)| module.then_some(slot));
                 let current = modules.next().unwrap_or(0);
-                if root == "self" {
+                let slot = if root == "self" {
                     current
                 } else {
                     let mut parent = modules.next().unwrap_or(0);
@@ -1496,13 +1510,20 @@ impl UseScopes<'_> {
                         parent = modules.next().unwrap_or(0);
                     }
                     parent
-                }
+                };
+                ModuleTarget::Local(Some(slot))
             }
-            Some("Self") => return true,
-            Some(first) => return self.local_module_at(i, first),
-            None => return false,
+            "Self" => ModuleTarget::Local(None),
+            first => self.relative_module_at(i, first)
+                .or_else(|| matches!(first, "std" | "core" | "alloc").then_some(ModuleTarget::Standard))?,
         };
-        path.next().is_some_and(|first| self.local_modules.contains(&(slot, first)))
+        for segment in path {
+            target = match target {
+                ModuleTarget::Local(Some(slot)) => self.module_at(slot, segment)?,
+                _ => return Some(target),
+            };
+        }
+        Some(target)
     }
 
     /// Resolve a bare name against the closest block that imports it.
@@ -1627,18 +1648,15 @@ fn classify_use<'a>(
 ) -> (bool, bool) {
     let (mut from_m, mut other) = (false, false);
     for (p, alias) in leaves {
-        let is_std = std_path(p);
-        if is_std {
-            for (previous, segment) in p.iter().zip(p.iter().skip(1)) {
-                if *previous == m && *segment == name {
-                    from_module(segment);
-                }
+        for (idx, (previous, segment)) in p.iter().zip(p.iter().skip(1)).enumerate() {
+            if *previous == m && *segment == name && std_path(&p[..=idx]) {
+                from_module(segment);
             }
         }
         // (`Write::{self}` imports `Write`)
         let p = if p.len() > 1 && p.last() == Some(&"self") { &p[..p.len() - 1] } else { &p[..] };
         let Some((&last, pre)) = p.split_last() else { continue };
-        let from = is_std && pre.last() == Some(&m);
+        let from = pre.last() == Some(&m) && std_path(pre);
         if last == "*" {
             from_m |= from;
             continue;
@@ -1698,7 +1716,7 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         blocks,
         imports: vec![],
         from_module: vec![],
-        local_modules: vec![],
+        modules: vec![],
     };
     let mut imports = vec![];
     let mut k = 0;
@@ -1724,24 +1742,32 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         } else if toks[k].0 == 0 && tk(k) == "mod" && toks.get(k + 2).is_some()
             && toks[k + 1].0 == 0 && (sym(k + 2, "{") || sym(k + 2, ";"))
         {
-            sc.local_modules.push((sc.block_at(toks[k].1), tk(k + 1)));
+            let body = sc.blocks.binary_search_by_key(&toks[k + 2].1, |t| t.0).ok().map(|index| index + 1);
+            sc.modules.push((sc.block_at(toks[k].1), tk(k + 1), ModuleTarget::Local(body)));
         }
         k += 1;
     }
-    for (at, slot, leaves) in &imports {
-        for (path, alias) in leaves {
-            let Some((&last, parent)) = path.split_last() else { continue };
-            let last = if last == "self" { parent.last().copied().unwrap_or(last) } else { last };
-            let binding = alias.unwrap_or(last);
-            if binding == m && sc.local_path_at(*at, path.iter().copied()) {
-                sc.local_modules.push((*slot, binding));
+    // Declare direct standard imports first so a re-export may refer to one declared in a later module.
+    for direct in [true, false] {
+        for (at, slot, leaves) in &imports {
+            for (path, alias) in leaves {
+                let Some((&last, parent)) = path.split_last() else { continue };
+                let path = if last == "self" { parent } else { path.as_slice() };
+                let Some(&last) = path.last() else { continue };
+                let direct_path = matches!(path.first(), Some(&("::" | "std" | "core" | "alloc")));
+                let binding = alias.unwrap_or(last);
+                if binding == m && direct == direct_path
+                    && let Some(target) = sc.module_path_at(*at, path.iter().copied())
+                {
+                    sc.modules.push((*slot, binding, target));
+                }
             }
         }
     }
     for (at, slot, leaves) in imports {
         let mut segments = vec![];
         let (from_m, elsewhere) = classify_use(&leaves, m, name,
-            |path| !sc.local_path_at(at, path.iter().copied()),
+            |path| !matches!(sc.module_path_at(at, path.iter().copied()), Some(ModuleTarget::Local(_))),
             |segment| segments.push(segment.as_ptr().addr() - src.as_ptr().addr()));
         sc.from_module.extend(segments);
         sc.uses[slot].0 |= from_m;
@@ -2057,5 +2083,14 @@ mod tests {
         let code = "use ::std::collections::btree_map::Entry as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
         let want = "use ::std::collections::btree_map::__BtE as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
         assert_eq!(super::std_renames(&format!("{head}{code}")), Some(format!("{head}{want}")));
+    }
+
+    #[test]
+    fn std_renames_standard_module_reexports() {
+        let code = "mod format { use crate::lib::fmt::{self, Write}; impl Write for Buf {} }\n";
+        let want = "mod format { use crate::lib::fmt::{self, __FWr}; impl __FWr for Buf {} }\n";
+        let lib = "mod lib { pub use std::fmt::{self, Write as FmtWrite}; pub use std::io::Write; }\n";
+        let lib_want = "mod lib { pub use std::fmt::{self, __FWr as FmtWrite}; pub use std::io::Write; }\n";
+        assert_eq!(super::std_renames(&format!("{code}{lib}")), Some(format!("{want}{lib_want}")));
     }
 }
