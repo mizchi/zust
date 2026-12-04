@@ -3139,13 +3139,22 @@ fn expand_with_alias_hint(
     if pms.is_empty() && !src.contains("macro_rules") {
         return Ok((None, true));
     }
-    match join_macro_rules_bang(src) {
-        Some(t) => {
-            let (expanded, may_have_aliases) = expand_joined(&t, cfg, pms, crate_module, track_aliases, spans)?;
-            Ok((Some(expanded.unwrap_or(t)), may_have_aliases))
-        }
+    let expanded = match join_macro_rules_bang(src) {
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, spans)
+            .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
         None => expand_joined(src, cfg, pms, crate_module, track_aliases, spans),
+    };
+    expanded.map_err(|error| macro_expansion_error(src, error))
+}
+
+#[cold]
+fn macro_expansion_error(src: &str, error: String) -> String {
+    if BAD_DEF.with(|bad| bad.get()) && error.contains(": no rules ")
+        && let Some(definition_error) = macro_def_err(src)
+    {
+        return definition_error;
     }
+    error
 }
 
 /// `macro_rules !` with whitespace before the `!`, which rustc accepts, written `macro_rules!` with that whitespace
