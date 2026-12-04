@@ -9764,6 +9764,10 @@ unsafe extern "C" {
     fn __exr_execvp(file: *const u8, argv: *const *const u8) -> i32;
 }
 unsafe extern "C" {
+    #[link_name = "execve"]
+    fn __exr_execve(file: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
+}
+unsafe extern "C" {
     #[link_name = "environ"]
     static mut __exr_environ: *const *const u8;
 }
@@ -10438,7 +10442,10 @@ impl Command {
                     }
                     let key = core::slice::from_raw_parts(entry, len);
                     if !self.env.iter().any(|pair| pair.0.as_bytes() == key) && !self.__env_rm.iter().any(|r| r.as_bytes() == key) {
-                        envp.push(entry);
+                        while *entry.add(len) != 0 {
+                            len += 1;
+                        }
+                        entries.push(core::slice::from_raw_parts(entry, len + 1).to_vec());
                     }
                     slot = slot.add(1);
                 }
@@ -10468,10 +10475,46 @@ impl Command {
         argv.push(core::ptr::null());
         (cs, argv)
     }
+    // Build the PATH search before forking, using the environment supplied to the program.
+    fn __exec_files(&self, entries: &[Vec<u8>], file: &[u8]) -> Vec<Vec<u8>> {
+        let command = &file[..file.len() - 1];
+        if command.is_empty() || command.iter().any(|c| *c == b'/') {
+            return vec![file.to_vec()];
+        }
+        let path = match entries.iter().find(|line| line.starts_with(b"PATH=")) {
+            Some(line) => &line[5..line.len() - 1],
+            None => &b"/bin:/usr/bin"[..],
+        };
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        let mut start = 0;
+        for end in 0..=path.len() {
+            if end < path.len() && path[end] != b':' {
+                continue;
+            }
+            let mut candidate = path[start..end].to_vec();
+            if !candidate.is_empty() {
+                candidate.push(b'/');
+            }
+            candidate.__extend_copy(file);
+            files.push(candidate);
+            start = end + 1;
+        }
+        files
+    }
+    // A libc-style shell fallback for an executable file without a recognized format.
+    fn __exec_shell_args(&self, argv: &[*const u8]) -> Vec<*const u8> {
+        let mut shell_args: Vec<*const u8> = Vec::new();
+        shell_args.push(b"/bin/sh\0".as_ptr());
+        shell_args.push(core::ptr::null());
+        for &arg in argv.iter().skip(1) {
+            shell_args.push(arg);
+        }
+        shell_args
+    }
     // What the child does before the program takes over, and the exec: the three streams from `cfd` (-1: as they
     // are), the directory, the ids, the environment, the pre_exec closures. Returns only when one of them failed,
     // with its errno
-    unsafe fn __exec_here(&mut self, file: *const u8, argv: &[*const u8], envp: &[*const u8], cwd: &[u8], cfd: [i32; 3]) -> i32 {
+    unsafe fn __exec_here(&mut self, file: *const u8, argv: &[*const u8], envp: &[*const u8], files: &[Vec<u8>], shell_args: &mut [*const u8], cwd: &[u8], cfd: [i32; 3]) -> i32 {
         unsafe {
             let mut cfd = cfd;
             // (a descriptor that sits where another stream goes is moved above the three first)
@@ -10507,24 +10550,41 @@ impl Command {
             if self.__ids[0] >= 0 && __exr_setuid(self.__ids[0] as u32) != 0 {
                 return *__exr_errno_location();
             }
-            // Update the environment before execvp searches PATH.
-            if !envp.is_empty() {
-                __exr_environ = envp.as_ptr();
-            }
             for f in self.__pre.iter_mut() {
                 if let Err(e) = f() {
                     return if e.os { e.code } else { 22 };
                 }
             }
-            __exr_execvp(file, argv.as_ptr());
-            *__exr_errno_location()
+            if envp.is_empty() {
+                __exr_execvp(file, argv.as_ptr());
+                return *__exr_errno_location();
+            }
+            let mut denied = false;
+            let mut last = 2;
+            for candidate in files.iter() {
+                __exr_execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                last = *__exr_errno_location();
+                if last == 8 {
+                    shell_args[1] = candidate.as_ptr();
+                    __exr_execve(shell_args[0], shell_args.as_ptr(), envp.as_ptr());
+                    return *__exr_errno_location();
+                }
+                if last == 13 {
+                    denied = true;
+                } else if last != 2 && last != 19 && last != 20 && last != 110 && last != 116 {
+                    return last;
+                }
+            }
+            if denied { 13 } else { last }
         }
     }
     // Starts the child. A stream the Command says nothing of is a pipe if `piped`, else inherited. Returns the
     // child's pid and the parent's ends of the pipes made (-1: none)
     fn __spawn_io(&mut self, piped: bool) -> Result<(i32, [i32; 3]), IoError> {
         let (cs, argv) = self.__argv();
-        let (_env_entries, envp) = self.__child_env()?;
+        let (env_entries, envp) = self.__child_env()?;
+        let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
+        let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
         let cwd: Vec<u8> = match &self.__cwd {
             Some(d) => __exr_c_path::<()>(d.as_bytes()),
             None => Vec::new(),
@@ -10586,7 +10646,7 @@ impl Command {
                 return Err(e);
             }
             if pid == 0 {
-                let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &cwd, cfd);
+                let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd);
                 __exr_write(ex[1], &e as *const i32 as *const u8, 4);
                 __exr_exit_now(127);
             }
@@ -10684,10 +10744,12 @@ impl CommandExt for Command {
     // (std::os::unix::process::CommandExt's: the program in place of this process. Returns only the error)
     fn exec(&mut self) -> IoError {
         let (cs, argv) = self.__argv();
-        let (_env_entries, envp) = match self.__child_env() {
+        let (env_entries, envp) = match self.__child_env() {
             Ok(r) => r,
             Err(e) => return e,
         };
+        let files = if envp.is_empty() { Vec::new() } else { self.__exec_files(&env_entries, &cs[0]) };
+        let mut shell_args = if envp.is_empty() { Vec::new() } else { self.__exec_shell_args(&argv) };
         let cwd: Vec<u8> = match &self.__cwd {
             Some(d) => __exr_c_path::<()>(d.as_bytes()),
             None => Vec::new(),
@@ -10704,7 +10766,7 @@ impl CommandExt for Command {
                     cfd[k] = self.__io_fd[k];
                 }
             }
-            let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &cwd, cfd);
+            let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &files, &mut shell_args, &cwd, cfd);
             IoError { code: e, os: true, cx: 0 }
         }
     }
