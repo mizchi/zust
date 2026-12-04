@@ -946,6 +946,7 @@ impl Inf<'_> {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
                 Expr::Assign(left, right) => {
                     let name = match &**left { Expr::Path(None, p) => ident(p), _ => None };
+                    let name = name.map(|n| n.strip_prefix("r#").unwrap_or(n));
                     let is_width = name.is_some_and(|n| widths.iter().any(|w| w == n));
                     if is_width {
                         widths.retain(|w| Some(w.as_str()) != name);
@@ -966,7 +967,7 @@ impl Inf<'_> {
         }
         self.pos_record -= 1;
         for name in widths {
-            if let Some(v) = self.lookup(&name) {
+            if let Some(v) = self.lookup(&crate::parse::fmt_capture_ident(&name)) {
                 let u = self.known(Ty::Usize);
                 self.unify(v, u);
             }
