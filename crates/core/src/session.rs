@@ -276,21 +276,21 @@ fn fmt_imports(src: &str, items: &[SrcItem]) -> u8 {
         "LowerExp" => 64,
         "UpperExp" => 128,
         _ => 0,
-    })
+    }) as u8
 }
 
 /// Whether the items' `use` declarations (fn bodies' too) bring std's Borrow into scope: `use std::borrow::Borrow;`,
 /// `.. as _`, `core::borrow::{self, Borrow}`, a glob of a `borrow` path. Not a trait of the program's named Borrow
 /// (Program::borrow_imported)
 fn borrow_imported(src: &str, items: &[SrcItem]) -> bool {
-    use_imports(src, items, "borrow", |name| u8::from(name == "Borrow")) != 0
+    use_imports(src, items, "borrow", |name| u16::from(name == "Borrow")) != 0
 }
 
 /// The bits of the names under a path ending in `module` that the items' `use` declarations import (fn bodies' too), by
 /// each declaration's use tree, its comments left out (use_tree_bits); a glob of such a path all
-fn use_imports(src: &str, items: &[SrcItem], module: &str, bit: fn(&str) -> u8) -> u8 {
+fn use_imports(src: &str, items: &[SrcItem], module: &str, bit: fn(&str) -> u16) -> u16 {
     let sb = src.as_bytes();
-    let mut mask = 0u8;
+    let mut mask = 0u16;
     for it in items {
         for &(a, b) in &it.idents {
             if b - a != 3 || sb.get(a as usize..b as usize) != Some(b"use") {
@@ -342,7 +342,7 @@ fn use_tokens(t: &str) -> Vec<&str> {
 /// `fmt::Debug` (also aliased, `Debug as D` or `as _`: the trait is in scope under any name; an alias that is spelled
 /// `Debug`, `io::Error as Debug`, is no trait of fmt) sets its bit, and a glob whose path ends in `module` (`fmt::*`,
 /// `fmt::{*, ..}`) all. A glob elsewhere (`ops::*`) none
-fn use_tree_bits(toks: &[&str], k: &mut usize, prefix: &mut Vec<String>, module: &str, bit: fn(&str) -> u8, mask: &mut u8, depth: u32) {
+fn use_tree_bits(toks: &[&str], k: &mut usize, prefix: &mut Vec<String>, module: &str, bit: fn(&str) -> u16, mask: &mut u16, depth: u32) {
     let base = prefix.len();
     if toks.get(*k) == Some(&"::") {
         *k += 1;
@@ -2911,6 +2911,9 @@ impl Session {
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, &items[..user]);
+        }
+        if src[..user_end].contains("_assign") {
+            prog.op_assign_imports = use_imports(&src, &items[..user], "ops", crate::program::op_assign_trait_bit);
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
@@ -11542,6 +11545,9 @@ impl Session {
         // (and whether std's Borrow is imported, only when its body calls a `borrow` (borrow_rewrite, which the prelude's
         // bodies do not ask))
         let borrow_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("borrow")).then_some(a.prog.borrow_imported);
+        let op_assign_mask = || (a.prog.op_assign_imports != 0
+            && a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("_assign")))
+            .then_some(a.prog.op_assign_imports);
         // 閉じた依存するクレートの関数 (と、型引数に依存するクレートの型を持つ prelude の関数): 本体・自分のシグネチャと、
         // 見えるクレートの中の参照先だけ (prelude はコンパイラで決まる、ほかのクレートのものは呼べない)
         if let Some(u) = closed.filter(|u| ii < pf || u.iter().any(|&x| x)) {
@@ -11612,6 +11618,9 @@ impl Session {
             if let Some(m) = borrow_mask() {
                 h.add(&m);
             }
+            if let Some(m) = op_assign_mask() {
+                h.add(&m);
+            }
             match a.prog.panic_handler {
                 Some(p) => h.add(&a.prog.names[p as usize]),
                 None => h.add(&0u8),
@@ -11659,6 +11668,9 @@ impl Session {
         h.add(&a.prog.fmt_imports);
         // (and whether std's Borrow is imported, which `x.borrow()` takes std's impls by)
         h.add(&a.prog.borrow_imported);
+        if let Some(m) = op_assign_mask() {
+            h.add(&m);
+        }
         if a.prog.closures.contains_key(&(id as u32)) {
             h.add(&a.prog.names[id]);
         }

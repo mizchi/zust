@@ -116,11 +116,14 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
                 return None;
             }
             let mut rest = template.trim();
-            while let Some(comment) = rest.strip_prefix("/*") {
-                rest = comment[comment.find("*/")? + 2..].trim();
-            }
-            if !rest.is_empty() {
-                return None;
+            while !rest.is_empty() {
+                rest = match rest.strip_prefix("/*") {
+                    Some(comment) => &comment[comment.find("*/")? + 2..],
+                    // (`#` or `//` up to the end of the line: zeroize's `"# {}"`)
+                    None if rest.starts_with('#') || rest.starts_with("//") => rest.find('\n').map_or("", |i| &rest[i..]),
+                    None => return None,
+                }
+                .trim();
             }
             templates.push(template);
             continue;

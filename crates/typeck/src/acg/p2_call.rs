@@ -1447,8 +1447,12 @@ impl Cx<'_> {
                 tmp = Some(Box::new(path_expr("__exr_bsrecv")));
             }
             let recv = tmp.as_ref().unwrap_or(recv);
-            let deref = || paren(Expr::Ref(false, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default()))));
+            // (the str's `&mut self` methods, and the Box's `as_mut`, through `&mut *b`)
+            let by_mut = matches!(method.as_str(), "as_mut" | "as_bytes_mut" | "as_mut_ptr" | "make_ascii_uppercase" | "make_ascii_lowercase");
+            let deref = || paren(Expr::Ref(by_mut, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default()))));
             let ne: Option<Expr> = match method.as_str() {
+                // (std's `AsRef<T>` / `AsMut<T>` of a `Box<T>`: the str in the box, zeroize's `self.as_mut().zeroize()`)
+                "as_ref" | "as_mut" if margs.is_empty() && gargs.is_empty() => Some(deref()),
                 "into_string" if margs.is_empty() => Some(Expr::Call(Box::new(path_expr("__exr_boxstr_into_string")), vec![(**recv).clone()])),
                 "clone" | "to_owned" if margs.is_empty() => {
                     let s = Expr::MethodCall(Box::new(deref()), "to_string".into(), vec![], vec![], sp);
@@ -1465,8 +1469,8 @@ impl Cx<'_> {
                     r = x;
                 }
                 if let Expr::Paren(i) = r {
-                    self.lets.insert(r as *const Expr as usize, Ty::Ref(false, intern(Ty::Str)));
-                    self.lets.insert(&**i as *const Expr as usize, Ty::Ref(false, intern(Ty::Str)));
+                    self.lets.insert(r as *const Expr as usize, Ty::Ref(by_mut, intern(Ty::Str)));
+                    self.lets.insert(&**i as *const Expr as usize, Ty::Ref(by_mut, intern(Ty::Str)));
                 }
                 let r = self.expr(ne, expected);
                 if tmp.is_some() {
@@ -1990,8 +1994,17 @@ impl Cx<'_> {
                     && prog.fn_maybe_unsized.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize))));
             let extra = |t: Ty| (prim(t) || matches!(t, Ty::Unit | Ty::Box(_)) || (t == Ty::Str && str_self)) && holds(t);
             let to_prim = matches!(pt, Some(Ty::Ref(_, i)) if extra(*i));
+            // (not a `&str` / `&mut str` the impl's bounds do not hold of when str has an impl of its own, zeroize's
+            // `impl Zeroize for str` beside `impl<Z: DefaultIsZeroes> Zeroize for Z`: rustc's probe goes on to the str)
+            let str_own = |t: Ty| !holds(t) && prog.index.get(&format!("str::{method}")).is_some_and(|&i| i != bid);
+            // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value)
+            if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| prim(t) && holds(t)) {
+                let by_mut = paren(Expr::Ref(true, Box::new(Expr::clone(recv))));
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_mut), method.to_string(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
+            }
             // (a number's only when the blanket impl's bounds hold of it)
-            if !own && pt.is_some_and(|t| (prim(t) && holds(t)) || matches!(t, Ty::Ref(_, Ty::Str)) || (t == Ty::Unit && holds(t))) || (!own && to_prim) {
+            if !own && pt.is_some_and(|t| (prim(t) && holds(t)) || (matches!(t, Ty::Ref(_, Ty::Str)) && !str_own(t)) || (t == Ty::Unit && holds(t))) || (!own && to_prim) {
                 // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for any method)
                 self.check_unsafe_call(bid, msp.start)?;
                 let (v, t) = self.expr(recv, None)?;
@@ -2386,6 +2399,37 @@ impl Cx<'_> {
                         let b = Expr::Binary(op.to_string(), Box::new(paren((*recv).clone())), Box::new(paren(margs[0].clone())), msp);
                         let b: &Expr = self.keep_expr(b);
                         return self.expr(b, expected);
+                    }
+                }
+            }
+        }
+        // (`n.bitand_assign(mask)` with `use core::ops::BitAndAssign`, fixedbitset's: `n &= mask`, the same way)
+        if margs.len() == 1 && gargs.is_empty() && method.ends_with("_assign") {
+            let (op, tr) = match &method[..] {
+                "add_assign" => ("+", "AddAssign"),
+                "sub_assign" => ("-", "SubAssign"),
+                "mul_assign" => ("*", "MulAssign"),
+                "div_assign" => ("/", "DivAssign"),
+                "rem_assign" => ("%", "RemAssign"),
+                "bitand_assign" => ("&", "BitAndAssign"),
+                "bitor_assign" => ("|", "BitOrAssign"),
+                "bitxor_assign" => ("^", "BitXorAssign"),
+                "shl_assign" => ("<<", "ShlAssign"),
+                "shr_assign" => (">>", "ShrAssign"),
+                _ => ("", ""),
+            };
+            if self.prog.op_assign_imports & crate::program::op_assign_trait_bit(tr) != 0 {
+                let place = match self.peek(recv) {
+                    Some(t) if t.is_int() || t.is_float() => Some((t, (*recv).clone())),
+                    Some(Ty::Ref(true, t)) if t.is_int() || t.is_float() => Some((*t, Expr::Unary("*".into(), Box::new(paren((*recv).clone())), crate::parse::Span::default()))),
+                    _ => None,
+                };
+                if let Some((t, place)) = place {
+                    if self.prog.prim_self_method(t, method).is_none() {
+                        let a = Expr::AssignOp(op.to_string(), Box::new(place), Box::new(paren(margs[0].clone())), msp);
+                        let a: &Expr = self.keep_expr(a);
+                        let Expr::AssignOp(_, left, _, _) = a else { unreachable!() };
+                        return self.assign_op(a, left, expected, true);
                     }
                 }
             }
@@ -4133,12 +4177,25 @@ impl Cx<'_> {
     #[inline(never)]
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(rt) = self.peek(recv) else { return Ok(None) };
-        let Ty::Struct(sid) = self.strip_refs(rt) else { return Ok(None) };
-        let base = self.prog.base_of(sid);
+        let referent = self.strip_refs(rt);
+        if !matches!(referent, Ty::Struct(_) | Ty::Slice(_) | Ty::Array(..)) {
+            return Ok(None);
+        }
         let want = if matches!(method, "eq" | "ne") { "PartialEq" } else { "PartialOrd" };
-        if !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) { return Ok(None); }
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr));
         if named.is_some_and(|tr| tr != want) { return Ok(None); }
+        let seq = |t: Ty| matches!(t, Ty::Slice(_) | Ty::Array(..));
+        let sid = match referent {
+            Ty::Struct(sid) => sid,
+            // (a slice or an array with a reference to another: `a.as_slice().eq(b.as_slice())`, fixedbitset's. The
+            // comparison checks the elements' PartialEq)
+            t if seq(t) && self.peek(arg).is_some_and(|a| matches!(a, Ty::Ref(..)) && seq(self.strip_refs(a))) => {
+                return self.cmp_method_as_op(recv, method, arg).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let base = self.prog.base_of(sid);
+        if !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == want)) { return Ok(None); }
         let other = self.prog.method(sid, method).is_some() || self.prog.self_default_method(sid, method).is_some();
         if named.is_none() && other {
             // Probe the derived shared receiver alongside explicit implementations and
@@ -4150,6 +4207,12 @@ impl Cx<'_> {
                 _ => return Ok(None),
             }
         }
+        let _ = expected;
+        self.cmp_method_as_op(recv, method, arg).map(Some)
+    }
+
+    /// `a.eq(&b)` as `a == b` (ne / lt / le / gt / ge by their operators): a and b through their references
+    fn cmp_method_as_op(&mut self, recv: &Expr, method: &str, arg: &Expr) -> R<V> {
         let op = match method {
             "eq" => "==",
             "ne" => "!=",
@@ -4158,17 +4221,27 @@ impl Cx<'_> {
             "gt" => ">",
             _ => ">=",
         };
-        let rhs = match strip_paren(arg) {
+        let deref = |x: Expr| Expr::Unary("*".into(), Box::new(paren(x)), crate::parse::Span::default());
+        let mut rhs = match strip_paren(arg) {
             Expr::Ref(_, x) => (**x).clone(),
-            a => Expr::Unary("*".into(), Box::new(paren(a.clone())), crate::parse::Span::default()),
+            a => deref(a.clone()),
         };
-        let lhs = match self.peek(recv) {
-            Some(Ty::Ref(..)) => Expr::Unary("*".into(), Box::new(paren(recv.clone())), crate::parse::Span::default()),
-            _ => recv.clone(),
-        };
-        let e = self.keep_expr(Expr::Binary(op.into(), Box::new(paren(lhs)), Box::new(paren(rhs)), crate::parse::Span::default()));
-        let _ = expected;
-        self.expr(e, Some(Ty::Bool)).map(Some)
+        // (`&&[T]`, a reference to the slice's reference: down to the slice)
+        let mut at = self.peek(arg);
+        while let Some(Ty::Ref(_, i @ Ty::Ref(..))) = at {
+            rhs = deref(rhs);
+            at = Some(*i);
+        }
+        let mut lhs = recv.clone();
+        let mut lt = self.peek(recv);
+        while let Some(Ty::Ref(_, i)) = lt {
+            lhs = deref(lhs);
+            lt = Some(*i);
+        }
+        // (`*x != b[..1]`: a range index is read as an operand of the comparison, not in parentheses)
+        let rhs = if matches!(rhs, Expr::Index(..)) { rhs } else { paren(rhs) };
+        let e = self.keep_expr(Expr::Binary(op.into(), Box::new(paren(lhs)), Box::new(rhs), crate::parse::Span::default()));
+        self.expr(e, Some(Ty::Bool))
     }
 
     /// プリミティブ型への trait 実装のメソッド (`impl Tr for u32` の `x.m()`)

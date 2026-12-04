@@ -204,7 +204,7 @@ impl Cx<'_> {
     }
 
     /// `a op b` (Expr::Binary) and the compound assignment `a op= b` (Expr::AssignOp)
-    pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn binary(&mut self, e: &Expr, expected: Option<Ty>, receiver_first: bool) -> R<V> {
         let (op, left, right, assign) = match e {
             Expr::Binary(op, l, r, _) => (op.as_str(), &**l, &**r, false),
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
@@ -223,7 +223,7 @@ impl Cx<'_> {
                     _ => unreachable!(),
                 };
                 let ne: &Expr = self.keep_expr(ne);
-                return self.binary(ne, expected);
+                return self.binary(ne, expected, receiver_first);
             }
         }
         // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`)
@@ -490,7 +490,7 @@ impl Cx<'_> {
             let generic = lt0.is_some_and(|t| self.env.params.iter().any(|(_, pt)| *pt == t));
             let mut lhs = None;
             let simple = matches!(root, Expr::Path(..) | Expr::Block(..));
-            if plain || generic || lt0.is_none() || !simple {
+            if receiver_first || plain || generic || lt0.is_none() || !simple {
                 let pm = std::mem::replace(&mut self.bk.place_mut, true);
                 let p = self.place(left);
                 self.bk.place_mut = pm;
@@ -498,9 +498,22 @@ impl Cx<'_> {
             }
             let lt1 = lhs.map(|p| p.ty()).or(lt0);
             let rhint = if matches!(op, "<<" | ">>") { self.peek(right) } else { lt1 };
+            let temps = self.bk.call_temps.len();
+            if receiver_first && self.bk_on() {
+                // Reserve the receiver while evaluating the argument. Reads such as `x.add_assign(x)` are allowed.
+                let ev = self.bk_recv_ev(left, Ty::Ref(false, intern(Ty::Unit)), false);
+                if let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev {
+                    self.bk_call_temp(&[borrowck::Src::Loan(*loan)], true);
+                }
+                self.bk_push(ev);
+            }
             // (a literal takes the place's type, whatever type inference recorded for it: `c[0] *= 10` with c a
             // chunk whose element type inference did not reach)
-            let (r, rt) = self.expr(right, rhint.or(lt1)).map_err(|m| self.int_float_op(e, right, m))?;
+            let r = self.expr(right, rhint.or(lt1));
+            if receiver_first {
+                self.bk_call_temps_end(temps);
+            }
+            let (r, rt) = r.map_err(|m| self.int_float_op(e, right, m))?;
             let p = match lhs {
                 Some(p) => p,
                 None => {
