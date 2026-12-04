@@ -4799,6 +4799,7 @@ compile-fail	lint/unused/issue-96606.rs
 compile-fail	lint/unused/lint-unsed-in-macro-issue-151269.rs
 compile-fail	lint/unused/lint-unused-imports-self-single.rs
 compile-fail	lint/unused/lint-unused-imports.rs
+compile-fail	lint/unused/lint-unused-mut-self.rs
 check-pass	lint/unused/match_with_guard.rs
 check-pass	lint/unused/must-use-block-expr.rs
 check-pass	lint/unused/must-use-box-from-raw.rs
