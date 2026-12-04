@@ -419,7 +419,11 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         data_relocs.push((r.uv()? as u32, r.uv()? as u32, r.uv()? as u32));
     }
     let nds = if a0 >> DATA_SYMS & 1 != 0 { r.uv()? as usize } else { 0 };
-    let mut data_syms = Vec::with_capacity(nds);
+    // (most blobs have none: no call for an empty one's capacity)
+    let mut data_syms = Vec::new();
+    if nds > 0 {
+        data_syms.reserve_exact(nds);
+    }
     for _ in 0..nds {
         let (d, o) = (r.uv()? as u32, r.uv()? as u32);
         let tag = r.u8()?;

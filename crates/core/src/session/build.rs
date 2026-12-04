@@ -12,7 +12,9 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 fn blob_fns(b: &Blob) -> Vec<u32> {
     let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
     v.extend(b.vtables.iter().flatten().copied());
-    v.extend(b.data_fns());
+    if !b.data_syms.is_empty() {
+        v.extend(b.data_fns());
+    }
     v
 }
 
@@ -565,7 +567,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let mut key = Vec::with_capacity(b.code.len() + 64);
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            key.extend_from_slice(format!("{:?}", acg::clif_sig(sig)).as_bytes());
+            sig_key(&acg::clif_sig(sig), &mut key);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);
@@ -953,6 +955,28 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     }
 }
 
+/// A signature's part of a fold key: the number of its parameters and a byte for each one's type, then its results'
+/// alike. (It was the signature's Debug text, which took 8% of the instructions of the traits bench's edit build)
+fn sig_key(sig: &acg::clif::Signature, key: &mut Vec<u8>) {
+    use crate::ir::{Type, VBits};
+    let byte = |t: Type| match t {
+        Type::I8 => 0u8,
+        Type::I16 => 1,
+        Type::I32 => 2,
+        Type::I64 => 3,
+        Type::I128 => 4,
+        Type::F32 => 5,
+        Type::F64 => 6,
+        Type::Vec(VBits::B128) => 7,
+        Type::Vec(VBits::B256) => 8,
+        Type::Vec(VBits::B512) => 9,
+    };
+    for part in [&sig.params, &sig.returns] {
+        key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        key.extend(part.iter().map(|p| byte(p.value_type)));
+    }
+}
+
 /// ICF's key of the anonymous data k of b: its bytes after their length, then the number of pointers in it and, for
 /// each, its offset and the key of the data it points to (which is before it: the recursion ends), then the number
 /// of other pointers in it and, for each, its offset, its kind, and the fn or the static (as it is named: two tables
@@ -1029,6 +1053,25 @@ mod data_key_tests {
         // (the same contents in another order of the list: one key)
         let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
         assert_eq!(k1, key(&reordered, 2));
+    }
+
+    /// Signatures that differ in a type, or in which side a type is on, have keys of their own
+    #[test]
+    fn a_signature_key_tells_parameters_from_results() {
+        use crate::acg::clif::{AbiParam, Signature, types};
+        let k = |params: &[crate::ir::Type], returns: &[crate::ir::Type]| {
+            let mut key = vec![];
+            sig_key(&Signature { params: params.iter().map(|&t| AbiParam::new(t)).collect(), returns: returns.iter().map(|&t| AbiParam::new(t)).collect() }, &mut key);
+            key
+        };
+        let all = [types::I8, types::I16, types::I32, types::I64, types::I128, types::F32, types::F64, types::V128, crate::ir::Type::Vec(crate::ir::VBits::B256), crate::ir::Type::Vec(crate::ir::VBits::B512)];
+        let mut keys: Vec<Vec<u8>> = all.iter().map(|&t| k(&[t], &[])).collect();
+        keys.extend(all.iter().map(|&t| k(&[], &[t])));
+        keys.extend([k(&[], &[]), k(&[types::I64, types::I64], &[]), k(&[types::I64], &[types::I64]), k(&[], &[types::I64, types::I64])]);
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
     }
 
     /// Data that differ only in the fn, static or vtable they name, or in its kind, have keys of their own
