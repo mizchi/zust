@@ -4549,6 +4549,11 @@ impl Inf<'_> {
                 }
             }
         }
+        if callee.is_none() && n == "len" && avs.is_empty() && tf.is_empty()
+            && matches!(self.resolve(rv), Some(Ty::Struct(sid)) if self.prog.exact_inclusive_range_elem(sid).is_some())
+        {
+            return self.known(Ty::Usize);
+        }
         if callee.is_none() && n == "to_string" && avs.is_empty() {
             if let Some(&ss) = self.prog.struct_index.get("String") {
                 return self.known(Ty::Struct(ss));
