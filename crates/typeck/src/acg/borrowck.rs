@@ -938,7 +938,7 @@ fn may_exit(e: &Expr, depth: u32) -> bool {
     };
     match e {
         Expr::Return(..) | Expr::Try(_) => true,
-        Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) => false,
+        Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
         Expr::Macro(_, toks, _) => toks.contains("return") || toks.contains('?'),
         Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => may_exit(x, d),
         Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => may_exit(a, d) || may_exit(b, d),

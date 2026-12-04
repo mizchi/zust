@@ -580,6 +580,8 @@ pub enum Expr {
     Array(Vec<Expr>),
     Repeat(Box<Expr>, Box<Expr>),
     Struct(Path, Vec<(String, Expr)>, Option<Box<Expr>>),
+    /// A trailing `..` with no base expression, as in a struct assignee.
+    StructRest(Pos),
     Macro(Path, MacroArguments, Span),
     Try(Box<Expr>),
     Paren(Box<Expr>),
@@ -599,7 +601,7 @@ pub struct Arm {
 pub fn expr_pos(e: &Expr) -> Pos {
     let first = |s: &Span, x: &Expr| if s.start.line != 0 { s.start } else { expr_pos(x) };
     match e {
-        Expr::Lit(_, p) | Expr::Break(_, _, p) | Expr::Continue(_, p) | Expr::Closure(.., p) | Expr::Return(_, p) => *p,
+        Expr::Lit(_, p) | Expr::Break(_, _, p) | Expr::Continue(_, p) | Expr::Closure(.., p) | Expr::Return(_, p) | Expr::StructRest(p) => *p,
         Expr::Path(_, pa) | Expr::Struct(pa, ..) => pa.pos,
         Expr::Unary(_, x, s) | Expr::Binary(_, x, _, s) | Expr::AssignOp(_, x, _, s) | Expr::MethodCall(x, _, _, _, s) | Expr::Index(x, _, s) | Expr::Field(x, _, s) => first(s, x),
         Expr::Macro(_, _, s) => s.start,
@@ -801,17 +803,37 @@ pub struct Block {
     pub spos: Spos,
 }
 
-/// The starts of those statements of a block whose expressions have no position of their own, by the statement's
-/// index: one pointer (a `Vec` in Block made every `Expr` larger), nothing allocated for a block without one
+/// Source information for a block's statements, stored behind one pointer to keep expressions small.
 #[derive(Clone, Debug, Default)]
-pub struct Spos(Option<Box<Vec<(u32, Pos)>>>);
+pub struct Spos(Option<Box<BlockSource>>);
+
+#[derive(Clone, Debug)]
+enum BlockSource {
+    Positions(Vec<(u32, Pos)>),
+    Assignment(usize),
+}
 
 impl Spos {
     pub fn of(v: Vec<(u32, Pos)>) -> Spos {
-        Spos(if v.is_empty() { None } else { Some(Box::new(v)) })
+        Spos((!v.is_empty()).then(|| Box::new(BlockSource::Positions(v))))
+    }
+    pub fn assignment(index: usize) -> Spos {
+        Spos(Some(Box::new(BlockSource::Assignment(index))))
+    }
+    pub(crate) fn assignment_index(&self) -> Option<usize> {
+        match self.0.as_deref() {
+            Some(BlockSource::Assignment(index)) => Some(*index),
+            _ => None,
+        }
+    }
+    pub fn is_assignment(&self, index: usize) -> bool {
+        self.assignment_index() == Some(index)
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
-        self.0.as_deref().map_or(&[], |v| v.as_slice())
+        match self.0.as_deref() {
+            Some(BlockSource::Positions(entries)) => entries,
+            _ => &[],
+        }
     }
     /// The start of statement i, if kept
     pub fn get(&self, i: usize) -> Option<Pos> {
@@ -819,6 +841,9 @@ impl Spos {
     }
     /// The same starts for the statements moved by `by` (`from` and on: the ones before are dropped)
     pub fn shifted(&self, from: usize, by: isize) -> Spos {
+        if let Some(BlockSource::Assignment(i)) = self.0.as_deref() {
+            return i.checked_add_signed(by).filter(|_| *i >= from).map_or_else(Spos::default, Spos::assignment);
+        }
         Spos::of(self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect())
     }
 }
@@ -880,32 +905,72 @@ pub fn bad_num_suffix(text: &str) -> Option<&str> {
 }
 
 /// `(a, b) = e;` / `[a, _] = e;` (destructuring assignment): `{ let (t0, t1) = e; a = t0; b = t1; }` (the right side
-/// first, then the places in order). None for a left side this does not cover (`..`, struct patterns)
-fn destructure_assign(l: &Expr, r: &Expr, at: Pos) -> Option<Expr> {
-    fn pat(l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, line: u32) -> Option<Pat> {
-        match l {
-            Expr::Tuple(xs) => Some(Pat::Tuple(xs.iter().map(|x| pat(x, n, assigns, line)).collect::<Option<Vec<_>>>()?)),
-            Expr::Array(xs) => Some(Pat::Slice(xs.iter().map(|x| pat(x, n, assigns, line)).collect::<Option<Vec<_>>>()?)),
-            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_" => Some(Pat::Wild),
-            Expr::Range(..) => None,
-            Expr::Paren(x) => pat(x, n, assigns, line),
+/// first, then the places in order).
+fn destructure_assign(l: &Expr, r: &Expr, at: Pos, struct_rests: &mut Vec<Pos>) -> R<Expr> {
+    fn error(e: &Expr, fallback: Pos, msg: &str) -> String {
+        let pos = expr_pos(e);
+        let pos = if pos.line == 0 { fallback } else { pos };
+        format!("{}:{}: {msg}", pos.line, pos.col + 1)
+    }
+
+    fn elements(
+        values: &[Expr], kind: &str, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos,
+        struct_rests: &mut Vec<Pos>,
+    ) -> R<Vec<Pat>> {
+        if values.iter().filter(|value| matches!(value, Expr::Range(None, None, false))).count() > 1 {
+            return Err(format!("{}:{}: `..` can only be used once per {kind} pattern", at.line, at.col + 1));
+        }
+        values.iter().map(|value| pat(value, n, assigns, at, struct_rests)).collect()
+    }
+
+    fn pat(
+        l: &Expr, n: &mut usize, assigns: &mut Vec<(Expr, String)>, at: Pos, struct_rests: &mut Vec<Pos>,
+    ) -> R<Pat> {
+        Ok(match l {
+            Expr::Tuple(values) => Pat::Tuple(elements(values, "tuple", n, assigns, at, struct_rests)?),
+            Expr::Array(values) => Pat::Slice(elements(values, "slice", n, assigns, at, struct_rests)?),
+            Expr::Call(callee, args) => {
+                let Expr::Path(None, path) = &**callee else {
+                    return Err(error(l, at, "invalid left-hand side of assignment (E0070)"));
+                };
+                Pat::TupleStruct(path.clone(), elements(args, "tuple struct", n, assigns, at, struct_rests)?)
+            }
+            Expr::Struct(path, fields, base) => {
+                let rest = match base.as_deref() {
+                    Some(Expr::StructRest(pos)) => {
+                        struct_rests.retain(|pending| pending != pos);
+                        true
+                    }
+                    Some(_) => return Err(error(l, at, "functional record updates are not allowed in destructuring assignments")),
+                    None => false,
+                };
+                let fields = fields.iter().map(|(name, value)| Ok((name.clone(), pat(value, n, assigns, at, struct_rests)?)))
+                    .collect::<R<Vec<_>>>()?;
+                Pat::Struct(path.clone(), fields, rest)
+            }
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_" => Pat::Wild,
+            Expr::Range(None, None, false) => Pat::Rest,
+            Expr::Range(..) => return Err(error(l, at, "invalid left-hand side of assignment (E0070)")),
+            Expr::Paren(x) if matches!(&**x, Expr::Range(None, None, false)) => Pat::Tuple(vec![Pat::Rest]),
+            Expr::Paren(x) => return pat(x, n, assigns, at, struct_rests),
             e => {
-                let t = format!("__exr_da{}_{}", line, *n);
+                let t = format!("__exr_da{}_{}", at.line, *n);
                 *n += 1;
                 assigns.push((e.clone(), t.clone()));
-                Some(Pat::Ident(false, false, t, None))
+                Pat::Ident(false, false, t, None)
             }
-        }
+        })
     }
+
     let mut n = 0;
     let mut assigns = vec![];
-    let p = pat(l, &mut n, &mut assigns, at.line as u32)?;
+    let p = pat(l, &mut n, &mut assigns, at, struct_rests)?;
     let mut stmts = vec![Stmt::Let(p, None, Some(r.clone()), None, at)];
     for (place, t) in assigns {
         let v = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: t.clone(), args: Vec::new(), fn_args: None, text: t }], pos: at });
         stmts.push(Stmt::Expr(Expr::Assign(Box::new(place), Box::new(v)), true));
     }
-    Some(Expr::Block(None, false, Block { stmts, spos: Default::default() }))
+    Ok(Expr::Block(None, false, Block { stmts, spos: Spos::assignment(0) }))
 }
 
 #[derive(Clone, Debug)]
@@ -1044,6 +1109,8 @@ pub struct Parser<'a> {
     /// A validation error rustc reports after parsing (a binder's bounds or type parameter, `for<'a: 'b>`): returned by
     /// parse_file, marked `\u{7}`, when nothing fails to parse
     deferred: Option<String>,
+    /// Bare `..` in struct expressions, resolved when the expression becomes an assignee.
+    struct_rests: Vec<Pos>,
     /// The parameters the last generics() read with a default: (the index, the parameter's first token, its name's
     /// token, whether it is a const one)
     gdefaults: Vec<(u32, u32, u32, bool)>,
@@ -1156,7 +1223,7 @@ fn parse_file_recording(
     macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1165,6 +1232,7 @@ fn parse_file_recording(
     while p.i < p.toks.len() {
         items.push(p.item()?);
     }
+    p.require_struct_bases()?;
     if !fragment && let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
@@ -1177,7 +1245,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1221,11 +1289,12 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 
 fn parse_expression(src: &str, base: Pos, fragment: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
     }
+    p.require_struct_bases()?;
     Ok(e)
 }
 
@@ -1240,13 +1309,14 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
     if !p.at_end() {
         return None;
     }
+    p.require_struct_bases().ok()?;
     Some((pat, guard))
 }
 
@@ -2570,6 +2640,13 @@ impl Parser<'_> {
         self.assign_expr(ss)
     }
 
+    fn require_struct_bases(&self) -> R<()> {
+        if let Some(pos) = self.struct_rests.first() {
+            return Err(format!("{}:{}: base expression required after `..` (E0797)", pos.line, pos.col + 1));
+        }
+        Ok(())
+    }
+
     fn assign_expr(&mut self, ss: bool) -> R<Expr> {
         let start = self.pos();
         let l = self.range_expr(ss)?;
@@ -2582,9 +2659,21 @@ impl Parser<'_> {
             self.i += 1;
             let r = self.assign_expr(ss)?;
             // (`_ = e;` too: `{ let _ = e; }`)
-            if matches!(&l, Expr::Tuple(_) | Expr::Array(_)) || matches!(&l, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_") {
+            let mut assignee = &l;
+            while let Expr::Paren(inner) = assignee {
+                assignee = inner;
+            }
+            let destructuring = match assignee {
+                Expr::Tuple(_) | Expr::Array(_) | Expr::Struct(..) => true,
+                Expr::Call(callee, _) => matches!(&**callee, Expr::Path(None, _)),
+                Expr::Range(None, None, false) => matches!(l, Expr::Paren(_)),
+                Expr::Path(None, p) => p.segs.len() == 1 && p.segs[0].name == "_",
+                _ => false,
+            };
+            if destructuring && (self.parens.is_none() || !self.struct_rests.is_empty()) {
+                let e = destructure_assign(&l, &r, start, &mut self.struct_rests)?;
                 // The parentheses lint needs the written assignment and its original operands.
-                if self.parens.is_none() && let Some(e) = destructure_assign(&l, &r, start) {
+                if self.parens.is_none() {
                     // (in parentheses: an assignment, not a block, so a statement of it still needs its `;`)
                     return Ok(Expr::Paren(Box::new(e)));
                 }
@@ -3426,11 +3515,16 @@ impl Parser<'_> {
                     self.attrs()?;
                 }
                 if self.punct_at(0, "..") {
+                    let rest = self.pos();
                     self.i += 2;
-                    if self.fragment && self.is_close() {
-                        break;
+                    if self.is_close() {
+                        if !self.fragment {
+                            self.struct_rests.push(rest);
+                            base = Some(Box::new(Expr::StructRest(rest)));
+                        }
+                    } else {
+                        base = Some(Box::new(self.expr(true)?));
                     }
-                    base = Some(Box::new(self.expr(true)?));
                     break;
                 }
                 let at = self.pos();
@@ -5083,6 +5177,7 @@ impl Counts {
                 }
             }
             Expr::Macro(..) => self.macros += 1,
+            Expr::StructRest(_) => {}
         }
     }
 }

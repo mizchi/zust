@@ -590,6 +590,7 @@ impl<'p> Cx<'p> {
             owned_binds: 0,
             at_binds: vec![],
             at_pat_at: None,
+            in_destructuring_assignment: false,
             dead_stmt: false,
             last_scrut: None,
             env: Default::default(),
@@ -1609,6 +1610,8 @@ pub struct Cx<'p> {
     pub at_binds: Vec<Vec<(AtBind, String)>>,
     /// Where the pattern a `let` binds starts, while it binds (at_pat_pos)
     pub at_pat_at: Option<Sp>,
+    /// Whether the pattern being bound is a destructuring assignment's assignee.
+    pub in_destructuring_assignment: bool,
     /// The statement being lowered comes after one that diverges, in its block or one around it (`return;`): the
     /// borrow check's errors are not reported there, so the moves of an `x @ sub` are not checked (at_conflict)
     pub dead_stmt: bool,
@@ -3528,17 +3531,27 @@ impl Cx<'_> {
             && blk.stmts.iter().any(|st| matches!(st, Stmt::Let(pat, _, Some(init), els, ..) if (!is_simple_let(pat) || els.is_some()) && self.takes_capture(init, &[pat])))
         {
             let mut stmts = vec![];
+            let mut spos = crate::parse::Spos::default();
             for (k, st) in blk.stmts.iter().enumerate() {
+                let assignment = blk.spos.is_assignment(k);
                 match st {
                     Stmt::Let(pat, ann, Some(init), els, lp) if (!is_simple_let(pat) || els.is_some()) && self.takes_capture(init, &[pat]) => {
                         let tk = format!("__exr_tk{k}");
                         stmts.push(Stmt::Let(Pat::Ident(false, false, tk.clone(), None), None, Some(init.clone()), None, *lp));
+                        if assignment {
+                            spos = crate::parse::Spos::assignment(stmts.len());
+                        }
                         stmts.push(Stmt::Let(pat.clone(), ann.clone(), Some(path_expr(&tk)), els.clone(), *lp));
                     }
-                    st => stmts.push(st.clone()),
+                    st => {
+                        if assignment {
+                            spos = crate::parse::Spos::assignment(stmts.len());
+                        }
+                        stmts.push(st.clone());
+                    }
                 }
             }
-            let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos: Default::default() }));
+            let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
             return self.block_stmts(nb, expected);
         }
         self.scopes.push(vec![]);
@@ -3708,7 +3721,9 @@ impl Cx<'_> {
                     // (the pattern's position, after the `let`, where an error of a `x @ sub` in it is reported)
                     let ap0 = std::mem::replace(&mut self.at_pat_at, Some(Sp { line: let_at.line, col: let_at.col + 4 }).filter(|s| s.line != 0));
                     let owned_before_pattern = self.owned.len();
+                    let assignment = std::mem::replace(&mut self.in_destructuring_assignment, blk.spos.is_assignment(i));
                     let r = self.pat_bind(pat, place, BindMode::Move);
+                    self.in_destructuring_assignment = assignment;
                     self.at_pat_at = ap0;
                     self.bk_bind_end();
                     r?;

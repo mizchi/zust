@@ -274,7 +274,7 @@ fn each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 f(b);
             }
         }
-        Expr::Macro(..) => {}
+        Expr::Macro(..) | Expr::StructRest(_) => {}
     }
 }
 
@@ -1407,6 +1407,10 @@ impl EHash {
     }
     fn block(&mut self, b: &Block, memo: &mut crate::fxhash::FxMap<usize, u64>) {
         self.n(0xb0 + b.stmts.len() as u64);
+        if let Some(index) = b.spos.assignment_index() {
+            self.n(0xaffe);
+            self.n(index as u64);
+        }
         for st in &b.stmts {
             match st {
                 Stmt::Let(p, t, e, els, ..) => {
@@ -1643,6 +1647,10 @@ impl EHash {
             Expr::Paren(x) => {
                 self.n(33);
                 self.sub(x, memo);
+            }
+            Expr::StructRest(pos) => {
+                self.n(34);
+                self.pos(pos);
             }
         }
     }

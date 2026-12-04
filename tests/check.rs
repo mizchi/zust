@@ -5733,3 +5733,31 @@ fn poll_clone_requires_a_clonable_payload() {
     let diagnostics = Session::new(Options::default()).check(&valid);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn destructuring_assignments_do_not_implicitly_dereference() {
+    let check = |body| {
+        let source = format!("struct Pair(u8, u8); struct Record {{ value: u8 }}\nfn main() {{ {body} }}");
+        Session::new(Options::default()).check(&source)
+    };
+    for body in [
+        "(..) = &();",
+        "Pair(..) = &Pair(1, 2);",
+        "let r = &Record { value: 3 }; Record { .. } = r;",
+        "let mut x = 0u8; ((..), x) = (&(), 1);",
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|error| error.msg.contains("mismatched types")), "{body}: {errors:?}");
+    }
+    let errors = check("(..) = (); Pair(..) = Pair(1, 2); let (..) = &(); let Pair(..) = &Pair(1, 2);");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn struct_expression_requires_a_base_even_in_an_unused_generic() {
+    let source = "struct Record { value: u8 }
+fn unused<T>() { let _ = Record { value: 1, .. }; }
+fn main() {}";
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|error| error.msg.contains("base expression required")), "{errors:?}");
+}
