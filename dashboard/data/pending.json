@@ -1,1 +1,1 @@
-[]
+[{"pr": 807, "title": "Resolve module cfg attributes before reading files", "head": "codex/skip-cfg-disabled-module-paths", "base": "main", "draft": false, "commit": "148033c3", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
