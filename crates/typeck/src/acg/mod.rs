@@ -546,6 +546,7 @@ impl<'p> Cx<'p> {
             caps: vec![],
             fake_reads: vec![],
             root: u32::MAX,
+            edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
             gen_lets: vec![],
@@ -743,6 +744,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
         if root != body_id {
@@ -1099,7 +1101,7 @@ pub fn err_pos(e: &Expr) -> Sp {
 
 /// Where rustc points when a branch's value does not have the type of the branches before it (`if`/`else`, `match`
 /// arms): a block's tail, the last statement of a block without one (whose `;` made the block `()`), or the
-/// expression itself. SP when that has no position (an empty block): the caller's own position then
+/// expression itself. SP falls back to the caller's position if no branch position is available.
 pub fn branch_pos(e: &Expr) -> Sp {
     match e {
         Expr::Block(_, _, b) => block_end_pos(b),
@@ -1214,6 +1216,7 @@ pub fn block_end_pos(b: &crate::parse::Block) -> Sp {
         Some(Stmt::Expr(e, false)) => branch_pos(e),
         Some(Stmt::Expr(e, true)) => expr_start(e),
         Some(Stmt::Let(.., p)) => *p,
+        None => b.spos.get(0).unwrap_or(SP),
         _ => SP,
     }
 }
@@ -1305,7 +1308,7 @@ pub(crate) const MUT_THROUGH_SHARED: &str = "cannot borrow data in a `&` referen
 
 /// 名前だけのパス
 pub fn path_of(n: &str) -> Path {
-    Path { global: false, segs: vec![crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() }], pos: Default::default() }
+    Path { call_origin: None, global: false, segs: vec![crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() }], pos: Default::default() }
 }
 
 /// 名前だけのパスの式 (`x`)
@@ -1317,7 +1320,7 @@ pub fn path_expr(n: &str) -> Expr {
 /// whose into_iter yields them by value (std's `array::IntoIter`, which the prelude does not have)
 pub fn vec_from(x: Expr) -> Expr {
     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-    let p = Path { global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
+    let p = Path { call_origin: None, global: false, segs: vec![seg("Vec"), seg("from")], pos: Default::default() };
     Expr::Call(Box::new(Expr::Path(None, p)), vec![x])
 }
 
@@ -1514,6 +1517,7 @@ pub struct Cx<'p> {
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
     pub root: u32,
+    edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
     pub generic_args: Vec<(String, String)>,
     /// The fn's parameters (`self` too) with their types as its generic signature has them (`n: N` → Param), when the
@@ -1855,7 +1859,8 @@ pub fn const_lit_pat(prog: &Program, p: &Pat) -> Option<Pat> {
 /// An identifier pattern naming a `const` (any value, not only a literal): the pattern compares with it
 pub fn const_ident_pat<'a>(prog: &Program, p: &'a Pat) -> Option<&'a str> {
     let Pat::Ident(false, false, n, None) = p else { return None };
-    if !n.starts_with(|c: char| c.is_ascii_uppercase()) {
+    // Module flattening can leave a lowercase name for a constant outside this pattern's scope.
+    if !n.starts_with(|c: char| c.is_ascii_uppercase()) && (!prog.lower_consts || prog.has_mods) {
         return None;
     }
     let &ci = prog.const_index.get(n)?;
@@ -1865,8 +1870,7 @@ pub fn const_ident_pat<'a>(prog: &Program, p: &'a Pat) -> Option<&'a str> {
 /// 識別子のパターンが unit バリアント (`None` など) に解決されるなら、そのパス
 pub fn unit_variant_ident(prog: &Program, p: &Pat) -> Option<Path> {
     let Pat::Ident(false, false, n, None) = p else { return None };
-    let path = path_of(n);
-    let Some((sid, vi)) = prog.variant_by_p(&PPath::of(&path), None) else {
+    let Some((sid, vi)) = prog.variant_by_name(n) else {
         // (a const whose value is a unit variant, `const C: E = E::A;`: the pattern is that variant)
         let ci = *prog.const_index.get(n.as_str())?;
         let c = &prog.consts[ci as usize];
@@ -1879,7 +1883,7 @@ pub fn unit_variant_ident(prog: &Program, p: &Pat) -> Option<Path> {
         let (sid, vi) = prog.variant_by_p(&PPath::of(&cp), None)?;
         return (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then_some(cp);
     };
-    (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then_some(path)
+    (prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit).then(|| path_of(n))
 }
 
 pub fn has_bindings(p: &Pat) -> bool {
@@ -2553,10 +2557,18 @@ impl Cx<'_> {
         without_lifetimes(&x) == without_lifetimes(&y)
     }
 
+    pub(crate) fn edition(&self) -> u16 {
+        self.edition
+    }
+
+    pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        self.prog.resolve_env_edition(t, &self.env, self.edition())
+    }
+
     /// 書かれた型 (`Self` と型パラメータは env から)
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&crate::types::TySyn::Named("Self".into()))).map_err(|e| self.item_line_err(e))?;
-        let r = self.prog.resolve_env(&ts, &self.env).map_err(|e| self.local_len_err(t, e))?;
+        let r = self.resolve_body_ty(&ts).map_err(|e| self.local_len_err(t, e))?;
         // (E0277: a type written in the program's code that puts a maybe-unsized type where only a sized one may be:
         // `Foo<T>` of a `T: ?Sized` with `struct Foo<T>`, `Vec<str>`, `[[u8]; 2]`)
         if self.user_code && self.inline_depth == 0 {
@@ -2893,7 +2905,7 @@ impl Cx<'_> {
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && self.prog.opaque.contains(&self.rg.base)
-            && self.prog.edition < 2024
+            && self.edition() < 2024
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
             && matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) && crate::regions::captures_no_lifetime(bs));
@@ -2947,7 +2959,7 @@ impl Cx<'_> {
             && match &f.sig.ret {
                 Some(crate::parse::Ty::Impl(bs)) => {
                     bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"))
-                        || (self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && crate::regions::captures_no_lifetime(bs))
+                        || (self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && crate::regions::captures_no_lifetime(bs))
                 }
                 _ => false,
             };
@@ -2984,7 +2996,7 @@ impl Cx<'_> {
                 }
             }
         }
-        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.prog.edition < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 let prog = self.prog;
                 // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr +
@@ -3574,7 +3586,14 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
                         //  `offset_of!`, whose check that the field exists rustc makes and zustc does not yet)
-                        if matches!(pat, Pat::Struct(..)) && !pat_binds_any(pat) {
+                        if let Pat::Struct(path, fields, _) = pat && !pat_binds_any(pat) {
+                            if !fields.is_empty() && path.segs.last().is_some_and(|seg| seg.name == "Box") {
+                                let is_box = ann_ty.as_ref().is_some_and(|t| matches!(self.parse_ty(t), Ok(Ty::Box(_))))
+                                    || matches!(self.parse_ty(&crate::parse::Ty::Path(None, path.clone())), Ok(Ty::Box(_)));
+                                if is_box {
+                                    self.check_box_pattern_fields(path, fields)?;
+                                }
+                            }
                             continue;
                         }
                         return err(SP, "`let` without initializer is not supported");
@@ -4155,7 +4174,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, None);
-                        if self.prog.edition >= 2024 {
+                        if self.edition() >= 2024 {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4187,7 +4206,7 @@ impl Cx<'_> {
                     let ext0 = self.bk.direct.len();
                     // (edition 2024: a block's tail is a statement of its own for its temporaries, which go away at
                     // the end of the block (`{ String::new().as_str() }.len()` is E0716). Not the function's body)
-                    if !*semi && last && self.prog.edition >= 2024 && self.bk_on() && self.bk.tail != e as *const Expr as usize {
+                    if !*semi && last && self.edition() >= 2024 && self.bk_on() && self.bk.tail != e as *const Expr as usize {
                         if let e @ (Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
                             borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
                         }
@@ -4208,7 +4227,7 @@ impl Cx<'_> {
                     }
                     let watch = if last && !*semi { self.bk_watch_tail(e) } else { (vec![], self.bk.watch_at.len()) };
                     // (edition 2024: what the block's value holds, for its temporaries' end below)
-                    let tail24 = !*semi && last && self.prog.edition >= 2024 && self.bk_on() && !tail;
+                    let tail24 = !*semi && last && self.edition() >= 2024 && self.bk_on() && !tail;
                     if tail24 {
                         self.bk_frame();
                     }
@@ -4303,7 +4322,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, exp);
-                        if self.prog.edition >= 2024 {
+                        if self.edition() >= 2024 {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4366,7 +4385,7 @@ impl Cx<'_> {
             self.bk_temps_end(bk_mark);
         }
         // (edition 2024: the tail expression's temporaries go away at the end of the block, before its locals)
-        if self.prog.edition >= 2024 {
+        if self.edition() >= 2024 {
             // (a reference the block's value is, or holds, into one of them, is used after:
             // `{ String::new().as_str() }.len()`, `{ (String::new().as_str(),) }.0.len()` are E0716)
             let held = match (blk.stmts.last(), result.1) {
@@ -5000,7 +5019,7 @@ impl Cx<'_> {
     #[inline(never)]
     fn assoc_ty_callee(&self, q: Option<&Box<crate::parse::Ty>>, p: &Path, by_ty: &dyn Fn(Ty, &str) -> Option<u32>) -> Option<u32> {
         let (m, pre) = p.segs.split_last()?;
-        let ty = crate::parse::Ty::Path(q.cloned(), Path { global: p.global, segs: pre.to_vec(), pos: p.pos });
+        let ty = crate::parse::Ty::Path(q.cloned(), Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos });
         let t = self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))?;
         by_ty(t, &m.name)
     }
@@ -5095,7 +5114,7 @@ impl Cx<'_> {
         if self.lookup(&seg.name).is_some() {
             return None;
         }
-        let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
+        let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 

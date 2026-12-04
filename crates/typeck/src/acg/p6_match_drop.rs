@@ -5,17 +5,6 @@ use crate::acg::clif::{AbiParam, Signature, TrapCode, types};
 use crate::ir::{Block, IntCC, StackSlot, Value};
 use lit::Lit;
 
-/// 式がこの種類のリテラルか
-fn lit_kind<F: Fn(&Lit) -> bool>(e: &Expr, f: F) -> bool {
-    match e {
-        Expr::Lit(t, _) => match lit::lit(t) {
-            Some(l) => f(&l),
-            None => false,
-        },
-        _ => false,
-    }
-}
-
 /// ループのラベル (syn の `l.name.ident` と同じく `'` を除く)
 fn label_name(l: &Option<String>) -> Option<String> {
     l.as_ref().map(|s| s.trim_start_matches('\'').to_string())
@@ -800,7 +789,17 @@ impl Cx<'_> {
         Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
     }
 
-    fn validate_const_pattern(&self, ty: Ty) -> R<()> {
+    fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
+        // An empty slice contains no values to match. Its element still needs PartialEq.
+        if let Ty::Ref(_, Ty::Slice(element)) = ty
+            && let Some(initializer) = initializer
+            && let Ok(expression) = crate::parse::parse_expr(initializer)
+            && let Expr::Ref(false, inner) = strip_paren(&expression)
+            && matches!(strip_paren(inner), Expr::Array(values) if values.is_empty())
+            && self.prog.implements(**element, "PartialEq")
+        {
+            return Ok(());
+        }
         if let Ty::Struct(sid) = self.strip_refs(ty) {
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
@@ -815,7 +814,30 @@ impl Cx<'_> {
         if self.has_fn_or_raw_ptr(ty, 0) {
             return err(SP, "function pointers and raw pointers not derived from integers in patterns behave unpredictably".to_string());
         }
+        if self.recursive_const_pattern(ty, &mut Vec::new()) {
+            return err(self.at_pat_pos(), format!("constant {name} cannot be used as pattern: its type references itself"));
+        }
         Ok(())
+    }
+
+    /// A cycle through required fields makes the value impossible to turn into a finite pattern.
+    /// An enum variant or a slice can omit the recursive field, so the type alone is insufficient there.
+    fn recursive_const_pattern(&self, mut ty: Ty, structs: &mut Vec<u32>) -> bool {
+        while let Ty::Ref(_, inner) | Ty::Array(inner, 1..) = ty {
+            ty = *inner;
+        }
+        let Ty::Struct(sid) = ty else { return false };
+        let sd = &self.prog.structs[sid as usize];
+        if sd.is_enum || sd.symbolic || sd.fields.is_empty() || structs.len() >= 32 {
+            return false;
+        }
+        if structs.contains(&sid) {
+            return true;
+        }
+        structs.push(sid);
+        let recursive = sd.fields.iter().any(|&(_, ty, _)| self.recursive_const_pattern(ty, structs));
+        structs.pop();
+        recursive
     }
 
     pub(crate) fn no_variant_msg(&self, p: &Path) -> String {
@@ -869,28 +891,39 @@ impl Cx<'_> {
     /// A field (type fty, offset off) of a struct with an unsized tail, whose place is its pair at a + o: a sized
     /// field is at the data address + off; the tail is a pair of its own (its address, the same length or vtable).
     /// A tail that is (or ends in) `dyn Tr` is placed by the concrete type's alignment, which the vtable holds
-    pub(crate) fn dst_field(&mut self, a: Value, o: i32, fty: Ty, off: u32) -> Place {
+    pub(crate) fn dst_field(&mut self, a: Value, o: i32, sid: u32, fty: Ty, off: u32) -> Place {
         let data = self.b.ins().load(PTR, mf(), a, o);
         if !fty.is_unsized() {
             return Place::Mem(data, off as i32, fty);
         }
         let meta = self.b.ins().load(types::I64, mf(), a, o + 8);
-        let p = self.dst_tail_addr(data, meta, fty, off);
+        let p = self.dst_tail_addr(data, meta, sid, fty, off);
         Place::Mem(self.make_fat_v(p, meta), 0, fty)
     }
 
     /// The address of an unsized tail (type fty, static offset off) of the struct at data, with meta the pair's
     /// second word: a `dyn` tail's offset is rounded up to its type's alignment, from the vtable
-    fn dst_tail_addr(&mut self, data: Value, meta: Value, fty: Ty, off: u32) -> Value {
+    fn dst_tail_addr(&mut self, data: Value, meta: Value, sid: u32, fty: Ty, off: u32) -> Value {
         match self.tail_dyn_align(meta, fty) {
             // (off rounded up to the alignment: (off + al - 1) & -al)
             Some(al) => {
+                let al = self.cap_dst_field_align(sid, al);
                 let x = self.b.ins().iadd_imm(al, off as i64 - 1);
                 let neg = self.b.ins().ineg(al);
                 let off = self.b.ins().band(x, neg);
                 self.b.ins().iadd(data, off)
             }
             None => self.b.ins().iadd_imm(data, off as i64),
+        }
+    }
+
+    fn cap_dst_field_align(&mut self, sid: u32, align: Value) -> Value {
+        let base = &self.prog.structs[self.prog.base_of(sid) as usize];
+        if let Some(&pack) = self.prog.packed.get(&base.name) {
+            let cap = self.b.ins().iconst(types::I64, pack as i64);
+            self.b.ins().umin(align, cap)
+        } else {
+            align
         }
     }
 
@@ -918,6 +951,7 @@ impl Cx<'_> {
                     (tt, toff, d.align)
                 };
                 let (ts, ta) = self.unsized_size_align(meta, tt);
+                let ta = self.cap_dst_field_align(s, ta);
                 let sa = self.b.ins().iconst(types::I64, sa as i64);
                 let align = self.b.ins().umax(ta, sa);
                 let round = |me: &mut Self, x: Value, a: Value| {
@@ -969,7 +1003,7 @@ impl Cx<'_> {
                 self.drop_in_place(a, ft);
             }
         }
-        let tail = self.dst_tail_addr(data, meta, *tt, *toff);
+        let tail = self.dst_tail_addr(data, meta, s, *tt, *toff);
         match *tt {
             Ty::Slice(e) if self.needs_drop(*e) => self.drop_elems(tail, meta, *e),
             Ty::Dyn(tr) => self.vtable_drop_call(meta, tr.as_str(), tail),
@@ -1033,6 +1067,7 @@ impl Cx<'_> {
                     (d.fields.last()?.1, d.align)
                 };
                 let a = self.tail_dyn_align(vt, inner)?;
+                let a = self.cap_dst_field_align(s, a);
                 let sa = self.b.ins().iconst(types::I64, sa as i64);
                 Some(self.b.ins().umax(a, sa))
             }
@@ -1044,7 +1079,7 @@ impl Cx<'_> {
     /// 合わない: `let Ok(0) = 42u8;`) なら型の不一致のエラー
     pub(crate) fn field_place(&mut self, p: Place, fty: Ty, off: u32) -> R<Place> {
         match p {
-            Place::Mem(a, o, t) if t.is_dst_struct() => Ok(self.dst_field(a, o, fty, off)),
+            Place::Mem(a, o, t @ Ty::Struct(sid)) if t.is_dst_struct() => Ok(self.dst_field(a, o, sid, fty, off)),
             Place::Mem(a, o, _) => Ok(Place::Mem(a, o + off as i32, fty)),
             _ => err(SP, "mismatched types: this pattern does not match the type of the value"),
         }
@@ -1293,11 +1328,26 @@ impl Cx<'_> {
                 let base = self.prog.base_of(sid);
                 let sd = &self.prog.structs[sid as usize];
                 // (std's types that derive PartialEq there, whatever the prelude's version does)
+                let name = self.prog.structs[base as usize].name.as_str();
                 let std_structural = matches!(
-                    self.prog.structs[base as usize].name.as_str(),
-                    "Option" | "Result" | "ManuallyDrop" | "Wrapping" | "Saturating" | "PhantomData" | "Reverse" | "Ordering" | "Bound" | "Range" | "RangeInclusive"
+                    name, "Option" | "Result" | "ManuallyDrop" | "Wrapping" | "Saturating" | "PhantomData" | "Reverse" | "Ordering" | "Bound" | "Range" | "RangeInclusive"
                 );
-                if !self.prog.is_tuple(base) && !std_structural && !self.prog.derived_peq.contains(&base) {
+                let derived = self.prog.derived_peq.contains(&base);
+                if !self.prog.is_tuple(base) && !std_structural && !derived {
+                    return Some(t);
+                }
+                // A derived comparison needs PartialEq for its type parameters even when an enum holds a unit variant.
+                let phantom = name == "PhantomData"
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                if (derived || std_structural) && !phantom
+                    && sd.args.iter().any(|&arg| {
+                        let Ty::Struct(arg) = arg else { return false };
+                        let base = self.prog.base_of(arg);
+                        self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                            && !self.prog.has_param(Ty::Struct(arg))
+                            && matches!(self.prog.evaluate(Ty::Struct(arg), "PartialEq"), crate::program::Certainty::No)
+                    })
+                {
                     return Some(t);
                 }
                 // (an enum's variants are not looked into: only the variant the constant holds counts, which is not
@@ -1380,6 +1430,13 @@ impl Cx<'_> {
             // `None` のように unit バリアントに解決される識別子は、束縛ではなくパスのパターン
             Pat::Ident(..) if unit_variant_ident(self.prog, pat).is_some() => {
                 let path = unit_variant_ident(self.prog, pat).unwrap();
+                if let Pat::Ident(_, _, name, None) = pat
+                    && self.prog.variant_by_name(name).is_none()
+                    && let Some(&ci) = self.prog.const_index.get(name)
+                {
+                    let constant = &self.prog.consts[ci as usize];
+                    self.validate_const_pattern(constant.ty, name, Some(&constant.expr))?;
+                }
                 let (p, _) = self.pat_deref(p, BindMode::Move);
                 let Some((sid, vi)) = self.variant_on(&path, p.ty()) else {
                     unreachable!()
@@ -1408,7 +1465,8 @@ impl Cx<'_> {
                 let ce = self.keep_expr(Expr::Path(None, path.clone()));
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
-                self.validate_const_pattern(ct)?;
+                let initializer = self.const_of(ce).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                self.validate_const_pattern(ct, &path.segs.last().unwrap().name, initializer)?;
                 if let (Some(v), Some(c)) = (self.read(p).0, c) {
                     let cond = self.eq_at(v, c, t, SP)?;
                     self.require(cond, fail);
@@ -1439,7 +1497,7 @@ impl Cx<'_> {
                     return err(SP, format!("match bindings cannot shadow statics (E0530): `{n}`"));
                 }
                 let ct = c.ty;
-                self.validate_const_pattern(ct)?;
+                self.validate_const_pattern(ct, n, Some(&c.expr))?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
                 // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
@@ -1525,9 +1583,9 @@ impl Cx<'_> {
                 Ok(())
             }
             // バイト列のパターン (`match w { b"pub" => .. }`、w: &[u8] / &[u8; N]): 長さと中身で比べる
-            Pat::Lit(l) if lit_kind(l, |x| matches!(x, Lit::ByteStr(_))) => {
+            Pat::Lit(l) if matches!(&**l, Expr::Lit(t, _) if t.starts_with("b\"") || t.starts_with("br\"") || t.starts_with("br#")) => {
                 let Expr::Lit(text, _) = &**l else { unreachable!() };
-                let Some(Lit::ByteStr(bs)) = lit::lit(text) else { unreachable!() };
+                let Some(Lit::ByteStr(bs)) = lit::lit(text) else { return err(expr_start(l), "invalid byte string literal") };
                 // (the program's: a literal of a reference's type takes no reference off (rustc's match ergonomics), so a
                 // `&&[u8]` or a `&mut [u8; N]` is another type (E0308))
                 if self.user_code && !matches!(p.ty(), Ty::Ref(false, Ty::Slice(Ty::U8) | Ty::Array(Ty::U8, _))) {
@@ -1560,7 +1618,7 @@ impl Cx<'_> {
                 Ok(())
             }
             // 文字列のパターン (`match s { "add" => .. }`): &str (と &&str) の中身で比べる
-            Pat::Lit(l) if lit_kind(l, |x| matches!(x, Lit::Str(_))) => {
+            Pat::Lit(l) if matches!(&**l, Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#")) => {
                 let Expr::Lit(text, _) = &**l else { unreachable!() };
                 let sref = Ty::Ref(false, intern(Ty::Str));
                 // (the program's: no reference is taken off a `&&str` (E0308), as for a byte string)
@@ -1583,6 +1641,12 @@ impl Cx<'_> {
                 let cond = self.eq_at(v.unwrap(), c.unwrap(), sref, SP)?;
                 self.require(cond, fail);
                 Ok(())
+            }
+            Pat::Lit(l) if matches!(&**l, Expr::Macro(path, ..) if path.literal_macro_name().is_some()) => {
+                let Expr::Macro(path, group, span) = &**l else { unreachable!() };
+                let text = lit_macro_text(path.literal_macro_name().unwrap(), group).map_err(|e| self.at(span.start, e))?;
+                let literal = Pat::Lit(Box::new(Expr::Lit(format!("{text:?}"), span.start)));
+                self.pat_test(&literal, p, fail)
             }
             _ => {
                 let (p, _) = self.pat_deref(p, BindMode::Move);
@@ -1742,6 +1806,9 @@ impl Cx<'_> {
         let Pat::Struct(path, pfields, has_rest) = ps else {
             return err(SP, "internal: struct_pat_fields on a non-struct pattern");
         };
+        if matches!(p.ty(), Ty::Box(_)) {
+            self.check_box_pattern_fields(path, pfields)?;
+        }
         let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on(path, p.ty()) {
             if let Some(fail) = fail {
                 self.test_variant(p, sid, vi, SP, fail)?;
@@ -1753,14 +1820,15 @@ impl Cx<'_> {
             return err(SP, "cannot find struct or variant");
         };
         let mut out = vec![];
-        for (fid, fpat) in pfields {
-            // (`S { 0: x }` の番号のフィールドは受け付けない)
-            if fid.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                return err(SP, "expected a field name");
-            }
+        for (index, (fid, fpat)) in pfields.iter().enumerate() {
             let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
                 return err(SP, format!("no field `{fid}`"));
             };
+            if fid.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && pfields[..index].iter().any(|(previous, _)| previous == fid)
+            {
+                return Err(self.at(path.pos, format!("field `{fid}` bound multiple times in the pattern (E0025)")));
+            }
             out.push((fpat, self.field_place(p, fty, off)?));
         }
         // (a union's pattern names exactly one field, without `..`; matching the field reads it, which needs `unsafe`
@@ -1789,6 +1857,14 @@ impl Cx<'_> {
             return err(SP, "pattern does not mention all fields (add `..`)");
         }
         Ok(out)
+    }
+
+    /// Box's tuple fields belong to the standard library and are private.
+    pub(crate) fn check_box_pattern_fields(&self, path: &Path, fields: &[(String, Pat)]) -> R<()> {
+        if path.segs.last().is_some_and(|s| s.name == "Box") && let Some((name, _)) = fields.first() {
+            return Err(self.at(path.pos, format!("field `{name}` of struct `Box` is private (E0451)")));
+        }
+        Ok(())
     }
 
     /// n names the unit struct t is (no fields, no variants)
@@ -1941,10 +2017,10 @@ impl Cx<'_> {
                     return Err(self.ref_mut_through_shared());
                 }
                 // (a binding by value of the default binding mode by reference, which `mut` resets (edition 2021))
-                let reset = !*by_ref && matches!(mode, BindMode::Ref(_)) && *mutable && self.prog.edition < 2024;
+                let reset = !*by_ref && matches!(mode, BindMode::Ref(_)) && *mutable && self.edition() < 2024;
                 let mode = match mode {
                     _ if *by_ref => BindMode::Ref(*mutable),
-                    BindMode::Ref(m) if *mutable && self.prog.edition < 2024 => {
+                    BindMode::Ref(m) if *mutable && self.edition() < 2024 => {
                         // (a value that is not Copy is moved out of the reference the pattern matched through, a `&mut`
                         // too, which is_copy takes for Copy as it does every reference: `let (mut r,) = &(&mut n,);`)
                         if !borrowck::is_copy(self.prog, p.ty(), 0) || holds_mut_ref(self.prog, p.ty(), 0) {
@@ -2201,7 +2277,7 @@ impl Cx<'_> {
                         Ty::Ref(_, Ty::Array(_, n)) => Some(*n as usize),
                         _ => None,
                     };
-                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.prog.edition < 2024, arr_n) {
+                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.edition() < 2024, arr_n) {
                         if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) && pre.len() + post.len() <= n {
                             let k = n - pre.len() - post.len();
                             let at = Ty::Array(intern(elem), k as _);
@@ -2239,10 +2315,11 @@ impl Cx<'_> {
                     self.bind(rname.clone(), Ty::Ref(m, intern(Ty::Slice(intern(elem)))), Some(fat));
                     // (in an `x @ sub`, how it binds, as pat_bind notes the other bindings (at_conflict): `ref mut a @
                     // [ref b @ ..]`)
+                    let edition = self.edition();
                     if let Some(top) = self.at_binds.last_mut() {
                         // (`mut rest @ ..` where the default binding mode is by reference: by value again before
                         // edition 2024, as an identifier's binding is)
-                        let kind = if *by_ref || (matches!(mode, BindMode::Ref(_)) && !(*mutable && self.prog.edition < 2024)) {
+                        let kind = if *by_ref || (matches!(mode, BindMode::Ref(_)) && !(*mutable && edition < 2024)) {
                             AtBind::Ref(m)
                         } else if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) {
                             AtBind::Copy

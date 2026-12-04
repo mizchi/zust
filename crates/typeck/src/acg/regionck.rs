@@ -6299,7 +6299,7 @@ impl Cx<'_> {
         let mut caps = vec![];
         for n in &cd.captures {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
-            let p = Expr::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: Default::default() });
+            let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
             caps.push(self.rt_place(&p).map(|(_, tr, _)| {
                 tr.iter()
                     .map(|&v| match v {
@@ -6403,7 +6403,7 @@ impl Cx<'_> {
         // in a type argument too (`Foo::<&'b u32>::C` with `impl<'a> Foo<&'a u32>`), in the place of the impl's)
         let written: Vec<u8> = match seg {
             Some(sg) => {
-                let t = PTy::Path(None, crate::parse::Path { global: false, segs: vec![sg.clone()], pos: Default::default() });
+                let t = PTy::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![sg.clone()], pos: Default::default() });
                 let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut v = vec![];
                 sl.slots(&t, false, &mut v);
@@ -6569,7 +6569,7 @@ impl Cx<'_> {
         let mut tree = vec![];
         for (i, n) in cd.captures.iter().enumerate() {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
-            let p = Expr::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: Default::default() });
+            let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
             if !cd.moved.get(i).copied().unwrap_or(false) {
                 let r = self.rg.var();
@@ -6923,7 +6923,7 @@ impl Cx<'_> {
         // (the arguments of the segment that has them (the enum's or the variant's), on the type's name)
         let mut seg = seg.clone();
         seg.name = prog.structs[prog.base_of(sid) as usize].name.clone();
-        let pt = PTy::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: path.pos });
+        let pt = PTy::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: path.pos });
         let mut s = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut codes = vec![];
         s.slots(&pt, false, &mut codes);

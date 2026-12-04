@@ -191,6 +191,7 @@ fn exe_moved_between_crates_relinks() {
         root: dir.join(format!("{name}.rs")),
         display: format!("{name}.rs"),
         lib: false,
+        edition: None,
         deps: vec![],
         aliases: vec![],
         features: vec![],
@@ -335,6 +336,7 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
         root: dir.join(format!("{name}.rs")),
         display: format!("{name}.rs"),
         lib,
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -743,6 +745,7 @@ fn main() {
         root: dir.join(root),
         display: root.to_string(),
         lib: deps.is_empty(),
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -820,6 +823,7 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
             root: dir.join(format!("{name}.rs")),
             display: format!("{name}.rs"),
             lib: true,
+            edition: None,
             deps: vec![],
             aliases: vec![],
             features: vec![],
@@ -857,6 +861,7 @@ fn check_workspace_with_overlay_and_only() {
         root: dir.join(root),
         display: root.to_string(),
         lib,
+        edition: None,
         deps: deps.iter().map(|d| d.to_string()).collect(),
         aliases: vec![],
         features: vec![],
@@ -973,6 +978,7 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
         root: dir.join("app.rs"),
         display: "app.rs".to_string(),
         lib: false,
+        edition: None,
         deps: vec![],
         aliases: vec![],
         features: vec![],
@@ -986,4 +992,228 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
     let r = s.build_workspace(&[spec], &dir.join("t"));
     assert!(r.is_err(), "a bare trait object accepted at 2021");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_opaque_lifetime_capture_uses_the_defining_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opaque_capture_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2024\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "use std::fmt::Debug;\npub fn opaque(_: &u8) -> impl Debug { 0u8 }\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() {\n    let mut value = 1u8;\n    let hidden = dep::opaque(&value);\n    value = 2;\n    println!(\"{hidden:?} {value}\");\n}\n").unwrap();
+    let mut crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("caller2024");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (stdout, stderr, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((stdout.as_str(), code), ("0 2\n", Some(0)), "{stderr}");
+
+    crates[0].edition = Some(2024);
+    crates[1].edition = Some(2021);
+    let target = dir.join("caller2021");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[0].errors.is_empty(), "{check:?}");
+    assert!(check[1].errors.iter().any(|e| e.contains("cannot assign to `value` because it is borrowed")), "{check:?}");
+}
+
+#[test]
+fn workspace_legacy_dyn_fn_signatures_resolve_in_the_declaring_crate() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("legacy_dyn_fn_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
+    std::fs::write(dir.join("legacy.rs"), r#"
+pub fn from_argument() -> Box<dyn Fn(&std::fmt::Debug) -> u8> { Box::new(|_| 7u8) }
+pub fn with_result() -> Box<dyn Fn() -> &'static std::fmt::Debug> { Box::new(|| &8u8) }
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+fn main() {
+    let from_argument = legacy::from_argument();
+    let with_result = legacy::with_result();
+    println!("{} {:?}", from_argument(&1u8), with_result());
+}
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_| crate_.errors.is_empty() && crate_.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("7 8\n", Some(0)), "{err}");
+}
+
+#[test]
+fn workspace_environment_calls_use_macro_span_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("env_call_macro_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! template {
+    () => { std::env::set_var("ZUST_MACRO_TEST", "example") };
+}
+#[macro_export]
+macro_rules! assemble {
+    ($function:path, $name:expr, $value:expr) => { $function($name, $value) };
+}
+#[macro_export]
+macro_rules! forward {
+    ($expression:expr) => { $expression };
+}
+#[macro_export]
+macro_rules! hoisted {
+    () => {{
+        fn run() { std::env::remove_var("ZUST_MACRO_TEST"); }
+        run();
+    }};
+}
+#[macro_export]
+macro_rules! assertion {
+    () => { assert!({ std::env::remove_var("ZUST_MACRO_TEST"); true }) };
+}
+"#).unwrap();
+    let mut options = zustc::session::Options::default();
+    options.jobs = 1;
+    let mut session = zustc::session::Session::new(options);
+    for (definition, consumer) in [(2021, 2024), (2024, 2021)] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition={definition}\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (kind, invocation, edition) in [
+            ("template", "fixtures::template!()", definition),
+            ("assembled", "fixtures::assemble!(std::env::set_var, \"ZUST_MACRO_TEST\", \"example\")", definition),
+            ("forwarded", "fixtures::forward!(std::env::set_var(\"ZUST_MACRO_TEST\", \"example\"))", consumer),
+            ("hoisted", "fixtures::hoisted!()", definition),
+            ("assertion", "fixtures::assertion!()", definition),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    {invocation};\n}}\n")).unwrap();
+            let target = dir.join(kind);
+            for _ in 0..2 {
+                let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+                assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{kind}: {check:?}");
+                if edition == 2024 {
+                    assert!(check[1].errors.iter().any(|e| e.contains("E0133") && (e.contains("set_var") || e.contains("remove_var"))), "{kind}: {check:?}");
+                } else {
+                    assert!(check[1].errors.is_empty(), "{kind}: {check:?}");
+                }
+            }
+            let build = session.build_workspace(&crates, &target);
+            if edition == 2024 {
+                let error = build.err().unwrap_or_else(|| panic!("{kind}: built an unsafe call"));
+                assert!(error.contains("E0133"), "{kind}: {error}");
+            } else {
+                build.unwrap_or_else(|e| panic!("{kind}: {e}"));
+                session.build_workspace(&crates, &target).unwrap();
+            }
+        }
+    }
+    for consumer in [2021, 2024] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition=2021\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (invocation, should_error) in [
+            ("fixtures::template!()", false),
+            ("fixtures::forward!(std::env::set_var(\"ZUST_MACRO_TEST\", \"example\"))", true),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!("#![deny(deprecated_safe_2024)]\nfn main() {{ {invocation}; }}\n")).unwrap();
+            let check = session.check_workspace(&crates, &dir.join("deny-lint"), vec![]).unwrap();
+            assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{check:?}");
+            if should_error {
+                let error = if consumer == 2021 { "deprecated safe function" } else { "E0133" };
+                assert!(check[1].errors.iter().any(|e| e.contains(error)), "{check:?}");
+            } else {
+                assert!(check[1].errors.is_empty(), "{check:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_uses_the_edition_of_each_crate() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
+    std::fs::write(dir.join("legacy.rs"), r#"
+pub type Object<'a> = &'a std::fmt::Debug;
+pub type ObjectWithDefault<T = &'static std::fmt::Debug> = (T,);
+pub struct WrapperWithDefault<T = &'static std::fmt::Debug>(pub T);
+pub fn one(_: &std::fmt::Debug) -> u8 { 1 }
+pub fn two(object: Object<'_>) -> u8 {
+    let _: &std::fmt::Debug = object;
+    2
+}
+#[macro_export]
+macro_rules! count_patterns {
+    ($a:pat | $b:pat) => { 3u8 };
+}
+#[macro_export]
+macro_rules! pass_item {
+    ($item:item) => { $item };
+}
+#[macro_export]
+macro_rules! hold_item {
+    ($item:item) => { macro_rules! emit_item { () => { $item }; } };
+}
+#[macro_export]
+macro_rules! generate_patterns {
+    () => {
+        $crate::pass_item! {
+            macro_rules! generated_patterns {
+                ($a:pat) => { 99u8 };
+                ($a:pat | $b:pat) => { 5u8 };
+            }
+        }
+    };
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, r#"
+legacy::generate_patterns!();
+legacy::pass_item! {
+    macro_rules! forwarded_patterns {
+        ($a:pat) => { 6u8 };
+        ($($rest:tt)*) => { 99u8 };
+    }
+}
+legacy::hold_item! {
+    macro_rules! emitted_patterns {
+        ($a:pat) => { 99u8 };
+        ($a:tt | $b:tt) => { 7u8 };
+    }
+}
+emit_item!();
+
+fn with_defaults(_: legacy::ObjectWithDefault, _: legacy::WrapperWithDefault) -> u8 { 4 }
+
+fn main() {
+    let debug: &'static dyn std::fmt::Debug = &0u8;
+    println!("{} {} {}", legacy::one(debug), legacy::two(debug), legacy::count_patterns!(Some(_) | None));
+    println!("{} {} {}", with_defaults((debug,), legacy::WrapperWithDefault(debug)),
+        generated_patterns!(Some(_) | None), forwarded_patterns!(Some(_) | None));
+    println!("{}", emitted_patterns!(A | B));
+}
+"#).unwrap();
+    let mut crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, edition: 2018, ..Default::default() });
+    let target = dir.join("t");
+    let check = s.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty()), "{check:?}");
+    s.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("1 2 3\n4 5 6\n7\n", Some(0)), "{err}");
+
+    crates[0].edition = Some(2024);
+    let err = s.build_workspace(&crates, &target).unwrap_err();
+    assert!(err.contains("legacy"), "{err}");
+    let single = "fn allowed(_: &std::fmt::Debug) {}\nfn main() {}\n";
+    assert!(s.check(single).is_empty());
+
+    crates[0].edition = Some(2015);
+    std::fs::write(&app, "fn wrong(_: &std::fmt::Debug) {}\nfn main() {}\n").unwrap();
+    let check = s.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[0].errors.is_empty(), "{check:?}");
+    assert!(check[1].errors.iter().any(|e| e.contains("Debug")), "{check:?}");
 }

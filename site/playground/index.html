@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Compile Rust to WebAssembly with zustc in your browser.">
+  <title>zust Playground</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./playground.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <a class="brand" href="../">zust<span>.</span></a>
+      <a class="repository" href="https://github.com/mizchi/zust">GitHub</a>
+    </div>
+  </header>
+  <main class="wrap playground">
+    <div class="intro">
+      <h1>Rust Playground</h1>
+      <p>Compile and run a single Rust file with zustc in your browser.</p>
+    </div>
+    <div class="workspace">
+      <section class="pane editor" aria-labelledby="source-title">
+        <div class="pane-bar">
+          <h2 id="source-title"><label for="source">main.rs</label></h2>
+          <select id="example" aria-label="Load an example">
+            <option value="">Examples</option>
+            <option value="hello">Hello, Wasm</option>
+            <option value="collections">Collections</option>
+            <option value="error">Type error</option>
+          </select>
+        </div>
+        <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off">fn main() {
+    println!("Hello from zust!");
+}</textarea>
+        <div class="pane-footer">
+          <button id="run" type="button" title="Ctrl or Command + Enter">Run</button>
+          <button id="stop" type="button" disabled>Stop</button>
+          <kbd>Ctrl / ⌘ Enter</kbd>
+        </div>
+      </section>
+      <section class="pane terminal" aria-labelledby="output-title">
+        <div class="pane-bar">
+          <h2 id="output-title">Output</h2>
+          <span id="status" role="status">Ready</span>
+        </div>
+        <div id="console" class="console" aria-live="polite">
+          <pre id="stdout">Run the program to see its output.</pre>
+          <pre id="stderr" hidden></pre>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

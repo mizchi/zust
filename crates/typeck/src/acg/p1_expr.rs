@@ -252,9 +252,9 @@ impl Cx<'_> {
         let (m, pre) = p.segs.split_last()?;
         let ty = match q {
             None if pre.len() == 2 && pre.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(n, _)| *n == pre[0].name) => {
-                crate::parse::Ty::Path(None, crate::parse::Path { global: false, segs: pre.to_vec(), pos: p.pos })
+                crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: pre.to_vec(), pos: p.pos })
             }
-            Some(q) if pre.len() >= 2 => crate::parse::Ty::Path(Some(Box::new(q.clone())), crate::parse::Path { global: p.global, segs: pre.to_vec(), pos: p.pos }),
+            Some(q) if pre.len() >= 2 => crate::parse::Ty::Path(Some(Box::new(q.clone())), crate::parse::Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos }),
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
@@ -380,11 +380,11 @@ impl Cx<'_> {
             }
             ts.push(match a {
                 GArg::Ty(crate::parse::Ty::Infer) => None,
-                GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.prog.resolve_env(&crate::ast_types::bool_arg(t).unwrap(), &self.env).or_else(|e| err(SP, e))?),
+                GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|e| err(SP, e))?),
                 GArg::Ty(t) => Some(self.parse_ty(t)?).filter(|&t| !has_hole(self.prog, t)),
                 GArg::Const(e) => {
                     let syn = crate::ast_types::const_arg_syn(e).or_else(|e| err(SP, e))?;
-                    Some(self.prog.resolve_env(&syn, &self.env).or_else(|e| err(SP, e))?)
+                    Some(self.resolve_body_ty(&syn).or_else(|e| err(SP, e))?)
                 }
                 _ => continue,
             });
@@ -598,7 +598,7 @@ impl Cx<'_> {
                         // (a struct with an unsized tail is a place of its (data, length) pair: a field is at the data
                         // address, the tail is a pair of its own (its address, the same length))
                         if Ty::Struct(sid).is_dst_struct() {
-                            Ok(self.dst_field(a, o, ft, foff))
+                            Ok(self.dst_field(a, o, sid, ft, foff))
                         } else {
                             Ok(Place::Mem(a, o + foff as i32, ft))
                         }
@@ -1342,13 +1342,15 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
-            let drops = match (want, t) {
-                (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) => w != g && self.dyn_coerces(g, w),
-                (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g))) | (Ty::Ptr(m2, Ty::Dyn(w)), Ty::Ptr(m1, Ty::Dyn(g))) => w != g && (m1 || !m2) && self.dyn_coerces(g, w),
-                _ => false,
+            let upcast = match (want, t) {
+                (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) if w != g => self.dyn_upcast(v, g, w),
+                (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)))
+                | (Ty::Ptr(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)) | Ty::Ptr(m1, Ty::Dyn(g)))
+                    if w != g && (m1 || !m2) => self.dyn_upcast(v, g, w),
+                _ => None,
             };
-            if drops {
-                return Ok((Some(v), want));
+            if let Some(fat) = upcast {
+                return Ok((Some(fat), want));
             }
         }
         // `Box<T>` → `Box<dyn Trait>`
@@ -1370,7 +1372,11 @@ impl Cx<'_> {
             if wb == gb && self.prog.is_prelude_rc(wb) {
                 let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
                 match (wa, ga) {
-                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g && self.dyn_coerces(g, w) => return Ok((Some(v), want)),
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
+                        if let Some(fat) = self.dyn_upcast(v, g, w) {
+                            return Ok((Some(fat), want));
+                        }
+                    }
                     (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
                         let p = self.b.ins().load(PTR, mf(), v, 0);
                         let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
@@ -1407,7 +1413,7 @@ impl Cx<'_> {
             let base = self.prog.base_of(*sid0);
             let md = self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
             if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.method(*sid0, "deref").is_some() {
-                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
             }
@@ -1449,7 +1455,7 @@ impl Cx<'_> {
                 // &buf;`, `f(&buf)` with `fn f(p: &Path)`; a call choosing among impls (`ToolA::from(&buf)`) wants none)
                 || (!m2 && !self.trait_pick && *wi == Ty::Str && self.prog.structs[base as usize].name == "PathBuf" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
-                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2)? {
+                if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
             }
@@ -1471,8 +1477,10 @@ impl Cx<'_> {
 
     /// The address of what `&W`'s derefs reach where a `&want` is wanted: W's `deref` (`deref_mut` for a `&mut`), then the
     /// target's, up to 8, and a String's / Vec's str / slice last. None where they do not reach it
-    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool) -> R<Option<Value>> {
+    pub(crate) fn deref_coerce_user(&mut self, v: Value, sid: u32, want: Ty, m: bool, span: Sp) -> R<Option<Value>> {
         let (mut cur, mut s) = (v, sid);
+        let check_const = self.user_code && (self.const_fn || self.const_initializer);
+        let mut non_const = None;
         for _ in 0..8 {
             // (the prelude's CString, whose Deref to CStr is its `as_c_str`)
             let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
@@ -1496,19 +1504,36 @@ impl Cx<'_> {
                 self.prog.method(s, name)
             };
             let Some(did) = did else { return Ok(None) };
+            if check_const && non_const.is_none() && !self.prog.sigs[did as usize].is_const
+                && self.prog.item_of.get(did as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+            {
+                non_const = Some((s, did));
+            }
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
             let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
-            if *inner == want {
-                return Ok(Some(r));
+            let matched = if *inner == want {
+                Some(r)
+            } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
+                self.deref_to_slice(r, s2, m).and_then(|(fat, ty)| {
+                    matches!(ty, Ty::Ref(_, i) if *i == want).then_some(fat)
+                })
+            } else {
+                None
+            };
+            if let Some(value) = matched {
+                if let Some((owner, did)) = non_const {
+                    if self.prog.const_trait_impl {
+                        let sig = &self.prog.sigs[did as usize];
+                        let trait_name = sig.impl_trait.as_deref().unwrap_or(if m { "DerefMut" } else { "Deref" });
+                        let ty = self.prog.tn(Ty::Struct(owner));
+                        return err(span, format!("the trait bound `{ty}: const {trait_name}` is not satisfied (E0277)"));
+                    }
+                    let context = if self.const_initializer { "constants" } else { "constant functions" };
+                    return err(span, format!("cannot perform non-const deref coercion in {context} (E0015)"));
+                }
+                return Ok(Some(value));
             }
             let Ty::Struct(s2) = *inner else { return Ok(None) };
-            if matches!(want, Ty::Str | Ty::Slice(_)) {
-                if let Some((fat, ft)) = self.deref_to_slice(r, s2, m) {
-                    if matches!(ft, Ty::Ref(_, i) if *i == want) {
-                        return Ok(Some(fat));
-                    }
-                }
-            }
             if self.prog.method(s2, "deref").is_none() {
                 return Ok(None);
             }
@@ -2464,6 +2489,11 @@ impl Cx<'_> {
                     }
                 }
                 // Reference → raw pointer, raw pointer ⇔ raw pointer / usize
+                if let (Some(value), Ty::Ref(m, Ty::Dyn(g)) | Ty::Ptr(m, Ty::Dyn(g)), Ty::Ptr(pm, Ty::Dyn(w))) = (v, from, to)
+                    && (m || !pm) && let Some(fat) = self.dyn_upcast(value, g, w)
+                {
+                    return Ok((Some(fat), to));
+                }
                 match (from, to) {
                     // (`&[T; N]` / `*const [T; N]` as `*const [T]`: the fat pointer (address, N). Before the arm of
                     // pointer to pointer, which keeps the thin value; `&T` gives no `*mut`)
@@ -2525,6 +2555,13 @@ impl Cx<'_> {
                         let ((_, gs, _), (_, ws, _)) = (dyn_norm(g), dyn_norm(w));
                         let added = if ws && !gs { "Send" } else { "Sync" };
                         return err(SP, format!("cannot add auto trait `{added}` to dyn bound via pointer cast (E0804)"));
+                    }
+                    // A cast between distinct principal traits must have found the new vtable above.
+                    (Ty::Ptr(_, Ty::Dyn(g)), Ty::Ptr(_, Ty::Dyn(w)))
+                        if matches!((dyn_norm(g).0, dyn_norm(w).0),
+                            (Some(g), Some(w)) if g != w && !g.contains(['<', '(']) && !w.contains(['<', '('])) =>
+                    {
+                        return err(SP, format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     // (a thin raw pointer as a slice's or str's: no length to make it of, E0607 as rustc. `p as *const _`
                     // where a `*const [u8]` is expected takes that pointee; an array's pointer is the arm above)
@@ -3145,6 +3182,37 @@ impl Cx<'_> {
         }
     }
 
+    /// The alignment cap on a projected field or array element. Dereferencing a pointer starts a new place.
+    #[cold]
+    fn packed_place_alignment(&self, expr: &Expr) -> Option<(u32, bool)> {
+        let (base, field) = match strip_paren(expr) {
+            Expr::Field(base, ..) => (base, true),
+            Expr::Index(base, ..) => (base, false),
+            _ => return None,
+        };
+        let mut ty = self.peek_or_static(base)?;
+        let mut indirect = false;
+        while let Ty::Ref(_, inner) | Ty::Box(inner) = ty {
+            ty = *inner;
+            indirect = true;
+        }
+        let inherited = (!indirect).then(|| self.packed_place_alignment(base)).flatten();
+        if !field {
+            return if matches!(ty, Ty::Array(..) | Ty::Slice(_)) { inherited } else { None };
+        }
+        let own = match ty {
+            Ty::Struct(id) => {
+                let name = &self.prog.structs[self.prog.base_of(id) as usize].name;
+                self.prog.packed.get(name).map(|&align| (align, self.prog.unions.contains(name)))
+            }
+            _ => None,
+        };
+        match (own, inherited) {
+            (Some(own), Some(parent)) => Some(if own.0 <= parent.0 { own } else { parent }),
+            (own, parent) => own.or(parent),
+        }
+    }
+
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
         let m = *m;
@@ -3309,6 +3377,13 @@ impl Cx<'_> {
                 }
             }
             let pl = pl?;
+            if self.user_code && self.raw_ref == 0 && !self.prog.packed.is_empty()
+                && let Some((align, union)) = self.packed_place_alignment(rexpr)
+                && self.prog.size_align(pl.ty()).1 > align
+            {
+                let kind = if union { "union" } else { "struct" };
+                return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+            }
             // (`&a` of a reference `a: &T` (or `&&T` ..) where a `&T` is expected (a deref coercion, also as a result): the
             // pointer a holds, a reborrow of `*a` (`**a` ..), not a borrow of the local a)
             if let (Some(Ty::Ref(_, want)), Ty::Ref(..)) = (expected, pl.ty()) {
@@ -4327,6 +4402,34 @@ impl Cx<'_> {
         gc == wc && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
     }
 
+    /// Change the metadata to the selected supertrait table, preserving the data pointer.
+    fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
+        if self.dyn_coerces(got, want) {
+            return Some(fat);
+        }
+        let ((Some(g), gs, gy), (Some(w), ws, wy)) = (dyn_norm(got), dyn_norm(want)) else { return None };
+        let gives = |name| self.prog.tdb.gives_auto(self.prog, g, name) == Some(true);
+        if ws && !gs && !gives("Send") || wy && !gy && !gives("Sync") {
+            return None;
+        }
+        // The callable trait objects share their single call slot and the same metadata layout.
+        if let (Some((gcall, gsig)), Some((wcall, wsig))) = (g.split_once('('), w.split_once('('))
+            && gsig == wsig
+            && matches!((gcall.trim(), wcall.trim()), ("Fn", "FnMut" | "FnOnce") | ("FnMut", "FnOnce"))
+        {
+            return Some(fat);
+        }
+        let supers = plain_vtable_supers(self.prog, g);
+        let slot = supers.iter().position(|&name| name == w)?;
+        let table = self.b.ins().load(PTR, mf(), fat, 8);
+        let offset_slot = self.prog.dyn_methods(g).len() + 3 + slot;
+        let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
+        let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
+        let upcast = self.b.ins().iadd(table, offset);
+        let data = self.b.ins().load(PTR, mf(), fat, 0);
+        Some(self.make_fat_v(data, upcast))
+    }
+
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -4528,7 +4631,44 @@ impl Cx<'_> {
         }
         fns.push(VT_LIT | size);
         fns.push(VT_LIT | align);
-        Ok(fns)
+        self.append_super_vtables(tr, fns, span)
+    }
+
+    /// Each embedded table has its own method slots and relative offsets for further upcasts.
+    fn append_super_vtables(&self, root: &str, original: Vec<u32>, span: Sp) -> R<Vec<u32>> {
+        let supers = plain_vtable_supers(self.prog, root);
+        if supers.is_empty() {
+            return Ok(original);
+        }
+        let root_methods = self.prog.dyn_methods(root);
+        let layout: Vec<_> = std::iter::once((root, root_methods.clone(), supers.clone()))
+            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_methods(tr), plain_vtable_supers(self.prog, tr))))
+            .collect();
+        let mut slots = std::collections::BTreeMap::new();
+        let mut total = 0;
+        for (tr, methods, parents) in &layout {
+            slots.insert(*tr, total);
+            total += methods.len() + 3 + parents.len();
+        }
+        if total >= (SUPER_VTABLE_BIAS as usize / 8) {
+            return err(span, "trait object vtable is too large");
+        }
+        let metadata = &original[root_methods.len()..];
+        let mut entries = Vec::with_capacity(total);
+        for (tr, methods, parents) in &layout {
+            for decl in methods {
+                let Some(slot) = root_methods.iter().position(|d| d == decl) else {
+                    return err(span, "missing supertrait method in trait object vtable");
+                };
+                entries.push(original[slot]);
+            }
+            entries.extend_from_slice(metadata);
+            for parent in parents {
+                let delta = (slots[parent] as i64 - slots[tr] as i64) * 8;
+                entries.push(VT_LIT | ((delta + SUPER_VTABLE_BIAS) as u32));
+            }
+        }
+        Ok(entries)
     }
 
     /// Calls the vtable's idx-th entry. fat is the address of the `&dyn`'s (data, vtable)
@@ -5389,7 +5529,18 @@ impl Cx<'_> {
             (false, false, _) => "RangeFull",
         };
         let &base = self.prog.struct_index.get(name)?;
-        if name == "RangeFull" { Some(Ty::Struct(base)) } else { self.prog.instantiate(base, vec![Ty::Usize]).ok().map(Ty::Struct) }
+        if name == "RangeFull" {
+            return Some(Ty::Struct(base));
+        }
+        let endpoint = lo.iter().chain(hi.iter()).find_map(|e| {
+            let t = self.peek(e)?;
+            // Unsuffixed integer literals use the ordinary usize range unless a bound supplies its type.
+            match strip_paren(e) {
+                Expr::Lit(text, _) if t == Ty::I32 && !text.ends_with("i32") => None,
+                _ => Some(t),
+            }
+        }).unwrap_or(Ty::Usize);
+        self.prog.instantiate(base, vec![endpoint]).ok().map(Ty::Struct)
     }
 
     /// `a..b` / `a..=b` as a value: the prelude's Range / RangeInclusive
@@ -5488,8 +5639,8 @@ impl Cx<'_> {
         let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s) else {
             return Err(format!("`dyn {s}` is not a function type"));
         };
-        let ps = ps.iter().map(|t| self.prog.resolve_env(t, &self.env)).collect::<R<Vec<Ty>>>()?;
-        Ok((ps, self.prog.resolve_env(&r, &self.env)?))
+        let ps = ps.iter().map(|t| self.resolve_body_ty(t)).collect::<R<Vec<Ty>>>()?;
+        Ok((ps, self.resolve_body_ty(&r)?))
     }
 
     /// A call `f(x)` of a value that is not a function: a closure (or a reference to one) or `&dyn Fn`
@@ -5766,6 +5917,10 @@ impl Cx<'_> {
                 r
             }
             Ty::Fn(f) => {
+                if self.user_code && (self.const_fn || self.const_initializer) {
+                    let context = if self.const_initializer { "constants" } else { "constant functions" };
+                    return Err(self.at(expr_start(func), format!("function pointer calls are not allowed in {context}")));
+                }
                 let r = self.indirect_call(Indirect::Ptr(v), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);
@@ -6035,7 +6190,7 @@ impl Cx<'_> {
         // make, `Clone::clone(&x)`, as the type inference reads it (#153))
         if let Expr::Path(None, p) = &**func {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
             }
@@ -6087,7 +6242,7 @@ impl Cx<'_> {
                         && p.segs[1..k].iter().all(|s| s.args.is_empty() && s.name.starts_with(|c: char| c.is_ascii_lowercase()))
                         && self.prog.struct_index.contains_key(p.segs[k].name.as_str())
                 }) {
-                    let np = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+                    let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
                     return self.expr(ne, expected);
                 }
@@ -6218,7 +6373,7 @@ impl Cx<'_> {
                                 None
                             };
                             if let Some(Ok(Expr::Path(q, tp))) = src.map(|s| crate::parse::parse_expr(&s)) {
-                                let ne = self.keep_expr(Expr::Call(Box::new(Expr::Path(q, crate::parse::Path { pos: p.pos, ..tp })), cargs.clone()));
+                                let ne = self.keep_expr(Expr::Call(Box::new(Expr::Path(q, crate::parse::Path { call_origin: None, pos: p.pos, ..tp })), cargs.clone()));
                                 return self.expr(ne, expected);
                             }
                         }
@@ -6330,8 +6485,8 @@ impl Cx<'_> {
                 if ty.name == "str" && ty.args.is_empty() && !p.global && !m.name.starts_with("from_") {
                     let receiver = self.peek(first);
                     if matches!(receiver, Some(Ty::Ref(..))) && self.callee(func).is_none() {
-                        let q = crate::parse::Ty::Path(None, Path { global: false, segs: vec![ty.clone()], pos: p.pos });
-                        let mp = Path { global: false, segs: vec![m.clone()], pos: p.pos };
+                        let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
+                        let mp = Path { call_origin: None, global: false, segs: vec![m.clone()], pos: p.pos };
                         if let Some(e) = self.builtin_ufcs(&q, &mp, first, &cargs[1..]) {
                             let e = self.keep_expr(e);
                             return self.expr(e, expected);
@@ -6540,7 +6695,7 @@ impl Cx<'_> {
                 }
             } else if n >= 2 && !p.segs[n - 2].args.is_empty() {
                 let seg = p.segs[n - 2].clone();
-                let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 let st = self.parse_ty(&ty)?;
                 self.seg_self = Some(st);
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
@@ -6561,7 +6716,7 @@ impl Cx<'_> {
                 // `T::dec(r)` (T a concrete type in the instance): the generic impl's type arguments from Self (not
                 // from a struct's defaults: `W::new(5u64)` of `struct W<T = u8>` infers them)
                 let seg = p.segs[0].clone();
-                let ty = crate::parse::Ty::Path(None, Path { global: false, segs: vec![seg], pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             } else if n >= 3
                 && qs.is_none()
@@ -6571,7 +6726,7 @@ impl Cx<'_> {
                 // `P::E::inject(&())` (P::E an associated type of a type parameter, a concrete type in the instance,
                 // `Fam<usize>`): the generic impl's type arguments from that type, as of `T::dec(r)`
                 // (normalize-under-binder/issue-62529-1)
-                let ty = crate::parse::Ty::Path(None, Path { global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
+                let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             }
         }
@@ -6598,7 +6753,7 @@ impl Cx<'_> {
             }
         });
         if let Expr::Path(q, p) = &**func {
-            self.check_unsafe_call(id, p.pos)?;
+            self.check_unsafe_path_call(id, p)?;
             // (`<&'a u8 as Foo>::f()`: the type must implement the trait, with its regions)
             if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
                 self.rg_qpath_obligation(func);
@@ -6984,6 +7139,26 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
         "Sync" => (None, send, true),
         c => (Some(c), send, sync),
     }
+}
+
+// Vtable literals are unsigned. Bias relative byte offsets so that an embedded table can refer to an earlier one.
+const SUPER_VTABLE_BIAS: i64 = 1 << 29;
+
+/// The unique supertraits reachable through edges without type arguments.
+fn plain_vtable_supers<'a>(prog: &'a Program, trait_name: &str) -> Vec<&'a str> {
+    let mut out = vec![];
+    if trait_name.contains(['<', '(']) {
+        return out;
+    }
+    let Some(direct) = prog.trait_supers.get(trait_name) else { return out };
+    let mut pending: Vec<&str> = direct.iter().map(String::as_str).collect();
+    while let Some(name) = pending.pop() {
+        if name != trait_name && !name.contains(['<', '(']) && prog.traits.contains_key(name) && !out.contains(&name) {
+            out.push(name);
+            pending.extend(prog.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+    }
+    out
 }
 
 /// A type of std whose value changes behind a shared reference (a Cell, an atomic ..), by its struct's name

@@ -311,13 +311,13 @@ impl Cx<'_> {
     }
 
     /// The body of a formatting macro. If dest is Some, write! (writes to that Formatter / String)
-    pub(crate) fn fmt_macro(&mut self, p: &Path, g: &str, name: &str) -> R<V> {
+    pub(crate) fn fmt_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, name: &str) -> R<V> {
         let _ = p;
         let span = SP;
         if let Some(args) = self.macro_args_of(g) {
             return self.fmt_macro_args(args, name);
         }
-        let Some(parsed) = crate::ast_closure::macro_args_at(g, self.mbase) else {
+        let Some(parsed) = crate::ast_closure::macro_args_in(g, self.mbase) else {
             return err(span, format!("`{name}!`: expected comma-separated expressions"));
         };
         // (the re-read arguments are kept for the duration of the fn: to pass them to code that uses tables looked up by address)

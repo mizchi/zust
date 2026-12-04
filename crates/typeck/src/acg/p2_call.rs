@@ -69,7 +69,7 @@ pub(crate) fn vec_of(es: &[Expr]) -> Expr {
             }
         }
     }
-    let m = Expr::Macro(path_of("vec"), format!("[{}]", items.join(", ")), crate::parse::Span::default());
+    let m = Expr::Macro(path_of("vec"), format!("[{}]", items.join(", ")).into(), crate::parse::Span::default());
     if lets.is_empty() {
         return m;
     }
@@ -1471,7 +1471,7 @@ impl Cx<'_> {
             }
             if expected.is_some() && rt.is_none_or(|t| !matches!(t, Ty::Box(_) | Ty::Ref(..) | Ty::Str | Ty::Slice(_)) && !matches!(t, Ty::Struct(sid) if self.prog.method(sid, "into").is_some())) {
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-                let bn = crate::parse::Path { global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
+                let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
                 let c = Expr::Call(Box::new(Expr::Path(None, bn)), vec![(**recv).clone()]);
                 let c = self.keep_expr(c);
                 return self.expr(c, expected);
@@ -2413,7 +2413,7 @@ impl Cx<'_> {
             }
             match r {
                 (_, Ty::Never) => return Ok((None, Ty::Never)),
-                (Some(a), t) if t.is_agg() => Place::Mem(a, 0, t),
+                (Some(a), t) if t.is_agg() && !(matches!(t, Ty::Ptr(..)) && method == "cast") => Place::Mem(a, 0, t),
                 (Some(v), t @ (Ty::Ref(_, i) | Ty::Box(i))) => {
                     through_ref |= matches!(t, Ty::Ref(..));
                     if matches!(t, Ty::Box(_)) {
@@ -4828,12 +4828,12 @@ impl Cx<'_> {
                 self.turbofish_arg_kind(sig, first + i, a)?;
                 let ty = match a {
                     // (`f::<true>()`: a bool const argument, which the parser reads as a type path)
-                    GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => self.prog.resolve_env(&crate::ast_types::bool_arg(t).unwrap(), &self.env).or_else(|er| err(SP, er))?,
+                    GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|er| err(SP, er))?,
                     GArg::Ty(t) => self.parse_ty(t)?,
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
                         let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
-                        self.prog.resolve_env(&ts, &self.env).or_else(|er| err(SP, er))?
+                        self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
@@ -5920,7 +5920,18 @@ impl Cx<'_> {
 
     /// E0133: a call written in the source (pos.line != 0) to an `unsafe fn` outside `unsafe`
     pub(crate) fn check_unsafe_call(&self, id: u32, pos: Sp) -> R<()> {
-        if self.unsafe_ok == 0 && pos.line != 0 && self.prog.sigs[id as usize].is_unsafe {
+        self.check_unsafe_call_in_context(id, pos, None)
+    }
+
+    pub(crate) fn check_unsafe_path_call(&self, id: u32, path: &Path) -> R<()> {
+        self.check_unsafe_call_in_context(id, path.pos, path.call_origin)
+    }
+
+    fn check_unsafe_call_in_context(&self, id: u32, pos: Sp, origin: Option<crate::macro_spans::CallOrigin>) -> R<()> {
+        if self.unsafe_ok != 0 || pos.line == 0 {
+            return Ok(());
+        }
+        if self.prog.sigs[id as usize].is_unsafe {
             let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
             // (`__core_ptr_swap` is `ptr::swap`, kept apart from `mem::swap`'s `__core_swap`)
             let shown = match n.strip_prefix("__core_").unwrap_or(n) {
@@ -5931,17 +5942,20 @@ impl Cx<'_> {
         }
         // (`env::set_var` / `env::remove_var`: unsafe from edition 2024, safe before it, as std's; before it, the
         // `deprecated_safe_2024` lint's where the program denies it)
-        if self.unsafe_ok == 0 && pos.line != 0 && self.user_code && (self.prog.edition >= 2024 || self.prog.deny_deprecated_safe) {
+        let edition = origin.map_or(self.edition(), |origin| origin.edition);
+        if self.user_code && (edition >= 2024 || self.prog.deny_deprecated_safe) {
             let n = self.prog.names[id as usize].as_str();
             if let Some(shown) = match n {
                 "__exr_env_set_var" => Some("set_var"),
                 "__exr_env_remove_var" => Some("remove_var"),
                 _ => None,
             } {
-                if self.prog.edition < 2024 {
+                if edition >= 2024 {
+                    return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
+                }
+                if self.prog.deny_deprecated_safe && !origin.is_some_and(|origin| origin.external) {
                     return err(pos, format!("call to deprecated safe function `{shown}` is unsafe and requires unsafe block"));
                 }
-                return err(pos, format!("call to unsafe function `{shown}` is unsafe and requires unsafe block (E0133)"));
             }
         }
         Ok(())
@@ -6070,7 +6084,7 @@ impl Cx<'_> {
                         continue;
                     }
                     let seg = crate::parse::Seg { name: t.clone(), args: vec![], fn_args: None, text: t.clone() };
-                    let e = Expr::Path(None, crate::parse::Path { global: false, segs: vec![seg], pos: Default::default() });
+                    let e = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                     self.bk_flow_into(&e, &srcs);
                 }
             }
@@ -7056,7 +7070,7 @@ impl Cx<'_> {
                 if self.prog.is_prelude_rc(self.prog.base_of(*sid)) && self.prog.has_param(want) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
                     if let Some(&u) = self.prog.structs[*sid as usize].args.first() {
                         if self.prog.match_ty(*pi, u, &mut sol.clone()) {
-                            if let Some(r) = self.deref_coerce_user(val, *sid, u, false)? {
+                            if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
                                 v = Some(r);
                                 t = Ty::Ref(false, intern(u));
                             }
@@ -7346,17 +7360,10 @@ impl Cx<'_> {
             self.push_arg(&mut cv, v, t);
         }
         if self.user_code && (self.const_fn || self.const_initializer)
-            && !sig0.is_const && sig0.self_ty.is_none() && sig0.trait_of.is_none()
+            && !sig0.is_const && sig0.impl_trait.is_none() && sig0.trait_of.is_none()
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
         {
-            let callee = if self.prog.closures.contains_key(&id) {
-                "closure".to_string()
-            } else {
-                let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
-                format!("function `{name}`")
-            };
-            let context = if self.const_initializer { "constants" } else { "constant functions" };
-            return err(span, format!("cannot call non-const {callee} in {context} (E0015)"));
+            return self.non_const_call(id, &sig0, span);
         }
         let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
@@ -7422,6 +7429,25 @@ impl Cx<'_> {
         }
         let r = self.b.inst_results(call).first().copied();
         Ok((r, result))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn non_const_call(&self, id: u32, sig: &FnSig, span: Sp) -> R<V> {
+        let callee = if self.prog.closures.contains_key(&id) {
+            "closure".to_string()
+        } else {
+            let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("").split('#').next().unwrap_or("");
+            match sig.self_ty {
+                Some(ty) => {
+                    let kind = if sig.has_self { "method" } else { "associated function" };
+                    format!("{kind} `{}::{name}`", self.prog.tn(ty))
+                }
+                None => format!("function `{name}`"),
+            }
+        };
+        let context = if self.const_initializer { "constants" } else { "constant functions" };
+        err(span, format!("cannot call non-const {callee} in {context} (E0015)"))
     }
 
     /// The scalars at the leaves of a C struct: (offset, float, size). None: a type C cannot take by value (an enum ..)
@@ -8409,7 +8435,7 @@ impl Cx<'_> {
         if p.global || !self.prog.struct_index.contains_key(ty.name.as_str()) || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some() {
             return None;
         }
-        let q = crate::parse::Ty::Path(None, Path { global: false, segs: vec![ty.clone()], pos: p.pos });
+        let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
         let tr = crate::parse::Seg { name: tr.to_string(), args: vec![], fn_args: None, text: tr.to_string() };
         Some(self.ufcs_block(&q, &tr, m, p.pos, first, rest))
     }
@@ -8598,7 +8624,7 @@ impl Cx<'_> {
         // (`std::fmt::Write::write_str(&mut s, ..)`: as `Write::write_str(&mut s, ..)`, the trait's last two segments,
         // as the type inference reads it)
         if let Some(k) = self.prog.std_trait_path_skip(p) {
-            let tail = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
+            let tail = crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
             return self.prim_method_call(&Expr::Call(Box::new(Expr::Path(None, tail)), cargs.clone()));
         }
         // `Trait::m(&x, a)` / `crate::m::Trait::m(..)` (self を取るユーザ trait のメソッド): `x.m(a)` に

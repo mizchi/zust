@@ -37,8 +37,8 @@ fn harness_like_rustc() {
     let r = d.join("r");
     let o = Command::new("rustc").args(["--test", "--edition", "2021", "-Awarnings"]).arg(src).arg("-o").arg(&r).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    // (the list, in libtest's terse form: with and without --ignored)
-    for a in [&["--list", "--format", "terse"][..], &["--list", "--format", "terse", "--ignored"][..]] {
+    // (the default list and libtest's terse form, with and without --ignored)
+    for a in [&["--list"][..], &["--list", "--format", "terse"][..], &["--list", "--format", "terse", "--ignored"][..]] {
         assert_eq!(out(&z, a).1, out(&r, a).1, "{a:?}");
     }
     // (the whole run, each test in a child: the same outcomes and the same exit code)
@@ -48,6 +48,8 @@ fn harness_like_rustc() {
     assert_eq!(zc, rc);
     let tail = |s: &str| s.lines().rfind(|l| l.starts_with("test result:")).map(|l| l.split("; finished").next().unwrap().to_string());
     assert_eq!(tail(&zo), tail(&ro));
+    let seconds = zo.lines().rfind(|l| l.starts_with("test result:")).unwrap().split_once("; finished in ").unwrap().1;
+    assert!(seconds.strip_suffix('s').unwrap().parse::<f64>().is_ok(), "{zo}");
     // (one test, as nextest and zago run them: the exit code says it)
     for (name, extra) in [("tests::adds", &[][..]), ("tests::fails", &[]), ("tests::panics", &[]), ("tests::panics_wrong", &[]), ("tests::result", &[]), ("tests::slow", &["--ignored"][..])] {
         let mut a = vec![name, "--exact", "--nocapture"];
@@ -56,8 +58,10 @@ fn harness_like_rustc() {
     }
     // (`--ignored` with `--exact`: a test that is not ignored does not run)
     assert_eq!(out(&z, &["tests::fails", "--exact", "--ignored"]).0, out(&r, &["tests::fails", "--exact", "--ignored"]).0);
-    // (with a filter: substrings)
-    assert_eq!(outcomes(&out(&z, &["panic"]).1), outcomes(&out(&r, &["panic"]).1));
+    // (multiple substring filters are combined as alternatives)
+    for a in [&["panic"][..], &["adds", "result"][..]] {
+        assert_eq!(outcomes(&out(&z, a).1), outcomes(&out(&r, a).1));
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

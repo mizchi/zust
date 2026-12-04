@@ -8,6 +8,7 @@
 //! (default methods are monomorphized with the user's types), `const fn`, those returning `impl Trait` (the type is decided from the body), `async fn`
 
 type Tok = (u8, usize, usize);
+use crate::macro_spans::MacroSpans;
 
 /// Bracket matching (open → close). Unmatched ones are usize::MAX
 fn matching(s: &[u8], toks: &[Tok]) -> Vec<usize> {
@@ -32,6 +33,10 @@ fn matching(s: &[u8], toks: &[Tok]) -> Vec<usize> {
 
 /// The source with bodies made `{ loop {} }`. Unchanged if there is nothing to change
 pub fn interface_text(src: &str) -> String {
+    interface_text_with_spans(src, None)
+}
+
+pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let close = matching(s, &toks);
@@ -155,17 +160,25 @@ pub fn interface_text(src: &str) -> String {
     }
     let mut out = String::with_capacity(src.len());
     let mut last = 0;
+    let mut edits = Vec::new();
     for (a, z) in cut {
         out.push_str(&src[last..a]);
+        let at = out.len();
         out.push_str(" loop {} ");
         for &c in &s[a..z] {
             if c == b'\n' {
                 out.push('\n');
             }
         }
+        if spans.is_some() {
+            edits.push((a, z, out.len() - at));
+        }
         last = z;
     }
     out.push_str(&src[last..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     out
 }
 
@@ -423,23 +436,35 @@ pub fn items(src: &str) -> Vec<StubItem> {
 
 /// Blanks out the items of src whose keep[k] is false (and that are not `use`) (newlines are kept)
 pub fn prune(src: &str, its: &[StubItem], keep: &[bool]) -> String {
+    prune_with_spans(src, its, keep, None)
+}
+
+pub fn prune_with_spans(src: &str, its: &[StubItem], keep: &[bool], spans: Option<&mut MacroSpans>) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut last = 0;
+    let mut edits = Vec::new();
     for (k, it) in its.iter().enumerate() {
         if keep.get(k).copied().unwrap_or(true) || it.is_use || it.start < last {
             continue;
         }
         let start = it.start;
         out.push_str(&src[last..start]);
+        let at = out.len();
         for &c in &b[start..it.end] {
             if c == b'\n' {
                 out.push('\n');
             }
         }
+        if spans.is_some() {
+            edits.push((start, it.end, out.len() - at));
+        }
         last = it.end;
     }
     out.push_str(&src[last..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     out
 }
 

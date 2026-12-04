@@ -2,6 +2,35 @@
 use zustc::{Options, Session};
 
 #[test]
+fn numeric_tuple_patterns_respect_field_visibility() {
+    let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+mod fields {
+    #[derive(Default)]
+    pub struct Pair(pub Option<Result<u8, u16>>, u8);
+}
+fn main() {
+    let fields::Pair { 0: _, .. } = fields::Pair::default();
+    let fields::Pair { 1: _, .. } = fields::Pair::default();
+}
+"#;
+    let errors = check(src);
+    assert!(errors.iter().any(|d| d.line == 8 && d.msg == "field `1` of struct `Pair` is private (E0451)"), "{errors:?}");
+    let public = src.replace("u16>>, u8", "u16>>, pub u8");
+    let errors = check(&public);
+    assert!(errors.is_empty(), "{errors:?}");
+    for src in [
+        "fn main() { let Box { 1: _, .. }: Box<()>; }",
+        "fn main() { let std::boxed::Box::<()> { 1: _, .. }; }",
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg == "field `1` of struct `Box` is private (E0451)"), "{errors:?}");
+    }
+    let errors = check("struct Box<T>(T, u16);\nfn main() { let Box::<()> { 1: _, .. }; }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
@@ -195,6 +224,42 @@ fn edits_match_fresh_check(keep: bool) {
     assert!(compared > 50, "{compared}");
 }
 
+#[test]
+fn associated_item_constraints_are_rejected_in_value_arguments() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("fn main() {\n    0u8.clone::<\n        T = u8,\n    >();\n}\n");
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("trait S { type C<T>; }\ntrait T { type A: S<C<i32 = u32> = ()>; }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("fn f() -> std\n    <N = ()>::option::Option<()> { None }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated item constraints are not allowed here (E0229)")), "{errors:?}");
+    let errors = check("trait S { type C; }\nfn borrow(_: &dyn S<C = u8>) {}\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn associated_type_of_an_unbounded_parameter_is_rejected() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for input in [
+        "fn f<T>(\n    _: Option<T::Item>,\n) {}\nfn main() {}\n",
+        "fn f<'a, T: 'a>()\nwhere <T>::Item: Copy {}\nfn main() {}\n",
+    ] {
+        let errors = check(input);
+        assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("associated type `Item` not found for `T` (E0220)")), "{errors:?}");
+    }
+    let errors = check("trait Has { type Item; }\nfn f<T>(_: T::Item) where T: Has, T::Item: Copy {}\nfn g<T: Has>(_: <T as Has>::Item) {}\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn trait_object_alias_needs_indirection_in_a_return_type() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("type Output = dyn std::fmt::Debug;\nfn f() ->\n    Output { loop {} }\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot be known at compilation time (E0277)")), "{errors:?}");
+    let errors = check("type Output = dyn std::fmt::Debug;\nfn f() -> Box<Output> { loop {} }\nfn main() {}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// A kept program is built again when an impl moves to the line of another: the build reports an unbounded blanket
 /// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
 /// that one)
@@ -254,6 +319,76 @@ fn main() { let _ = (GOOD, make_fn()()); }
 }
 
 #[test]
+fn const_deref_requires_a_const_impl_with_or_without_the_feature() {
+    let source = r#"use std::ops::Deref;
+struct Num(i32);
+impl Deref for Num {
+    type Target = i32;
+    fn deref(&self) -> &i32 { &self.0 }
+}
+const BAD: &i32 =
+    &Num(7);
+fn main() { assert_eq!(*BAD, 7); }
+"#;
+    let feature = format!("#![feature(const_trait_impl)]\n{source}");
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    for (source, line, code) in [
+        (source, 8, "(E0015)"),
+        (&feature, 9, "(E0277)"),
+        (source, 8, "(E0015)"),
+    ] {
+        let diagnostics = session.check(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.ends_with(code), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn const_call_errors_keep_both_initializers_on_the_same_line() {
+    let source = r#"struct S;
+impl S { fn make() -> u32 { 1 } const A: u32 = S::make(); } const B: u32 = S::make();
+fn main() { let _ = (S::A, B); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    let columns: Vec<_> = source.lines().nth(1).unwrap().match_indices("S::make()").map(|(col, _)| col + 1).collect();
+    assert_eq!(diagnostics.iter().map(|d| (d.line, d.col)).collect::<Vec<_>>(),
+        columns.into_iter().map(|col| (2, col)).collect::<Vec<_>>(), "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.msg.ends_with("(E0015)")), "{diagnostics:?}");
+}
+
+#[test]
+fn constant_evaluation_rejects_function_pointer_calls() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(r#"const fn make_fn() -> fn() { || {} }
+static STAT: () = make_fn()();
+const C: () = make_fn()();
+const fn bad() { make_fn()(); }
+fn main() { make_fn()(); }
+"#);
+    assert_eq!(diagnostics.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3, 4], "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.msg.starts_with("function pointer calls are not allowed")), "{diagnostics:?}");
+}
+
+#[test]
+fn traits_and_trait_impls_reject_explicit_const_methods() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line) in [
+        ("trait T {\n    const fn f();\n}\nfn main() {}\n", 2),
+        ("trait T {\n    const fn f() {}\n}\nfn main() {}\n", 2),
+        ("trait T { fn f(); }\nstruct S;\nimpl T for S {\n    const fn f() {}\n}\nfn main() {}\n", 4),
+    ] {
+        let diagnostics = session.check(src);
+        let first = diagnostics.first().map(|d| (d.line, d.msg.as_str()));
+        assert!(first.is_some_and(|(actual, msg)| actual == line && msg.ends_with("(E0379)")), "{diagnostics:?}");
+    }
+    let diagnostics = session.check("struct S;\nimpl S { const fn f() {} }\nconst C: () = S::f();\nfn main() {}\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }
@@ -288,6 +423,28 @@ fn main() {
     for bad in [src.replace("Flag::<false>", "Flag::<3>"), src.replace("flag::<true>", "flag::<3>")] {
         let diagnostics = session.check(&bad);
         assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn stable_const_arguments_require_standalone_parameters() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let valid = r#"
+struct Id<const N: usize>;
+fn take<const N: usize>(_: Id<{ N }>, _: [u8; N]) {}
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = [
+        "struct Id<const N: usize>;\nfn take<const N: usize>(_: Id<{{N}}>) {}\nfn main() {}",
+        "fn take<const N: usize>() { let _: [u8; (N)]; }\nfn main() {}",
+        "fn call<const N: usize>() {}\nfn take<const N: usize>() { call::<{N + 1}>(); }\nfn main() {}",
+    ];
+    for (source, line) in invalid.into_iter().zip([2, 1, 2]) {
+        let errors = check(source);
+        assert!(errors.iter().any(|d| d.line == line && d.msg == "generic parameters may not be used in const operations"), "{errors:?}");
     }
 }
 
@@ -754,6 +911,8 @@ fn mismatch_at_the_branch_rustc_points_at() {
     let mut line = |src: &str| s.check(src).first().map(|d| d.line);
     let if_else = "fn main() {\n    let _ = if true {\n        1i32\n    } else {\n        2u32\n    };\n}\n";
     assert_eq!(line(if_else), Some(5));
+    let empty_else = "fn f() -> impl std::fmt::Debug {\n    if true {\n        \"value\"\n    } else {\n    }\n}\nfn main() {}\n";
+    assert_eq!(line(empty_else), Some(4));
     let semi = "fn main() {\n    let _ = match 3u8 {\n        0 => {\n            1i32\n        }\n        _ => {\n            0;\n        }\n    };\n}\n";
     assert_eq!(line(semi), Some(7));
     let empty = "fn f() {\n    match Some(0u32) {\n        Some(x) => {\n            x\n        }\n        None => {}\n    };\n}\nfn main() {}\n";
@@ -781,6 +940,26 @@ fn swallowed_block_at_the_keyword() {
     // (a block as the condition, followed by the block: fine)
     let ok = "fn main() {\n    if { true } {\n        println!(\"ok\");\n    }\n}\n";
     assert_eq!(first(ok), None);
+}
+
+#[test]
+fn associated_type_feature_gates() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (input, expected) in [
+        ("trait T {\n    type Result = u8;\n}\nfn main() {}", "associated type defaults are unstable (E0658)"),
+        ("struct T; impl T {\n    pub type Result = u8;\n}\nfn main() {}", "inherent associated types are unstable (E0658)"),
+    ] {
+        let diagnostics = session.check(input);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((2, 5, expected)), "{input}");
+    }
+    for input in [
+        "#![feature(associated_type_defaults)]\ntrait T { type Result = u8; }\nfn main() {}",
+        "#![feature(inherent_associated_types)]\nstruct T; impl T { pub type Result = u8; }\nfn main() {}",
+        "trait B { type Out; } trait T { type Result: B<Out = u8>; }\nfn main() {}",
+        "trait T { type Result; } struct S; impl T for S { type Result = u8; }\nfn main() {}",
+    ] {
+        assert!(session.check(input).is_empty(), "{input}");
+    }
 }
 
 /// E0658 for the attributes and ABIs behind a feature gate the source does not enable, with rustc's messages; none
@@ -1196,6 +1375,27 @@ fn malformed_attribute_input() {
             None => assert_eq!(got, None, "{src}"),
         }
     }
+}
+
+#[test]
+fn attribute_duplicates_and_paths_as_doc_values() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let cases = [
+        ("#![deprecated]\n#![deprecated]\nfn main() {}", 2, "multiple `deprecated` attributes"),
+        ("#![allow(deprecated)]\n#[deprecated]\n#[deprecated = \"note\"]\nfn f() {}\nfn main() {}", 3, "multiple `deprecated` attributes"),
+        ("trait T {\n#[doc = T]\nfn f();\n}\nfn main() {}", 2, "attribute value must be a literal"),
+        ("#[doc =\ncrate::DOC]\nfn f() {}\nfn main() {}", 2, "attribute value must be a literal"),
+        ("#![debugger_visualizer(random_file = \"viewer\")]\nfn main() {}", 1, "malformed `debugger_visualizer` attribute input"),
+        ("#![debugger_visualizer(natvis_file = \"a\", gdb_script_file = \"b\")]\nfn main() {}", 1, "malformed `debugger_visualizer` attribute input"),
+    ];
+    for (src, line, msg) in cases {
+        let diagnostics = session.check(src);
+        assert_eq!(diagnostics.first().map(|d| (d.line, d.msg.as_str())), Some((line, msg)), "{src}");
+    }
+    let src = "#[deprecated]\nfn f() {}\n#[deprecated]\n#[doc = concat!(\"a\", \"b\")]\nfn g() {}\nfn main() {}";
+    assert!(session.check(src).is_empty());
+    let src = "macro_rules! with_doc { ($doc:expr) => { #[doc = $doc] fn f() {} }; }\nwith_doc!(concat!(\"\"));\nfn main() {}";
+    assert!(session.check(src).is_empty());
 }
 
 #[test]
@@ -3659,6 +3859,7 @@ fn extern_statics_in_a_static_value() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
+    assert_eq!(first("extern \"C\" {\n    static X: i32 = __exr_extern_static;\n}\nfn main() {}\n"), Some((2, "incorrect `static` inside `extern` block".to_string())));
     assert_eq!(first("extern \"C\" {\n    pub static symbol: u32;\n}\nstatic CRASH: u32 = symbol;\nfn main() {}\n"), Some((4, "cannot access extern static `symbol` (E0080)".to_string())));
     assert_eq!(first("extern \"C\" {\n    static symbol: u32;\n}\nstatic OK: u32 = 1;\nfn main() {\n    let _ = unsafe { symbol };\n}\n"), None);
     // (its address is no read; a read through it is, `*&X`)
@@ -3721,6 +3922,25 @@ fn main() {}
     let shadowed = "macro_rules! panic { () => { () }; }\nconst OK: () = panic!();\nfn main() {}";
     let errors = check(shadowed);
     assert!(errors.is_empty(), "{errors:?}");
+
+    let statements = r#"static A: u64 = { { panic!("inner"); 0 } };
+const B: u64 = {
+    { panic!("before tail"); };
+    0
+};
+const C: u64 = { if false { panic!("untaken") } else { 5 }; 6 };
+const D: u64 = { if true { 5 } else { panic!("untaken") }; 6 };
+const E: u64 = { 1 + 2; 7 };
+const extern "C" fn aborts() { panic!(); }
+const _: () = aborts();
+fn main() {}"#;
+    let errors = check(statements);
+    let diagnostics = errors.iter().map(|d| (d.line, d.col, d.msg.as_str())).collect::<Vec<_>>();
+    assert_eq!(diagnostics, [
+        (1, 21, "evaluation panicked: inner (E0080)"),
+        (3, 7, "evaluation panicked: before tail (E0080)"),
+        (10, 15, "evaluation panicked: explicit panic (E0080)"),
+    ]);
 }
 
 #[test]
@@ -3741,6 +3961,21 @@ fn main() {}
     let lines = errors.iter().filter(|d| d.msg.contains("the length is 0") && d.msg.contains("E0080"))
         .map(|d| d.line).collect::<Vec<_>>();
     assert_eq!(lines, [4, 5, 6, 7, 8], "{errors:?}");
+}
+
+#[test]
+fn evaluated_dereference_of_an_integer_pointer_is_rejected() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check("const BAD: i32 = unsafe {\n    *(42 as *const i32)\n};\nfn main() {}\n");
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("dereferencing a dangling pointer (E0080)")), "{errors:?}");
+    let errors = check(r#"
+const VALID: i32 = unsafe { *(&5 as *const i32) };
+const SKIP: i32 = if false { unsafe { *(42 as *const i32) } } else { 7 };
+const HOLD: *const i32 = 42 as *const i32;
+const ZST: () = unsafe { *(1 as *const ()) };
+fn main() { let _ = (VALID, SKIP, HOLD, ZST); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -3978,6 +4213,24 @@ fn a_name_a_macro_argument_writes_is_reported_at_the_argument() {
 }
 
 #[test]
+fn an_unimported_constant_does_not_make_a_match_non_exhaustive() {
+    let src = r#"
+mod vals {
+    pub const lowercase: i32 = 2;
+}
+
+fn main() {
+    match 3i32 {
+        lowercase => { let _ = lowercase; }
+    }
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn literal_patterns_wrap_to_the_scrutinee_type() {
     // (rustc 1.100: with overflowing_literals allowed, `256` and `512` of a `u8` are both 0, so the second arm is
     // unreachable under deny(unreachable_patterns))
@@ -4045,6 +4298,24 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[bool]) {\n    match s {\n        [true, ..] => {}\n        [true] => {}\n        [..] => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(5));
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match *s {\n        [] => {}\n        [_, ..] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        [1, ..] => {}\n        [.., 2] => {}\n        [_, _] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), None);
+    assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[bool]) {\n    match s {\n        [] => {}\n        [true, ..] => {}\n        [.., false] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[false, true]); }\n"), None);
+    assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"\\x41B\" => {}\n        [b'A', 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(5));
+    assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"X\" => {}\n        b\"A\" | b\"B\" => {}\n        b\"B\" => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
+    assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
+    assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
+}
+
+#[test]
+fn const_patterns_with_required_reference_cycles() {
+    let first = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    let cyclic = "#[derive(PartialEq)]\nstruct Node(&'static Node);\nstatic LOOP: Node = Node(&LOOP);\nconst C: &Node = &LOOP;\nfn main() {\n    if let C = C {}\n}\n";
+    assert_eq!(first(cyclic), Some((6, "constant C cannot be used as pattern: its type references itself".to_string())));
+    let finite = "#[derive(PartialEq)]\nstruct Node(Option<&'static Node>);\nstatic END: Node = Node(None);\nconst C: &Node = &END;\nfn main() {\n    if let C = C {}\n}\n";
+    assert_eq!(first(finite), None);
 }
 
 #[test]
@@ -4065,7 +4336,7 @@ fn std_function_and_macro_reexports_in_check_and_build() {
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("main.rs");
     let crates = [zustc::session::CrateSpec {
-        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, exe: Some("app".into()),
+        name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, edition: None, exe: Some("app".into()),
         deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
     }];
     for (path, name, conflict) in [
@@ -4096,7 +4367,7 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_dep_import");
     std::fs::create_dir_all(&dir).unwrap();
     let spec = |name: &str, lib| zustc::session::CrateSpec {
-        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib,
+        name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib, edition: None,
         exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
     };
     let helper = spec("helper", true);
@@ -5358,4 +5629,30 @@ fn slice_index_parameter_in_a_generic_body() {
     let src = "use std::ops;\nuse std::ptr;\nuse std::slice::SliceIndex;\npub unsafe trait Array {\n    type Item;\n    fn size() -> usize;\n}\nunsafe impl<T, const N: usize> Array for [T; N] {\n    type Item = T;\n    fn size() -> usize { N }\n}\npub struct SV<A: Array> { v: Vec<A::Item> }\nimpl<A: Array> ops::Deref for SV<A> {\n    type Target = [A::Item];\n    fn deref(&self) -> &[A::Item] { &self.v }\n}\nimpl<A: Array> ops::DerefMut for SV<A> {\n    fn deref_mut(&mut self) -> &mut [A::Item] { &mut self.v }\n}\nimpl<A: Array, I: SliceIndex<[A::Item]>> ops::Index<I> for SV<A> {\n    type Output = I::Output;\n    fn index(&self, index: I) -> &I::Output { &(**self)[index] }\n}\nimpl<A: Array, I: SliceIndex<[A::Item]>> ops::IndexMut<I> for SV<A> {\n    fn index_mut(&mut self, index: I) -> &mut I::Output { &mut (&mut **self)[index] }\n}\nimpl<A: Array> SV<A> {\n    fn zap(&mut self) {\n        unsafe { ptr::drop_in_place(&mut self[..]); }\n        unsafe { self.v.set_len(0); }\n    }\n}\npub fn main() {}\n";
     let d = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn packed_fields_require_aligned_references() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let invalid = r#"#[repr(packed)]
+struct Packed { a: u8, b: u32 }
+fn main() {
+    let value = Packed { a: 0, b: 1 };
+    let _ = &value.b;
+}
+"#;
+    let diagnostics = session.check(invalid);
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("(E0793)")), "{diagnostics:?}");
+
+    let valid = r#"#[repr(packed)]
+struct Packed { b: u32, pointer: &'static u32, bytes: [u8; 2] }
+fn main() {
+    let value = Packed { b: 1, pointer: &2, bytes: [3, 4] };
+    let _ = &raw const value.b;
+    let _ = &*value.pointer;
+    let _ = &value.bytes[1];
+}
+"#;
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

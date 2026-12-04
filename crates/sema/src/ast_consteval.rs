@@ -4,7 +4,7 @@
 
 use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R};
-use crate::types::Ty;
+use crate::types::{Ty, TySyn};
 
 /// A reference from within data to other data
 pub enum DRef {
@@ -27,16 +27,29 @@ pub struct StaticVtable {
 }
 
 /// The function a constant of a fn pointer type names (`f` / `f as fn(..)` / `m::f`): a non-generic function with a
-/// body
+/// body, possibly named through another constant.
 pub fn fn_of(prog: &Program, e: &Expr) -> Option<u32> {
-    let mut e = e;
-    while let Expr::Paren(x) | Expr::Cast(x, _) = e {
-        e = x;
+    let mut expr = e;
+    let mut initializer;
+    for _ in 0..=64 {
+        while let Expr::Paren(x) | Expr::Cast(x, _) = expr {
+            expr = x;
+        }
+        let Expr::Path(None, p) = expr else { return None };
+        if let Some(id) = prog.fn_by_p(&crate::program::PPath::of(p), None) {
+            let sig = &prog.sigs[id as usize];
+            return (!sig.is_generic() && (sig.has_body || sig.is_extern)).then_some(id);
+        }
+        let ci = ident(p).and_then(|name| prog.const_index.get(name).copied())
+            .or_else(|| assoc_const(prog, p).map(|(id, _)| id))?;
+        let constant = &prog.consts[ci as usize];
+        if constant.stat.is_some() || !matches!(constant.ty, Ty::Fn(_)) {
+            return None;
+        }
+        initializer = crate::parse::parse_expr(&constant.expr).ok()?;
+        expr = &initializer;
     }
-    let Expr::Path(None, p) = e else { return None };
-    let id = prog.fn_by_p(&crate::program::PPath::of(p), None)?;
-    let s = &prog.sigs[id as usize];
-    (!s.is_generic() && (s.has_body || s.is_extern)).then_some(id)
+    None
 }
 
 pub struct DataVal {
@@ -175,6 +188,90 @@ pub fn str_lit(t: &str) -> Option<(bool, Vec<u8>)> {
     Some((byte, out))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstStringKind {
+    Str,
+    ByteArray,
+    ByteSlice,
+}
+
+/// Evaluate a string or byte string through literal and constant initializers.
+pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option<(ConstStringKind, Vec<u8>)> {
+    use ConstStringKind::{ByteArray, ByteSlice, Str};
+    if depth > 64 {
+        return None;
+    }
+    match e {
+        Expr::Lit(text, _) => str_lit(text).map(|(byte, contents)| (if byte { ByteArray } else { Str }, contents)),
+        Expr::Paren(e) => const_string_bytes(prog, e, depth + 1),
+        Expr::Ref(false, e) => {
+            let mut initializer = e.as_ref();
+            while let Expr::Paren(inner) = initializer {
+                initializer = inner;
+            }
+            let Expr::Array(values) = initializer else { return None };
+            let contents = values.iter().map(|value| {
+                let (value, _) = prog.eval_t(value, depth + 1, It::of_ty(Ty::U8)).ok()?;
+                u8::try_from(value).ok()
+            }).collect::<Option<Vec<_>>>()?;
+            Some((ByteArray, contents))
+        }
+        Expr::Path(None, path) => {
+            let id = ident(path).and_then(|name| prog.const_index.get(name).copied())
+                .or_else(|| assoc_const(prog, path).map(|(id, _)| id))?;
+            let constant = &prog.consts[id as usize];
+            if constant.stat.is_some() {
+                return None;
+            }
+            let kind = match constant.ty {
+                Ty::Ref(false, Ty::Str) => Str,
+                Ty::Ref(false, Ty::Array(Ty::U8, _)) => ByteArray,
+                Ty::Ref(false, Ty::Slice(Ty::U8)) => ByteSlice,
+                Ty::Unit => {
+                    // Array lengths can refer to constants before their types have been resolved.
+                    let TySyn::Ref(false, inner) = prog.early_syn.get(&id)? else { return None };
+                    match &**inner {
+                        TySyn::Str => Str,
+                        TySyn::Array(elem, _) if matches!(&**elem, TySyn::Prim(Ty::U8)) => ByteArray,
+                        TySyn::Slice(elem) if matches!(&**elem, TySyn::Prim(Ty::U8)) => ByteSlice,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            let initializer = crate::parse::parse_expr(&constant.expr).ok()?;
+            let (inferred, contents) = const_string_bytes(prog, &initializer, depth + 1)?;
+            (kind == inferred || (kind == ByteSlice && inferred == ByteArray)).then_some((kind, contents))
+        }
+        Expr::MethodCall(receiver, name, types, args, _) if name == "as_bytes" && types.is_empty() && args.is_empty() => {
+            let (kind, contents) = const_string_bytes(prog, receiver, depth + 1)?;
+            (kind == Str).then_some((ByteSlice, contents))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the type of a standard `needs_drop::<T>()` call in a data initializer.
+fn needs_drop_type(prog: &Program, e: &Expr) -> Option<Ty> {
+    let Expr::Call(callee, args) = e else { return None };
+    let Expr::Path(None, path) = &**callee else { return None };
+    let name = path.segs.last()?;
+    if name.name != "needs_drop" || !args.is_empty() {
+        return None;
+    }
+    let standard_path = match path.segs.as_slice() {
+        [_] => !path.global,
+        [module, _] => !path.global && module.name == "mem",
+        [root, module, _] => matches!(root.name.as_str(), "core" | "std") && module.name == "mem",
+        _ => false,
+    };
+    if !standard_path || prog.fn_by_p(&crate::program::PPath::of(path), None).is_some() {
+        return None;
+    }
+    let [crate::parse::GArg::Ty(ty)] = name.args.as_slice() else { return None };
+    prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
+}
+
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
@@ -214,10 +311,20 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             return write(prog, &ce, ty, v, off, depth + 1);
         }
     }
+    if let Expr::Index(base, idx, span) = e
+        && !(ty.is_int() || matches!(ty, Ty::Bool | Ty::Char))
+    {
+        let (element, _, _) = prog.const_index_part(base, idx, *span, depth)?;
+        return write(prog, &element, ty, v, off, depth + 1);
+    }
     match ty {
         t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
             // (as the static's type: `static B: u8 = !0 >> 4` is 15)
-            let x = prog.eval_const_as(e, t)?;
+            let x = if t == Ty::Bool && let Some(ty) = needs_drop_type(prog, e) {
+                i128::from(prog.needs_drop(ty))
+            } else {
+                prog.eval_const_as(e, t)?
+            };
             let x = if t == Ty::Bool { bool_from_bits(x) as i128 } else { x };
             put_int(v, off, t.bits() / 8, x);
             Ok(())
@@ -269,18 +376,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 _ => Err("unsupported array constant".to_string()),
             }
         }
-        Ty::Ref(_, inner) => {
+        Ty::Ref(mutable, inner) => {
             // A reference: make the pointee anonymous data. &[T] / &str are (pointer, length)
             let lit = match e {
                 Expr::Lit(t, _) => str_lit(t),
+                Expr::MethodCall(_, name, _, _, _) if name == "as_bytes" && !mutable && matches!(inner, Ty::Slice(Ty::U8)) => {
+                    const_string_bytes(prog, e, depth + 1).map(|(_, contents)| (true, contents))
+                }
                 _ => None,
             };
             let (target, len) = match (e, *inner, lit) {
-                (Expr::Lit(_, _), Ty::Str, Some((false, b))) => {
+                (_, Ty::Str, Some((false, b))) => {
                     let n = b.len();
                     (DRef::Anon(DataVal { bytes: b, align: 1, relocs: vec![] }), Some(n))
                 }
-                (Expr::Lit(_, _), t, Some((true, b))) => {
+                (_, t, Some((true, b))) => {
                     let n = b.len();
                     let ok = matches!(t, Ty::Slice(Ty::U8)) || matches!(t, Ty::Array(Ty::U8, m) if m as usize == n);
                     if !ok {

@@ -7,7 +7,8 @@ usage: python3 bench/rust_ui.py --fetch                 sparse-clone tests/ui at
 (run from the repository root after cargo build --release)
 
 Each test's kind comes from its header directives, as in rustc's compiletest:
-- run-pass: zustc builds it, the program exits 0, and its stdout equals `<name>.run.stdout` when that file exists
+- run-pass: zustc builds it, the program exits 0 with its `//@ run-flags:`, and its normalized stdout equals
+  `<name>.run.stdout` when that file exists
 - check-pass / build-pass: `zustc check` accepts it (build-pass also builds it)
 - compile-fail (no pass/fail directive; errors marked with `//~ ERROR`): `zustc check` rejects it with an error on a
   line an annotation points at. Rejections that only report other lines are counted as "wrong line"
@@ -72,6 +73,44 @@ def extra_flags(text):
             return None
         i += 1
     return out
+
+
+def run_flags(ds):
+    """Split run flags like compiletest, where single quotes preserve a whole argument."""
+    flags = []
+    for directive in ds.get("run-flags", []):
+        for i, part in enumerate(directive.split("'")):
+            if i % 2:
+                flags.append(part)
+            else:
+                flags.extend(part.split())
+    return flags
+
+
+def normalize_stdout(stdout, rules):
+    if not rules:
+        return stdout
+    text = stdout.decode(errors="replace")
+    for rule in rules:
+        parts = re.fullmatch(r'"([^"]*)"\s+->\s+"([^"]*)"', rule)
+        if parts is None:
+            raise ValueError(f"invalid normalize-stdout rule: {rule}")
+        pattern, template = parts.groups()
+
+        def replacement(match):
+            def capture(reference):
+                if reference[0] == "$$":
+                    return "$"
+                name = reference[1] or reference[2]
+                try:
+                    return match[int(name) if name.isascii() and name.isdigit() else name] or ""
+                except IndexError:
+                    return ""
+
+            return re.sub(r"\$\$|\$\{([^}]+)\}|\$([a-zA-Z0-9_]+)", capture, template)
+
+        text = re.sub(pattern, replacement, text)
+    return text.encode()
 
 
 def classify(path):
@@ -209,9 +248,17 @@ def run_one_inner(path, kind, tmp):
             if ok:
                 return "fail", "accepted: no error reported"
             # (rejected: count it only when an error is reported on a line an annotation points at)
-            want = error_lines(open(path, errors="replace").read())
+            want = error_lines(text)
             got = {int(m.group(1)) for m in re.finditer(r"^error: [^\n]*?:(\d+):\d+:", r.stderr, re.M)}
-            return ("pass", "") if want & got else ("wrong-line", first_error(r.stderr))
+            # //~? matches an error by message without requiring a source line.
+            any_line = re.findall(r"//~\?\s+(?:ERROR|error)[ \t]+([^\n]+)", text)
+            if want & got or any_line and any(
+                expected.strip() in diagnostic
+                for diagnostic in r.stderr.splitlines() if diagnostic.startswith("error")
+                for expected in any_line if expected.strip()
+            ):
+                return "pass", ""
+            return "wrong-line", first_error(r.stderr)
         libs = ["-L", HELPERS] if HELPERS else []
         r = subprocess.run([*LIMIT, ZUSTC, path, "-o", exe, "--no-cache", ed, *flags, *libs], capture_output=True, text=True, timeout=60)
         if crashed(r):
@@ -220,12 +267,18 @@ def run_one_inner(path, kind, tmp):
             return "fail", first_error(r.stderr)
         if kind == "build-pass":
             return "pass", ""
-        p = subprocess.run([*LIMIT, exe], capture_output=True, timeout=20, cwd=tmp)
+        ds = directives(text)
+        p = subprocess.run([*LIMIT, exe, *run_flags(ds)], capture_output=True, timeout=20, cwd=tmp)
         if p.returncode != 0:
             return "fail", run_failure(p)
         want = os.path.join(os.path.dirname(path), name + ".run.stdout")
-        if os.path.exists(want) and p.stdout != open(want, "rb").read():
-            return "fail", "run: stdout differs from the .run.stdout file"
+        if os.path.exists(want):
+            try:
+                stdout = normalize_stdout(p.stdout, ds.get("normalize-stdout", []))
+            except (ValueError, re.error) as error:
+                return "fail", f"run: {error}"
+            if stdout != open(want, "rb").read():
+                return "fail", "run: stdout differs from the .run.stdout file"
         return "pass", ""
     except subprocess.TimeoutExpired:
         return "timeout", "timeout"

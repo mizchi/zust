@@ -1042,6 +1042,19 @@ impl Cx<'_> {
         self.closure_sig(t).is_some_and(|(ps, _)| ps.len() == 1)
     }
 
+    /// Load the raw pointer after following any references used as the method receiver.
+    fn ptr_receiver(&mut self, recv: &Expr, pt: Ty) -> R<Option<Value>> {
+        let (value, mut ty) = self.expr(recv, Some(pt))?;
+        let Some(mut value) = value else { return Ok(None) };
+        while let Ty::Ref(_, inner) = ty {
+            ty = *inner;
+            if !ty.is_fat() {
+                value = self.b.ins().load(PTR, mf(), value, 0);
+            }
+        }
+        Ok(Some(value))
+    }
+
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
@@ -1062,14 +1075,7 @@ impl Cx<'_> {
                 return err(SP, format!("`{mc_name}` takes no arguments"));
             }
             self.check_unsafe_op(mc_name, span.at)?;
-            let (value, mut ty) = self.expr(mc_recv, Some(pt))?;
-            let Some(mut value) = value else { return Ok(Some((None, Ty::Never))) };
-            while let Ty::Ref(_, inner) = ty {
-                ty = *inner;
-                if !ty.is_fat() {
-                    value = self.b.ins().load(PTR, mf(), value, 0);
-                }
-            }
+            let Some(value) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
             // Only the data pointer determines nullness of a pointer to a DST.
             let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
@@ -1077,13 +1083,12 @@ impl Cx<'_> {
             return self.option_if(value, referent, null).map(Some);
         }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
-        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
+        if matches!(mc_name.as_str(), "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile" | "write_unaligned" | "write_bytes" | "drop_in_place" | "copy_to" | "copy_from" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") {
             if let Expr::MethodCall(_, _, _, _, msp) = mc {
                 self.check_unsafe_op(mc_name, msp.at)?;
             }
         }
-        let (p, _) = self.expr(&*mc_recv, Some(pt))?;
-        let p = p.unwrap();
+        let Some(p) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
@@ -1100,22 +1105,37 @@ impl Cx<'_> {
                 }
                 (Some(self.elem_addr(p, n, elem)), pt)
             }
-            // (`p.offset_from(q)`: the distance in elements, `(p - q) / size_of::<T>()`)
-            "offset_from" => {
-                let (q, qt) = self.expr(args[0], Some(pt))?;
+            // Pointer distance in elements. The unsigned method requires the result to be non-negative.
+            "offset_from" | "offset_from_unsigned" => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [origin] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                if self.prog.maybe_unsized(elem) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(elem)));
+                }
+                let (q, qt) = self.expr(origin, Some(Ty::Ptr(false, intern(elem))))?;
                 // (`*const T` for both receivers: a `*mut T` of the same pointee too)
                 if !matches!(qt, Ty::Ptr(_, i) if *i == elem) {
                     self.same(SP, qt, pt)?;
                 }
-                let d = self.b.ins().isub(p, q.unwrap());
+                let Some(q) = q else { return Ok(Some((None, Ty::Never))) };
+                let d = self.b.ins().isub(p, q);
                 let (size, _) = self.prog.size_align(elem);
+                let unsigned = name == "offset_from_unsigned";
+                if size == 0 {
+                    let never = self.b.ins().iconst(types::I8, 0);
+                    self.panic_unless_at(never, 12, span.at, Some(format!("{name} requires a non-zero-sized pointee")));
+                }
                 let d = if size > 1 {
                     let sz = self.b.ins().iconst(PTR, size as i64);
-                    self.b.ins().sdiv(d, sz)
+                    if unsigned { self.b.ins().udiv(d, sz) } else { self.b.ins().sdiv(d, sz) }
                 } else {
                     d
                 };
-                (Some(d), Ty::Isize)
+                (Some(d), if unsigned { Ty::Usize } else { Ty::Isize })
             }
             "is_null" => (Some(self.b.ins().icmp_imm_u(IntCC::Equal, p, 0)), Ty::Bool),
             "read" | "read_volatile" | "read_unaligned" => {
@@ -1146,8 +1166,12 @@ impl Cx<'_> {
                         _ => return err(SP, "`cast` needs a turbofish: `p.cast::<T>()`"),
                     },
                 };
+                if self.prog.maybe_unsized(to) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(to)));
+                }
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
-                (Some(p), Ty::Ptr(m, intern(to)))
+                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                (Some(address), Ty::Ptr(m, intern(to)))
             }
             // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
             "cast_mut" | "cast_const" => (Some(p), Ty::Ptr(name == "cast_mut", intern(elem))),

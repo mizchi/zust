@@ -5,6 +5,7 @@
 //! 空白とコメントはハッシュに入らないので、整形やコメント編集では何も再コンパイルされない。
 
 use crate::key::{Key, KeyHasher};
+use crate::macro_spans::MacroSpans;
 
 /// モジュールの名前の付け替えの表用の速いハッシュ (fxhash.rs と同じ方式。lexer は単独でもコンパイルされるので自前で持つ)
 #[derive(Default, Clone, Copy)]
@@ -1996,6 +1997,12 @@ fn prefix_error(b: &[u8], a: usize, w: &str) -> String {
 /// `use crate::io::{BufRead, Error, ..};` in its gz module): the path from the module that import names,
 /// `std::io::Error`. Only for a name the program declares no module of; std's, core's and alloc's modules
 pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    qualify_crate_std_aliases_with_spans(src, crates, fix, None)
+}
+
+fn qualify_crate_std_aliases_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>,
+) -> Option<String> {
     // (first, in one pass over the text's `use `s, the lowercase names a `use std / core / alloc ::` imports (a module's:
     // `use std::{error, io};`, `use std::io as sio;`); most texts import none, and nothing more is read for them. Then
     // only where some `crate::m::` names one of them are the tokens read)
@@ -2171,6 +2178,9 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
     if reps.is_empty() {
         return None;
     }
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|&(start, end, text)| (start, end, text.len())));
+    }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 8);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (a, b, p) in reps {
@@ -2195,6 +2205,10 @@ pub fn qualify_crate_std_aliases(src: &str, crates: &[String], fix: &mut Vec<(u3
 }
 
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    qualify_glob_variants_with_spans(src, fix, None)
+}
+
+pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>) -> Option<String> {
     // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
     // a lowercase segment before it)
     let type_list = || src.match_indices("::{").any(|(i, _)| {
@@ -2501,6 +2515,9 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
     }
     let mut at: Vec<(usize, &[u8])> = path_of.into_iter().collect();
     at.sort_by_key(|x| x.0);
+    if let Some(spans) = spans {
+        spans.rewrite(at.iter().map(|&(token, path)| (toks[token].1, toks[token].1, path.len())));
+    }
     let mut out = Vec::with_capacity(s.len() + at.len() * 16);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (k, path) in at {
@@ -2529,6 +2546,10 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
 /// place the source writes it, so module paths prefix it like any other (zerocopy's `mod r#ref;`, #374). The lines
 /// stay as they are. None when no module has a raw name
 pub fn rename_raw_mods(src: &str) -> Option<String> {
+    rename_raw_mods_with_spans(src, None)
+}
+
+pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
     let toks = tokenize(s);
     // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
@@ -2551,16 +2572,21 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(src.len() + 64);
     let mut last = 0;
+    let mut edits = Vec::new();
     let mut k = 0;
     while k < toks.len() {
         if let Some((end, n)) = raw_at(k).filter(|(_, n)| names.contains(n)) {
             out.push_str(&src[last..toks[k].1]);
+            let at = out.len();
             // (a keyword's raw name, `r#ref`, gets a name of its own: its plain spelling is no identifier. Any other is
             // the plain name, `r#foo` is `foo`, which the program may write too)
             if is_keyword(n) {
                 out.push_str("__rmod_");
             }
             out.push_str(std::str::from_utf8(n).unwrap_or_default());
+            if spans.is_some() {
+                edits.push((toks[k].1, end, out.len() - at));
+            }
             last = end;
             k += 3;
             continue;
@@ -2568,6 +2594,9 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
         k += 1;
     }
     out.push_str(&src[last..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     Some(out)
 }
 
@@ -2801,7 +2830,11 @@ pub fn has_inline_item(src: &str) -> bool {
 /// 移したアイテム (本文での開始位置, テキスト) の列) で返す。末尾に `\n` + テキストを順に並べ、最後に `\n` を付けたものが
 /// hoist_nested_items の結果 (列が空なら本文だけ)
 pub fn hoist_nested_items_parts(src: &str) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None)
+    hoist_nested_items_parts_with_spans(src, None)
+}
+
+pub(crate) fn hoist_nested_items_parts_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+    hoist_parts_at(src, 0, None, spans)
 }
 
 /// (namespaces of a hoisted item's name, for its renames)
@@ -3809,7 +3842,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
-fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Option<(String, Vec<(usize, String)>)> {
+fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
     let kws = hoist_kws;
@@ -4580,12 +4613,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
         };
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
+        let mut edits = Vec::new();
         for &(k, ri) in &at {
             let t = toks[k];
             if let Some(st) = foreign_decl(k) {
                 out.extend_from_slice(&s[last..toks[st].1]);
-                out.extend_from_slice(format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2)).as_bytes());
+                let attr = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2));
+                out.extend_from_slice(attr.as_bytes());
                 last = toks[st].1;
+                if spans.is_some() {
+                    edits.push((last, last, attr.len()));
+                }
             }
             let mut first = k;
             while first > 0 && matches!(tok(first - 1), b"ref" | b"mut") { first -= 1; }
@@ -4594,19 +4632,33 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>) -> Op
                 out.extend_from_slice(tok(k));
                 out.extend_from_slice(b": ");
                 last = toks[first].1;
+                if spans.is_some() {
+                    edits.push((last, last, tok(k).len() + 2));
+                }
             }
             out.extend_from_slice(&s[last..t.1]);
             out.extend_from_slice(&renames[ri].3);
             last = t.2;
+            if spans.is_some() {
+                edits.push((t.1, t.2, renames[ri].3.len()));
+            }
         }
         out.extend_from_slice(&s[last..]);
         let renamed = String::from_utf8(out).ok()?;
-        if owner_names.is_some() { return (renamed != src).then_some((renamed, vec![])); }
+        if owner_names.is_some() && renamed == src {
+            return None;
+        }
         // (名前を変えるトークンが無ければ (変えても同じなら) やり直さない: 同じ入力で回り続ける)
-        if renamed.as_str() == src || redo >= 8 {
+        if owner_names.is_none() && (renamed.as_str() == src || redo >= 8) {
             return hoist_plain(s, &moves);
         }
-        return match hoist_parts_at(&renamed, redo + 1, None) {
+        if let Some(spans) = spans.as_deref_mut() {
+            spans.rewrite(edits);
+        }
+        if owner_names.is_some() {
+            return Some((renamed, vec![]));
+        }
+        return match hoist_parts_at(&renamed, redo + 1, None, spans) {
             Some(r) => Some(r),
             None => Some((renamed, vec![])),
         };
@@ -4634,6 +4686,10 @@ fn hoist_plain(s: &[u8], moves: &[(usize, usize)]) -> Option<(String, Vec<(usize
 /// (zustc の生成するプログラムはスレッドを作らないので、スレッドごとの値は 1 つでよい)。
 /// 展開は 1 行に収め、後ろの行番号は変えない
 pub fn expand_thread_local(src: &str) -> Option<String> {
+    expand_thread_local_with_spans(src, None)
+}
+
+pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
     if !src.contains("thread_local") {
         return None;
     }
@@ -4645,6 +4701,7 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
     let mut out = String::new();
     let mut last = 0;
     let mut k = 0;
+    let mut edits = Vec::new();
     while k < toks.len() {
         let is_tl = toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"thread_local".as_slice() && is_sym(k + 1, b'!');
         if !is_tl || !(is_sym(k + 2, b'{') || is_sym(k + 2, b'(')) {
@@ -4673,6 +4730,7 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
             end = toks[e + 1].2;
         }
         let mut expanded = String::new();
+        let mut origins = Vec::new();
         let mut j = k + 3;
         while j < e {
             // [属性] [pub(..)] static NAME: TYPE = [const] INIT;
@@ -4731,16 +4789,6 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
             }
             // (by its tokens, which leaves out its comments: the expansion is put on one line, where a `// ..`
             // comment would take the rest of it (regex-automata's THREAD_ID, whose block has some))
-            let init = {
-                let mut out = String::new();
-                for k in i0..i1 {
-                    if k > i0 && toks[k - 1].2 != toks[k].1 {
-                        out.push(' ');
-                    }
-                    out.push_str(&String::from_utf8_lossy(&s[toks[k].1..toks[k].2]));
-                }
-                out
-            };
             // (std's LocalKey<Cell<T>> / LocalKey<RefCell<T>> helpers, on the slot once `with` has filled it)
             let tt = ty.trim();
             let slot = format!("{{ self.with(|_| ()); unsafe {{ (*__exr_tls_slot::<{ty}>(&{name}__tk)).as_ref().unwrap() }} }}");
@@ -4768,7 +4816,23 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
             expanded.push_str(&format!(
                 "#[allow(non_camel_case_types)] {vis} struct {name}__Key; static {name}__tk: __TlsKey = __TlsKey::new(); \
                  {vis} static {name}: {name}__Key = {name}__Key; impl {name}__Key {{ {vis} fn with<R, F: FnOnce(&{ty}) -> R>(&'static self, f: F) -> R \
-                 {{ let s = __exr_tls_slot::<{ty}>(&{name}__tk); if s.is_null() {{ __exr_tls_destroyed() }} unsafe {{ if (*s).is_none() {{ let v = {init}; let old = core::mem::replace(&mut *s, Some(v)); __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} f((*s).as_ref().unwrap()) }} }} \
+                 {{ let s = __exr_tls_slot::<{ty}>(&{name}__tk); if s.is_null() {{ __exr_tls_destroyed() }} unsafe {{ if (*s).is_none() {{ let v = "
+            ));
+            for token in i0..i1 {
+                if token > i0 && toks[token - 1].2 != toks[token].1 {
+                    expanded.push(' ');
+                }
+                let (_, start, end) = toks[token];
+                if let Some(spans) = spans.as_deref() {
+                    origins.push((expanded.len(), spans.at(start)));
+                }
+                expanded.push_str(&String::from_utf8_lossy(&s[start..end]));
+            }
+            if let Some(spans) = spans.as_deref() {
+                origins.push((expanded.len(), spans.at(toks[k].1)));
+            }
+            expanded.push_str(&format!(
+                "; let old = core::mem::replace(&mut *s, Some(v)); __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} f((*s).as_ref().unwrap()) }} }} \
                  {vis} fn try_with<R, F: FnOnce(&{ty}) -> R>(&'static self, f: F) -> Result<R, __TlsAccessError> {{ if __exr_tls_slot::<{ty}>(&{name}__tk).is_null() {{ return Err(__exr_access_error()); }} Ok(self.with(f)) }} {extra}}} "
             ));
             j = i1 + 1;
@@ -4783,9 +4847,14 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
         }
         let a = toks[ak].1.max(last);
         out.push_str(&src[last..a]);
+        let at = out.len();
         out.push_str(expanded.replace('\n', " ").as_str());
         for _ in 0..s[a..end].iter().filter(|&&c| c == b'\n').count() {
             out.push('\n');
+        }
+        if let Some(spans) = spans.as_deref() {
+            origins.insert(0, (0, spans.at(a)));
+            edits.push((a, end, out.len() - at, origins));
         }
         last = end;
         k = if is_sym(e + 1, b';') { e + 2 } else { e + 1 };
@@ -4794,6 +4863,11 @@ pub fn expand_thread_local(src: &str) -> Option<String> {
         return None;
     }
     out.push_str(&src[last..]);
+    if let Some(spans) = spans {
+        for (start, end, len, origins) in edits.into_iter().rev() {
+            spans.replace(start, end - start, len, origins);
+        }
+    }
     Some(out)
 }
 
@@ -5410,10 +5484,12 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
 }
 
 pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    rename_module_collisions_pass(src, crates, fix, true)
+    rename_module_collisions_pass(src, crates, fix, true, None)
 }
 
-fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool) -> Option<String> {
+fn rename_module_collisions_pass(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
+) -> Option<String> {
     let has_mod = src.contains("mod");
     let variant_aliases = src.contains("enum") && src.match_indices('u').any(|(i, _)| {
         let b = src.as_bytes();
@@ -6038,9 +6114,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
             matches!(path.as_slice(), [name] if name == b"atomic")
                 && !use_lead(*at) && local_atomic_type(scope_of(*at), *at, b"atomic").is_some()
         })
-        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()))
+        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), spans.as_deref_mut())
     {
-        return rename_module_collisions_pass(&renamed, crates, fix, false).or(Some(renamed));
+        return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
     }
     // A source type can be closer than the root module found during import
     // collection. Keep its forwarding use scoped to that type.
@@ -6751,9 +6827,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
                 .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
                 .map(|(_, name)| name.as_slice()).collect();
             if rename_local_owners && !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
-                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names))
+                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), spans.as_deref_mut())
             {
-                return rename_module_collisions_pass(&renamed, crates, fix, false).or(Some(renamed));
+                return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
             }
             // Explicit imports in a block take precedence over names brought in by a glob.
             pending_variants.sort_by_key(|(_, _, _, _, variant, _)| variant.as_slice() == b"*");
@@ -7468,6 +7544,7 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
     repl.sort_by_key(|r| r.0);
     let mut out = Vec::with_capacity(s.len() + repl.len() * 8);
     let mut last = 0;
+    let mut edits = Vec::new();
     // (桁のずれ: 今の行と、その行の行頭の out の位置、ずれの合計)
     let (mut line, mut line_start, mut cum, mut scanned) = (1u32, 0usize, 0i32, 0usize);
     // (行頭からの文字数: 前に数えた所から数え足す)
@@ -7480,6 +7557,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         out.extend_from_slice(&s[last..st]);
         out.extend_from_slice(t);
         last = en;
+        if spans.is_some() {
+            edits.push((st, en, t.len()));
+        }
         while scanned < out.len() {
             if out[scanned] == b'\n' {
                 line += 1;
@@ -7503,6 +7583,9 @@ fn rename_module_collisions_pass(src: &str, crates: &[String], fix: &mut Vec<(u3
         }
     }
     out.extend_from_slice(&s[last..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     String::from_utf8(out).ok()
 }
 
@@ -7516,13 +7599,19 @@ pub fn flatten_modules_in(src: &str, crates: &[String]) -> Option<String> {
 
 /// fix: rename_module_collisions_fix と同じ (平らにするのは位置を変えない)
 pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
+    flatten_modules_fix_with_spans(src, crates, fix, None)
+}
+
+pub(crate) fn flatten_modules_fix_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>,
+) -> Option<String> {
     // Both rewrites require a use declaration. Share its presence check before reading
     // any paths, since most source chunks contain only function bodies.
-    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix); }
-    let std_alias = qualify_crate_std_aliases(src, crates, fix);
+    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix, spans); }
+    let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    let aliased = expand_module_aliases(src);
-    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix).or(aliased).or(std_alias)
+    let aliased = expand_module_aliases_with_spans(src, spans.as_deref_mut());
+    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix, spans).or(aliased).or(std_alias)
 }
 
 /// A module imported by a `use` (`use crate::arch::generic::memchr as generic;`, `use crate::arch::{generic::packedpair}`):
@@ -7530,6 +7619,10 @@ pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
+    expand_module_aliases_with_spans(src, None)
+}
+
+fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
     if !src.contains("mod") || !src.contains("use") {
         return None;
     }
@@ -7677,6 +7770,9 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     // (the innermost `use` of a name wins: `use crate::b::m;` in a function over the module's `use crate::a::m;`)
     reps.sort_by_key(|r| (r.0, r.2));
     reps.dedup_by_key(|r| r.0);
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|(token, text, _)| (toks[*token].1, toks[*token].2, text.len())));
+    }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 16);
     let mut at = 0;
     for (t, p, _) in reps {
@@ -7688,8 +7784,10 @@ pub fn expand_module_aliases(src: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn flatten_modules_fix_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    let renamed = rename_module_collisions_fix(src, crates, fix);
+fn flatten_modules_fix_in(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>,
+) -> Option<String> {
+    let renamed = rename_module_collisions_pass(src, crates, fix, true, spans);
     let src: &str = renamed.as_deref().unwrap_or(src);
     // (no module: what the renaming did, a `use std::cell::Cell as C;`)
     if !src.contains("mod") {

@@ -698,7 +698,7 @@ fn owner(h: usize) -> Option<&'static str> {
                         | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "Iter" | "IterMut" | "MaybeUninit"
                         | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "BtEntry" | "BtIter" | "BtIterMut"
                         | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "Location" | "i128" | "u128" | "FromUtf8Error" | "Utf8Error" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
-                        | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "VarError"
+                        | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__DynError" | "Args" | "DefaultHasher" | "SipHasher" | "VarError"
                         | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "__ExitStatus" | "Cow" | "__CowStr"
                         | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "Fuse" | "Wrapping" | "Saturating"
                         | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
@@ -788,6 +788,12 @@ fn prelude_type_names() -> &'static crate::fxhash::FxSet<&'static str> {
 /// `std::` / `core::` / `alloc::` path, nor in an attribute. Debug output, `type_name` and diagnostics drop the prefix
 /// again. None if there is no such name. user_items: src split into items
 pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, crates: &[String]) -> Option<String> {
+    rename_user_collisions_with_spans(src, user_items, orig, crates, None)
+}
+
+pub(crate) fn rename_user_collisions_with_spans(
+    src: &str, user_items: &[SrcItem], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> Option<String> {
     let mut hit: Vec<&str> = vec![];
     for it in user_items {
         if let Some(w) = type_def_name(src, it) {
@@ -839,6 +845,7 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
     let aliases = std_module_aliases(src, &toks, orig, crates);
     let mut out = String::with_capacity(src.len() + 64);
     let mut at = 0;
+    let mut edits = Vec::new();
     for (k, t) in toks.iter().enumerate() {
         if t.0 != 0 || in_attr[k] || !defined.contains(&&src[t.1..t.2]) {
             continue;
@@ -860,8 +867,14 @@ pub fn rename_user_collisions(src: &str, user_items: &[SrcItem], orig: &str, cra
         out.push_str(&src[at..t.1]);
         out.push_str("__u_");
         at = t.1;
+        if spans.is_some() {
+            edits.push((at, at, "__u_".len()));
+        }
     }
     out.push_str(&src[at..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     Some(out)
 }
 
@@ -1289,6 +1302,12 @@ fn vec_path_before(b: &[u8], a: usize) -> bool {
 /// name is renamed in place, which moves that line's later columns by 4. Comments and strings are left alone
 /// `defined`: shadowed_defs of the source (the caller's, which rename_shadowed takes as well: one scan)
 pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crates: &[String]) -> Option<String> {
+    std_paths_to_shadowed_with_spans(user_src, defined, orig, crates, None)
+}
+
+pub(crate) fn std_paths_to_shadowed_with_spans(
+    user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> Option<String> {
     if defined.is_empty() || !(user_src.contains("std::") || user_src.contains("core::") || user_src.contains("alloc::")) {
         return None;
     }
@@ -1379,6 +1398,9 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
     }
     if reps.is_empty() {
         return None;
+    }
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
     }
     let mut out = String::with_capacity(user_src.len() + 16);
     let mut last = 0;
@@ -1503,6 +1525,12 @@ fn has_fmt_write(source: &str) -> bool {
 
 fn has_fs_copy(source: &str) -> bool {
     crate::lexer::may_have_module_function(source, "fs", "copy") && has_module_function(source, b"fs", b"copy")
+}
+
+fn has_env_mutation(source: &str) -> bool {
+    ["set_var", "remove_var"].iter().any(|name| {
+        crate::lexer::may_have_module_function(source, "env", name) && has_module_function(source, b"env", name.as_bytes())
+    })
 }
 
 #[inline]
@@ -2544,6 +2572,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
     }
     // `T::default()` / `Default::default()` / `..Default::default()` / unwrap_or_default / mem::take
+    if need.contains("SipHasher") {
+        need.extend(["Default", "Hasher"]);
+    }
     if ["default", "Default", "unwrap_or_default", "take"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_default");
     }
@@ -2726,13 +2757,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.insert("__exr_fs_copy");
     }
-    if sc.has("env::") {
+    let env_path = sc.has("env::");
+    if env_path {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
-        if sc.has("set_var") || sc.has("remove_var") {
-            // (and the formatting of their panics' messages, the key and the value by `{:?}`)
-            need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
-            need.extend(FMT_NAMES.iter().copied());
-        }
+    }
+    // A declarative macro can write the path as `std :: env :: set_var`.
+    let env_mutation = (env_path || sc.has("env"))
+        && (sc.has("set_var") || sc.has("remove_var"))
+        && (env_path || sc.any("env_mutation", &has_env_mutation));
+    if env_mutation {
+        need.extend(["__exr_env_set_var", "__exr_env_remove_var", "__exr_c_path", "__exr_has_nul", "format"]);
+        need.extend(FMT_NAMES.iter().copied());
     }
     if sc.has("process::exit") {
         need.insert("process_exit");
@@ -3014,10 +3049,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         "max_by", "min_by", "Reverse", "clamp", "binary_search", "binary_search_by",
         "binary_search_by_key", "BinaryHeap", "sort_by_cached_key",
     ];
-    // (the prelude's Reverse impls PartialOrd / Ord too)
+    // (the prelude's Reverse impls PartialOrd / Ord and SipHasher impls Default)
     let user_impls = user_impl_traits(user_src);
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse");
+        || need.contains("Reverse") || need.contains("SipHasher");
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)

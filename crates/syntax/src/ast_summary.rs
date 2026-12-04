@@ -751,6 +751,15 @@ fn check_impl_ret(sig: &PSig, owner: Option<&Owner>) -> R<()> {
 }
 
 fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) -> R<SigSyn> {
+    let is_const = sig.quals.iter().any(|q| q == "const");
+    if is_const && let Some(owner) = owner {
+        if owner.is_trait {
+            return err("functions in traits cannot be declared const (E0379)");
+        }
+        if owner.impl_trait.is_some() {
+            return err("functions in trait impls cannot be declared const (E0379)");
+        }
+    }
     check_impl_ret(sig, owner)?;
     // (E0106 in fn pointer types and `Fn() -> &T` bounds of the signature: also of trait and extern declarations,
     // which are not summarized as items)
@@ -1060,7 +1069,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
             let masked = owner.filter(|o| !o.is_trait && o.impl_trait.is_some()).and_then(|_| mask_self_assoc(base));
             crate::regions::sig_regions(masked.as_ref().unwrap_or(base), owner.and_then(|o| o.regions.as_deref()), &otp, &impl_lts)
         },
-        is_const: sig.quals.iter().any(|q| q == "const"),
+        is_const,
         is_unsafe: sig.quals.iter().any(|q| q == "unsafe") || (is_extern && !sig.quals.iter().any(|q| q == "safe")),
         preds: preds,
         own_unsized: adt_unsized(&sig.generics),
@@ -2973,7 +2982,7 @@ fn lift_impls(t: &PTy, generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<
             let g = fresh_impl_name(generics);
             lts.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((g.clone(), l.clone())) } else { None }));
             generics.push((g.clone(), bound_names(bs)?));
-            PTy::Path(None, Path { global: false, segs: vec![Seg { name: g.clone(), args: vec![], fn_args: None, text: g }], pos: Default::default() })
+            PTy::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: g.clone(), args: vec![], fn_args: None, text: g }], pos: Default::default() })
         }
         PTy::Path(q, p) => {
             let mut p = p.clone();
@@ -3666,15 +3675,39 @@ fn tail_borrows_own_local(b: &Block) -> Option<(u32, String, bool)> {
     Some((p.pos.line, seg.name.clone(), init.is_some()))
 }
 
-/// E0223 of a where clause's type that names an associated type of a type no type parameter is, without a trait
-/// (`where for<'a> <&'a S>::Item: Foo`, `where <Vec<S>>::Item: Foo`): only a trait gives a reference's, a tuple's or
-/// a generic type's associated types, as in rustc (suggestions/suggest-trait-in-ufcs-in-hrtb.rs). A signature's types
-/// are tysyn's
-fn where_qpath_err(item: &Item) -> Option<String> {
-    fn walk(t: &PTy) -> Option<String> {
+/// Check shorthand associated type paths in generic bounds and function signatures.
+fn projection_error(item: &Item) -> Option<String> {
+    fn simple_type(t: &PTy) -> Option<&str> {
+        if let PTy::Path(None, p) = t {
+            if let [seg] = p.segs.as_slice() {
+                if !p.global && seg.args.is_empty() && seg.fn_args.is_none() {
+                    return Some(&seg.name);
+                }
+            }
+        }
+        None
+    }
+    fn has_trait(bounds: &[Bound]) -> bool {
+        bounds.iter().any(|b| matches!(b, Bound::Trait(..)))
+    }
+    fn unbounded(g: &Generics, name: &str) -> bool {
+        g.params.iter().any(|p| matches!(p, GParam::Ty(n, bs, _) if n == name && !has_trait(bs)))
+            && !g.preds.iter().any(|(t, bs)| simple_type(t) == Some(name) && has_trait(bs))
+    }
+    fn walk(t: &PTy, g: &Generics, in_bound: bool) -> Option<String> {
         match t {
             PTy::Path(q, p) => {
-                if let (Some(q), [seg]) = (q, p.segs.as_slice()) {
+                let shorthand = match (q.as_deref(), p.segs.as_slice()) {
+                    (None, [base, member, ..]) if !p.global && base.args.is_empty() && base.fn_args.is_none() => Some((base.name.as_str(), member.name.as_str())),
+                    (Some(base), [member]) => simple_type(base).map(|name| (name, member.name.as_str())),
+                    _ => None,
+                };
+                if let Some((base, member)) = shorthand && unbounded(g, base) {
+                    let message = format!("associated type `{member}` not found for `{base}` (E0220)");
+                    return Some(crate::wf::at((Some(p.pos), message)));
+                }
+                // E0223 of a where clause such as `where <&'a S>::Item: Foo`. tysyn checks the signature itself.
+                if in_bound && let (Some(q), [seg]) = (q, p.segs.as_slice()) {
                     let concrete = match &**q {
                         PTy::Ref(..) | PTy::Tuple(_) | PTy::Slice(_) | PTy::Array(..) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
                         PTy::Path(None, qp) => qp.segs.last().is_some_and(|s| !s.args.is_empty() || s.fn_args.is_some()),
@@ -3685,33 +3718,33 @@ fn where_qpath_err(item: &Item) -> Option<String> {
                     }
                 }
                 if let Some(q) = q {
-                    if let Some(m) = walk(q) {
+                    if let Some(m) = walk(q, g, in_bound) {
                         return Some(m);
                     }
                 }
-                path_walk(p)
+                path_walk(p, g, in_bound)
             }
-            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i),
-            PTy::Tuple(ts) => ts.iter().find_map(walk),
-            PTy::Fn(ps, r) => ps.iter().find_map(walk).or_else(|| walk(r)),
-            PTy::Dyn(bs) | PTy::Impl(bs) => bounds_walk(bs),
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, g, in_bound),
+            PTy::Tuple(ts) => ts.iter().find_map(|t| walk(t, g, in_bound)),
+            PTy::Fn(ps, r) => ps.iter().find_map(|t| walk(t, g, in_bound)).or_else(|| walk(r, g, in_bound)),
+            PTy::Dyn(bs) | PTy::Impl(bs) => bounds_walk(bs, g, in_bound),
             _ => None,
         }
     }
     // (a path's arguments, its `Fn(..) -> R` sugar's too)
-    fn path_walk(p: &Path) -> Option<String> {
+    fn path_walk(p: &Path, g: &Generics, in_bound: bool) -> Option<String> {
         p.segs.iter().find_map(|sg| {
             sg.args
                 .iter()
                 .find_map(|a| match a {
-                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t),
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => walk(t, g, in_bound),
                     _ => None,
                 })
-                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(walk).or_else(|| r.as_deref().and_then(walk))))
+                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(|t| walk(t, g, in_bound)).or_else(|| r.as_deref().and_then(|t| walk(t, g, in_bound)))))
         })
     }
-    fn bounds_walk(bs: &[Bound]) -> Option<String> {
-        bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_walk(p) } else { None })
+    fn bounds_walk(bs: &[Bound], g: &Generics, in_bound: bool) -> Option<String> {
+        bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_walk(p, g, in_bound) } else { None })
     }
     let g = match &item.kind {
         ItemKind::Fn(fs, _) => &fs.generics,
@@ -3721,8 +3754,15 @@ fn where_qpath_err(item: &Item) -> Option<String> {
     // (the where clauses' types and bounds, and the parameters' bounds: `T: Marker<<&'static S>::Item>`)
     g.preds
         .iter()
-        .find_map(|(t, bs)| walk(t).or_else(|| bounds_walk(bs)))
-        .or_else(|| g.params.iter().find_map(|p| if let GParam::Ty(_, bs, _) = p { bounds_walk(bs) } else { None }))
+        .find_map(|(t, bs)| walk(t, g, true).or_else(|| bounds_walk(bs, g, true)))
+        .or_else(|| g.params.iter().find_map(|p| if let GParam::Ty(_, bs, _) = p { bounds_walk(bs, g, true) } else { None }))
+        .or_else(|| {
+            let ItemKind::Fn(sig, _) = &item.kind else { return None };
+            if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if !has_trait(bs))) {
+                return None;
+            }
+            sig.recv_ty.iter().chain(sig.params.iter().map(|(_, t)| t)).chain(sig.ret.iter()).find_map(|t| walk(t, g, false))
+        })
 }
 
 /// The summary of one item (front.rs's summarize)
@@ -3730,7 +3770,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     if item_elision_err(item) {
         return err("missing lifetime specifier (E0106)");
     }
-    if let Some(m) = where_qpath_err(item) {
+    if let Some(m) = projection_error(item) {
         return err(&m);
     }
     let mut sm = Summary::default();
@@ -4532,8 +4572,14 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
             if matches!(fi.kind, ItemKind::Fn(_, Some(_))) {
                 return Err(format!("{}:1: incorrect function inside `extern` block", fi.line));
             }
+            if matches!(fi.kind, ItemKind::Const(..)) {
+                return Err(format!("{}:1: extern items cannot be `const`", fi.line));
+            }
             return err("only fns and statics are supported in extern blocks");
         };
+        if fs.quals.iter().any(|qualifier| qualifier == "const") {
+            return Err(format!("{}:1: functions in `extern` blocks cannot have `const` qualifier", fi.line));
+        }
         if link_name(&fi.attrs).unwrap_or_else(|| fs.name.clone()).starts_with("__enzyme_") {
             return Err(format!("{}:1: linking to Enzyme intrinsics is experimental", fi.line));
         }

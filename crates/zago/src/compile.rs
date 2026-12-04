@@ -14,7 +14,7 @@ use crate::platform::Target;
 use crate::resolve::{self, Graph, Mode, Node, Opts};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use zust_core::session::{CrateCheck, CrateSpec, Options, Session};
+use zust_core::session::{CrateCheck, CrateSpec, Options, Session, parse_edition};
 
 type R<T> = Result<T, String>;
 
@@ -279,6 +279,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             display: root.display().to_string(),
             root,
             lib: true,
+            edition: None,
             deps: vec![],
             aliases: vec![],
             features: vec![],
@@ -360,6 +361,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 root: stub.clone(),
                 display: stub.display().to_string(),
                 lib: true,
+                edition: None,
                 deps: vec![],
                 aliases: vec![],
                 features: vec![],
@@ -400,6 +402,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             root: lib.path.clone(),
             display: display(&lib.path),
             lib: true,
+            edition: Some(parse_edition(&lib.edition)?),
             deps,
             aliases,
             features: r.nodes[&n].features.iter().cloned().collect(),
@@ -450,6 +453,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 root: b.path.clone(),
                 display: display(&b.path),
                 lib: false,
+                edition: Some(parse_edition(&b.edition)?),
                 deps,
                 aliases,
                 features: r.nodes[&n].features.iter().cloned().collect(),
@@ -548,6 +552,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     root: t.path.clone(),
                     display: display(&t.path),
                     lib: false,
+                    edition: Some(parse_edition(&t.edition)?),
                     deps,
                     aliases,
                     features: r.nodes[&n].features.iter().cloned().collect(),
@@ -707,6 +712,9 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
             Some(e) if *e != c.name => format!(" exe={e}"),
             _ => String::new(),
         };
+        if let Some(edition) = c.edition {
+            e.push_str(&format!(" edition={edition}"));
+        }
         let esc = zust_core::session::ws_escape;
         for (k, v) in &c.cfgs {
             match v {

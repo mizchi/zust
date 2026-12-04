@@ -17,21 +17,21 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-03 16:09 UTC on `5c4c947`: 127 of 273 crates build (50.7% of their downloads); 1005 errors in 113 packages.
+Survey of 2026-12-04 03:30 UTC on `831757f`: 126 of 273 crates build (50.4% of their downloads); 990 errors in 112 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.0% | 3 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.0% | 1 |
-| 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 2.9% | 5 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 6.2% | 3 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 4.1% | 1 |
+| 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 2.0% | 3 |
 | 4 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
-| 5 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.7% | 3 |
-| 6 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.6% | 3 |
-| 7 | build: in `…`: `…` cannot be formatted | none yet | 1.5% | 3 |
+| 5 | build: in `…`: `…` cannot be formatted | none yet | 1.8% | 4 |
+| 6 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.7% | 3 |
+| 7 | prelude: type `Weak` | [#250](https://github.com/mizchi/zust/issues/250) | 1.6% | 3 |
 | 8 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 3 |
-| 9 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.2% | 0 |
-| 10 | prelude: type `DefaultFormatter` | [#250](https://github.com/mizchi/zust/issues/250) | 1.2% | 3 |
-| 11 | macro `…` is not supported | none yet | 1.2% | 0 |
+| 9 | prelude: type `DefaultFormatter` | [#250](https://github.com/mizchi/zust/issues/250) | 1.2% | 3 |
+| 10 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.2% | 0 |
+| 11 | macro `…` is not supported | none yet | 1.1% | 0 |
 | 12 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.9% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
@@ -39,9 +39,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 9.1% | 27 | prelude: type `Weak` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.0% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.0% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#254](https://github.com/mizchi/zust/issues/254) | 2.9% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 6.2% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 4.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T1 | [#254](https://github.com/mizchi/zust/issues/254) | 2.0% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.7% | 1 | parser: syntax zustc does not parse |
 | T1 | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
@@ -52,18 +52,18 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
+| T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.5% | 1 | `**x` through a Deref impl |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.4% | 1 | a generic type's default parameters taken where inference gives them |
-| T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.3% | 1 | `**x` through a Deref impl |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.2% | 1 | a macro call in item position |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
+| T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.0% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.0% | 1 | deref coercion through a program's own `Deref` impl |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 
-No issue yet, the next to file: build: in `…`: `…` cannot be formatted (1.5%); macro `…` is not supported (1.2%); lifetime may not live long enough (`…` must outlive `…`) (0.9%); unsupported raw pointer method `…` (0.8%); cannot find struct `…` for impl (0.8%).
+No issue yet, the next to file: build: in `…`: `…` cannot be formatted (1.8%); macro `…` is not supported (1.1%); lifetime may not live long enough (`…` must outlive `…`) (0.9%); unsupported raw pointer method `…` (0.8%); cannot find struct `…` for impl (0.8%).
 
 <!-- /crate-priorities -->
 

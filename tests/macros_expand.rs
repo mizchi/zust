@@ -44,3 +44,18 @@ fn fast_expand_matches_reference() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(n >= 5, "{n}");
 }
+
+#[test]
+fn eager_concat_counts_toward_the_recursion_limit() {
+    let src = r#"#![recursion_limit = "5"]
+macro_rules! text {
+    () => { "" };
+    ($first:ident $(, $rest:ident)*) => { concat!("", text!($($rest),*)) };
+}
+fn main() { let _ = text!(A, A, A, A, A); }
+"#;
+    for result in [zustc::macros::expand(src), zustc::macros::expand_reference(src)] {
+        let error = result.expect_err("eager macro calls count toward the recursion limit");
+        assert!(error.contains("recursion limit reached"), "{error}");
+    }
+}

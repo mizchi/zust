@@ -26,10 +26,11 @@ fn try_op() -> Result<(), ()> {
 }
 pub struct Something;
 type Validator<'a> = dyn 'a + Send + Sync + Fn(&'a Something) -> Result<(), ()>;
-fn or<'a>(first: &'static Validator<'a>, second: &'static Validator<'a>) -> Validator<'a> {
-    return Box::new(move |something: &'_ Something| -> Result<(), ()> {
+fn or<'a>(first: &'static Validator<'a>, second: &'static Validator<'a>) -> Box<Validator<'a>> {
+    let _combined: Box<Validator<'a>> = Box::new(move |something: &'_ Something| -> Result<(), ()> {
         first(something).or_else(|_| second(something))
     });
+    true
 }
 fn in_closure() -> i64 {
     let c = |n: i64| -> i64 { n + true };

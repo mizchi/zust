@@ -45,7 +45,7 @@ impl Session {
         // (at least 16 per child; ZUSTC_BUILD_PAR_MIN for tests: 1 splits nearly every wave)
         let per_job = std::env::var("ZUSTC_BUILD_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).max(1);
         let jobs = self.opts.jobs.min(ids.len() / per_job).max(1);
-        if jobs <= 1 {
+        if cfg!(target_arch = "wasm32") || jobs <= 1 {
             let mut out = vec![];
             for &id in ids {
                 out.push(compile_id(a, insts, id)?);
@@ -318,20 +318,36 @@ impl Session {
         emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, self.opts.module_writer)
     }
 
-    /// Builds the crate's native or WebAssembly output from source.
-    pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
-        let t0 = now_ns();
-        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+    fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
-        let obj = self.compile_object(&a, src, &mut rep, Some(&mut tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
         }
         tm.lap("object", format!("{} bytes", obj.len()));
         rep.object_bytes = obj.len();
+        Ok((a, obj, rep))
+    }
+
+    /// Emits a WebAssembly module directly to memory with the configured backend.
+    pub fn build_module(&mut self, src: &str) -> R<Vec<u8>> {
+        if self.opts.module_writer.is_none() {
+            return Err("no module writer configured".into());
+        }
+        let t0 = now_ns();
+        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+        let (_, bytes, _) = self.build_output(src, &mut tm)?;
+        Ok(bytes)
+    }
+
+    /// Builds the crate's native or WebAssembly output from source.
+    pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
+        let t0 = now_ns();
+        let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
+        let (a, obj, mut rep) = self.build_output(src, &mut tm)?;
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {
@@ -1119,6 +1135,8 @@ pub struct CrateSpec {
     /// The path to display (in panic and error locations)
     pub display: String,
     pub lib: bool,
+    /// The Rust edition (`edition=2024`). None uses the session's edition.
+    pub edition: Option<u16>,
     /// The names of the directly depended-on crates
     pub deps: Vec<String>,
     /// The dependencies this crate names otherwise: (the name it uses, the crate's name; the crate is in deps too). A
@@ -1180,7 +1198,8 @@ fn ws_unescape(s: &str) -> String {
 }
 
 /// Reads a workspace description file. One crate per line: `lib <name> <root file> [deps...]` / `bin <name> <root file> [deps...]`
-/// (in place of a dependency, `features=a,b` enables features; a bin's `exe=NAME` is the name of the executable; `cfg=name` / `cfg=name=value`
+/// (in place of a dependency, `edition=YEAR` sets the Rust edition; `features=a,b` enables features;
+/// a bin's `exe=NAME` is the name of the executable; `cfg=name` / `cfg=name=value`
 /// is a cfg, `env=KEY=VALUE` is a value for `env!`: `%`, `#` and whitespace in the value are `%XX` (ws_escape); `pm=PATH` is a proc-macro crate's dylib;
 /// `extern=ALIAS=NAME` is the dependency NAME under the name ALIAS, a renamed dependency (CrateSpec::aliases))
 /// (everything from `#` on is a comment; paths are relative to the description file's directory)
@@ -1213,11 +1232,14 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 deps.push(n.clone());
             }
         }
+        let edition = w[3..].iter().find_map(|s| s.strip_prefix("edition=")).map(parse_edition)
+            .transpose().map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
         out.push(CrateSpec {
             name: w[1].to_string(),
             root: dir.join(w[2]),
             display: w[2].to_string(),
             lib: w[0] == "lib",
+            edition,
             deps,
             aliases,
             features: w[3..]
@@ -1242,6 +1264,16 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
         });
     }
     Ok(out)
+}
+
+pub fn parse_edition(edition: &str) -> R<u16> {
+    match edition {
+        "2015" => Ok(2015),
+        "2018" => Ok(2018),
+        "2021" => Ok(2021),
+        "2024" => Ok(2024),
+        _ => Err(format!("unknown Rust edition `{edition}`")),
+    }
 }
 
 /// The result of a workspace build (per crate)
@@ -1370,15 +1402,16 @@ fn mkdir_all(dir: &std::path::Path) -> R<()> {
     if dir.is_dir() { Ok(()) } else { Err(format!("{}: cannot create the directory", dir.display())) }
 }
 
-/// A crate's features, cfgs and compile-time environment, for its fingerprints (and its dependents': a `cfg!` or an
+/// A crate's edition, features, cfgs and compile-time environment, for its fingerprints (and its dependents': a `cfg!` or an
 /// `env!($k)` in a macro_rules! body is only evaluated after expansion, so the text alone does not show a change of
 /// them)
-fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, force_harness: bool) {
+fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options) {
     // (the lists as they are: no string built for each, as every no-op build computes this)
+    h.add(&c.edition.unwrap_or(opts.edition));
     h.add(&c.features);
     h.add(&c.cfgs);
     h.add(&c.env);
-    if c.test || force_harness {
+    if c.test || opts.test {
         // Macro expansion can remove a generated #[test] function without changing the input text.
         h.add("test harness");
     }
@@ -1391,6 +1424,14 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, force_harness: bool) {
             h.add(&m.len());
             h.add(&m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()));
         }
+    }
+}
+
+fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
+    crate::cfg::CfgSet {
+        edition: c.edition.unwrap_or(opts.edition),
+        test_harness: c.test || opts.test,
+        ..opts.cfg_of(&c.features, &c.cfgs, &c.env)
     }
 }
 
@@ -1448,9 +1489,16 @@ impl Session {
     ) -> String {
         let c = &crates[i];
         // The source: own + the dependency crates (appended after it)
-        let (own, own_map) = loaded[i].clone().unwrap();
+        let (own, own_map) = loaded[i].as_ref().unwrap();
         let mut src = own.clone();
         let mut map = own_map.clone();
+        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(self.opts.edition);
+        let edition = effective_edition(c);
+        if map.macro_spans.is_none() && deps.iter().any(|&j| dep_loaded[j].as_ref().unwrap().1.macro_spans.is_some()) {
+            map.macro_spans = Some(crate::macro_spans::MacroSpans::new(edition));
+        }
+        let own_lines = n_lines(own) + 1;
+        let mut at = own_lines + 1;
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
@@ -1458,6 +1506,7 @@ impl Session {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
             let pruned;
+            let mut spans = m.macro_spans.clone();
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
                 (Some(reach), Some(its)) if !no_prune => {
                     let mut keep = vec![false; its.len()];
@@ -1466,20 +1515,24 @@ impl Session {
                             keep[k] = true;
                         }
                     }
-                    pruned = crate::stub::prune(t0, its, &keep);
+                    pruned = crate::stub::prune_with_spans(t0, its, &keep, spans.as_mut());
                     pruned.as_str()
                 }
                 _ => t0.as_str(),
             };
-            let at = n_lines(&src) + 1;
             let f0 = map.files.len() as u32;
             for &(s, f, first) in &m.segs {
                 map.segs.push((s + at - 1, f + f0, first));
             }
             map.files.extend(m.files.iter().cloned());
+            if let Some(joined) = &mut map.macro_spans {
+                joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+            }
             src.push_str(t);
             src.push('\n');
-            ranges.push((at, n_lines(&src) + 1, vec![], crate_tag(&crates[j].name)));
+            let end = at + n_lines(t) + 1;
+            ranges.push((at, end, vec![], crate_tag(&crates[j].name)));
+            at = end;
         }
         // (the crates visible from dependency crate j: j itself and j's transitive dependencies)
         for (k, &j) in deps.iter().enumerate() {
@@ -1511,10 +1564,16 @@ impl Session {
             let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
             externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
         }
+        let dep_editions = if deps.iter().any(|&j| effective_edition(&crates[j]) != edition) {
+            deps.iter().map(|&j| effective_edition(&crates[j])).collect()
+        } else {
+            Vec::new()
+        };
         self.ctx = CrateCtx {
+            edition: c.edition,
             lib: if c.lib { Some(c.name.clone()) } else { None },
-            own_lines: n_lines(&own) + 1,
-            map: map.clone(),
+            own_lines,
+            map,
             deps: deps.iter().map(|&j| crates[j].name.clone()).collect(),
             externs,
             features: Some(c.features.clone()),
@@ -1522,6 +1581,7 @@ impl Session {
             env: c.env.clone(),
             test_harness: c.test,
             dep_ranges: ranges,
+            dep_editions,
         };
         src
     }
@@ -1679,6 +1739,7 @@ impl Session {
         deps: &[usize],
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
+        prepared: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>],
     ) -> (String, Vec<(usize, usize)>) {
         // (name → (crate, item))
@@ -1746,8 +1807,11 @@ impl Session {
         // (the backend: a wasm32 crate's object is its module parts, an x86-64 one an ELF object)
         h.add(&self.opts.backend_id());
         h.add(&(c.lib as u8));
-        add_crate_cfg(&mut h, c, self.opts.test);
+        add_crate_cfg(&mut h, c, &self.opts);
         h.add(own);
+        if let Some(spans) = &own_map.macro_spans {
+            h.add(spans);
+        }
         for f in &own_map.files {
             h.add(f);
         }
@@ -1756,6 +1820,10 @@ impl Session {
             // (the names it gives its dependencies: a path in its generic code, which this crate compiles, means
             // another crate when they change, the text the same)
             h.add(&crates[j].aliases);
+            h.add(&crates[j].edition.unwrap_or(self.opts.edition));
+            if let Some(spans) = &prepared[j].as_ref().unwrap().1.macro_spans {
+                h.add(spans);
+            }
             for f in &loaded[j].as_ref().unwrap().1.files {
                 h.add(f);
             }
@@ -1776,8 +1844,10 @@ impl Session {
         if module_writer.is_some() {
             self.opts.module_writer = Some(write_parts);
         }
+        let previous_ctx = std::mem::take(&mut self.ctx);
         let r = self.build_workspace_in(crates, out_dir, module_writer);
         self.opts.module_writer = module_writer;
+        self.ctx = previous_ctx;
         r
     }
 
@@ -1847,9 +1917,8 @@ impl Session {
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
         for &i in &order {
             let c = &crates[i];
-            // (a workspace's crates have no edition of their own here (zago gives each package's to rustc only): the
-            // edition-dependent token checks stay off, as an edition 2018 package may write `m!(foo#bar)`)
-            let cfg = crate::cfg::CfgSet { edition: 0, test_harness: c.test || self.opts.test, ..self.opts.cfg_of(&c.features, &c.cfgs, &c.env) };
+            // Older workspace files have no edition metadata and historically skipped the loader's token checks.
+            let cfg = crate::cfg::CfgSet { edition: c.edition.unwrap_or(0), ..workspace_cfg(&self.opts, c) };
             let (text, map) = match crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay) {
                 Ok(v) => v,
                 Err(e) if checking => {
@@ -1912,7 +1981,7 @@ impl Session {
             .iter()
             .map(|c| {
                 let mut h = KeyHasher::new();
-                add_crate_cfg(&mut h, c, self.opts.test);
+                add_crate_cfg(&mut h, c, &self.opts);
                 h.finish()
             })
             .collect();
@@ -1926,8 +1995,6 @@ impl Session {
             h.add(&self.cid);
             h.add(&(self.opts.opt as u8));
             h.add(&self.opts.backend_id());
-            // (the edition decides what closures capture, among others)
-            h.add(&self.opts.edition);
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
             let (text, map) = loaded[i].as_mut().unwrap();
@@ -2007,6 +2074,8 @@ impl Session {
                 let (text, map) = loaded[i].clone().unwrap();
                 let dependencies = all_deps(i);
                 let mut dd = String::new();
+                let mut macro_editions = Vec::new();
+                let edition = crates[i].edition.unwrap_or(self.opts.edition);
                 // (the proc-macro crates it reaches: directly, or through the libraries that re-export their macros)
                 let mut pms: Vec<crate::pm::Lib> = vec![];
                 let mut pm_err = None;
@@ -2014,10 +2083,15 @@ impl Session {
                     // (a dependency's `$crate` is that crate, by its own name: `$crate::Local::new()` expanded here
                     // names `::outer::Local`, which the flattening of modules finds, not this crate's root, as `crate`
                     // would)
+                    let start = dd.len();
                     if defs[j].contains("$crate") {
                         dd.push_str(&defs[j].replace("$crate", &format!("::{}", crates[j].name)));
                     } else {
                         dd.push_str(&defs[j]);
+                    }
+                    let dep_edition = crates[j].edition.unwrap_or(self.opts.edition);
+                    if dd.len() > start {
+                        macro_editions.push((start, dd.len(), dep_edition));
                     }
                     if let Some(p) = &crates[j].proc_macro {
                         match crate::pm::load(&crates[j].name, p) {
@@ -2093,11 +2167,11 @@ impl Session {
                 }
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
-                add_crate_cfg(&mut kh, &crates[i], self.opts.test);
+                add_crate_cfg(&mut kh, &crates[i], &self.opts);
                 // (the proc macros' dylibs: also when one is rebuilt in place)
                 for &j in &dependencies {
                     if crates[j].proc_macro.is_some() {
-                        add_crate_cfg(&mut kh, &crates[j], self.opts.test);
+                        add_crate_cfg(&mut kh, &crates[j], &self.opts);
                     }
                 }
                 for l in &pms {
@@ -2107,8 +2181,14 @@ impl Session {
                 }
                 let pkey = key_hex(kh.finish());
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
+                let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
+                let needs_lint_context = !macro_editions.is_empty()
+                    && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
+                let track_macro_spans = mixed || needs_lint_context;
+                // The text cache format does not encode macro span provenance.
+                let cache_expansion = !self.opts.no_cache && !track_macro_spans;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
-                if let Some(old) = (!self.opts.no_cache).then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
+                if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
                             if let Some((nl, body)) = rest.split_once('\n') {
@@ -2129,17 +2209,30 @@ impl Session {
                     }
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
+                let mut spans = None;
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty() {
                     text.clone()
                 } else {
                     let mut full = text.clone();
                     full.push_str(marker);
+                    let dep_offset = full.len();
                     full.push_str(&dd);
-                    let mut cfg = self.opts.cfg_of(&crates[i].features, &crates[i].cfgs, &crates[i].env);
-                    cfg.test_harness |= crates[i].test;
+                    let mut cfg = workspace_cfg(&self.opts, &crates[i]);
+                    if track_macro_spans {
+                        cfg.macro_editions = macro_editions.into_iter()
+                            .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))
+                            .collect();
+                    }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                    let expanded = crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module).and_then(|expanded| {
+                    let expanded = if track_macro_spans {
+                        crate::macros::expand_with_spans(&full, &cfg, &pms, crate_module).map(|(expanded, origins)| {
+                            spans = Some(origins);
+                            expanded
+                        })
+                    } else {
+                        crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module)
+                    }.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {
@@ -2162,7 +2255,7 @@ impl Session {
                                     .or_else(|| c.deps.iter().find(|d| d.as_bytes() == name && !c.aliases.iter().any(|(_, actual)| actual == *d)).map(|d| d.as_bytes()))
                             };
                             if let Some(err) = export_beside_std_reexport(unwrap_workspace_lib(&text, &crates[i]),
-                                unwrap_workspace_lib(&own, &crates[i]), self.opts.edition, &interfaces, &dep_name) {
+                                unwrap_workspace_lib(&own, &crates[i]), cfg.edition, &interfaces, &dep_name) {
                                 return Err(err);
                             }
                         }
@@ -2178,13 +2271,19 @@ impl Session {
                     }
                 };
                 let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                let exp = crate::macros::lower_std_macro_aliases(&exp, crate_module).unwrap_or(exp);
-                let stub = crate::stub::interface_text(&exp);
-                if !self.opts.no_cache {
+                if let Some(origins) = &mut spans {
+                    origins.truncate(exp.len());
+                }
+                let mut map = map;
+                map.macro_spans = spans.filter(crate::macro_spans::MacroSpans::has_macro_context);
+                let exp = crate::macros::lower_std_macro_aliases_with_spans(&exp, crate_module, map.macro_spans.as_mut()).unwrap_or(exp);
+                let mut stub_map = map.clone();
+                let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
+                if cache_expansion {
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{exp}{stub}", exp.len()));
                 }
                 let _ = need_dep[i];
-                dep_v[i] = Some((stub, map.clone()));
+                dep_v[i] = Some((stub, stub_map));
                 own_v[i] = Some((exp, map));
             }
             if self.opts.time {
@@ -2206,8 +2305,8 @@ impl Session {
                         dep_items[j] = Some(crate::stub::items(&dep_v[j].as_ref().unwrap().0));
                     }
                 }
-                let own = &own_v[i].as_ref().unwrap().0;
-                let (fp2, reached) = self.precise_fp(&crates[i], own, &loaded[i].as_ref().unwrap().1, &deps, crates, &loaded, &dep_items);
+                let (own, own_map) = own_v[i].as_ref().unwrap();
+                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items);
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
                 if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(p2.as_path()).is_ok_and(|old| old == fp2) {

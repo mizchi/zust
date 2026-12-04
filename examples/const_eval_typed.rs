@@ -74,8 +74,18 @@ const I128_MIN_OK: usize = {
     let m = i128::MIN;
     (m == i128::MIN) as usize + 1
 };
+static F32_EQUAL: bool = 16_777_216f32 == 16_777_217.0;
+static F64_DISTINCT: bool = 16_777_216f64 != 16_777_217.0;
+static F64_ORDERED: bool = 1.0f64 > (-2.0);
+const RAW_LAYOUT_SIZE: usize = unsafe { core::mem::size_of_val_raw(0x100 as *const u32) };
+const RAW_LAYOUT_ALIGN: usize = unsafe { core::mem::align_of_val_raw(0x100 as *const u16) };
+const RAW_LAYOUT_SLICE: usize = unsafe {
+    core::mem::size_of_val_raw(core::ptr::slice_from_raw_parts(0 as *const u16, 3))
+};
 
 fn main() {
+    assert!(F32_EQUAL && F64_DISTINCT && F64_ORDERED);
+    assert_eq!((RAW_LAYOUT_SIZE, RAW_LAYOUT_ALIGN, RAW_LAYOUT_SLICE), (4, 2, 6));
     println!("{}", std::mem::size_of::<[u8; M as usize]>());
     println!("{}", std::mem::size_of::<[u8; SH as usize]>());
     println!("{}", std::mem::size_of::<[u8; NOT_U8]>());

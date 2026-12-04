@@ -8,6 +8,10 @@ use crate::lexer::tokenize;
 
 /// The rewritten source (None if there is nothing to rewrite)
 pub fn qualify_outputs(src: &str) -> Option<String> {
+    qualify_outputs_with_spans(src, None)
+}
+
+pub(crate) fn qualify_outputs_with_spans(src: &str, spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
     if !src.contains("SliceIndex") {
         return None;
     }
@@ -117,6 +121,7 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
     repl.sort_by_key(|r| r.0);
     let mut out = String::with_capacity(src.len() + repl.len() * 32);
     let mut at = 0;
+    let mut edits = Vec::new();
     for (a, b, t) in repl {
         if a < at {
             continue;
@@ -124,8 +129,14 @@ pub fn qualify_outputs(src: &str) -> Option<String> {
         out.push_str(&src[at..a]);
         out.push_str(&t);
         at = b;
+        if spans.is_some() {
+            edits.push((a, b, t.len()));
+        }
     }
     out.push_str(&src[at..]);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
     Some(out)
 }
 

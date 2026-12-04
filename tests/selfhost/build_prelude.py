@@ -25,6 +25,9 @@ use std::hash::{Hash, Hasher};
 mod fxhash {
 """ + fx + """}
 
+mod macro_spans {
+""" + open("crates/syntax/src/macro_spans.rs").read() + """}
+
 mod lexer {
 """ + lexer + """}
 

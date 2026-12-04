@@ -361,6 +361,15 @@ impl Solver<'_> {
         self.int_lit[elem] || self.float_lit[elem] || self.resolve(generic_elem).is_some()
     }
 
+    // A numeric value in a Box keeps its type when the Box is coerced to a trait object.
+    fn box_literal_unsizes_to_dyn(&mut self, x: u32, y: u32) -> bool {
+        let x = self.find(x) as usize;
+        let y = self.find(y) as usize;
+        let is_literal = |v: usize| self.shape[v].is_none() && (self.int_lit[v] || self.float_lit[v]);
+        let is_dyn = |v: usize| matches!(self.shape[v], Some(Shape::Known(Ty::Dyn(_))));
+        is_literal(x) && is_dyn(y) || is_literal(y) && is_dyn(x)
+    }
+
     pub fn unify(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
         if a == b {
@@ -540,6 +549,7 @@ impl Solver<'_> {
             // a field `*const T`, allocator-api2's `Vec::into_iter`, then `NonNull::new_unchecked(begin)`): their
             // pointees are one)
             (Some(Shape::Ptr(m1, x)), Some(Shape::Ptr(m2, y))) if m1 != m2 => self.unify(x, y),
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_literal_unsizes_to_dyn(x, y) => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {

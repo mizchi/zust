@@ -5,6 +5,7 @@ main parses each file in its arguments and prints the number of nodes, the item 
 
 parse = open("crates/syntax/src/parse.rs").read()
 deps = "".join(f"mod {name} {{\n" + open(path).read() + "}\n\n" for name, path in [
+    ("macro_spans", "crates/syntax/src/macro_spans.rs"),
     ("regions", "crates/syntax/src/regions.rs"), ("types", "crates/syntax/src/types.rs"),
     ("ast_closure", "crates/syntax/src/ast_closure.rs"), ("fxhash", "crates/base/src/fxhash.rs")])
 print("""// 自動生成: tests/selfhost/build_parse.py (zustc の crates/syntax/src/parse.rs をそのまま含む)
