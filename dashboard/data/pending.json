@@ -1,1 +1,1 @@
-[{"pr": 806, "title": "tokio's dependencies: bytes and signal-hook-registry check clean (VecDeque::drain, inferred pointer casts, reference impl receivers, Arc<dyn Fn> calls, cfg_attr paths)", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "566a9f92", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[]
