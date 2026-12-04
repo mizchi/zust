@@ -2966,6 +2966,16 @@ impl Cx<'_> {
                 }
                 break (a, o, sid, c);
             }
+            // ExactSizeIterator is in the Rust prelude. For an inclusive range the
+            // concrete element type is enough to select its len without loading
+            // every range and iterator implementation for ordinary len calls.
+            if name == "len" && margs.is_empty() && gargs.is_empty()
+                && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m != &name || tr == "ExactSizeIterator")
+                && let Some(elem) = self.prog.exact_inclusive_range_elem(sid)
+            {
+                self.bk_acc(recv, borrowck::Acc::Read);
+                return self.inclusive_range_len(a, o, sid, elem);
+            }
             let sd = &self.prog.structs[sid as usize];
             let gens = sd.args.clone();
             let base = sd.name.split('<').next().unwrap_or("").to_string();
@@ -3614,6 +3624,28 @@ impl Cx<'_> {
     }
 
     /// The method `name` a placeholder's bounds' traits declare (Program::placeholder)
+    fn inclusive_range_len(&mut self, data: Value, offset: i32, sid: u32, elem: Ty) -> R<V> {
+        let read_field = |cx: &mut Self, field| {
+            let (ty, field_offset) = cx.prog.field(sid, field).unwrap();
+            cx.b.ins().load(clif_ty(ty).unwrap(), mf(), data, offset + field_offset as i32)
+        };
+        let start = read_field(self, "start");
+        let end = read_field(self, "end");
+        let done = read_field(self, "done");
+        let extend = |cx: &mut Self, value| {
+            if elem.signed() { cx.b.ins().sextend(types::I64, value) } else { cx.b.ins().uextend(types::I64, value) }
+        };
+        let start = extend(self, start);
+        let end = extend(self, end);
+        let reversed = self.b.ins().icmp(IntCC::SignedGreaterThan, start, end);
+        let empty = self.b.ins().bor(done, reversed);
+        let distance = self.b.ins().isub(end, start);
+        let len = self.b.ins().iadd_imm_s(distance, 1);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let size = self.b.ins().select(empty, zero, len);
+        Ok((Some(size), Ty::Usize))
+    }
+
     pub(crate) fn placeholder_method(&self, sid: u32, name: &str) -> Option<u32> {
         if !self.prog.is_placeholder(sid) {
             return None;
