@@ -6869,11 +6869,6 @@ fn __exr_print<G>(s: &String) {
 // --- 標準入出力 (libc の stdio: print! と同じ putchar のバッファを通す) ---
 
 unsafe extern "C" {
-    #[link_name = "getchar"]
-    fn __exr_getchar() -> i32;
-}
-
-unsafe extern "C" {
     #[link_name = "fflush"]
     fn __exr_fflush(f: *mut u8) -> i32;
 }
@@ -10865,21 +10860,90 @@ impl CommandExt for Command {
     }
 }
 
-// 1 行 (改行まで。改行も入れる) を buf の後ろに足す。読んだバイト数 (0 なら終わり)
-fn __exr_read_line<G>(buf: &mut String) -> usize {
-    let mut n = 0;
-    loop {
-        let c = unsafe { __exr_getchar() };
-        if c < 0 {
-            break;
+// Keep bytes read ahead by a line operation available to the next byte read.
+struct __ExrStdinBuffer {
+    bytes: [u8; 8192],
+    start: usize,
+    end: usize,
+}
+
+static mut __EXR_STDIN_BUFFER: __ExrStdinBuffer = __ExrStdinBuffer { bytes: [0; 8192], start: 0, end: 0 };
+static mut __EXR_STDIN_LOCK: u32 = 0;
+
+impl __ExrStdinBuffer {
+    fn fill(&mut self) -> Result<(), IoError> {
+        if self.start != self.end {
+            return Ok(());
         }
-        buf.vec.push(c as u8);
-        n += 1;
-        if c == 10 {
-            break;
+        loop {
+            let n = unsafe { __exr_read(0, self.bytes.as_mut_ptr(), self.bytes.len()) };
+            if n >= 0 {
+                self.start = 0;
+                self.end = n as usize;
+                return Ok(());
+            }
+            let error = IoError::last_os_error();
+            if error.code != 4 {
+                return Err(error);
+            }
         }
     }
-    n
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.fill()?;
+        let count = core::cmp::min(buf.len(), self.end - self.start);
+        unsafe { __exr_memcpy(buf.as_mut_ptr(), self.bytes.as_ptr().add(self.start), count); }
+        self.start += count;
+        Ok(count)
+    }
+
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, IoError> {
+        let original_len = buf.vec.len;
+        let status = loop {
+            if let Err(error) = self.fill() {
+                break Err(error);
+            }
+            if self.start == self.end {
+                break Ok(());
+            }
+            let from = self.start;
+            let mut newline = false;
+            while self.start < self.end {
+                let byte = self.bytes[self.start];
+                self.start += 1;
+                if byte == b'\n' {
+                    newline = true;
+                    break;
+                }
+            }
+            buf.vec.__extend_copy(&self.bytes[from..self.start]);
+            if newline {
+                break Ok(());
+            }
+        };
+        if __exr_utf8_check::<()>(&buf.vec[original_len..]).is_err() {
+            buf.vec.truncate(original_len);
+            status?;
+            return Err(IoError { code: -1, os: false, cx: 0 });
+        }
+        status?;
+        Ok(buf.vec.len - original_len)
+    }
+}
+
+fn __exr_stdin_buffer() -> *mut __ExrStdinBuffer {
+    &raw mut __EXR_STDIN_BUFFER
+}
+
+fn __exr_read_line<G>(buf: &mut String) -> Result<usize, IoError> {
+    let lock = &raw mut __EXR_STDIN_LOCK;
+    __exr_lock(lock);
+    let result = unsafe { (*__exr_stdin_buffer()).read_line(buf) };
+    __exr_unlock(lock);
+    result
 }
 
 pub struct Stdin {
@@ -10896,18 +10960,10 @@ pub fn __core_stdin() -> Stdin {
 
 impl Stdin {
     pub fn read_line(&self, buf: &mut String) -> Result<usize, IoError> {
-        Ok(__exr_read_line::<()>(buf))
+        __exr_read_line::<()>(buf)
     }
     pub fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> {
-        let mut n = 0;
-        loop {
-            let k = __exr_read_line::<()>(buf);
-            if k == 0 {
-                break;
-            }
-            n += k;
-        }
-        Ok(n)
+        __exr_read_to_string(self, buf)
     }
     pub fn lock(&self) -> StdinLock {
         StdinLock { _x: 0 }
@@ -10917,9 +10973,19 @@ impl Stdin {
     }
 }
 
+impl Read for Stdin {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let lock = &raw mut __EXR_STDIN_LOCK;
+        __exr_lock(lock);
+        let result = unsafe { (*__exr_stdin_buffer()).read(buf) };
+        __exr_unlock(lock);
+        result
+    }
+}
+
 impl StdinLock {
     pub fn read_line(&mut self, buf: &mut String) -> Result<usize, IoError> {
-        Ok(__exr_read_line::<()>(buf))
+        __exr_read_line::<()>(buf)
     }
     pub fn lines(self) -> StdinLines {
         StdinLines { _x: 0 }
@@ -10934,8 +11000,10 @@ impl Iterator for StdinLines {
     type Item = Result<String, IoError>;
     fn next(&mut self) -> Option<Result<String, IoError>> {
         let mut s = String::new();
-        if __exr_read_line::<()>(&mut s) == 0 {
-            return None;
+        match __exr_read_line::<()>(&mut s) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error) => return Some(Err(error)),
         }
         // 末尾の \n / \r\n は落とす
         if s.vec.len > 0 && s.vec[s.vec.len - 1] == 10 {
@@ -25391,6 +25459,11 @@ pub fn __core_temp_dir() -> PathBuf {
 unsafe extern "C" {
     #[link_name = "getcwd"]
     fn __exr_getcwd(buf: *mut u8, size: usize) -> *mut u8;
+}
+
+// Linux exposes the running executable through this procfs link.
+pub fn __core_current_exe() -> Result<PathBuf, IoError> {
+    __exr_fs_read_link("/proc/self/exe")
 }
 
 // `env::current_dir()`: getcwd(3), into a buffer that grows while the path does not fit (ERANGE)

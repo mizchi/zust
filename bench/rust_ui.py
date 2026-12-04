@@ -268,7 +268,9 @@ def run_one_inner(path, kind, tmp):
         if kind == "build-pass":
             return "pass", ""
         ds = directives(text)
-        p = subprocess.run([*LIMIT, exe, *run_flags(ds)], capture_output=True, timeout=20, cwd=tmp)
+        with tempfile.TemporaryDirectory(dir=tmp) as run_tmp:
+            env = dict(os.environ, RUST_TEST_TMPDIR=os.path.abspath(run_tmp))
+            p = subprocess.run([*LIMIT, exe, *run_flags(ds)], capture_output=True, timeout=20, cwd=tmp, env=env)
         if p.returncode != 0:
             return "fail", run_failure(p)
         want = os.path.join(os.path.dirname(path), name + ".run.stdout")
