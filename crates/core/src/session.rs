@@ -6267,8 +6267,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             // (`link(name = "m", kind = "static")`: a kind rustc knows)
             "link" => form == '(' && !inner.is_empty() && !inner.contains("cfg()") && link_kinds_ok(inner) && link_name_msg(inner).is_none(),
             "allow" | "warn" | "deny" | "forbid" | "expect" => form == '(',
-            // (E0777: `derive("Clone")`, a literal for a trait)
-            "derive" => form != '(' || !attr_entries(inner).iter().any(|e| e.trim_start().starts_with(['"', '\'']) || e.trim_start().starts_with(|c: char| c.is_ascii_digit())),
+            "derive" => form == '(' && attr_entries(inner).iter().all(|entry| {
+                !entry.starts_with(['"', '\''])
+                    && !entry.starts_with(|c: char| c.is_ascii_digit())
+                    && !entry.contains(['(', '='])
+            }),
             "macro_use" => form == ' ' || (form == '(' && idents(inner)),
             "cfg" => form == '(' && attr_entries(inner).len() == 1 && cfg_pred(inner),
             "cfg_attr" => form == '(' && inner.contains(',') && attr_entries(inner).first().is_some_and(|p| cfg_pred(p)),
@@ -6318,6 +6321,22 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 attr_entries(list).iter().find_map(|e| e.split_once('=').and_then(|(_, v)| crate::cfg::attr_value(v).err()))
             }
         });
+        if matches!(name, "allow" | "warn" | "deny" | "forbid" | "expect") && input.starts_with(['{', '[']) {
+            return format!("{line}:1: wrong meta list delimiters");
+        }
+        if name == "derive" {
+            let input = crate::cfg::blank_comments(input);
+            if let Some(arguments) = input.trim().strip_prefix('(').and_then(|text| text.strip_suffix(')')) {
+                for entry in attr_entries(arguments) {
+                    if entry.starts_with(['"', '\'']) || entry.starts_with(|c: char| c.is_ascii_digit()) {
+                        break;
+                    }
+                    let Some(index) = entry.find(['(', '=']) else { continue };
+                    let kind = if entry.as_bytes()[index] == b'(' { "arguments" } else { "values" };
+                    return format!("{line}:1: traits in `#[derive(...)]` don't accept {kind}");
+                }
+            }
+        }
         // (E0454 / E0459 / E0648: a link's or an export's name)
         if let Some(m) = attr_name_msg(name, input) {
             return format!("{line}:1: {m}");
@@ -6600,7 +6619,9 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                     }
                 }
             }
-            if (0..3).any(|k| word(k) == "enum") {
+            if (0..3).any(|k| word(k) == "enum")
+                || text.contains("derive") && (0..3).any(|k| matches!(word(k), "struct" | "union"))
+            {
                 return text.contains('#').then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
             }
             let (mut sig_end, mut hash) = (text.len(), false);
@@ -6941,26 +6962,30 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
     while t(k) == b"#" && t(k + 1) == b"[" {
         k = matching(k + 1)? + 1;
     }
-    // (the keyword: `enum` or `fn`, past visibility and qualifiers)
+    // Find the declaration after its visibility and qualifiers.
     let kw = loop {
         match t(k) {
             b"pub" if t(k + 1) == b"(" => k = matching(k + 1)? + 1,
             b"pub" | b"const" | b"async" | b"unsafe" | b"default" | b"safe" => k += 1,
             b"extern" if toks.get(k + 1).is_some_and(|x| x.0 == 2) => k += 2,
             b"extern" => k += 1,
-            b"enum" | b"fn" if is_id(k + 1) => break t(k),
+            b"enum" | b"struct" | b"union" | b"fn" if is_id(k + 1) => break t(k),
             _ => return None,
         }
     };
-    // (the body of an enum, the parameters of a fn: past the name and the generics)
-    let open = if kw == b"enum" { b"{".as_slice() } else { b"(".as_slice() };
+    // Find the body or the parameter list after the name and generics.
+    let opens = |token: &[u8]| match kw {
+        b"fn" => token == b"(",
+        b"struct" => matches!(token, b"{" | b"("),
+        _ => token == b"{",
+    };
     let mut j = k + 2;
     let mut angle = 0i32;
     while j < n {
         match t(j) {
             b"<" => angle += 1,
             b">" if t(j - 1) != b"-" => angle -= 1,
-            x if angle == 0 && x == open => break,
+            x if angle == 0 && opens(x) => break,
             b"(" | b"[" | b"{" => j = matching(j)?,
             b";" => return None,
             _ => {}
@@ -6984,7 +7009,11 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
             }
             let name = String::from_utf8_lossy(t(ident)).into_owned();
             let at = toks[k].1;
-            if kw == b"enum" {
+            if matches!(kw, b"struct" | b"union") {
+                if name == "derive" {
+                    return Some((at, "expected non-macro attribute, found attribute macro `derive`".to_owned()));
+                }
+            } else if kw == b"enum" {
                 let hint = (name == "repr" && t(ident + 1) == b"(").then(|| matching(ident + 1)).flatten();
                 let hint = hint.map(|c| (ident + 2..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
                 let shown = match &hint {
