@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796427732841,
+  "lastUpdate": 1796427737613,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -177088,6 +177088,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 231.566,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9b97c5a2c66e525d19e2d829af0d82a8967306b2",
+          "message": "Return aligned dangling pointers from empty Vec accessors (#860)",
+          "timestamp": "2026-12-05T08:30:14+09:00",
+          "tree_id": "a3a9dbb4a4324de18ed1d9a1df2be39799237871",
+          "url": "https://github.com/mizchi/zust/commit/9b97c5a2c66e525d19e2d829af0d82a8967306b2"
+        },
+        "date": 1796427736887,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.451,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.263,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.116,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 23.802,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.991,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.49,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.472,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 337.485,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 230.883,
             "unit": "MiB"
           }
         ]
