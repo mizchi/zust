@@ -52,14 +52,14 @@ a compiler writes for a call or a PC-relative address. Cranelift's output needs 
   the address register (a conservative test).
 - A `%pcrel_lo` relocation (riscv64), which names the label of its `auipc`, gets a local symbol at that label.
 - zustc's names for its own functions (`\u{1}f99`) become `zust_f99`: an assembler reads `f99` as a register.
-- A function's name is found in zustc's x86-64 object: the one symbol whose bytes are the code the backend
-  returned, except at relocations. Functions with the same code (two `drop_in_place`s) are left out.
+- A function's name comes from zustc's x86-64 object: the spike appends an eight-byte NOP to each x86-64 function,
+  whose displacement is the index of the recording, so each symbol names exactly one recording.
 
 ## Assumptions
 
-- A zustc function that is called right before `__zust_trap` (zustc reports the panic, then traps) is given the
-  contract "does not return" (`where false` on exit), as NoCompiler's Rust frontend assumes of rustc's `noreturn`
-  panics. That is not checked. Any other callee has no contract, so its call is rejected.
+- When every reference to a panic reporter is a call immediately followed by the trap sequence, the spike checks
+  the reporter and trap as a single non-returning operation. The reporter's implementation is outside the checked
+  code. NoCompiler rejects other calls without a contract.
 - zustc passes `&[T]` as the address of its (pointer, length) pair. The contracts borrow that pair with its words as
   fields: `σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro`.
 - The result is about the AArch64 / RV64 code. The x86-64 code zustc ships is made from the same minclif recording by

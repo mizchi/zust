@@ -7,10 +7,9 @@ For each `expect NAME VERDICT`: `safe skeleton` writes the function as text, the
 of the contracts file are added as `#:` lines, and `safe check` gives the verdict. A checked function's text is
 then tied to the object's bytes with `safe verify-text`.
 
-Callees: a call to a zustc function followed by the call of `__zust_trap` (nops between) is a panic path (zustc
-reports the panic, then traps), so that callee gets the contract `where false` on exit (it ends the path), as NoCompiler's
-Rust frontend assumes of rustc's `noreturn` panics. This is an assumption, not checked. Any other call has no
-contract, so NoCompiler rejects it (`call-sig`).
+A panic reporter gets a `where false` exit contract when every reference to it in the function is a call followed
+by the call of `__zust_trap` (nops between). The contract treats the reporter and the following trap as a single
+non-returning operation. NoCompiler rejects calls without contracts (`call-sig`).
 """
 import re, subprocess, sys
 
@@ -52,7 +51,16 @@ def panic_callees(lines, target):
     ins = [l.split(comment)[0].strip() for l in lines]
     ins = [l for l in ins if l and not l.endswith(":") and not l.startswith(".") and not re.fullmatch(nop, l)]
     callee = lambda l: (m := re.fullmatch(call, l)) and (m.group(1) or m.group(m.lastindex))
-    return sorted({callee(a) for a, b in zip(ins, ins[1:]) if (callee(a) or "").startswith("zust_") and callee(b) == "__zust_trap"})
+    panic_sites = {}
+    for index, (a, b) in enumerate(zip(ins, ins[1:])):
+        if (callee(a) or "").startswith("zust_") and callee(b) == "__zust_trap":
+            panic_sites.setdefault(callee(a), set()).add(index)
+    callers = []
+    for name, sites in panic_sites.items():
+        reference = re.compile(rf"\b{re.escape(name)}\b")
+        if all(index in sites for index, instruction in enumerate(ins) if reference.search(instruction)):
+            callers.append(name)
+    return sorted(callers)
 
 
 def run(*args):

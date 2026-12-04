@@ -20,8 +20,8 @@ changed.
   and the `blr`, so the `blr` is looked for in the next instructions, as long as none of them has a register field
   that could be the address register.
 - The function names: the first version matched a function's x86-64 code to an `x86.o` symbol allowing 8 differing
-  bytes, and so took `sum_raw_oob` for `sum_raw` (their code differs in one byte). A match now needs every byte
-  equal except at relocations, and code shared by two symbols is left out.
+  bytes, and so took `sum_raw_oob` for `sum_raw` (their code differs in one byte). Now each x86-64 function ends
+  in an eight-byte NOP whose displacement is the index of its recording, so a symbol names exactly one recording.
 
 ## Results
 
@@ -48,7 +48,7 @@ memory has none there, so the AArch64 contracts leave out `out x0: int`.
 
 ## How much of zustc's code AArch64 takes
 
-The 50 programs in `examples/` built with `zust-ncspike aarch64`: 3934 functions, none that Cranelift's AArch64
+The 50 programs in `examples/` built with `zust-ncspike aarch64`: 4983 functions, none that Cranelift's AArch64
 backend failed to compile. The code was not run (there is no AArch64 object writer, linker line or runtime yet), so
 this says only that the lowering covers what zustc records.
 

@@ -37,10 +37,10 @@ and the control case (the array borrowed instead of moved) passes.
 ## Method
 
 zustc's backend is a function pointer (`Options::backend`), and its Cranelift backend rebuilds the minclif recording
-that acg made. `zust-rvspike` passes a backend that returns zust_clif's x86-64 result unchanged and also compiles
-the same recording with Cranelift for riscv64 (`build.rs` copies `crates/clif` and changes the ISA and the
-relocation kinds). The RV64 code of each function is written into one ELF relocatable object; a function's name is
-found from the x86-64 object (the symbol whose bytes are the code the backend returned).
+that acg made. `zust-rvspike` compiles the same recording for x86-64 and riscv64. Its `build.rs` copies
+`crates/clif` and changes the ISA and relocation kinds for riscv64. The spike appends an eight-byte NOP to each
+x86-64 function. Its displacement identifies the RV64 recording, so the x86-64 symbol names the correct function
+in the RV64 ELF object.
 
 NoCompiler's `safe skeleton` writes one function of an object as assembly text tied to its bytes. The contract is
 added as `#:` lines, `safe check` checks it, and `safe verify-text` confirms that the checked text is the object's
