@@ -2171,11 +2171,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__CowStr", "Deref", "deref", "into_owned", "String", "__from_utf8_lossy_owned"]);
     }
     // (`std::rc::Weak` / `std::sync::Weak`: the word is no prelude item's name, and the path tells which of the two)
+    // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
     if sc.has("Weak") {
-        if sc.has("rc") {
+        if ["::rc", "{rc::", " rc::", ",rc::", "\nrc::", "\trc::"].iter().any(|t| sc.has(t)) {
             need.insert("__RcWeak");
         }
-        if sc.has("sync") {
+        if ["::sync", "{sync::", " sync::", ",sync::", "\nsync::", "\tsync::"].iter().any(|t| sc.has(t)) {
             need.insert("__ArcWeak");
         }
     }
@@ -3790,6 +3791,25 @@ fn unix_sockets_come_only_by_name() {
     );
     assert_eq!(unix_socket_addr("fn f(b: std::net::SocketAddr) {}"), None);
     assert_eq!(unix_socket_addr("mod unix {} fn f(b: std::net::SocketAddr) {}"), None);
+}
+
+/// `Weak` is rc's or sync's by the path that names it; a program's own `Weak` brings neither
+#[cfg(test)]
+#[test]
+fn weak_pointers_come_by_their_module() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let out = picked("use std::rc::{Rc, Weak}; fn main() { let r = Rc::new(1); let w: Weak<i32> = Rc::downgrade(&r); let _ = w.upgrade(); }");
+    assert!(out.contains("pub struct __RcWeak<") && !out.contains("pub struct __ArcWeak<"));
+    let out = picked("use std::sync::{Arc, Weak}; fn main() { let r = Arc::new(1); let w: Weak<i32> = Arc::downgrade(&r); let _ = w.upgrade(); }");
+    assert!(out.contains("pub struct __ArcWeak<") && !out.contains("pub struct __RcWeak<"));
+    let out = picked("struct Weak(u8); fn main() { let w = Weak(1); let _ = w.0; }");
+    assert!(!out.contains("pub struct __ArcWeak<") && !out.contains("pub struct __RcWeak<"));
+    let out = picked("use std::rc::Rc; fn main() { let r = Rc::new(1); let _ = Rc::strong_count(&r); }");
+    assert!(!out.contains("pub struct __RcWeak<"));
+    for src in ["use std::{cell::Cell, rc::Weak}; fn f(w: Weak<Cell<u8>>) {} fn main() {}", "use std::rc; fn f(w: rc::Weak<u8>) {} fn main() {}"] {
+        let out = picked(src);
+        assert!(out.contains("pub struct __RcWeak<") && !out.contains("pub struct __ArcWeak<"), "{src}");
+    }
 }
 
 /// std::process's child types come with what names them, not with every Command

@@ -7475,7 +7475,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -19 {
+        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -20 {
             "InvalidInput"
         } else if code == -14 {
             "TimedOut"
@@ -7702,6 +7702,8 @@ impl IoError {
             "abstract socket name must be shorter than SUN_LEN"
         } else if self.code == -19 {
             "file descriptor did not correspond to a Unix socket"
+        } else if self.code == -20 {
+            "nul byte found in provided data"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -10800,7 +10802,8 @@ fn __exr_close_process_ends<G>(fds: [i32; 3], owned: [bool; 3]) {
 // An interior NUL is an error so that a command never uses a truncated string.
 fn __exr_process_cstr<G>(text: &str) -> Result<Vec<u8>, IoError> {
     if __exr_has_nul::<()>(text.as_bytes()) {
-        return Err(IoError { code: -8, os: false, cx: 0 });
+        // (std's message for a command's strings: "nul byte found in provided data", not a file name's)
+        return Err(IoError { code: -20, os: false, cx: 0 });
     }
     Ok(__exr_c_path::<()>(text.as_bytes()))
 }

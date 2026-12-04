@@ -2083,6 +2083,23 @@ mod tests {
         assert_eq!(super::std_renames(text), None);
     }
 
+    /// A definition of the name is its own block's: another module's import of std's is still renamed, and a
+    /// definition a macro's braces hold is the enclosing module's
+    #[test]
+    fn std_renames_scope_definitions() {
+        let src = "mod a { pub struct Write; pub fn f(w: Write) {} }\nmod b { pub fn g() { use std::fmt::Write; struct W; impl Write for W {} } }\n";
+        let want = "mod a { pub struct Write; pub fn f(w: Write) {} }\nmod b { pub fn g() { use std::fmt::__FWr; struct W; impl __FWr for W {} } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        // (the import is the root's, the module sees it through `super::*`, and its own definition wins there)
+        let src = "use std::fmt::Write;\nfn r<W: Write>(w: W) {}\nmod a { use super::*; m! { pub struct Write; } pub fn f(w: Write) {} }\n";
+        let want = "use std::fmt::__FWr;\nfn r<W: __FWr>(w: W) {}\nmod a { use super::*; m! { pub struct Write; } pub fn f(w: Write) {} }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        // (a fn's own definition, under the root's import)
+        let src = "use std::fmt::Write;\nfn r<W: Write>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
+        let want = "use std::fmt::__FWr;\nfn r<W: __FWr>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+    }
+
     #[test]
     fn std_renames_module_aliases() {
         let head = "mod model { pub mod tree { pub struct Entry; } }\nuse crate::model::tree as btree_map;\nmod std {}\n";

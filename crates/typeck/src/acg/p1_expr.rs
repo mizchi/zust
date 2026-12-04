@@ -5805,6 +5805,14 @@ impl Cx<'_> {
             bs.iter().any(|(t, _)| t == "FnOnce") && !bs.iter().any(|(t, _)| t == "Fn" || t == "FnMut"))
     }
 
+    /// The closure type is one whose body gives away a capture that only the entry owning the environment can
+    /// (Insts::fnonce_clo: `FnOnce` only, by the borrow check where it was made)
+    fn gives_capture_away(&self, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let Some(cid) = self.prog.closure_of_struct.get(&self.prog.base_of(sid)) else { return false };
+        self.insts.lock().unwrap().fnonce_clo.contains(cid)
+    }
+
     pub(crate) fn consumes_closure(&self, func: &Expr, ty: Ty) -> bool {
         let Ty::Struct(sid) = ty else { return false };
         let base = self.prog.base_of(sid);
@@ -5989,6 +5997,12 @@ impl Cx<'_> {
                     self.temps.last().copied()
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
+                // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call
+                // cannot take the closure, rustc's E0507 (#823). No entry serves it: the one that borrows the
+                // environment stops where the capture goes)
+                if matches!(raw_callee.1, Ty::Ref(..)) && self.gives_capture_away(t) {
+                    return err(err_pos(func), "cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)");
+                }
                 let boxed_env = matches!(raw_callee.1, Ty::Box(inner) if *inner == t);
                 let owns_env = owner.is_some() && (boxed_env || matches!(raw_callee.1, Ty::Struct(_)));
                 let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
