@@ -26,7 +26,7 @@ error: uaf.rs:3:22: use of moved value: `arr[..][..]` (moved at 4:21)
 
 ## 方法
 
-zustc のバックエンドは関数ポインタ (`Options::backend`) で、Cranelift バックエンドは acg が作った minclif の記録を組み立て直す。`zust-rvspike` は、zust_clif の x86-64 の結果をそのまま返しつつ、同じ記録を Cranelift の riscv64 でもコンパイルするバックエンドを渡す (`build.rs` が `crates/clif` をコピーし、ISA とリロケーションの種類を変える)。各関数の RV64 コードを 1 つの ELF 再配置可能オブジェクトに書き出す。関数名は x86-64 のオブジェクトから見つける (バックエンドが返したコードとバイト列が一致するシンボル)。
+zustc のバックエンドは関数ポインタ (`Options::backend`) で、Cranelift バックエンドは acg が作った minclif の記録を組み立て直す。`zust-rvspike` は同じ記録を x86-64 と riscv64 の両方にコンパイルする。`build.rs` が `crates/clif` をコピーし、riscv64 用に ISA とリロケーションの種類を変える。検証用の x86-64 関数の末尾に 8 バイトの NOP を加え、その変位で RV64 の記録を一意に識別する。RV64 の ELF オブジェクトには、対応する x86-64 シンボルの関数名を書き出す。
 
 NoCompiler の `safe skeleton` は、オブジェクトの 1 関数を、そのバイト列に結び付いたアセンブリのテキストとして書き出す。契約を `#:` 行として足し、`safe check` で検査し、`safe verify-text` で検査したテキストがオブジェクトのコードであることを確かめる。
 

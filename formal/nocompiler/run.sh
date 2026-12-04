@@ -13,12 +13,13 @@ if [ -z "${NOCOMPILER:-}" ]; then
         git clone --quiet "$NOCOMPILER_REPO" NoCompiler
     fi
     git -C NoCompiler checkout --quiet "$NOCOMPILER_REV"
-    cargo build --release --quiet --manifest-path NoCompiler/Cargo.toml -p nocompiler-cli
-    NOCOMPILER=$PWD/NoCompiler/target/release/nocompiler
+    nocompiler_target=${CARGO_TARGET_DIR:-$PWD/NoCompiler/target}
+    cargo build --locked --release --quiet --target-dir "$nocompiler_target" --manifest-path NoCompiler/Cargo.toml -p nocompiler-cli
+    NOCOMPILER=$nocompiler_target/release/nocompiler
 fi
 mkdir -p out
 # (zustc's crates are path dependencies here, so cargo shows their warnings: keep them in a log)
-cargo build --release --quiet --manifest-path rvspike/Cargo.toml 2> out/build.log || { cat out/build.log; exit 1; }
+cargo build --locked --release --quiet --manifest-path rvspike/Cargo.toml 2> out/build.log || { cat out/build.log; exit 1; }
 RVSPIKE=${CARGO_TARGET_DIR:-rvspike/target}/release/zust-rvspike
 fail=0
 for src in examples/*.rs; do

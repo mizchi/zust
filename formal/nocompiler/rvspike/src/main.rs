@@ -22,12 +22,20 @@ const R_GOT_HI20: u32 = 20;
 const R_PCREL_HI20: u32 = 23;
 const R_PCREL_LO12_I: u32 = 24;
 
-/// One function as the backend saw it: its x86-64 code (to find its name in x86.o) and its RV64 code
+/// An eight-byte x86 NOP carries the record index in its displacement.
+const RECORD_NOP: [u8; 4] = [0x0f, 0x1f, 0x84, 0x00];
+
 struct Rec {
-    x86: Vec<u8>,
+    x86_len: usize,
     rv: Result<(Vec<u8>, Vec<Reloc>), String>,
 }
 static RECS: Mutex<Vec<Rec>> = Mutex::new(vec![]);
+
+fn record_index(code: &[u8]) -> Option<usize> {
+    let trailer = code.get(code.len().checked_sub(8)?..)?;
+    let (opcode, index) = trailer.split_at(RECORD_NOP.len());
+    (opcode == RECORD_NOP).then(|| u32::from_le_bytes(index.try_into().unwrap()) as usize)
+}
 
 fn word(c: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(c[o..o + 4].try_into().unwrap())
@@ -72,11 +80,15 @@ fn adapt(mut c: Vec<u8>, mut r: Vec<Reloc>, traps: &[(u32, u8)]) -> (Vec<u8>, Ve
     (c, r)
 }
 
-/// The backend zustc calls: the x86-64 result as zust_clif gives it, and the RV64 one recorded on the side
+/// Lower the same recording twice and tag the x86 result so its ELF symbol identifies the RV64 code.
 fn backend(fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
-    let x = zust_clif::compile(fb, zero, opt)?;
+    let mut x = zust_clif::compile(fb, zero, opt)?;
     let rv = clif_rv::compile(fb, zero, opt).map(|(c, r, t)| adapt(c, r, &t));
-    RECS.lock().unwrap().push(Rec { x86: x.0.clone(), rv });
+    let mut records = RECS.lock().unwrap();
+    let index = u32::try_from(records.len()).map_err(|_| "too many RV64 function recordings")?;
+    x.0.extend_from_slice(&RECORD_NOP);
+    x.0.extend_from_slice(&index.to_le_bytes());
+    records.push(Rec { x86_len: x.0.len(), rv });
     Ok(x)
 }
 
@@ -104,18 +116,18 @@ fn main() {
         eprintln!("zustc: {e:?}");
         std::process::exit(1);
     }
-    // (the backend is not told a function's name: find the x86.o symbol whose bytes are the code it returned,
-    // allowing for the bytes the object writer patches (relocation fields))
     let xo = std::fs::read(dir.join("x86.o")).expect("x86.o");
     let xf = object::File::parse(&*xo).unwrap();
-    let mut named: Vec<(String, Vec<u8>)> = vec![];
-    for s in xf.symbols() {
-        if s.kind() != SymbolKind::Text || s.size() == 0 {
-            continue;
-        }
-        let Some(sec) = s.section_index().and_then(|i| xf.section_by_index(i).ok()) else { continue };
-        let off = (s.address() - sec.address()) as usize;
-        named.push((s.name().unwrap().to_string(), sec.data().unwrap()[off..off + s.size() as usize].to_vec()));
+    let records = RECS.lock().unwrap();
+    let mut names = vec![None; records.len()];
+    for symbol in xf.symbols().filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.size() != 0) {
+        let Some(section) = symbol.section_index().and_then(|i| xf.section_by_index(i).ok()) else { continue };
+        let offset = (symbol.address() - section.address()) as usize;
+        let code = &section.data().unwrap()[offset..offset + symbol.size() as usize];
+        let Some(index) = record_index(code) else { continue };
+        let name = symbol.name().unwrap();
+        assert!(records.get(index).is_some_and(|record| record.x86_len == code.len()), "invalid RV64 recording for {name}");
+        assert!(names[index].replace(name.to_string()).is_none(), "multiple x86 symbols for RV64 recording {index}");
     }
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::Riscv64, Endianness::Little);
     obj.flags = object::FileFlags::Elf { os_abi: 0, abi_version: 0, e_flags: 0x4 }; // float ABI: double
@@ -123,10 +135,9 @@ fn main() {
     let mut syms = HashMap::new();
     let mut pending = vec![];
     let (mut ok, mut failed) = (0, 0);
-    for r in RECS.lock().unwrap().iter() {
-        let same = |b: &Vec<u8>| b.len() == r.x86.len() && b.iter().zip(&r.x86).filter(|(x, y)| x != y).count() <= 8;
-        let Some((name, _)) = named.iter().find(|(_, b)| same(b)) else { continue };
-        let (code, relocs) = match &r.rv {
+    for (record, name) in records.iter().zip(names) {
+        let Some(name) = name else { continue };
+        let (code, relocs) = match &record.rv {
             Ok(v) => v,
             Err(e) => {
                 failed += 1;

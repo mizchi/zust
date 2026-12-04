@@ -37,9 +37,9 @@ call or a PC-relative address. Cranelift's riscv64 output needs four changes:
 
 ## Assumptions
 
-- A zustc function that is called right before `__zust_trap` (zustc reports the panic, then traps) is given the
-  contract "does not return" (`where false` on exit), as NoCompiler's Rust frontend assumes of rustc's `noreturn`
-  panics. That is not checked. Any other callee has no contract, so its call is rejected.
+- When every reference to a panic reporter is a call immediately followed by the trap sequence, the spike checks
+  the reporter and trap as a single non-returning operation. The reporter's implementation is outside the checked
+  code. NoCompiler rejects other calls without a contract.
 - zustc passes `&[T]` as the address of its (pointer, length) pair. The contracts borrow that pair with its words as
   fields: `σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro`.
 - The result is about the RV64 code. The x86-64 code zustc ships is made from the same minclif recording by another

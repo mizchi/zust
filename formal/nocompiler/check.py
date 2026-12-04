@@ -7,10 +7,9 @@ For each `expect NAME VERDICT`: `safe skeleton` writes the function as text, the
 of the contracts file are added as `#:` lines, and `safe check` gives the verdict. A checked function's text is
 then tied to the object's bytes with `safe verify-text`.
 
-Callees: a call to a zustc function followed by `nop; jal ra, __zust_trap` is a panic path (zustc reports the
-panic, then traps), so that callee gets the contract `where false` on exit (it ends the path), as NoCompiler's
-Rust frontend assumes of rustc's `noreturn` panics. This is an assumption, not checked. Any other call has no
-contract, so NoCompiler rejects it (`call-sig`).
+A panic reporter gets a `where false` exit contract when every reference to it in the function is a call
+followed by `nop; jal ra, __zust_trap`. The contract treats the reporter and the following trap as a single
+non-returning operation. NoCompiler rejects calls without contracts (`call-sig`).
 """
 import re, subprocess, sys
 
@@ -45,12 +44,17 @@ def parse(path):
 def panic_callees(lines):
     ins = [l.split("#")[0].strip() for l in lines]
     ins = [l for l in ins if l and not l.endswith(":") and not l.startswith(".")]
-    out = set()
-    for a, b, c in zip(ins, ins[1:], ins[2:]):
-        m = re.fullmatch(r"call\s+(zust_\w+)", a)
-        if m and re.fullmatch(r"addi\s+zero,\s*zero,\s*0", b) and re.fullmatch(r"jal\s+ra,\s*__zust_trap", c):
-            out.add(m.group(1))
-    return sorted(out)
+    panic_sites = {}
+    for index, (call, nop, trap) in enumerate(zip(ins, ins[1:], ins[2:])):
+        callee = re.fullmatch(r"call\s+(zust_\w+)", call)
+        if callee and re.fullmatch(r"addi\s+zero,\s*zero,\s*0", nop) and re.fullmatch(r"jal\s+ra,\s*__zust_trap", trap):
+            panic_sites.setdefault(callee.group(1), set()).add(index)
+    callers = []
+    for callee, sites in panic_sites.items():
+        reference = re.compile(rf"\b{re.escape(callee)}\b")
+        if all(index in sites for index, instruction in enumerate(ins) if reference.search(instruction)):
+            callers.append(callee)
+    return sorted(callers)
 
 
 def run(*args):
