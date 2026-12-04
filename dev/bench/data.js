@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796357956641,
+  "lastUpdate": 1796357961352,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -216918,6 +216918,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/779b15bf489015253c66a1e43950bdf17ed0fa03"
         },
         "date": 1796357314718,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 82.143,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.615,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.533,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7532c2352bcaddcddd3e0fc7bea878b081b6f3da",
+          "message": "Start the Rust playground with a shortest-route example (#776)",
+          "timestamp": "2026-12-04T13:11:28+09:00",
+          "tree_id": "8fdd24e0a031032590454dce82e1131703890c55",
+          "url": "https://github.com/mizchi/zust/commit/7532c2352bcaddcddd3e0fc7bea878b081b6f3da"
+        },
+        "date": 1796357960551,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
