@@ -20710,6 +20710,15 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                         Some(at) => format!("{}:{}", src[..at].matches('\n').count() + 1, at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1),
                         None => format!("{}:1", it.line),
                     };
+                    if let Ty::Param(index) = b {
+                        if let Some((name, bounds)) = sig.generics.get(index as usize) {
+                            if name.starts_with("__impl") && sig.own_unsized.contains(name) {
+                                let mut bounds: Vec<_> = bounds.iter().map(|bound| crate::traits::bound_text(bound)).collect();
+                                bounds.push("?Sized".to_owned());
+                                return Some(format!("{pos}: the size for values of type `impl {}` cannot be known at compilation time (E0277)", bounds.join(" + ")));
+                            }
+                        }
+                    }
                     return Some(format!("{pos}: {}", size_msg(b, &gn)));
                 }
             }
