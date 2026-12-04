@@ -392,8 +392,6 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
         PTy::Infer => TySyn::Infer,
         // `<T as Iterator>::Item`
         PTy::Path(Some(q), p) if !p.segs.is_empty() => {
-            // (`<T as Tr>::Out<u8>`, a generic associated type in a qualified path, is not taken apart yet: only
-            // `T::Out<u8>` is)
             let name = p.segs.last().unwrap().name.clone();
             // (`<i32 as Local>::Output` of a trait other than std's operators / Deref: an impl must give it, not std's
             // impls for the numbers, which Program answers `<i32 as Add>::Output` with)
@@ -413,6 +411,12 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
             };
             if tr.is_none() && concrete && p.segs.len() == 1 {
                 return Err(format!("ambiguous associated type `{name}`: use fully-qualified syntax, `<{} as Trait>::{name}` (E0223)", crate::parse::ty_text(q)));
+            }
+            // (`<S as Tr>::Out<u8>` / `<S as RotatorSelect>::Rotator<3>`: a generic associated type's application, as
+            // `S::Out<u8>` is, the impl found by the self type and the name)
+            let last = p.segs.last().unwrap();
+            if tr.is_some() && last.fn_args.is_none() && last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))) {
+                return gat_app(tysyn(q, self_ty)?, last, self_ty);
             }
             let std_tr = matches!(
                 tr,
@@ -531,6 +535,14 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             "ChildStderr" => return Ok(TySyn::Named("__ChildStderr".into())),
             _ => {}
         }
+    }
+    // `std::rc::Weak<T>` / `std::sync::Weak<T>` (and through `rc` / `sync`): the prelude's __RcWeak / __ArcWeak
+    if n >= 2 && last.name == "Weak" && matches!(p.segs[n - 2].name.as_str(), "rc" | "sync") && (n == 2 || (n == 3 && matches!(p.segs[0].name.as_str(), "std" | "alloc"))) {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`Weak` needs a type argument".to_string());
+        };
+        let nm = if p.segs[n - 2].name == "rc" { "__RcWeak" } else { "__ArcWeak" };
+        return Ok(TySyn::App(nm.into(), vec![tysyn(a, self_ty)?]));
     }
     // `io::Error` / `io::Result<T>` (the prelude's IoError)
     if n >= 2 && p.segs[n - 2].name == "io" && (last.name == "Result" || last.name == "Error") {

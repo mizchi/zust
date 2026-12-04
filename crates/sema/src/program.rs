@@ -5600,7 +5600,7 @@ impl Program {
                     "RwLockReadGuard" => return arg(0, true),
                     n if n.starts_with("Atomic") => return true,
                     "UnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "LazyCell" => return !refs && arg(0, false),
-                    "Rc" | "Arc" => return arg(0, true),
+                    "Rc" | "Arc" | "__RcWeak" | "__ArcWeak" => return arg(0, true),
                     _ => {}
                 }
                 let prelude = self.struct_item.get(b as usize).is_some_and(|&i| i >= self.prelude_from);
@@ -5644,11 +5644,11 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
-                    "Rc" | "Ref" | "RefMut" if ours => return false,
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
-                    "Arc" | "RwLock" | "OnceLock" if ours && (sync || name == "Arc") => {
+                    "Arc" | "__ArcWeak" | "RwLock" | "OnceLock" if ours && (sync || matches!(name, "Arc" | "__ArcWeak")) => {
                         return args.iter().all(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1));
                     }
                     // (the prelude's own types hold raw pointers: what they hold decides)
@@ -14205,6 +14205,21 @@ impl Program {
                 _ => "",
             };
             if !ty.is_empty() {
+                if let Some(&i) = self.index.get(&format!("{ty}::{}", name(n - 1))) {
+                    return Some(i);
+                }
+            }
+        }
+        // (`std::rc::Weak::new()` / `sync::Weak::new()`, as a `use`d `Weak` is written: the prelude's two Weak types,
+        // unless the path is the program's own module's)
+        if n >= 3 && name(n - 2) == "Weak" && matches!(name(n - 3), "rc" | "sync") {
+            let std_weak = match n {
+                3 => !self.struct_index.contains_key(&format!("{}__Weak", name(0))),
+                4 => matches!(name(0), "std" | "alloc"),
+                _ => false,
+            };
+            if std_weak {
+                let ty = if name(n - 3) == "rc" { "__RcWeak" } else { "__ArcWeak" };
                 if let Some(&i) = self.index.get(&format!("{ty}::{}", name(n - 1))) {
                     return Some(i);
                 }

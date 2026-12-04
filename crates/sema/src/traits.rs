@@ -2046,7 +2046,7 @@ impl Cx<'_> {
                     return match name {
                         // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                         n if n.starts_with("Atomic") => Ans::Yes,
-                        "Rc" => Ans::No,
+                        "Rc" | "__RcWeak" => Ans::No,
                         "Cell" | "RefCell" | "OnceCell" if sync => Ans::No,
                         // (std's stdout guard holds a reentrant lock owned by its thread: not Send)
                         "StdoutLock" | "StderrLock" if !sync => Ans::No,
@@ -2054,7 +2054,8 @@ impl Cx<'_> {
                             all(self, &each(sync), stack)
                         }
                         // (Arc<T> is Send and Sync when T is both; Mutex<T> when T is Send)
-                        "Arc" => {
+                        // (and std::sync::Weak<T>, as its Arc)
+                        "Arc" | "__ArcWeak" => {
                             let mut v = each(false);
                             v.extend(each(true));
                             all(self, &v, stack)

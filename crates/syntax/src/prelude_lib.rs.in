@@ -11838,7 +11838,9 @@ struct __RcBox<T> {
     val: T,
 }
 
-// (the counts at the start of an Rc's / an Arc's box, before its value)
+// (the counts at the start of an Rc's / an Arc's box, before its value. As std's: `weak` counts the Weak pointers and
+// one more for all the strong ones together, so it is 1 with no Weak. The value is dropped when `strong` reaches 0, and
+// the box is freed when `weak` does: a Weak dropped while the value's own drop runs does not free the box under it)
 struct __RcHead {
     strong: usize,
     weak: usize,
@@ -11849,7 +11851,7 @@ fn __rc_off(align: usize) -> usize {
     (16 + align - 1) / align * align
 }
 
-// 参照カウント (単一スレッド)。弱参照はまだない
+// 参照カウント (単一スレッド)。弱参照は __RcWeak (std::rc::Weak)
 // (the value's address, as std's: a pointer to an unsized value (`Rc<dyn Tr>`, `Rc<str>`, `Rc<[T]>`) is the pair,
 // and the counts are before the value (__bx))
 pub struct Rc<T: ?Sized> {
@@ -11860,7 +11862,7 @@ impl<T> Rc<T> {
     pub fn new(v: T) -> Rc<T> {
         let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
         unsafe {
-            b.write(__RcBox { strong: 1, weak: 0, val: v });
+            b.write(__RcBox { strong: 1, weak: 1, val: v });
         }
         Rc { p: unsafe { &mut (*b).val as *mut T } }
     }
@@ -11871,8 +11873,13 @@ impl<T> Rc<T> {
             return Err(this);
         }
         let v = unsafe { this.p.read() };
+        // (no strong one is left: Weak pointers see the value as gone, and the box goes with the last of them)
         unsafe {
-            __exr_free(h as *mut u8);
+            (*h).strong = 0;
+            (*h).weak -= 1;
+            if (*h).weak == 0 {
+                __exr_free(h as *mut u8);
+            }
         }
         __core_forget(this);
         Ok(v)
@@ -11915,13 +11922,15 @@ impl<T: ?Sized> Rc<T> {
     }
 }
 
-// (Rc's `get_mut` / `as_ptr` and `make_mut`, proc-macro2's rcvec.rs: `&mut T` while this is the one Rc, there being no
-// weak ones, so the strong count tells; the value's address; and the value in place while this is the one Rc, else a
-// clone of it in a new Rc that this one becomes, the others keeping the old value. The prelude takes them only when the
-// program writes their names)
+// (Rc's `get_mut` / `as_ptr` and `make_mut`, proc-macro2's rcvec.rs: `&mut T` while this is the one Rc and no Weak
+// points to the value; the value's address; and the value in place while this is the one pointer, else a clone of it
+// in a new Rc that this one becomes, the others keeping the old value (with only Weak ones beside it, the value itself
+// moves to the new Rc and they see it as gone, as std's). The prelude takes them only when the program writes their
+// names)
 impl<T: ?Sized> Rc<T> {
     pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
-        if unsafe { (*this.__bx()).strong } == 1 { Some(unsafe { &mut *this.p }) } else { None }
+        let h = this.__bx();
+        if unsafe { (*h).strong == 1 && (*h).weak == 1 } { Some(unsafe { &mut *this.p }) } else { None }
     }
     pub fn as_ptr(this: &Rc<T>) -> *const T {
         this.p as *const T
@@ -11930,9 +11939,20 @@ impl<T: ?Sized> Rc<T> {
 
 impl<T: Clone> Rc<T> {
     pub fn make_mut(this: &mut Rc<T>) -> &mut T {
-        if unsafe { (*this.__bx()).strong } != 1 {
+        let h = this.__bx();
+        if unsafe { (*h).strong } != 1 {
             let v = unsafe { (*this.p).clone() };
             *this = Rc::new(v);
+        } else if unsafe { (*h).weak } != 1 {
+            let v = unsafe { this.p.read() };
+            unsafe {
+                (*h).strong = 0;
+                (*h).weak -= 1;
+            }
+            let n = Rc::new(v);
+            unsafe {
+                (this as *mut Rc<T>).write(n);
+            }
         }
         unsafe { &mut *this.p }
     }
@@ -11949,7 +11969,11 @@ impl<T: ?Sized> Drop for Rc<T> {
             (*b).strong -= 1;
             if (*b).strong == 0 {
                 __exr_drop_in_place(self.p);
-                __exr_free(b as *mut u8);
+                // (the strong ones' own weak count: the box stays while a Weak points to it)
+                (*b).weak -= 1;
+                if (*b).weak == 0 {
+                    __exr_free(b as *mut u8);
+                }
             }
         }
     }
@@ -12004,7 +12028,7 @@ impl<T> Arc<T> {
     pub fn new(v: T) -> Arc<T> {
         let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
         unsafe {
-            b.write(__RcBox { strong: 1, weak: 0, val: v });
+            b.write(__RcBox { strong: 1, weak: 1, val: v });
         }
         Arc { p: unsafe { &mut (*b).val as *mut T } }
     }
@@ -12016,8 +12040,11 @@ impl<T> Arc<T> {
             return Err(this);
         }
         let v = unsafe { this.p.read() };
-        unsafe {
-            __exr_free(h as *mut u8);
+        // (the strong ones' own weak count: the box goes with the last weak one)
+        if __exr_atomic_xadd(unsafe { &mut (*h).weak as *mut usize }, 18446744073709551615) == 1 {
+            unsafe {
+                __exr_free(h as *mut u8);
+            }
         }
         __core_forget(this);
         Ok(v)
@@ -12034,8 +12061,10 @@ impl<T> Arc<T> {
             return None;
         }
         let v = unsafe { p.read() };
-        unsafe {
-            __exr_free(h as *mut u8);
+        if __exr_atomic_xadd(unsafe { &mut (*h).weak as *mut usize }, 18446744073709551615) == 1 {
+            unsafe {
+                __exr_free(h as *mut u8);
+            }
         }
         Some(v)
     }
@@ -12085,10 +12114,18 @@ impl<T: ?Sized> Arc<T> {
     pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
         a.p as *mut u8 == b.p as *mut u8
     }
-    // `&mut T` only while this is the one Arc (CVE-2018-25008 was this check, too weakly synchronized: the load is
-    // sequentially consistent, so the other Arcs' drops, and what their threads wrote before them, are seen)
+    // `&mut T` only while this is the one Arc and no Weak points to the value (CVE-2018-25008 was this check, too
+    // weakly synchronized: the operations are sequentially consistent, so the other Arcs' drops, and what their threads
+    // wrote before them, are seen). As std's is_unique: the weak count is held at usize::MAX while the strong one is
+    // read, so that no Weak is made (downgrade waits) or upgraded and dropped between the two looks
     pub fn get_mut(this: &mut Arc<T>) -> Option<&mut T> {
-        if __exr_atomic_load(this.__strong()) == 1 { Some(unsafe { &mut *this.p }) } else { None }
+        let w = unsafe { &mut (*this.__bx()).weak as *mut usize };
+        if __exr_atomic_cas(w, 1, 18446744073709551615) != 1 {
+            return None;
+        }
+        let one = __exr_atomic_load(this.__strong()) == 1;
+        __exr_atomic_store(w, 1);
+        if one { Some(unsafe { &mut *this.p }) } else { None }
     }
     pub fn as_ref(&self) -> &T {
         unsafe { &*self.p }
@@ -12113,13 +12150,229 @@ impl<T: ?Sized> Drop for Arc<T> {
             unsafe {
                 let b = self.__bx();
                 __exr_drop_in_place(self.p);
+                // (the strong ones' own weak count: the thread that takes the weak count to 0 frees the box)
+                if __exr_atomic_xadd(&mut (*b).weak as *mut usize, 18446744073709551615) == 1 {
+                    __exr_free(b as *mut u8);
+                }
+            }
+        }
+    }
+}
+
+// `std::rc::Weak` (a path's `rc::Weak`, written by the lexer for a name a `use` brings): a pointer to an Rc's box that
+// does not keep the value alive. `Weak::new()` points nowhere (usize::MAX, as std's); a null one is moved out, as an
+// Rc's is
+pub struct __RcWeak<T: ?Sized> {
+    p: *mut T,
+}
+
+impl<T> __RcWeak<T> {
+    pub fn new() -> __RcWeak<T> {
+        __RcWeak { p: 18446744073709551615usize as *mut T }
+    }
+    pub fn default() -> __RcWeak<T> {
+        __RcWeak { p: 18446744073709551615usize as *mut T }
+    }
+}
+
+impl<T: ?Sized> __RcWeak<T> {
+    fn __none(&self) -> bool {
+        let a = self.p as *mut u8 as usize;
+        a == 0 || a == 18446744073709551615
+    }
+    fn __bx(&self) -> *mut __RcHead {
+        // (the box's start by the value's alignment, a trait object's from its vtable: read of the pointer, not of
+        // the value, which may be gone)
+        let a = core::mem::align_of_val(unsafe { &*self.p });
+        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+    }
+    pub fn upgrade(&self) -> Option<Rc<T>> {
+        if self.__none() {
+            return None;
+        }
+        let h = self.__bx();
+        unsafe {
+            if (*h).strong == 0 {
+                return None;
+            }
+            (*h).strong += 1;
+        }
+        Some(Rc { p: self.p })
+    }
+    pub fn strong_count(&self) -> usize {
+        if self.__none() { 0 } else { unsafe { (*self.__bx()).strong } }
+    }
+    // (as std's: 0 once no strong one remains; without the strong ones' own count else)
+    pub fn weak_count(&self) -> usize {
+        if self.__none() {
+            return 0;
+        }
+        let h = self.__bx();
+        unsafe { if (*h).strong == 0 { 0 } else { (*h).weak - 1 } }
+    }
+    pub fn ptr_eq(&self, other: &__RcWeak<T>) -> bool {
+        self.p as *mut u8 == other.p as *mut u8
+    }
+    pub fn as_ptr(&self) -> *const T {
+        self.p as *const T
+    }
+    pub fn clone(&self) -> __RcWeak<T> {
+        if !self.__none() {
+            unsafe {
+                (*self.__bx()).weak += 1;
+            }
+        }
+        __RcWeak { p: self.p }
+    }
+}
+
+impl<T: ?Sized> Drop for __RcWeak<T> {
+    fn drop(&mut self) {
+        if self.__none() {
+            return;
+        }
+        unsafe {
+            let b = self.__bx();
+            (*b).weak -= 1;
+            if (*b).weak == 0 {
                 __exr_free(b as *mut u8);
             }
         }
     }
 }
 
-// (a box for an Rc / Arc of n bytes at an alignment, its counts 1 and 0: the value's address)
+impl<T: ?Sized> Debug for __RcWeak<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("(Weak)");
+        Ok(())
+    }
+}
+
+impl<T: ?Sized> Rc<T> {
+    pub fn downgrade(this: &Rc<T>) -> __RcWeak<T> {
+        unsafe {
+            (*this.__bx()).weak += 1;
+        }
+        __RcWeak { p: this.p }
+    }
+    pub fn weak_count(this: &Rc<T>) -> usize {
+        unsafe { (*this.__bx()).weak - 1 }
+    }
+}
+
+// `std::sync::Weak` (`sync::Weak`): an Arc's, its counts changed by atomic instructions
+pub struct __ArcWeak<T: ?Sized> {
+    p: *mut T,
+}
+
+impl<T> __ArcWeak<T> {
+    pub fn new() -> __ArcWeak<T> {
+        __ArcWeak { p: 18446744073709551615usize as *mut T }
+    }
+    pub fn default() -> __ArcWeak<T> {
+        __ArcWeak { p: 18446744073709551615usize as *mut T }
+    }
+}
+
+impl<T: ?Sized> __ArcWeak<T> {
+    fn __none(&self) -> bool {
+        let a = self.p as *mut u8 as usize;
+        a == 0 || a == 18446744073709551615
+    }
+    fn __bx(&self) -> *mut __RcHead {
+        let a = core::mem::align_of_val(unsafe { &*self.p });
+        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+    }
+    // (one more strong count unless it is 0: never from 0, where the value is being or has been dropped)
+    pub fn upgrade(&self) -> Option<Arc<T>> {
+        if self.__none() {
+            return None;
+        }
+        let s = unsafe { &mut (*self.__bx()).strong as *mut usize };
+        loop {
+            let n = __exr_atomic_load(s);
+            if n == 0 {
+                return None;
+            }
+            if n > 9223372036854775807 {
+                unsafe { __exr_abort() };
+            }
+            if __exr_atomic_cas(s, n, n + 1) == n {
+                return Some(Arc { p: self.p });
+            }
+        }
+    }
+    pub fn strong_count(&self) -> usize {
+        if self.__none() { 0 } else { __exr_atomic_load(unsafe { &mut (*self.__bx()).strong as *mut usize }) }
+    }
+    pub fn weak_count(&self) -> usize {
+        if self.__none() {
+            return 0;
+        }
+        let h = self.__bx();
+        let w = __exr_atomic_load(unsafe { &mut (*h).weak as *mut usize });
+        let s = __exr_atomic_load(unsafe { &mut (*h).strong as *mut usize });
+        // (usize::MAX: an Arc's get_mut is looking, and there is no Weak then but this one's box-mates)
+        if s == 0 { 0 } else if w == 18446744073709551615 { 0 } else { w - 1 }
+    }
+    pub fn ptr_eq(&self, other: &__ArcWeak<T>) -> bool {
+        self.p as *mut u8 == other.p as *mut u8
+    }
+    pub fn as_ptr(&self) -> *const T {
+        self.p as *const T
+    }
+    pub fn clone(&self) -> __ArcWeak<T> {
+        if !self.__none() {
+            if __exr_atomic_xadd(unsafe { &mut (*self.__bx()).weak as *mut usize }, 1) > 9223372036854775807 {
+                unsafe { __exr_abort() };
+            }
+        }
+        __ArcWeak { p: self.p }
+    }
+}
+
+impl<T: ?Sized> Drop for __ArcWeak<T> {
+    fn drop(&mut self) {
+        if self.__none() {
+            return;
+        }
+        unsafe {
+            let b = self.__bx();
+            if __exr_atomic_xadd(&mut (*b).weak as *mut usize, 18446744073709551615) == 1 {
+                __exr_free(b as *mut u8);
+            }
+        }
+    }
+}
+
+impl<T: ?Sized> Debug for __ArcWeak<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("(Weak)");
+        Ok(())
+    }
+}
+
+impl<T: ?Sized> Arc<T> {
+    // (one more weak count; while a get_mut holds the count at usize::MAX, wait for it to put the count back)
+    pub fn downgrade(this: &Arc<T>) -> __ArcWeak<T> {
+        let w = unsafe { &mut (*this.__bx()).weak as *mut usize };
+        loop {
+            let cur = __exr_atomic_load(w);
+            if cur == 18446744073709551615 {
+                continue;
+            }
+            if __exr_atomic_cas(w, cur, cur + 1) == cur {
+                return __ArcWeak { p: this.p };
+            }
+        }
+    }
+    pub fn weak_count(this: &Arc<T>) -> usize {
+        let w = __exr_atomic_load(unsafe { &mut (*this.__bx()).weak as *mut usize });
+        if w == 18446744073709551615 { 0 } else { w - 1 }
+    }
+}
+
+// (a box for an Rc / Arc of n bytes at an alignment, its counts 1 and 1: the value's address)
 fn __rc_new_box(n: usize, align: usize) -> *mut u8 {
     let off = __rc_off(align);
     unsafe {
@@ -12129,7 +12382,7 @@ fn __rc_new_box(n: usize, align: usize) -> *mut u8 {
         if b.is_null() {
             __exr_abort();
         }
-        (b as *mut __RcHead).write(__RcHead { strong: 1, weak: 0 });
+        (b as *mut __RcHead).write(__RcHead { strong: 1, weak: 1 });
         b.add(off)
     }
 }
@@ -22534,6 +22787,63 @@ impl File {
             return Err(IoError::last_os_error());
         }
         Ok(File { __f_fd: fd })
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "futimens"]
+    fn __exr_futimens(fd: i32, times: *const i64) -> i32;
+}
+
+// `std::fs::FileTimes`: the times `File::set_times` gives a file, each one set or left as it is
+#[derive(Clone, Copy, Default)]
+pub struct FileTimes {
+    __ft_accessed: Option<SystemTime>,
+    __ft_modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    pub fn new() -> FileTimes {
+        FileTimes { __ft_accessed: None, __ft_modified: None }
+    }
+    pub fn set_accessed(mut self, t: SystemTime) -> FileTimes {
+        self.__ft_accessed = Some(t);
+        self
+    }
+    pub fn set_modified(mut self, t: SystemTime) -> FileTimes {
+        self.__ft_modified = Some(t);
+        self
+    }
+}
+
+// (as std's, whose FileTimes wraps the platform's)
+impl Debug for FileTimes {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let s = format!("\x46ileTimes(\x46ileTimes {{ accessed: {:?}, modified: {:?} }})", self.__ft_accessed, self.__ft_modified);
+        f.pad(&s)
+    }
+}
+
+impl File {
+    // (futimens with the two times as timespecs, access then modification: seconds since the epoch and nanoseconds,
+    // UTIME_OMIT for one that stays)
+    pub fn set_times(&self, times: FileTimes) -> Result<(), IoError> {
+        let mut ts = [0i64, 1073741822, 0, 1073741822];
+        if let Some(t) = times.__ft_accessed {
+            ts[0] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+            ts[1] = t.__since_min.subsec_nanos() as i64;
+        }
+        if let Some(t) = times.__ft_modified {
+            ts[2] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+            ts[3] = t.__since_min.subsec_nanos() as i64;
+        }
+        if unsafe { __exr_futimens(self.__f_fd, ts.as_ptr()) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
+    pub fn set_modified(&self, time: SystemTime) -> Result<(), IoError> {
+        self.set_times(FileTimes::new().set_modified(time))
     }
 }
 

@@ -3853,9 +3853,10 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
 fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
     let ow = owner.unwrap();
     // (`type Pointer<T> = Rc<T>;`: a generic associated type's own parameters follow the impl's, after the
-    // mark `#gat`)
+    // mark `#gat`. A const one too, tokio's `type Rotator<const COUNT: u32> = Rotator<COUNT>;`: a parameter as an
+    // impl's const one is)
     let gat: Vec<String> = g.params.iter().filter_map(|p| match p {
-        GParam::Ty(n, ..) => Some(n.clone()),
+        GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.clone()),
         _ => None,
     }).collect();
     if let Some(r) = &ow.regions {

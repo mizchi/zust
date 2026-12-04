@@ -2533,7 +2533,8 @@ impl Cx<'_> {
                 // (prelude の Vec / String / Rc / Arc は 0 (null の ptr、長さ 0) でも drop が何もしない。the threads' handles too:
                 // a channel's ends (an Arc inside), a Thread and a JoinHandle check for null in their drops)
                 let bname = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-                if bname == "Vec" || bname == "String" || bname == "Rc" || bname == "Arc" {
+                // (a Weak too: its drop takes a null pointer as it takes `Weak::new()`'s, there being no box)
+                if matches!(bname.as_str(), "Vec" | "String" | "Rc" | "Arc" | "__RcWeak" | "__ArcWeak") {
                     return true;
                 }
                 if matches!(bname.as_str(), "__Sndr" | "__SyncSndr" | "__Rcvr__" | "Thread" | "JoinHandle") && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
@@ -2570,7 +2571,7 @@ impl Cx<'_> {
             };
             // (the threads' handles whole: a Thread's or JoinHandle's pointer needs no drop of its own, but their drops
             // read it)
-            let whole = matches!(bname.as_str(), "Vec" | "String" | "Rc" | "Arc")
+            let whole = matches!(bname.as_str(), "Vec" | "String" | "Rc" | "Arc" | "__RcWeak" | "__ArcWeak")
                 || (matches!(bname.as_str(), "__Sndr" | "__SyncSndr" | "__Rcvr__" | "Thread" | "JoinHandle")
                     && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if let (Some(fs), false) = (fields, whole) {

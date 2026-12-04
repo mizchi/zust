@@ -3427,6 +3427,7 @@ impl Parser<'_> {
                     if !self.eat_close_angle() {
                         return Err(self.err("expected `>`"));
                     }
+                    let of_trait = path.segs.len();
                     while self.eat_punct("::") {
                         let n = self.ident()?;
                         let mut seg = Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() };
@@ -3435,6 +3436,17 @@ impl Parser<'_> {
                             seg.args = self.generic_args()?;
                         }
                         path.segs.push(seg);
+                    }
+                    // (`<A as Sel>::Plain::default()` / tokio's `<S as RotatorSelect>::Rotator::<{ N }>::default()`: an
+                    // item of the trait's associated type, the path `<<A as Sel>::Plain>::default`. The names after
+                    // the trait's path are kept apart here, where the `>` tells them from the trait's own)
+                    let mut q = q;
+                    if had_as.is_some() && path.segs.len() == of_trait + 2 {
+                        let last = path.segs.pop().unwrap();
+                        let pos = path.pos;
+                        q = Ty::Path(Some(Box::new(q)), path);
+                        path = Path { call_origin: None, global: false, segs: vec![last], pos };
+                        had_as = None;
                     }
                     // (`<_ as Tr>::f`: the trait's path, `Tr::f`, its Self found from the arguments as for any
                     // call by a trait's path: quote's `<_ as CheckHasIterator<true>>::check(has_iter)`)

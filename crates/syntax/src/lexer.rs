@@ -5390,7 +5390,7 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("slice::from_ref") || stmt.contains("slice::from_mut") {
                 return true;
             }
-            if words().any(|w| w == "process") {
+            if words().any(|w| w == "process" || w == "Weak") {
                 return true;
             }
         }
@@ -5466,6 +5466,8 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
+        // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
+        (b"rc" | b"sync", b"Weak") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,
         _ => 0,
