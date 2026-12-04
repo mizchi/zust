@@ -278,9 +278,9 @@ pub struct Blob {
     /// The pointers in the anonymous data (a promoted `&["a"]`'s array to the string's bytes): (data, offset, the data
     /// it points to, which is before it)
     pub data_relocs: Vec<(u32, u32, u32)>,
-    /// The fn pointers in the anonymous data (a promoted `&VTABLE` of a `const VTABLE: Vtable = Vtable { clone: f }`):
-    /// (data, offset, the fn)
-    pub data_fns: Vec<(u32, u32, u32)>,
+    /// What else the anonymous data points to (a promoted `&VTABLE` of a `const VTABLE: Vtable = Vtable { clone: f }`,
+    /// a constant that holds `&SOME_STATIC` or a `&dyn Tr`): (data, offset, what)
+    pub data_syms: Vec<(u32, u32, DataSym)>,
     pub vtables: Vec<Vec<u32>>,
     pub traps: Vec<(u32, u32, u32)>,
     pub line_base: Option<u32>,
@@ -296,6 +296,16 @@ pub struct BlobReloc {
     pub kind: u8,
     pub addend: i64,
     pub target: Target,
+}
+
+/// What a pointer in a function's anonymous data names, other than more of that data (Blob::data_syms)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DataSym {
+    Func(u32),
+    /// A static, by its constant's index
+    Static(u32),
+    /// One of the Blob's vtables
+    Vtable(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -443,7 +453,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
     drop(g);
     Ok(match r {
         Ok((c, req)) => (c, req),
-        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], data_fns: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![]),
+        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![]),
     })
 }
 
@@ -602,7 +612,7 @@ impl<'p> Cx<'p> {
             requested: vec![],
             datas: vec![],
             data_relocs: vec![],
-            data_fns: vec![],
+            data_syms: vec![],
             vtables: vec![],
             cmp_depth: 0,
             pending_label: None,
@@ -831,7 +841,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             return Err(e.replace("#`", "`"));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_fns: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's mismatch holds, unless a bound equates its parameter with another type (`Tr<X = T>`))
     let mut bound_eqs: Vec<&str> = vec![];
@@ -923,7 +933,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_fns: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
@@ -941,12 +951,12 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let requested = std::mem::take(&mut cx.requested);
     let datas = std::mem::take(&mut cx.datas);
     let data_relocs = std::mem::take(&mut cx.data_relocs);
-    let data_fns = std::mem::take(&mut cx.data_fns);
+    let data_syms = std::mem::take(&mut cx.data_syms);
     let vtables = std::mem::take(&mut cx.vtables);
     let infos = std::mem::take(&mut cx.traps);
     let loc_used = cx.loc_used;
     let b = cx.b;
-    Ok((Compiled { rec: b.m, late, datas, data_relocs, data_fns, vtables, infos, loc_used, line_base }, requested))
+    Ok((Compiled { rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, line_base }, requested))
 }
 
 /// コード生成の結果: 記録した命令の列と、Blob を作るのに要るもの。機械語にするのはバックエンド
@@ -958,23 +968,35 @@ pub struct Compiled {
     pub datas: Vec<Vec<u8>>,
     /// Blob::data_relocs
     pub data_relocs: Vec<(u32, u32, u32)>,
-    /// Blob::data_fns
-    pub data_fns: Vec<(u32, u32, u32)>,
+    /// Blob::data_syms
+    pub data_syms: Vec<(u32, u32, DataSym)>,
     pub vtables: Vec<Vec<u32>>,
     infos: Vec<(u32, u32)>,
     loc_used: bool,
     line_base: u32,
 }
 
+impl Blob {
+    /// The fns its anonymous data points to
+    pub fn data_fns(&self) -> impl Iterator<Item = u32> + '_ {
+        self.data_syms.iter().filter_map(|r| match r.2 { DataSym::Func(f) => Some(f), _ => None })
+    }
+
+    /// The statics its anonymous data points to
+    pub fn data_statics(&self) -> impl Iterator<Item = u32> + '_ {
+        self.data_syms.iter().filter_map(|r| match r.2 { DataSym::Static(c) => Some(c), _ => None })
+    }
+}
+
 impl Compiled {
     /// 機械語なしの Blob (check の検査済みの印)
     pub fn empty_blob() -> Blob {
-        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], data_fns: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts: vec![] }
+        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts: vec![] }
     }
 
     /// バックエンドが作った (機械語, 再配置, trap) から Blob を作る
     pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Blob {
-        let Compiled { datas, data_relocs, data_fns, vtables, infos, loc_used, line_base, .. } = self;
+        let Compiled { datas, data_relocs, data_syms, vtables, infos, loc_used, line_base, .. } = self;
         let mut out = vec![];
         for r in relocs {
             let target = target_of(&r.name).unwrap_or_else(|| Target::Sym(r.name.clone()));
@@ -995,7 +1017,7 @@ impl Compiled {
                 traps.push((off, info, msg));
             }
         }
-        Blob { align: 16, code, relocs: out, datas, data_relocs, data_fns, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] }
+        Blob { align: 16, code, relocs: out, datas, data_relocs, data_syms, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] }
     }
 }
 
@@ -1526,8 +1548,8 @@ pub struct Cx<'p> {
     pub datas: Vec<Vec<u8>>,
     /// Blob::data_relocs
     pub data_relocs: Vec<(u32, u32, u32)>,
-    /// Blob::data_fns
-    pub data_fns: Vec<(u32, u32, u32)>,
+    /// Blob::data_syms
+    pub data_syms: Vec<(u32, u32, DataSym)>,
     pub vtables: Vec<Vec<u32>>,
     pub cmp_depth: u32,
     pub caps: Vec<(String, Ty, bool, u32)>,

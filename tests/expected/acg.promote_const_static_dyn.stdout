@@ -1,0 +1,7 @@
+5 1 true
+["a", "bc", "def"] ["a", "bc", "def"] name true
+7 2 [1, 2] 3
+9 sq3 10 shape text
+42 5 (1, "t") s
+5 7 0
+true
