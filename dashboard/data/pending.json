@@ -1,1 +1,1 @@
-[{"pr": 799, "title": "Diagnose overrides of explicitly forbidden crate lints", "head": "fix/explicit-crate-forbid", "base": "main", "draft": false, "commit": "5951bf15", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 800, "title": "typenum's check ends: a nested associated-type lookup is made once", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "7fbf7fee", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
