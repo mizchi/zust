@@ -1944,12 +1944,15 @@ impl Parser<'_> {
         }
     }
 
-    /// E0109: `std::marker<i32>::Copy`, generic arguments on a module of std (a path of lowercase names from
-    /// `std` / `core` / `alloc` that goes on). st: the segment's first token
+    /// E0109: generic arguments on a module segment, such as `self::<u8>::Item`
+    /// or `std::marker<i32>::Copy`. st is the segment's first token.
     #[cold]
     fn module_args(&mut self, segs: &[Seg], st: usize) -> R<()> {
         let last = &segs[segs.len() - 1];
-        if matches!(segs[0].name.as_str(), "std" | "core" | "alloc") && segs.iter().all(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase())) {
+        let module_keyword = matches!(last.name.as_str(), "self" | "crate" | "super");
+        let std_module = matches!(segs[0].name.as_str(), "std" | "core" | "alloc")
+            && segs.iter().all(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase()));
+        if module_keyword || std_module {
             if let Some(name) = last.args.iter().find_map(|arg| match arg {
                 GArg::Bind(name, _) => Some(name),
                 _ => None,
