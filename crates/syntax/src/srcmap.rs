@@ -543,9 +543,9 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
     let opens = |k: usize| is_sym(k, b'{') || is_sym(k, b'(') || is_sym(k, b'[');
     let closes = |k: usize| is_sym(k, b'}') || is_sym(k, b')') || is_sym(k, b']');
-    // 1. the macros' bodies (token ranges) and the out-of-line modules they declare: (macro, module, #[path], bytes)
+    // The macros' bodies and their out-of-line module declarations.
     let mut bodies: Vec<(usize, usize)> = vec![];
-    let mut decls: Vec<(String, String, Option<String>, usize, usize)> = vec![];
+    let mut decls = vec![];
     // (the macros each macro's body calls: `outer!()` that calls `inner!()`, whose body declares the module)
     let mut calls: Vec<(String, Vec<String>)> = vec![];
     let mut k = 0;
@@ -575,20 +575,9 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             while m + 2 < j {
                 if toks[m].0 == 0 && tk(m) == b"mod" && toks[m + 1].0 == 0 && is_sym(m + 2, b';') {
                     // (with its visibility, `pub` / `pub(crate)`, and its attributes, as blank_mod_decls takes them)
-                    let mut st = m;
-                    if st >= 1 && is_sym(st - 1, b')') {
-                        let mut q = st - 1;
-                        while q > 0 && !is_sym(q, b'(') {
-                            q -= 1;
-                        }
-                        if q >= 1 && toks[q - 1].0 == 0 && tk(q - 1) == b"pub" {
-                            st = q - 1;
-                        }
-                    } else if st >= 1 && toks[st - 1].0 == 0 && tk(st - 1) == b"pub" {
-                        st -= 1;
-                    }
-                    let (b0, _, pa) = attrs_before(&text, b, &toks, st, cfg);
-                    decls.push((name.clone(), String::from_utf8_lossy(tk(m + 1)).into_owned(), pa, toks[b0].1, toks[m + 2].2));
+                    let start = module_attr_start(b, &toks, m);
+                    let (attr, disabled, path) = attrs_before(&text, b, &toks, start, cfg);
+                    decls.push((name.clone(), String::from_utf8_lossy(tk(m + 1)).into_owned(), path, toks[attr].1, toks[m + 2].2, disabled));
                     m += 3;
                     continue;
                 }
@@ -642,7 +631,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
     }
     let mut out = b.to_vec();
     let mut mods: Vec<(String, Option<String>)> = vec![];
-    for (mac, m, pa, s, e) in &decls {
+    for (mac, m, pa, s, e, disabled) in &decls {
         if !invoked.contains(mac) {
             continue;
         }
@@ -651,7 +640,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
                 *c = b' ';
             }
         }
-        if !mods.iter().any(|x| &x.0 == m) {
+        if !disabled && !mods.iter().any(|x| &x.0 == m) {
             mods.push((m.clone(), pa.clone()));
         }
     }
@@ -753,54 +742,59 @@ fn attrs_before(src: &str, s: &[u8], toks: &[(u8, usize, usize)], mut b: usize, 
         if j >= 1 && is_sym(j - 1, b'#') {
             let attr = &src[toks[j].1..toks[b - 1].2];
             // (`#[path = "bool.rs"]`: the file to read, relative to this file's directory)
-            let a = attr.trim_start_matches('[').trim();
-            // (a false cfg the cfg pass left: in a macro call's arguments, beside the cfg the macro adds. tokio's
-            //  `cfg_not_sync! { #[cfg(any(feature = "rt", ..))] pub(crate) mod notify; }`)
-            let pred = a.strip_prefix("cfg").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')'));
-            if pred.is_some_and(|p| {
-                let p = crate::cfg::blank_comments(p);
-                let p = p.trim();
-                p == "test" || crate::cfg::cfg_check(p).is_ok() && !crate::cfg::cfg_holds(p, cfg)
-            }) {
-                cfg_test = true;
-            }
-            // (`#[cfg_attr(p, path = "x.rs")]` the cfg pass left, in a macro call's arguments: the path when p holds.
-            // mio's `cfg_os_poll! { #[cfg_attr(all(..), path = "selector/epoll.rs")] .. mod selector; }`, one
-            // attribute for each selector)
-            let held = a.strip_prefix("cfg_attr").map(str::trim_start).and_then(|r| r.strip_prefix('(')).and_then(|r| r.trim_end().strip_suffix(']')).and_then(|r| r.trim_end().strip_suffix(')')).and_then(|inner| {
-                let inner = crate::cfg::blank_comments(inner);
-                let (mut depth, mut in_str, mut esc) = (0usize, false, false);
-                let at = inner.char_indices().find_map(|(i, c)| {
-                    if in_str {
-                        in_str = c != '"' || esc;
-                        esc = c == '\\' && !esc;
-                        return None;
-                    }
-                    match c {
-                        '"' => in_str = true,
-                        '(' => depth += 1,
-                        ')' => depth = depth.saturating_sub(1),
-                        ',' if depth == 0 => return Some(i),
-                        _ => {}
-                    }
-                    None
-                })?;
-                let (pred, rest) = (inner[..at].trim(), inner[at + 1..].trim());
-                (crate::cfg::cfg_check(pred).is_ok() && crate::cfg::cfg_holds(pred, cfg)).then(|| rest.to_string())
-            });
-            if let Some(r) = held.as_deref().unwrap_or(a).strip_prefix("path") {
-                if let (Some(i), Some(j)) = (r.find('"'), r.rfind('"')) {
-                    if j > i {
-                        path_attr = Some(r[i + 1..j].to_string());
-                    }
-                }
-            }
+            apply_module_attr(&attr[1..attr.len() - 1], cfg, &mut cfg_test, &mut path_attr);
             b = j - 1;
         } else {
             break;
         }
     }
     (b, cfg_test, path_attr)
+}
+
+/// Apply the attributes that decide whether a module file may be read
+/// and which path it uses, including attributes expanded by cfg_attr.
+fn apply_module_attr(attr: &str, cfg: &crate::cfg::CfgSet, disabled: &mut bool, path: &mut Option<String>) {
+    use crate::cfg;
+    let attr = cfg::trim_trivia(attr);
+    if let Some(inner) = attr.strip_prefix("cfg_attr").map(cfg::trim_trivia)
+        .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.trim_end().strip_suffix(')'))
+    {
+        let entries = cfg::attr_entries(inner);
+        if let Some((predicate, attrs)) = entries.split_first() {
+            let predicate = cfg::blank_comments(predicate);
+            if cfg::cfg_check(predicate.trim()).is_ok() && cfg::cfg_holds(predicate.trim(), cfg) {
+                for attr in attrs.iter().rev() {
+                    apply_module_attr(attr, cfg, disabled, path);
+                }
+            }
+        }
+    } else if let Some(inner) = attr.strip_prefix("cfg").map(cfg::trim_trivia)
+        .and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.trim_end().strip_suffix(')'))
+    {
+        let predicate = cfg::blank_comments(inner);
+        let predicate = predicate.trim();
+        *disabled |= cfg::cfg_check(predicate).is_ok() && !cfg::cfg_holds(predicate, cfg);
+    } else if let Some(value) = attr.strip_prefix("path").map(cfg::trim_trivia)
+        .and_then(|rest| rest.strip_prefix('=')).and_then(|value| cfg::str_value(cfg::blank_comments(value).trim()))
+    {
+        *path = Some(value);
+    }
+}
+
+/// The first token of a module's visibility, or `mod` if none was written.
+fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], module: usize) -> usize {
+    let token = |i: usize| &src[tokens[i].1..tokens[i].2];
+    let Some(previous) = module.checked_sub(1) else { return module };
+    if token(previous) == b"pub" {
+        return previous;
+    }
+    if token(previous) == b")"
+        && let Some(open) = (0..previous).rev().find(|&i| token(i) == b"(")
+        && let Some(visibility) = open.checked_sub(1).filter(|&i| token(i) == b"pub")
+    {
+        return visibility;
+    }
+    module
 }
 
 #[allow(clippy::type_complexity)]
@@ -833,8 +827,8 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
     let mut out = s.to_vec();
     let mut kids = vec![];
     let mut depth = 0i32;
-    // (the inline modules open around here: (depth inside it, its directory part))
-    let mut inline: Vec<(i32, Result<String, String>)> = vec![];
+    // Open inline modules track their depth, directory, and cfg state.
+    let mut inline: Vec<(i32, Result<String, String>, bool)> = vec![];
     let mut k = 0;
     while k < toks.len() {
         // (most tokens are none of `{`, `}`, `mod` and `macro_rules`, which the branches below look for: one test of
@@ -875,7 +869,8 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
             }
             depth -= 1;
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
-            let (_, _, mut pa) = attrs_before(src, s, &toks, k, cfg);
+            let start = module_attr_start(s, &toks, k);
+            let (_, disabled, mut pa) = attrs_before(src, s, &toks, start, cfg);
             // (an inner `#![path = "d"]` right inside the braces)
             if let Some(r) = src[toks[k + 2].2..].trim_start().strip_prefix("#![") {
                 if let Some(r) = r.trim_start().strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) {
@@ -885,22 +880,11 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
                 }
             }
             let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
-            inline.push((depth + 1, pa.ok_or_else(|| fs_name(&name).to_string())));
+            inline.push((depth + 1, pa.ok_or_else(|| fs_name(&name).to_string()), disabled));
         } else if toks[k].0 == 0 && tok(k) == b"mod" && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b';') {
             let nested = (depth != 0).then(|| (toks[k + 2].2, inline.iter().map(|m| m.1.clone()).collect::<Vec<_>>()));
             // (also erases the `pub` / `pub(crate)` and `#[..]` before it)
-            let mut b = k;
-            if b >= 1 && is_sym(b - 1, b')') {
-                let mut j = b - 1;
-                while j > 0 && !is_sym(j, b'(') {
-                    j -= 1;
-                }
-                if j >= 1 && toks[j - 1].0 == 0 && tok(j - 1) == b"pub" {
-                    b = j - 1;
-                }
-            } else if b >= 1 && toks[b - 1].0 == 0 && tok(b - 1) == b"pub" {
-                b -= 1;
-            }
+            let mut b = module_attr_start(s, &toks, k);
             // (a private `mod x;` stays private where its file goes in: `pub(self) mod x { .. }`, so a glob of the module
             //  does not bring it (libc's unix/linux_like `mod linux;` beside new's `pub(crate) mod linux;`))
             // (`pub(self)` is private too)
@@ -917,7 +901,9 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<(
                 }
             }
             let at = toks[k].1;
-            if !cfg_test && !not_taken.iter().any(|&(a, e)| a <= at && at < e) {
+            if !cfg_test && !inline.iter().any(|(_, _, disabled)| *disabled)
+                && !not_taken.iter().any(|&(a, e)| a <= at && at < e)
+            {
                 let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
                 kids.push((name, path_attr, nested, private));
             }
@@ -1041,6 +1027,35 @@ mod circular_tests {
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("plain_fn"), "{src}");
         assert!(!src.contains("fancy_fn"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfg_attr_paths_follow_all_active_module_attributes() {
+        let main = r#"
+macro_rules! wrap { ($($i:item)*) => { $($i)* } }
+wrap! {
+    #[cfg_attr(all(), cfg_attr(all(), path = "sel/chosen.rs"), doc = "module docs")]
+    mod chosen;
+    #[cfg_attr(all(), path = "inactive.rs", cfg(any()))]
+    mod inactive;
+    #[cfg_attr(all(), cfg(any()))]
+    pub mod hidden {
+        mod child;
+    }
+}
+macro_rules! define {
+    () => {
+        #[cfg_attr(all(), cfg(any()), path = "another_inactive.rs")]
+        mod inactive_in_definition;
+    }
+}
+define!();
+fn main() {}
+"#;
+        let dir = tmp_crate("cfg_attr_multiple_module_attrs", &[("main.rs", main), ("sel/chosen.rs", "pub fn chosen_fn() {}\n")]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("chosen_fn"), "{src}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
