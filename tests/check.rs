@@ -997,8 +997,16 @@ fn rustc_splat_gates_parameters_in_definitions() {
         let errors = session.check(&format!("{declaration}\nfn main() {{}}"));
         assert!(errors.is_empty(), "{errors:?}");
     }
-    let errors = session.check("trait F { fn f(#[rustc_splat] _: ()) {} }\nfn main() {}");
-    assert!(errors.iter().any(|d| d.msg.contains("the `rustc_splat` attribute is an experimental feature (E0658)")), "{errors:?}");
+    for (definition, line, column) in [
+        ("trait F { fn f(#[rustc_splat] _: ()) {} }", 1, 18),
+        ("fn f(/* ( */ #[rustc_splat] _: ()) {}", 1, 16),
+        ("fn /* { */ f(#[rustc_splat] _: ()) {}", 1, 16),
+        ("struct S<const N: usize>;\nfn f<T: Into<S<{ 1 << 2 }>>>(#[rustc_splat] _: ()) {}", 2, 32),
+    ] {
+        let errors = session.check(&format!("{definition}\nfn main() {{}}"));
+        assert!(errors.iter().any(|d| d.line == line && d.col == column
+            && d.msg.contains("the `rustc_splat` attribute is an experimental feature (E0658)")), "{errors:?}");
+    }
 }
 
 #[test]

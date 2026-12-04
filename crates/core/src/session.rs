@@ -2065,9 +2065,8 @@ impl Session {
             {
                 return Err(e);
             }
-            if !ext && splat && !sums[i].fns.is_empty() && head.contains("rustc_splat")
-                && let Some(body) = fn_body_start(head)
-                && let Some(message) = gated_attr(&src, it.start, it.start + body, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+            if !ext && splat && head.contains("rustc_splat") && sums[i].fns.iter().any(|(_, sig)| sig.has_body)
+                && let Some(message) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
             {
                 return Err(message);
             }
@@ -21457,12 +21456,44 @@ fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<Str
     None
 }
 
+/// Token index of the closing parenthesis of a function's parameter list.
+fn fn_parameters_end(src: &str, tokens: &[(u8, usize, usize)]) -> Option<usize> {
+    let attrs = leading_attrs(src).len();
+    let function = tokens.iter().position(|&(kind, start, end)| kind == 0 && start >= attrs && &src[start..end] == "fn")?;
+    let bytes = src.as_bytes();
+    let mut delimiters = 0;
+    let mut generics = 0;
+    let mut parameters = false;
+    for (index, &(kind, start, _)) in tokens.iter().enumerate().skip(function + 1) {
+        if kind != 1 {
+            continue;
+        }
+        match bytes[start] {
+            b'<' if delimiters == 0 => generics += 1,
+            b'>' if delimiters == 0 && bytes[start - 1] != b'-' => generics -= 1,
+            b'(' if delimiters == 0 && generics == 0 => {
+                parameters = true;
+                delimiters = 1;
+            }
+            b'(' | b'[' | b'{' => delimiters += 1,
+            b')' if parameters && delimiters == 1 => return Some(index),
+            b')' | b']' | b'}' => delimiters -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
 fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>, nested: Option<(&str, &SrcItem, &str)>) -> Option<String> {
     let b = src.as_bytes();
-    let toks = lexer::tokenize(&b[from..to]);
+    let mut toks = lexer::tokenize(&b[from..to]);
+    if nested.is_some_and(|(_, _, name)| name == "rustc_splat") {
+        let end = fn_parameters_end(&src[from..to], &toks)?;
+        toks.truncate(end);
+    }
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
     let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tx(k) == c;
     let depth_at = |k: usize| (0..k).filter(|&i| toks[i].0 == 1).fold(0i32, |depth, i| match tx(i) {
@@ -21676,6 +21707,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| {
             let pos = match name {
                 "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
+                "rustc_splat" if nested.is_some() => from + toks[path_start].1,
                 _ => attr_start,
             };
             (f, m, pos)
