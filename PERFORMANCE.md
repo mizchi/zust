@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-04, 8775a95<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-04, 4d36158<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,19 +13,19 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 134 ms | 586 ms |
-| no-op build | 0.9 ms (0.6 M) | 1.2 ms (0.6 M) |
-| build after editing one function | 20.7 ms (146.3 M) | 73.0 ms (622.5 M) |
-| `check` | 56 ms (799.8 M) | 258 ms (3937.1 M) |
+| cold build | 176 ms | 802 ms |
+| no-op build | 0.9 ms (0.6 M) | 0.8 ms (0.6 M) |
+| build after editing one function | 22.3 ms (146.4 M) | 82.5 ms (622.5 M) |
+| `check` | 59 ms (799.0 M) | 265 ms (3935.1 M) |
 | build cache on disk | 387.7 KiB | 1903.3 KiB |
 | binary | 324.1 KiB | 1558.5 KiB |
-| cold build peak RSS | 26.4 MiB | 58.6 MiB |
+| cold build peak RSS | 26.3 MiB | 59.6 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 1.63 ms / 1.18 ms / 2.86 ms / 18.50 ms / 2.87 ms |
-| startup until indexed | 305 ms |
-| peak RSS | 213.3 MiB |
+| p50: definition, hover, completion, references, rename | 1.91 ms / 1.44 ms / 3.00 ms / 26.38 ms / 3.59 ms |
+| startup until indexed | 403 ms |
+| peak RSS | 215.3 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
