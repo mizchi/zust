@@ -1193,7 +1193,7 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
     }
 }
 
-/// t with the names ns (type parameters) replaced by args
+/// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
         return t.clone();
@@ -1207,7 +1207,19 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
         TySyn::Slice(i) => TySyn::Slice(Box::new(r(i))),
-        TySyn::Array(i, n) => TySyn::Array(Box::new(r(i)), n.clone()),
+        TySyn::Array(i, len) => {
+            let arg = match len {
+                ArrLen::Const(name) => ns.iter().position(|n| n == name).and_then(|k| args.get(k)),
+                ArrLen::Lit(_) => None,
+            };
+            let len = match arg {
+                // Const arguments use a unit array to carry their length.
+                Some(TySyn::Array(unit, len)) if **unit == TySyn::Prim(Ty::Unit) => len.clone(),
+                Some(TySyn::Named(name)) => ArrLen::Const(name.clone()),
+                _ => len.clone(),
+            };
+            TySyn::Array(Box::new(r(i)), len)
+        }
         TySyn::App(n, v) => TySyn::App(n.clone(), v.iter().map(r).collect()),
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
         TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),

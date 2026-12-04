@@ -3855,8 +3855,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // (`type Pointer<T> = Rc<T>;`: a generic associated type's own parameters follow the impl's, after the
     // mark `#gat`)
     let gat: Vec<String> = g.params.iter().filter_map(|p| match p {
-        GParam::Ty(n, ..) => Some(n.clone()),
-        _ => None,
+        GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.clone()),
+        GParam::Lifetime(_) => None,
     }).collect();
     if let Some(r) = &ow.regions {
         let mut used = vec![];
