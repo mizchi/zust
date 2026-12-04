@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796379380678,
+  "lastUpdate": 1796379384692,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -268364,6 +268364,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/27132b14a04421fcaf7934cd0e2339105826021a"
         },
         "date": 1796378692043,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 87.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2101,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1636,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 123,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 79.69,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5886,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "94f4a2194f28b175dfaf2ad7393896f28b99188e",
+          "message": "Infer typed array elements through into_iter and collect (#798)",
+          "timestamp": "2026-12-04T19:08:24+09:00",
+          "tree_id": "f6074f7820c545e2f5c26c9bdee2849c0fad5675",
+          "url": "https://github.com/mizchi/zust/commit/94f4a2194f28b175dfaf2ad7393896f28b99188e"
+        },
+        "date": 1796379384235,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
