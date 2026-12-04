@@ -5761,3 +5761,18 @@ fn main() {}";
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|error| error.msg.contains("base expression required")), "{errors:?}");
 }
+
+#[test]
+fn standalone_const_and_static_need_sized_storage() {
+    let valid = "struct Wide([u8]); const BYTES: &[u8] = &[1, 2]; static TEXT: &str = \"ok\"; fn main() {}";
+    let diagnostics = Session::new(Options::default()).check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for source in [
+        "struct Wide([u8]); const VALUE: Wide = panic!(\"unused\"); fn main() {}",
+        "static VALUE: [u8] = *b\"abc\"; fn main() {}",
+    ] {
+        let diagnostics = Session::new(Options::default()).check(source);
+        assert!(diagnostics.iter().any(|error| error.msg.contains("cannot be known at compilation time")), "{source}: {diagnostics:?}");
+    }
+}
