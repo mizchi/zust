@@ -25,6 +25,14 @@ kbd { margin-left: auto; }
 .console pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 #stderr { color: var(--bad); }
 #stdout:not(:empty) + #stderr:not([hidden]) { margin-top: 1em; }
+#wasm-artifact { border-top: 1px solid var(--line); padding: 10px 14px; }
+.wasm-artifact-bar { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.wasm-artifact-bar h3 { margin: 0; font: 600 14px var(--mono); }
+#wasm-size { color: var(--muted); font: 12px var(--mono); }
+#wasm-download { margin-left: auto; font: 500 13px var(--sans); }
+#wasm-artifact details { margin-top: 8px; }
+#wasm-preview-label { cursor: pointer; color: var(--muted); font: 12px var(--sans); }
+#wasm-preview { margin: 6px 0 0; padding: 8px; max-height: 8em; overflow: auto; background: var(--shade); font: 12px/1.5 var(--mono); }
 @media (max-width: 680px) {
   .workspace { grid-template-columns: 1fr; }
   #source { height: 320px; }
