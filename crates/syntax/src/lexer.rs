@@ -493,7 +493,12 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         dangling_docs(s, docs)?;
     }
     if impl_header.is_some() {
-        return Err("unterminated impl block".into());
+        if let Some(error) = unterminated_literal(s) {
+            return Err(error);
+        }
+        let (index, line) = src.lines().enumerate().last().unwrap_or_default();
+        let column = line.chars().count() + 1 + usize::from(src.ends_with('\n'));
+        return Err(format!("{}:{column}: this file contains an unclosed delimiter", index + 1));
     }
     if let Some((sp, ln, ..)) = st.cur {
         // (attributes with no item after them at the end: those of a `macro_rules!` that expansion took out
