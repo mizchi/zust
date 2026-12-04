@@ -1,1 +1,1 @@
-[{"pr": 765, "title": "#80: Evaluate string metadata and direct returns in constants", "head": "codex/ui-const-string-length-and-return", "base": "main", "draft": false, "commit": "00acad12", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 766, "title": "#5: Preserve the layout of named and packed dynamically sized types", "head": "codex/ui-named-dst-layout", "base": "main", "draft": false, "commit": "6088e0b0", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
