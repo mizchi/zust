@@ -4519,7 +4519,9 @@ impl Cx<'_> {
             return err(span, format!("`{}` cannot be shared between threads safely (E0277)", self.prog.tn(super::p2_call::auto_culprit(self.prog, t, true))));
         }
         let mut fns = vec![];
-        if let (Some((_, bps, _)), Ty::Fn(f)) = (crate::ast_summary::parse_fn_bound(tr), t) {
+        let callable = crate::ast_summary::parse_fn_bound(tr);
+        let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
+        if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));
@@ -4533,7 +4535,7 @@ impl Cx<'_> {
             drop(g);
             self.requested.push(iid);
             fns.push(iid);
-        } else if crate::ast_summary::parse_fn_bound(tr).is_some() {
+        } else if callable.is_some() {
             let cid = match t {
                 Ty::Struct(sid) => self.prog.closure_of_struct.get(&self.prog.base_of(sid)).copied(),
                 _ => None,
@@ -4551,7 +4553,7 @@ impl Cx<'_> {
                     let mut iid = g.request(self.prog, cid, args).or_else(|e| err(span, e))?;
                     // (a `dyn FnOnce(..)`'s call takes the closure: the entry that owns the environment, which
                     // drops what the body leaves of its captures. The object's drop entry is for one never called)
-                    if crate::ast_summary::parse_fn_bound(tr).is_some_and(|b| b.0 == "FnOnce") {
+                    if owns_closure {
                         self.requested.push(iid);
                         iid = g.request_once(self.prog, iid);
                     }
@@ -4691,6 +4693,12 @@ impl Cx<'_> {
         }
         fns.push(VT_LIT | size);
         fns.push(VT_LIT | align);
+        if callable.is_some() {
+            // Callable trait upcasts share the table. The consuming entry owns the captures,
+            // while an upcast of a borrowing entry still needs to drop the environment.
+            fns.push(VT_LIT | u32::from(owns_closure));
+            return Ok(fns);
+        }
         self.append_super_vtables(tr, fns, span)
     }
 
@@ -5981,10 +5989,18 @@ impl Cx<'_> {
                     self.temps.last().copied()
                 };
                 let recv = (v, Ty::Ptr(true, intern(t)));
-                let owns_env = owner.is_some() && matches!(raw_callee.1, Ty::Struct(_));
+                let boxed_env = matches!(raw_callee.1, Ty::Box(inner) if *inner == t);
+                let owns_env = owner.is_some() && (boxed_env || matches!(raw_callee.1, Ty::Struct(_)));
                 let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
-                    if owns_env { self.clear_flag(o.flag); } else { self.emit_owned_drop(o); }
+                    if owns_env {
+                        self.clear_flag(o.flag);
+                        if boxed_env {
+                            self.free(v);
+                        }
+                    } else {
+                        self.emit_owned_drop(o);
+                    }
                 }
                 self.rg.shared_clo = None;
                 self.rg_took_call(c);
@@ -6030,14 +6046,28 @@ impl Cx<'_> {
                 if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && s.contains("'static") {
                     self.rg_late_on();
                 }
+                let once = matches!(t, Ty::Box(_))
+                    && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0).is_some_and(|b| b.0 == "FnOnce");
+                if once && temporary.is_none() && is_place_expr(func) && self.peek(func) == Some(t) {
+                    self.bk_acc(func, borrowck::Acc::Move);
+                    let moved = self.temp(t);
+                    self.copy(moved, v, t);
+                    self.mark_moved(func);
+                    self.own_temp(moved, t);
+                    v = moved;
+                }
                 let r = self.dyn_fn_call(v, s, &args, SP);
-                // (a `Box<dyn FnOnce(..)>` called: the call took the closure, whose entry dropped its captures. The
-                // allocation is freed here, and the box left empty (a null data pointer, as one moved out of), so that
-                // its owner's drop does nothing)
-                if matches!(t, Ty::Box(_)) && matches!(&r, Ok((_, rt)) if *rt != Ty::Never)
-                    && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0).is_some_and(|b| b.0 == "FnOnce")
-                {
+                if once && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     let data = self.b.ins().load(PTR, mf(), v, 0);
+                    let table = self.b.ins().load(PTR, mf(), v, 8);
+                    let takes_captures = self.b.ins().load(types::I64, mf(), table, CALLABLE_CAPTURE_OWNER_OFFSET);
+                    let drop_env = self.b.create_block();
+                    let release = self.b.create_block();
+                    self.b.ins().brif(takes_captures, release, &[], drop_env, &[]);
+                    self.b.switch_to_block(drop_env);
+                    self.vtable_drop_call(table, crate::types::dyn_autos(s).0, data);
+                    self.b.ins().jump(release, &[]);
+                    self.b.switch_to_block(release);
                     self.free(data);
                     let null = self.b.ins().iconst(PTR, 0);
                     self.b.ins().store(mf(), null, v, 0);
@@ -7401,6 +7431,7 @@ fn dyn_norm(s: &str) -> (Option<&str>, bool, bool) {
 
 // Vtable literals are unsigned. Bias relative byte offsets so that an embedded table can refer to an earlier one.
 const SUPER_VTABLE_BIAS: i64 = 1 << 29;
+const CALLABLE_CAPTURE_OWNER_OFFSET: i32 = 4 * 8;
 
 /// The unique supertraits reachable through edges without type arguments.
 fn plain_vtable_supers<'a>(prog: &'a Program, trait_name: &str) -> Vec<&'a str> {

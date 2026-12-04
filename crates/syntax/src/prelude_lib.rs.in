@@ -10634,10 +10634,10 @@ impl Command {
                 if last == 13 {
                     denied = true;
                 } else if last != 2 && last != 19 && last != 20 && last != 110 && last != 116 {
-                    break;
+                    return IoError::last_os_error();
                 }
             }
-            IoError { code: if denied && (last == 2 || last == 13 || last == 19 || last == 20 || last == 110 || last == 116) { 13 } else { last }, os: true, cx: 0 }
+            IoError { code: if denied { 13 } else { last }, os: true, cx: 0 }
         }
     }
     // The descriptor used for the child, its parent counterpart, and whether we own the child's end.

@@ -13,7 +13,7 @@ use crate::program::{CloFact, CloRg, Insts, Program};
 
 pub use crate::key::{Key, KeyHasher};
 
-const MAGIC: &[u8; 8] = b"CRCD0003";
+const MAGIC: &[u8; 8] = b"CRCD0004";
 
 unsafe extern "C" {
     #[link_name = "rename"]
