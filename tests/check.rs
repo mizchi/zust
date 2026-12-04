@@ -346,6 +346,20 @@ fn main() { assert_eq!(*BAD, 7); }
 }
 
 #[test]
+fn const_call_errors_keep_both_initializers_on_the_same_line() {
+    let source = r#"struct S;
+impl S { fn make() -> u32 { 1 } const A: u32 = S::make(); } const B: u32 = S::make();
+fn main() { let _ = (S::A, B); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    let columns: Vec<_> = source.lines().nth(1).unwrap().match_indices("S::make()").map(|(col, _)| col + 1).collect();
+    assert_eq!(diagnostics.iter().map(|d| (d.line, d.col)).collect::<Vec<_>>(),
+        columns.into_iter().map(|col| (2, col)).collect::<Vec<_>>(), "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.msg.ends_with("(E0015)")), "{diagnostics:?}");
+}
+
+#[test]
 fn constant_evaluation_rejects_function_pointer_calls() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let diagnostics = session.check(r#"const fn make_fn() -> fn() { || {} }

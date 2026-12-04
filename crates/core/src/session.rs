@@ -15420,7 +15420,7 @@ fn place_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef, msg:
     unhoist_err(a, format!("{line}:1: in constant `{}`: {msg}", c.name))
 }
 
-fn wrapped_const_call_error<'a>(e: &'a str, a: &Analysis, src: &str) -> Option<(usize, usize, usize, &'a str)> {
+fn wrapped_const_call_error<'a>(e: &'a str, a: &Analysis, src: &str) -> Option<(std::ops::Range<(usize, usize)>, &'a str)> {
     let (name, raw) = e.strip_prefix("0:1: in constant `")?.split_once("`: ")?;
     let mut msg = raw;
     while let Some((pos, text)) = msg.split_once(": ") {
@@ -15441,28 +15441,31 @@ fn wrapped_const_call_error<'a>(e: &'a str, a: &Analysis, src: &str) -> Option<(
     let eq = const_init_eq(src, name, Some(a.items[c.item as usize].line), Some(&c.expr))?;
     let start = skip_space(src.as_bytes(), eq + 1);
     let end = scope_end(src.as_bytes(), start);
-    let pos = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
-    let last = pos.line as usize + src[start..end].matches('\n').count();
-    Some((pos.line as usize, pos.col as usize + 1, last, msg))
+    let position = |offset| {
+        let pos = crate::parse::pos_at(src, offset, crate::parse::Pos { line: 1, col: 0 });
+        (pos.line as usize, pos.col as usize + 1)
+    };
+    Some((position(start)..position(end), msg))
 }
 
 /// Prefer a probe's diagnostic at the initializer when lowering a use also produced a locationless error.
 fn merge_const_call_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let mut index = 0;
     while index < errors.len() {
-        let Some((line, init_col, last, msg)) = wrapped_const_call_error(&errors[index], a, src) else {
+        let Some((initializer, msg)) = wrapped_const_call_error(&errors[index], a, src) else {
             index += 1;
             continue;
         };
         let found_probe = errors.iter().filter_map(|e| e.strip_suffix(msg)).filter_map(|pos| pos.strip_suffix(": ")).any(|pos| {
             let Some((l, c)) = pos.split_once(':') else { return false };
             let (Ok(l), Ok(c)) = (l.parse::<usize>(), c.parse::<usize>()) else { return false };
-            (line..=last).contains(&l) && (l > line || c >= init_col)
+            initializer.contains(&(l, c))
         });
         if found_probe {
             errors.remove(index);
         } else {
-            errors[index] = format!("{line}:{init_col}: {msg}");
+            let (line, col) = initializer.start;
+            errors[index] = format!("{line}:{col}: {msg}");
             index += 1;
         }
     }
