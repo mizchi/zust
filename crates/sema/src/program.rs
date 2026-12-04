@@ -11953,26 +11953,39 @@ impl Program {
         set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
     }
 
+    fn method_name(name: &str) -> &str {
+        let tail = name.rsplit("::").next().unwrap_or(name);
+        tail.rsplit_once('#').filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(tail, |(method, _)| method)
+    }
+
+    fn method_name_matches(lowered: &str, written: &str) -> bool {
+        let method = Self::method_name(lowered);
+        let written = written.strip_prefix("r#").unwrap_or(written);
+        if method.strip_prefix("r#").unwrap_or(method) == written {
+            return true;
+        }
+        let bare = method.trim_start_matches("__ref_");
+        bare.strip_prefix("r#").unwrap_or(bare) == written
+    }
+
     /// An implementation inherits `track_caller` from the corresponding trait method.
     #[cold]
     fn inherit_trait_caller_locations(&mut self) {
-        fn method_name(name: &str) -> &str {
-            let tail = name.rsplit("::").next().unwrap_or(name);
-            tail.split('#').next().unwrap_or(tail)
-        }
-        let mut tracked: FxMap<&str, FxSet<&str>> = Default::default();
-        for &function in &self.track_caller {
-            if let Some(trait_name) = self.sigs[function as usize].trait_of.as_deref() {
-                tracked.entry(trait_name).or_default().insert(method_name(&self.names[function as usize]));
-            }
-        }
+        let tracked: Vec<_> = self.track_caller.iter().filter_map(|&id| {
+            let trait_name = self.sigs[id as usize].trait_of.as_deref()?;
+            Some((trait_name, Self::method_name(&self.names[id as usize])))
+        }).collect();
         if tracked.is_empty() {
             return;
         }
         for (index, sig) in self.sigs.iter().enumerate() {
             let Some(trait_name) = sig.impl_trait.as_deref() else { continue };
             let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim_end();
-            if tracked.get(trait_name).is_some_and(|methods| methods.contains(method_name(&self.names[index]))) {
+            let mut methods = tracked.iter().filter(|(tr, _)| *tr == trait_name);
+            let Some((_, first)) = methods.next() else { continue };
+            let matches_name = |name: &str| Self::method_name_matches(&self.names[index], name);
+            if matches_name(first) || methods.any(|(_, name)| matches_name(name)) {
                 self.track_caller.insert(index as u32);
             }
         }

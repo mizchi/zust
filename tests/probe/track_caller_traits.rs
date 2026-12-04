@@ -14,6 +14,17 @@ impl CallerLine for Reporter {
     }
 }
 
+trait RawCallerLine {
+    #[track_caller]
+    fn r#type(&self) -> u32;
+}
+
+impl RawCallerLine for &Reporter {
+    fn r#type(&self) -> u32 {
+        Location::caller().line()
+    }
+}
+
 struct Slot {
     value: u8,
     last_write: u32,
@@ -38,6 +49,11 @@ fn main() {
     let reporter = Reporter;
     let expected = line!() + 1;
     let actual = reporter.caller_line();
+    assert_eq!(actual, expected);
+
+    let reference = &reporter;
+    let expected = line!() + 1;
+    let actual = reference.r#type();
     assert_eq!(actual, expected);
 
     let reporter: &dyn CallerLine = &reporter;

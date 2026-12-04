@@ -8510,7 +8510,8 @@ impl Cx<'_> {
         let args: Vec<&Expr> = margs.iter().collect();
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
         self.keep_overload.set(Some(f));
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP)
+        let call_pos = if self.prog.track_caller.contains(&f) { msp.at } else { SP };
+        self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos)
     }
 
     /// #144: `Tr::m(x, ..)` (`crate::a::Tr::m` too) of a method a call on a reference dispatches to
@@ -8551,7 +8552,8 @@ impl Cx<'_> {
         let targs = &p.segs[p.segs.len() - 1].args;
         let tf: Option<&[GArg]> = (!targs.is_empty()).then_some(&targs[..]);
         self.keep_overload.set(Some(f));
-        self.call_fn(f, Some((v, vt)), &args, tf, expected, SP).map(Some)
+        let call_pos = if self.prog.track_caller.contains(&f) { p.pos } else { SP };
+        self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos).map(Some)
     }
 
     /// `i32::pow(2, 10)` / `Trait::m(&x, a)` / `Ord::cmp(&a, &b)` / `HashMap::from([..])` などを
