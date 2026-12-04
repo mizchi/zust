@@ -1,1 +1,1 @@
-[{"pr": 764, "title": "#76: Gate LLVM intrinsic links and ELF raw-dylib links", "head": "codex/ui-link-feature-gates", "base": "main", "draft": false, "commit": "4d0d96bc", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 765, "title": "#80: Evaluate string metadata and direct returns in constants", "head": "codex/ui-const-string-length-and-return", "base": "main", "draft": false, "commit": "00acad12", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
