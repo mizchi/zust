@@ -10242,20 +10242,85 @@ impl Program {
 
     /// assoc_of; with std_impls false, not std's impls the prelude does not write out (`<i32 as Local>::Output`)
     pub fn assoc_of_with(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
+        /// A nested lookup: one that is not finished (at this depth), or what it found
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Open(u32),
+            Done(Option<Ty>),
+        }
         thread_local! {
             static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            /// The nested lookups of the outermost one that is running (empty outside it, and for most: they do
+            /// not nest)
+            static NESTED: std::cell::RefCell<FxMap<(Ty, bool), FxMap<String, Slot>>> = std::cell::RefCell::new(FxMap::default());
+            /// The lowest depth of an unfinished lookup that one below it ran into (0 for the depth bound): what was
+            /// found under it holds only at this place, and is not kept
+            static CUT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+        }
+        /// Leaves the depth as it was, also when the lookup panics (a language server goes on after one)
+        struct Leave(u32);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(self.0));
+                if self.0 == 0 {
+                    CUT.with(|c| c.set(u32::MAX));
+                    NESTED.with(|m| {
+                        if let Ok(mut m) = m.try_borrow_mut() {
+                            if !m.is_empty() {
+                                m.clear();
+                            }
+                        }
+                    });
+                }
+            }
         }
         // (`impl<F: Future> IntoFuture for F { type Item = F::Item; }` refers to another trait's `Item` of the same
         // type: a cycle through the blanket impl. Bounded, and such a definition is not used to answer its own name.
         // A qualified one's too, `<T as B>::Out` in A's impl and `<T as A>::Out` in B's)
-        if DEPTH.with(|d| d.get()) > 32 {
+        let depth = DEPTH.with(|d| d.get());
+        if depth > 32 {
+            CUT.with(|c| c.set(0));
             return None;
         }
-        DEPTH.with(|d| d.set(d.get() + 1));
+        // (a nested lookup is made once: typenum's `<Ul as Invert>::Output` asks for itself through each impl that
+        // fits, two wide and as deep as the bound, which did not end. One that asks for itself gets no answer there)
+        let nested = depth >= 1;
+        if nested {
+            match NESTED.with(|m| m.borrow().get(&(t, std_impls)).and_then(|by| by.get(name).copied())) {
+                Some(Slot::Done(r)) => return r,
+                Some(Slot::Open(at)) => {
+                    CUT.with(|c| c.set(c.get().min(at)));
+                    return None;
+                }
+                None => {}
+            }
+            NESTED.with(|m| m.borrow_mut().entry((t, std_impls)).or_default().insert(name.to_string(), Slot::Open(depth)));
+        }
+        let cut_outside = CUT.with(|c| c.replace(u32::MAX));
+        DEPTH.with(|d| d.set(depth + 1));
+        let leave = Leave(depth);
         // (`#tr:Tr:Abi`, of a qualified path with a parameter that is known now: Tr's impl gives it)
-        let (name, tr) = crate::ast_types::split_trait_assoc(name);
-        let r = self.assoc_of_qualified(t, name, tr, std_impls);
-        DEPTH.with(|d| d.set(d.get() - 1));
+        let (name0, tr) = crate::ast_types::split_trait_assoc(name);
+        let r = self.assoc_of_qualified(t, name0, tr, std_impls);
+        let cut = CUT.with(|c| c.get());
+        // (what it ran into is this lookup itself, or nothing: its answer is the same wherever it is asked)
+        let whole = cut >= depth;
+        if nested {
+            NESTED.with(|m| {
+                let mut m = m.borrow_mut();
+                if let Some(by) = m.get_mut(&(t, std_impls)) {
+                    if whole {
+                        by.insert(name.to_string(), Slot::Done(r));
+                    } else {
+                        by.remove(name);
+                    }
+                }
+            });
+        }
+        drop(leave);
+        if depth > 0 {
+            CUT.with(|c| c.set(cut_outside.min(if whole { u32::MAX } else { cut })));
+        }
         r
     }
 
