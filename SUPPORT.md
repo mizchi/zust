@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-04, 4195d6b<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-04, 27132b1<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -1117,7 +1117,7 @@ at no annotated line. Each reason links to some of the tests.
 | kind | reason | tests | examples |
 |---|---|---:|---|
 | run | mismatched types: expected `…`, found `…` | 2 | [autoderef-method-twice-but-not-thrice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-method-twice-but-not-thrice.rs), [autoderef-privacy.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-privacy.rs) |
-| check | cannot find trait `…` | 1 | [auto-deref-on-cow-regression-91489.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/auto-deref-on-cow-regression-91489.rs) |
+| check | type annotations needed for `…` | 1 | [auto-deref-on-cow-regression-91489.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/auto-deref-on-cow-regression-91489.rs) |
 | run | expected a function, found `…` | 1 | [autoderef-arc-boxed-closure-call.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-arc-boxed-closure-call.rs) |
 | run | no method named `…` found for `…` | 1 | [autoderef-vec-to-slice-by-value.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-vec-to-slice-by-value.rs) |
 
@@ -1129,7 +1129,7 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | fail | accepted: no error reported | 3 | [fn-item-type-note-late-bound-145558.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/fn-item-type-note-late-bound-145558.rs), [param-mismatch-no-names.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-no-names.rs), [param-mismatch-trait-fn.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/param-mismatch-trait-fn.rs) |
 | check | unsupported impl self type | 1 | [implied-bounds-impl-header-projections.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/implied-bounds-impl-header-projections.rs) |
-| run | run: panicked: assertion `…` failed: addr: 0x1a8c52a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
+| run | run: panicked: assertion `…` failed: addr: 0x3d6962a0 | 1 | [dyn-fn-alignment.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/fn/dyn-fn-alignment.rs) |
 
 </details>
 
