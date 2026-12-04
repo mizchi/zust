@@ -2322,7 +2322,7 @@ impl Cx<'_> {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
                     _ => to,
                 };
-                if let Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)) = to {
+                if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
                     // (`#![deny(trivial_casts)]`: `&a as &[u8]` with a: [u8; N], or a cast to the type it has, is a
                     // coercion)
                     if self.user_code && self.prog.deny_trivial_casts.0 {
@@ -2330,7 +2330,8 @@ impl Cx<'_> {
                             // (`&mut [u8] as &[u8]` too: the same pointee, a mutable reference to a shared one)
                             let trivial = ft == to
                                 || matches!((ft, to), (Ty::Ref(m, Ty::Array(e, _)), Ty::Ref(tm, Ty::Slice(e2))) if e == e2 && (m || !tm))
-                                || matches!((ft, to), (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b);
+                                || matches!((ft, to), (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b)
+                                || matches!((ft, to), (Ty::Ref(m, a), Ty::Ref(tm, b)) if (m || !tm) && b.is_dst_struct() && self.unsize_tail(*b, *a).is_some());
                             if trivial {
                                 return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(ft), self.prog.tn(to)));
                             }
@@ -2557,12 +2558,28 @@ impl Cx<'_> {
                     (Ty::Ptr(_, a), t) if a.is_unsized() && matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
                         return Ok((v.map(|a| self.b.ins().load(PTR, mf(), a, 0)), to));
                     }
-                    // (`p as *const S<[T]>` with p: `*const S<[T; N]>` / `*const S<T>` to `*const S<dyn Tr>`: the
-                    // unsizing of a struct's tail, the address and N or the vtable)
-                    (Ty::Ptr(m, gi), Ty::Ptr(pm, wi)) if wi.is_dst_struct() && (m || !pm) && self.unsize_tail(*wi, *gi).is_some() => {
+                    // A reference or raw pointer to a sized struct can supply the metadata for its unsized tail.
+                    (Ty::Ref(m, gi) | Ty::Ptr(m, gi), Ty::Ptr(pm, wi)) if wi.is_dst_struct() && let Some(meta) = self.unsize_tail(*wi, *gi) => {
+                        if !m && pm {
+                            let from_name = self.prog.tn(from);
+                            let to_name = self.prog.tn(to);
+                            let message = if matches!(from, Ty::Ref(..)) {
+                                format!("casting `{from_name}` as `{to_name}` is invalid (E0606)")
+                            } else {
+                                format!("cannot cast thin pointer `{from_name}` to wide pointer `{to_name}` (E0607)")
+                            };
+                            return err(expr_start(x), message);
+                        }
                         let Some(a) = v else { return Ok((None, to)) };
-                        let meta = self.unsize_tail(*wi, *gi).unwrap();
                         return Ok((Some(self.make_unsized(a, meta, SP)?), to));
+                    }
+                    // A reference to a sized value can unsize directly to a raw trait object.
+                    (Ty::Ref(m, inner), Ty::Ptr(pm, Ty::Dyn(tr))) if !inner.is_unsized() => {
+                        if !m && pm {
+                            return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        }
+                        let Some(addr) = v else { return Ok((None, to)) };
+                        return Ok((Some(self.to_dyn(addr, *inner, tr.as_str(), SP)?), to));
                     }
                     // (`p as *const dyn Tr` with p: `*const S`: the unsizing to a (data, vtable) pair)
                     (Ty::Ptr(m, inner), Ty::Ptr(pm, Ty::Dyn(tr))) if !matches!(inner, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) && (m || !pm) => {
