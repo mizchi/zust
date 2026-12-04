@@ -2051,7 +2051,7 @@ impl Session {
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
-                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, &mut feats)) {
+                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.wasm, &mut feats)) {
                     return Err(e);
                 }
             }
@@ -21157,11 +21157,16 @@ fn const_argument_in_expr(e: &Expr, names: &[&str]) -> Option<crate::parse::Pos>
 /// An attribute that needs a `#![feature(..)]` the source does not have: `line:col: the `x` attribute is an
 /// experimental feature (E0658)`. Read from the tokens of src[from..to] (literals and comments are not attributes);
 /// the features from the whole source's (a `#![feature]` may follow the attribute it enables)
-fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>) -> Option<String> {
+fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<Vec<String>>) -> Option<String> {
     let b = src.as_bytes();
     let toks = lexer::tokenize(&b[from..to]);
     let tx = |k: usize| &src[from + toks[k].1..from + toks[k].2];
     let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tx(k) == c;
+    let depth_at = |k: usize| (0..k).filter(|&i| toks[i].0 == 1).fold(0i32, |depth, i| match tx(i) {
+        "{" | "[" | "(" => depth + 1,
+        "}" | "]" | ")" => depth - 1,
+        _ => depth,
+    });
     let mut attr_end = 0;
     for k in 0..toks.len() {
         if !sym(k, "#") || toks[k].1 < attr_end {
@@ -21191,6 +21196,25 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
             (line, src[start..i].chars().count() + 1)
         };
+        if name == "link_name" && sym(j + 1, "=") && toks.get(j + 2).is_some_and(|t| t.0 == 2)
+            && str_lit_value(tx(j + 2)).is_some_and(|symbol| symbol.starts_with("llvm."))
+        {
+            // The foreign item's declaration is the span. Ignore attributes on the block itself
+            // and on tokens nested within a foreign item's signature or macro arguments.
+            if depth_at(k) == 1 {
+                let mut first = skip_space(b, from + attr_end);
+                while let Some((open, _)) = attribute_open(b, first) {
+                    first = skip_space(b, attr_close(b, open)? + 1);
+                }
+                let declaration = &src[first.min(to)..to];
+                if ["fn", "static", "pub", "safe", "unsafe"].iter().any(|word| after_word(declaration, word).is_some())
+                    && !feats.get_or_insert_with(|| enabled_features(src)).iter().any(|f| f == "link_llvm_intrinsics")
+                {
+                    let (line, col) = at(first);
+                    return Some(format!("{line}:{col}: linking to LLVM intrinsics is experimental (E0658)"));
+                }
+            }
+        }
         // (`#[target_feature(enable = "apxf,avx2")]`: a feature of the target that is unstable)
         if name == "target_feature" {
             let mut q = j + 1;
@@ -21227,7 +21251,7 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
             if d == 0 && matches!(name, "link" | "used") {
                 let start = from + toks[j + 1].2;
                 let list = &src[start..from + toks[q - 1].1];
-                linkage = linkage_arg_gate(name, list, attr_start, start);
+                linkage = linkage_arg_gate(name, list, attr_start, start, elf);
             }
         }
         // (`#[repr(transparent)] union U`: rustc points at the union)
@@ -21324,14 +21348,23 @@ fn gated_attr(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>
     None
 }
 
-/// The gate and its source position for `#[used(linker|compiler)]` and a `cfg(predicate)` in `#[link(..)]`.
-fn linkage_arg_gate(name: &str, list: &str, attr_start: usize, list_start: usize) -> Option<(&'static str, String, usize)> {
+/// The gate and its source position for `#[used(linker|compiler)]` and unstable `#[link(..)]` options.
+fn linkage_arg_gate(name: &str, list: &str, attr_start: usize, list_start: usize, elf: bool) -> Option<(&'static str, String, usize)> {
     let list = crate::cfg::blank_comments(list);
     let entries = attr_entries(&list);
     if name == "used" {
         let [arg] = entries.as_slice() else { return None };
         let arg = arg.strip_prefix("r#").unwrap_or(arg);
         return matches!(arg, "linker" | "compiler").then(|| ("used_with_arg", format!("`#[used({arg})]` is currently unstable"), attr_start));
+    }
+    if elf && let Some(value) = entries.iter().find_map(|entry| {
+        let (key, value) = entry.split_once('=')?;
+        let value = value.trim();
+        (matches!(key.trim(), "kind" | "r#kind") && str_lit_value(value).is_some_and(|value| value == "raw-dylib"))
+            .then_some(value)
+    }) {
+        let pos = list_start + (value.as_ptr() as usize - list.as_ptr() as usize);
+        return Some(("raw_dylib_elf", "link kind `raw-dylib` is unstable on ELF platforms".to_string(), pos));
     }
     entries.into_iter().find_map(|entry| {
         let (key, predicate) = entry.strip_suffix(')')?.split_once('(')?;
