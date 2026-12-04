@@ -5457,7 +5457,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
-        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output") => NS_TYPE,
+        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"unix", b"net") => NS_TYPE,

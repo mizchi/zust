@@ -1336,7 +1336,11 @@ pub struct Insts {
     /// Closures' bodies (by their fn id) whose kind no bound nor expected type decides, made in the program's code: one that
     /// returns a mutable borrow of what it captures by reference is `FnMut`, and the borrow escapes its body
     pub kind_free: FxSet<u32>,
-    /// The closures' bodies kind_free or closure_rg was given a fact for, in order: what a function's lowering told
+    /// Closures (by their fn id) whose body gives away what it captures, so they are `FnOnce` only: a by-value call
+    /// of one, in any body, takes the entry that owns its environment (the function that makes the closure knows
+    /// this from its borrow check; another closure's body that calls it reads it here)
+    pub fnonce_clo: FxSet<u32>,
+    /// The closures' bodies kind_free, fnonce_clo or closure_rg was given a fact for, in order: what a function's lowering told
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
     pub fx_log: Vec<u32>,
@@ -1347,6 +1351,7 @@ pub struct Insts {
 pub struct CloFact {
     pub body: u32,
     pub kind_free: bool,
+    pub once: bool,
     pub rg: Option<Box<CloRg>>,
 }
 
@@ -1469,6 +1474,7 @@ impl Insts {
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
+            fnonce_clo: FxSet::default(),
             fx_log: vec![],
         }
     }
@@ -1758,7 +1764,7 @@ impl Insts {
 
     /// A closure's body's facts
     pub fn facts_of(&self, b: u32) -> Vec<CloFact> {
-        vec![CloFact { body: b, kind_free: self.kind_free.contains(&b), rg: self.closure_rg.get(&b).cloned() }]
+        vec![CloFact { body: b, kind_free: self.kind_free.contains(&b), once: self.fnonce_clo.contains(&b), rg: self.closure_rg.get(&b).cloned() }]
     }
 
     /// Facts of a lowering not made here (a Blob's): as it would have set them
@@ -1766,6 +1772,9 @@ impl Insts {
         for f in fs {
             if f.kind_free {
                 self.kind_free.insert(f.body);
+            }
+            if f.once {
+                self.fnonce_clo.insert(f.body);
             }
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());
@@ -4309,6 +4318,8 @@ impl Program {
             .map(|(sid, _)| *sid)
             .collect();
         p.has_drop = p.index.contains_key(crate::prelude::DROP_GLUE);
+        // (the traits such impls are of: their default `&mut self` methods take the local's address too)
+        let mut scalar_traits: Vec<&str> = vec![];
         for (i, sg) in p.sigs.iter().enumerate() {
             if let (true, Some(Ty::Ref(true, t))) = (sg.has_self, sg.params.first()) {
                 // (and of a reference or a pointer type, `impl Tr for &S { fn go(&mut self) }`: `r.go()` of a local
@@ -4318,6 +4329,23 @@ impl Program {
                         // (`impl Tr for &S`'s methods are named `S::__ref_go`; the call says `go`)
                         let n = n.split('#').next().unwrap_or(n);
                         p.prim_mut_methods.insert(n.strip_prefix("__ref_").unwrap_or(n).to_string());
+                    }
+                    if let Some(tr) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim()) {
+                        if !scalar_traits.contains(&tr) {
+                            scalar_traits.push(tr);
+                        }
+                    }
+                }
+            }
+        }
+        // (`f.flush()` / `f.write_all(b)` of a local `f: &File`: Write's defaults for `impl Write for &File`, which
+        // take `&mut f` as its `write` does (mio's pipe))
+        if !scalar_traits.is_empty() {
+            for (i, sg) in p.sigs.iter().enumerate() {
+                let Some(tr) = sg.trait_of.as_deref() else { continue };
+                if sg.has_self && sg.has_body && matches!(sg.params.first(), Some(Ty::Ref(true, _))) && scalar_traits.contains(&tr.split('<').next().unwrap_or(tr).trim()) {
+                    if let Some(n) = p.names.get(i).and_then(|n| n.rsplit("::").next()) {
+                        p.prim_mut_methods.insert(n.split('#').next().unwrap_or(n).to_string());
                     }
                 }
             }
@@ -14157,6 +14185,29 @@ impl Program {
         if std_io && name(n - 3) == "io" && name(n - 2) == "Error" {
             if let Some(&i) = self.index.get(&format!("IoError::{}", name(n - 1))) {
                 return Some(i);
+            }
+        }
+        // (`std::process::Stdio::piped()` / `ExitStatus::from_raw(0)` under a `use`, which is written as that path:
+        // the prelude's types of std::process, whose names are not std's, as the type paths are read)
+        let std_process = match n {
+            3 => !self.struct_index.contains_key(&format!("process__{}", name(1))),
+            4 => name(0) == "std",
+            _ => false,
+        };
+        if std_process && name(n - 3) == "process" {
+            let ty = match name(n - 2) {
+                "ExitStatus" => "__ExitStatus",
+                "Stdio" => "__Stdio",
+                "Child" => "__Child",
+                "ChildStdin" => "__ChildStdin",
+                "ChildStdout" => "__ChildStdout",
+                "ChildStderr" => "__ChildStderr",
+                _ => "",
+            };
+            if !ty.is_empty() {
+                if let Some(&i) = self.index.get(&format!("{ty}::{}", name(n - 1))) {
+                    return Some(i);
+                }
             }
         }
         let qualified_path = || n == 4 && name(0) == "std" && matches!((name(1), name(2)), ("path", "Path") | ("ffi", "OsStr"));

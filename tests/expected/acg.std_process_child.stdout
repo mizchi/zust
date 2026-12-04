@@ -1,0 +1,31 @@
+true
+"hello child\n" exit status: 0 Some(0)
+true
+Some(0) true
+Some(true)
+"out\n" "err\n" Some(3)
+true
+signal: 9 (SIGKILL) | None Some(9) false false
+true
+"[]\n"
+true "to a file\n"
+"to a file\n"
+"THROUGH A PIPE\n"
+"/\n"
+"1-2-none\n"
+"ONLY=this\n"
+"xy\n"
+"renamed\n"
+"/tmp\n"
+Err(Some(13))
+true
+NotFound
+exit status: 3 Some(3) None 768
+signal: 9 (SIGKILL) | None Some(9)
+signal: 11 (SIGSEGV) (core dumped) | true ExitStatus(unix_wait_status(139))
+stopped (not terminated) by signal: 19 (SIGSTOP) | Some(19) false
+continued (WIFCONTINUED) exit status: 0
+Stdio { .. } Stdio { .. }
+Child { stdin: Some(ChildStdin { .. }), stdout: None, stderr: None, .. }
+Some(ChildStdin { .. })
+exit status: 0

@@ -1,0 +1,17 @@
+text
+n=7 g=2
+drop Fd(2)
+back 1
+drop Fd(3)
+got 4 true
+drop Fd(4)
+drop Fd(5)
+drop Fd(10)
+ran 20
+drop Fd(11)
+ran 22
+drop Fd(12)
+2
+8
+end
+drop Fd(1)

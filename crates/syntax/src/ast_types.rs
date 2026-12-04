@@ -524,6 +524,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         match last.name.as_str() {
             "ExitStatus" => return Ok(TySyn::Named("__ExitStatus".into())),
             "Output" => return Ok(TySyn::Named("__ProcOutput".into())),
+            "Stdio" => return Ok(TySyn::Named("__Stdio".into())),
+            "Child" => return Ok(TySyn::Named("__Child".into())),
+            "ChildStdin" => return Ok(TySyn::Named("__ChildStdin".into())),
+            "ChildStdout" => return Ok(TySyn::Named("__ChildStdout".into())),
+            "ChildStderr" => return Ok(TySyn::Named("__ChildStderr".into())),
             _ => {}
         }
     }

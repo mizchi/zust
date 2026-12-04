@@ -590,7 +590,7 @@ const SHADOWABLE: &[&str] = &[
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
-    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
+    "File", "OpenOptions", "Metadata", "FileType", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
@@ -2158,6 +2158,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if sc.has("Output") {
             need.extend(["__ProcOutput", "__ExitStatus"]);
         }
+        // (a child and its pipes, and what a Command gives it for a stream: `Child` is ChildStdin's start too)
+        if sc.has("Child") {
+            need.extend(["__Child", "__ChildStdin", "__ChildStdout", "__ChildStderr"]);
+        }
+        if sc.has("Stdio") {
+            need.insert("__Stdio");
+        }
     }
     // (`fs::read_dir`'s iterator of DirEntry, which a `for` loop takes, and an entry's path / type / metadata;
     // `fs::remove_dir_all` reads the directory with it)
@@ -2195,7 +2202,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "DirEntry", "ReadDir", "fs::rename"]
+    if ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
         .iter()
         .any(|n| sc.has(n))
     {
@@ -3135,6 +3142,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut as_mut_gate = false;
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
+    let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
     // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
@@ -3266,6 +3274,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if matches!(it.kind, ItemKind::Normal) {
                 let ok = match name.as_deref() {
                     Some("current" | "park" | "park_timeout") => *thread_text.get_or_insert_with(|| sc.has("thread")),
+                    // (std::env's, only where `env` can be in scope: its whole path, or a `use` list that brings the
+                    // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
+                    // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
+                    // brings neither function)
+                    Some("current_dir" | "set_current_dir") => *env_text.get_or_insert_with(|| {
+                        ["std::env", "{env", ",env", " env,", " env}", " env\n", "env::{self", "env::self"].iter().any(|t| sc.has(t))
+                    }),
                     Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => *layout_text.get_or_insert_with(|| sc.has("Layout")),
                     _ => true,
                 };
@@ -3744,6 +3759,44 @@ fn unix_sockets_come_only_by_name() {
     );
     assert_eq!(unix_socket_addr("fn f(b: std::net::SocketAddr) {}"), None);
     assert_eq!(unix_socket_addr("mod unix {} fn f(b: std::net::SocketAddr) {}"), None);
+}
+
+/// std::process's child types come with what names them, not with every Command
+#[cfg(test)]
+#[test]
+fn process_child_types_come_only_by_use() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let out = picked("use std::process::Command; fn main() { let _ = Command::new(\"true\").status(); }");
+    assert!(out.contains("pub struct Command"));
+    // (`__Stdio` comes with Command's `stdout` / `stderr`, which an Output's fields of those names select)
+    for name in ["__Child", "__ChildStdin", "__ChildStdout", "__ChildStderr"] {
+        assert!(!out.contains(&format!("pub struct {name} ")), "{name}");
+    }
+    assert!(!out.contains("fn __core_set_current_dir") && !out.contains("fn __core_current_dir"));
+    let out = picked("use std::process::{Command, Stdio}; fn main() { let _ = Command::new(\"true\").stdin(Stdio::null()).status(); }");
+    assert!(out.contains("pub struct __Stdio ") && !out.contains("pub struct __Child "));
+    let out = picked("use std::process::Command; fn main() { let mut c = Command::new(\"true\").spawn().unwrap(); let _ = c.wait(); }");
+    assert!(out.contains("pub struct __Child ") && out.contains("pub struct __ChildStdin "));
+    // (a program's own `Child` is no reason for std's)
+    let out = picked("struct Child; enum Stdio { A } fn main() { let _ = (Child, Stdio::A); }");
+    assert!(!out.contains("pub struct __Child ") && !out.contains("pub struct __Stdio ") && !out.contains("pub struct Command"));
+    // (CommandExt's methods come with the trait's name: `cmd.exec()` without it is no method)
+    let out = picked("use std::process::Command; fn main() { let _ = Command::new(\"true\").arg(\"a\").exec(); }");
+    assert!(!out.contains("pub trait CommandExt") && !out.contains("impl CommandExt for Command") && !out.contains("fn exec("));
+    let out = picked("use std::process::Command; use std::os::unix::process::CommandExt; fn main() { let _ = Command::new(\"true\").arg0(\"x\").exec(); }");
+    assert!(out.contains("pub trait CommandExt"), "trait");
+    assert!(out.contains("impl CommandExt for Command"), "impl");
+    assert!(out.contains("fn arg0<") && out.contains("fn exec("), "methods");
+    // (std::env's two only where `env` can be in scope)
+    let out = picked("fn main() { env::current_dir; }");
+    assert!(!out.contains("fn __core_current_dir"));
+    let out = picked("use std::process::Command; fn main() { let _ = Command::new(\"true\").current_dir(\"/\").status(); }");
+    assert!(!out.contains("fn __core_current_dir") && out.contains("pub fn current_dir<"));
+    for src in ["use std::env; fn main() { let _ = env::current_dir(); }", "use std::{fs, env}; fn main() { let _ = env::current_dir(); }", "use std::{\n    env,\n    fs,\n};\nfn main() { let _ = env::current_dir(); }"] {
+        assert!(picked(src).contains("fn __core_current_dir"), "{src}");
+    }
+    let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
+    assert!(out.contains("fn __core_set_current_dir") && out.contains("fn __core_current_dir") && !out.contains("pub struct __Child "));
 }
 
 #[cfg(test)]

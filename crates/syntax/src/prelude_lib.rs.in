@@ -9460,7 +9460,7 @@ pub trait __PathExt {
     fn extension(&self) -> Option<&str>;
     fn parent(&self) -> Option<&str>;
     fn with_extension(&self, e: &str) -> PathBuf;
-    fn to_string_lossy(&self) -> String;
+    fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
     fn as_os_str(&self) -> &str;
     fn to_path_buf(&self) -> PathBuf;
@@ -9532,8 +9532,9 @@ impl __PathExt for str {
         b.set_extension(e);
         b
     }
-    fn to_string_lossy(&self) -> String {
-        String::from(self)
+    // (std's type: the text itself, a path being a str here, borrowed)
+    fn to_string_lossy(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
     }
     fn to_str(&self) -> Option<&str> {
         Some(self)
@@ -9787,10 +9788,43 @@ unsafe extern "C" {
     fn __exr_poll(fds: *mut i32, n: u64, timeout: i32) -> i32;
 }
 
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn __exr_kill(pid: i32, sig: i32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "chdir"]
+    fn __exr_chdir(path: *const u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "setuid"]
+    fn __exr_setuid(id: u32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "setgid"]
+    fn __exr_setgid(id: u32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "setpgid"]
+    fn __exr_setpgid(pid: i32, pgid: i32) -> i32;
+}
+
 pub struct Command {
     prog: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    // (what the child's stdin / stdout / stderr are: 0 as the call decides (inherited by `spawn` and `status`, a
+    // pipe by `output`), 1 inherited, 2 the null device, 3 a pipe, 4 the descriptor in __io_fd, which the Command
+    // owns)
+    __io: [u8; 3],
+    __io_fd: [i32; 3],
+    __cwd: Option<String>,
+    __env_rm: Vec<String>,
+    __env_clear: bool,
+    __arg0: Option<String>,
+    // (the user id, the group id and the process group the child takes: -1 where none was set)
+    __ids: [i64; 3],
+    __pre: Vec<Box<dyn FnMut() -> Result<(), IoError> + Send + Sync>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9811,22 +9845,469 @@ impl __ExitStatus {
     pub fn code(&self) -> Option<i32> {
         if self.raw & 0x7f == 0 { Some((self.raw >> 8) & 0xff) } else { None }
     }
+    // (`ExitStatus::default()`, a success. Inherent, as the other prelude types' are)
+    pub fn default() -> __ExitStatus {
+        __ExitStatus { raw: 0 }
+    }
+    // (std::os::unix::process::ExitStatusExt's)
+    pub fn from_raw(raw: i32) -> __ExitStatus {
+        __ExitStatus { raw }
+    }
+    pub fn into_raw(self) -> i32 {
+        self.raw
+    }
+    pub fn signal(&self) -> Option<i32> {
+        let s = self.raw & 0x7f;
+        if s != 0 && s != 0x7f { Some(s) } else { None }
+    }
+    pub fn core_dumped(&self) -> bool {
+        self.signal().is_some() && self.raw & 0x80 != 0
+    }
+    pub fn stopped_signal(&self) -> Option<i32> {
+        if self.raw & 0xff == 0x7f { Some((self.raw >> 8) & 0xff) } else { None }
+    }
+    pub fn continued(&self) -> bool {
+        self.raw == 0xffff
+    }
+    fn __signal_name(sig: i32) -> &'static str {
+        match sig {
+            1 => " (SIGHUP)",
+            2 => " (SIGINT)",
+            3 => " (SIGQUIT)",
+            4 => " (SIGILL)",
+            5 => " (SIGTRAP)",
+            6 => " (SIGABRT)",
+            7 => " (SIGBUS)",
+            8 => " (SIGFPE)",
+            9 => " (SIGKILL)",
+            10 => " (SIGUSR1)",
+            11 => " (SIGSEGV)",
+            12 => " (SIGUSR2)",
+            13 => " (SIGPIPE)",
+            14 => " (SIGALRM)",
+            15 => " (SIGTERM)",
+            16 => " (SIGSTKFLT)",
+            17 => " (SIGCHLD)",
+            18 => " (SIGCONT)",
+            19 => " (SIGSTOP)",
+            20 => " (SIGTSTP)",
+            21 => " (SIGTTIN)",
+            22 => " (SIGTTOU)",
+            23 => " (SIGURG)",
+            24 => " (SIGXCPU)",
+            25 => " (SIGXFSZ)",
+            26 => " (SIGVTALRM)",
+            27 => " (SIGPROF)",
+            28 => " (SIGWINCH)",
+            29 => " (SIGIO)",
+            30 => " (SIGPWR)",
+            31 => " (SIGSYS)",
+            _ => "",
+        }
+    }
 }
 
 impl Display for __ExitStatus {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        match self.code() {
-            Some(c) => write!(f, "exit status: {}", c),
-            None => write!(f, "signal: {}", self.raw & 0x7f),
+        if let Some(c) = self.code() {
+            return write!(f, "exit status: {}", c);
         }
+        if let Some(s) = self.signal() {
+            let core = if self.core_dumped() { " (core dumped)" } else { "" };
+            return write!(f, "signal: {}{}{}", s, __ExitStatus::__signal_name(s), core);
+        }
+        if let Some(s) = self.stopped_signal() {
+            return write!(f, "stopped (not terminated) by signal: {}{}", s, __ExitStatus::__signal_name(s));
+        }
+        if self.continued() {
+            return f.write_str("continued (WIFCONTINUED)");
+        }
+        write!(f, "unrecognised wait status: {} {:#x}", self.raw, self.raw)
     }
 }
 
 impl Debug for __ExitStatus {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        match self.code() {
-            Some(c) => write!(f, "ExitStatus(unix_wait_status({}))", c << 8),
-            None => write!(f, "ExitStatus(unix_wait_status({}))", self.raw),
+        write!(f, "ExitStatus(unix_wait_status({}))", self.raw)
+    }
+}
+
+// (std::process::Stdio: what a Command gives its child for one of the three streams. `__sk` as Command's `__io`)
+pub struct __Stdio {
+    __sk: u8,
+    __sfd: i32,
+}
+
+impl __Stdio {
+    pub fn piped() -> __Stdio {
+        __Stdio { __sk: 3, __sfd: -1 }
+    }
+    pub fn inherit() -> __Stdio {
+        __Stdio { __sk: 1, __sfd: -1 }
+    }
+    pub fn null() -> __Stdio {
+        __Stdio { __sk: 2, __sfd: -1 }
+    }
+    fn __of_fd(fd: i32) -> __Stdio {
+        __Stdio { __sk: 4, __sfd: fd }
+    }
+}
+
+impl Drop for __Stdio {
+    fn drop(&mut self) {
+        if self.__sk == 4 && self.__sfd >= 0 {
+            unsafe {
+                __exr_close(self.__sfd);
+            }
+        }
+    }
+}
+
+impl Debug for __Stdio {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tdio").finish_non_exhaustive()
+    }
+}
+
+impl From<File> for __Stdio {
+    fn from(file: File) -> __Stdio {
+        __Stdio::__of_fd(file.into_raw_fd())
+    }
+}
+impl From<OwnedFd> for __Stdio {
+    fn from(fd: OwnedFd) -> __Stdio {
+        __Stdio::__of_fd(fd.into_raw_fd())
+    }
+}
+impl From<__ChildStdin> for __Stdio {
+    fn from(io: __ChildStdin) -> __Stdio {
+        __Stdio::__of_fd(io.into_raw_fd())
+    }
+}
+impl From<__ChildStdout> for __Stdio {
+    fn from(io: __ChildStdout) -> __Stdio {
+        __Stdio::__of_fd(io.into_raw_fd())
+    }
+}
+impl From<__ChildStderr> for __Stdio {
+    fn from(io: __ChildStderr) -> __Stdio {
+        __Stdio::__of_fd(io.into_raw_fd())
+    }
+}
+
+// (the parent's ends of a child's pipes: std::process::ChildStdin / ChildStdout / ChildStderr)
+pub struct __ChildStdin {
+    __ci_fd: i32,
+}
+pub struct __ChildStdout {
+    __co_fd: i32,
+}
+pub struct __ChildStderr {
+    __ce_fd: i32,
+}
+
+// read(2) / write(2) of a descriptor, again when a signal interrupts the call
+fn __exr_fd_read<G>(fd: i32, buf: &mut [u8]) -> Result<usize, IoError> {
+    loop {
+        let n = unsafe { __exr_read(fd, buf.as_mut_ptr(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = IoError::last_os_error();
+        if e.code != 4 {
+            return Err(e);
+        }
+    }
+}
+
+fn __exr_fd_write<G>(fd: i32, buf: &[u8]) -> Result<usize, IoError> {
+    loop {
+        let n = unsafe { __exr_write(fd, buf.as_ptr(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = IoError::last_os_error();
+        if e.code != 4 {
+            return Err(e);
+        }
+    }
+}
+
+impl Write for __ChildStdin {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_fd_write::<()>(self.__ci_fd, buf)
+    }
+}
+impl Write for &__ChildStdin {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_fd_write::<()>(self.__ci_fd, buf)
+    }
+}
+impl Read for __ChildStdout {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_fd_read::<()>(self.__co_fd, buf)
+    }
+}
+impl Read for __ChildStderr {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_fd_read::<()>(self.__ce_fd, buf)
+    }
+}
+
+impl Drop for __ChildStdin {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__ci_fd);
+        }
+    }
+}
+impl Drop for __ChildStdout {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__co_fd);
+        }
+    }
+}
+impl Drop for __ChildStderr {
+    fn drop(&mut self) {
+        unsafe {
+            __exr_close(self.__ce_fd);
+        }
+    }
+}
+
+impl Debug for __ChildStdin {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43hildStdin").finish_non_exhaustive()
+    }
+}
+impl Debug for __ChildStdout {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43hildStdout").finish_non_exhaustive()
+    }
+}
+impl Debug for __ChildStderr {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43hildStderr").finish_non_exhaustive()
+    }
+}
+
+impl AsRawFd for __ChildStdin {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__ci_fd
+    }
+}
+impl AsRawFd for __ChildStdout {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__co_fd
+    }
+}
+impl AsRawFd for __ChildStderr {
+    fn as_raw_fd(&self) -> RawFd {
+        self.__ce_fd
+    }
+}
+impl IntoRawFd for __ChildStdin {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__ci_fd;
+        core::mem::forget(self);
+        fd
+    }
+}
+impl IntoRawFd for __ChildStdout {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__co_fd;
+        core::mem::forget(self);
+        fd
+    }
+}
+impl IntoRawFd for __ChildStderr {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.__ce_fd;
+        core::mem::forget(self);
+        fd
+    }
+}
+impl AsFd for __ChildStdin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        unsafe { BorrowedFd::borrow_raw(self.__ci_fd) }
+    }
+}
+impl AsFd for __ChildStdout {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        unsafe { BorrowedFd::borrow_raw(self.__co_fd) }
+    }
+}
+impl AsFd for __ChildStderr {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        unsafe { BorrowedFd::borrow_raw(self.__ce_fd) }
+    }
+}
+impl From<__ChildStdin> for OwnedFd {
+    fn from(io: __ChildStdin) -> OwnedFd {
+        unsafe { OwnedFd::from_raw_fd(io.into_raw_fd()) }
+    }
+}
+impl From<__ChildStdout> for OwnedFd {
+    fn from(io: __ChildStdout) -> OwnedFd {
+        unsafe { OwnedFd::from_raw_fd(io.into_raw_fd()) }
+    }
+}
+impl From<__ChildStderr> for OwnedFd {
+    fn from(io: __ChildStderr) -> OwnedFd {
+        unsafe { OwnedFd::from_raw_fd(io.into_raw_fd()) }
+    }
+}
+impl From<OwnedFd> for __ChildStdin {
+    fn from(fd: OwnedFd) -> __ChildStdin {
+        __ChildStdin { __ci_fd: fd.into_raw_fd() }
+    }
+}
+impl From<OwnedFd> for __ChildStdout {
+    fn from(fd: OwnedFd) -> __ChildStdout {
+        __ChildStdout { __co_fd: fd.into_raw_fd() }
+    }
+}
+impl From<OwnedFd> for __ChildStderr {
+    fn from(fd: OwnedFd) -> __ChildStderr {
+        __ChildStderr { __ce_fd: fd.into_raw_fd() }
+    }
+}
+
+// `waitpid`, again when a signal interrupts it: (what it returned, the wait status)
+fn __exr_proc_wait<G>(pid: i32, opts: i32) -> Result<(i32, i32), IoError> {
+    loop {
+        let mut st = 0i32;
+        let r = unsafe { __exr_waitpid(pid, &mut st as *mut i32, opts) };
+        if r >= 0 {
+            return Ok((r, st));
+        }
+        let e = IoError::last_os_error();
+        if e.code != 4 {
+            return Err(e);
+        }
+    }
+}
+
+// Reads the two pipes to their ends and closes them (-1: none). Both through poll, so the child does not block on
+// the one while the other is read
+fn __exr_proc_collect<G>(o: i32, e: i32) -> (Vec<u8>, Vec<u8>) {
+    let mut so: Vec<u8> = Vec::new();
+    let mut se: Vec<u8> = Vec::new();
+    let mut open = [o >= 0, e >= 0];
+    let mut buf = [0u8; 4096];
+    while open[0] || open[1] {
+        let mut fds = [o, if open[0] { 1 } else { 0 }, e, if open[1] { 1 } else { 0 }];
+        if !open[0] {
+            fds[0] = -1;
+        }
+        if !open[1] {
+            fds[2] = -1;
+        }
+        unsafe {
+            __exr_poll(fds.as_mut_ptr(), 2, -1);
+        }
+        for k in 0..2 {
+            if !open[k] || (fds[k * 2 + 1] >> 16) == 0 {
+                continue;
+            }
+            let fd = if k == 0 { o } else { e };
+            let n = unsafe { __exr_read(fd, buf.as_mut_ptr(), 4096) };
+            if n < 0 && unsafe { *__exr_errno_location() } == 4 {
+                continue;
+            }
+            if n <= 0 {
+                open[k] = false;
+                unsafe {
+                    __exr_close(fd);
+                }
+            } else if k == 0 {
+                so.__extend_copy(&buf[..n as usize]);
+            } else {
+                se.__extend_copy(&buf[..n as usize]);
+            }
+        }
+    }
+    (so, se)
+}
+
+pub struct __Child {
+    pub stdin: Option<__ChildStdin>,
+    pub stdout: Option<__ChildStdout>,
+    pub stderr: Option<__ChildStderr>,
+    __c_pid: i32,
+    // (the wait status, once the child was waited for)
+    __c_done: bool,
+    __c_st: i32,
+}
+
+impl __Child {
+    pub fn id(&self) -> u32 {
+        self.__c_pid as u32
+    }
+    pub fn kill(&mut self) -> Result<(), IoError> {
+        // (a child already waited for has no process to signal: its id may be another process's by now)
+        if self.__c_done {
+            return Ok(());
+        }
+        if unsafe { __exr_kill(self.__c_pid, 9) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
+    pub fn wait(&mut self) -> Result<__ExitStatus, IoError> {
+        // (the child's stdin is closed first, so one that reads to its end is not waited for forever)
+        drop(self.stdin.take());
+        if self.__c_done {
+            return Ok(__ExitStatus { raw: self.__c_st });
+        }
+        let (_, st) = __exr_proc_wait::<()>(self.__c_pid, 0)?;
+        self.__c_done = true;
+        self.__c_st = st;
+        Ok(__ExitStatus { raw: st })
+    }
+    pub fn try_wait(&mut self) -> Result<Option<__ExitStatus>, IoError> {
+        if self.__c_done {
+            return Ok(Some(__ExitStatus { raw: self.__c_st }));
+        }
+        let (r, st) = __exr_proc_wait::<()>(self.__c_pid, 1)?;
+        if r == 0 {
+            return Ok(None);
+        }
+        self.__c_done = true;
+        self.__c_st = st;
+        Ok(Some(__ExitStatus { raw: st }))
+    }
+    pub fn wait_with_output(mut self) -> Result<__ProcOutput, IoError> {
+        drop(self.stdin.take());
+        let o = match self.stdout.take() {
+            Some(p) => p.into_raw_fd(),
+            None => -1,
+        };
+        let e = match self.stderr.take() {
+            Some(p) => p.into_raw_fd(),
+            None => -1,
+        };
+        let (so, se) = __exr_proc_collect::<()>(o, e);
+        let status = self.wait()?;
+        Ok(__ProcOutput { status, stdout: so, stderr: se })
+    }
+}
+
+impl Debug for __Child {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43hild").field("stdin", &self.stdin).field("stdout", &self.stdout).field("stderr", &self.stderr).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Command {
+    fn drop(&mut self) {
+        for k in 0..3 {
+            if self.__io[k] == 4 && self.__io_fd[k] >= 0 {
+                unsafe {
+                    __exr_close(self.__io_fd[k]);
+                }
+            }
         }
     }
 }
@@ -9835,7 +10316,19 @@ impl Command {
     // (by value, as std's `S: AsRef<OsStr>`: `Command::new(prog)` with a String (version_check, #304); a `&str` /
     // `&String` is one through the impl for references)
     pub fn new<S: __AsPathStr>(prog: S) -> Command {
-        Command { prog: String::from(prog.__as_path_str()), args: Vec::new(), env: Vec::new() }
+        Command {
+            prog: String::from(prog.__as_path_str()),
+            args: Vec::new(),
+            env: Vec::new(),
+            __io: [0u8; 3],
+            __io_fd: [-1i32; 3],
+            __cwd: None,
+            __env_rm: Vec::new(),
+            __env_clear: false,
+            __arg0: None,
+            __ids: [-1i64; 3],
+            __pre: Vec::new(),
+        }
     }
     pub fn arg<S: __AsPathStr>(&mut self, a: S) -> &mut Command {
         self.args.push(String::from(a.__as_path_str()));
@@ -9849,6 +10342,7 @@ impl Command {
     }
     pub fn env<K: __AsPathStr, V: __AsPathStr>(&mut self, key: K, val: V) -> &mut Command {
         let k = key.__as_path_str();
+        self.__env_rm.retain(|r| r.as_str() != k);
         for pair in self.env.iter_mut() {
             if pair.0.as_str() == k {
                 pair.1 = String::from(val.__as_path_str());
@@ -9858,13 +10352,65 @@ impl Command {
         self.env.push((String::from(k), String::from(val.__as_path_str())));
         self
     }
+    pub fn envs<I>(&mut self, vars: I) -> &mut Command {
+        for (k, v) in vars {
+            self.env(k, v);
+        }
+        self
+    }
+    pub fn env_remove<K: __AsPathStr>(&mut self, key: K) -> &mut Command {
+        let k = key.__as_path_str();
+        self.env.retain(|pair| pair.0.as_str() != k);
+        if !self.__env_clear && !self.__env_rm.iter().any(|r| r.as_str() == k) {
+            self.__env_rm.push(String::from(k));
+        }
+        self
+    }
+    pub fn env_clear(&mut self) -> &mut Command {
+        self.env.clear();
+        self.__env_rm.clear();
+        self.__env_clear = true;
+        self
+    }
+    pub fn current_dir<P: __AsPathStr>(&mut self, dir: P) -> &mut Command {
+        self.__cwd = Some(String::from(dir.__as_path_str()));
+        self
+    }
+    fn __set_io(&mut self, k: usize, cfg: __Stdio) {
+        if self.__io[k] == 4 && self.__io_fd[k] >= 0 {
+            unsafe {
+                __exr_close(self.__io_fd[k]);
+            }
+        }
+        self.__io[k] = cfg.__sk;
+        self.__io_fd[k] = cfg.__sfd;
+        core::mem::forget(cfg);
+    }
+    pub fn stdin<T: Into<__Stdio>>(&mut self, cfg: T) -> &mut Command {
+        self.__set_io(0, cfg.into());
+        self
+    }
+    pub fn stdout<T: Into<__Stdio>>(&mut self, cfg: T) -> &mut Command {
+        self.__set_io(1, cfg.into());
+        self
+    }
+    pub fn stderr<T: Into<__Stdio>>(&mut self, cfg: T) -> &mut Command {
+        self.__set_io(2, cfg.into());
+        self
+    }
     pub fn get_program(&self) -> &str {
         self.prog.as_str()
+    }
+    pub fn get_current_dir(&self) -> Option<&str> {
+        match &self.__cwd {
+            Some(d) => Some(d.as_str()),
+            None => None,
+        }
     }
     fn __child_env(&self) -> Result<(Vec<Vec<u8>>, Vec<*const u8>), IoError> {
         let mut entries: Vec<Vec<u8>> = Vec::new();
         let mut envp: Vec<*const u8> = Vec::new();
-        if self.env.is_empty() {
+        if self.env.is_empty() && self.__env_rm.is_empty() && !self.__env_clear {
             return Ok((entries, envp));
         }
         for pair in self.env.iter() {
@@ -9881,19 +10427,21 @@ impl Command {
         }
         // Preserve inherited entries as raw bytes. Process-wide environment changes use the same Unix
         // safety rules as std::env::set_var.
-        unsafe {
-            let mut slot = __exr_environ;
-            while !slot.is_null() && !(*slot).is_null() {
-                let entry = *slot;
-                let mut len = 0;
-                while *entry.add(len) != 0 && *entry.add(len) != b'=' {
-                    len += 1;
+        if !self.__env_clear {
+            unsafe {
+                let mut slot = __exr_environ;
+                while !slot.is_null() && !(*slot).is_null() {
+                    let entry = *slot;
+                    let mut len = 0;
+                    while *entry.add(len) != 0 && *entry.add(len) != b'=' {
+                        len += 1;
+                    }
+                    let key = core::slice::from_raw_parts(entry, len);
+                    if !self.env.iter().any(|pair| pair.0.as_bytes() == key) && !self.__env_rm.iter().any(|r| r.as_bytes() == key) {
+                        envp.push(entry);
+                    }
+                    slot = slot.add(1);
                 }
-                let key = core::slice::from_raw_parts(entry, len);
-                if !self.env.iter().any(|pair| pair.0.as_bytes() == key) {
-                    envp.push(entry);
-                }
-                slot = slot.add(1);
             }
         }
         for entry in entries.iter() {
@@ -9902,117 +10450,263 @@ impl Command {
         envp.push(core::ptr::null());
         Ok((entries, envp))
     }
-    // 子を起動する。capture なら stdout / stderr を pipe にして (fd の組を返す)
-    fn __spawn(&self, capture: bool) -> Result<(i32, i32, i32), IoError> {
+    // The program and its arguments as C strings, and the argv over them
+    fn __argv(&self) -> (Vec<Vec<u8>>, Vec<*const u8>) {
         let mut cs: Vec<Vec<u8>> = Vec::new();
         cs.push(__exr_c_path::<()>(self.prog.as_bytes()));
+        match &self.__arg0 {
+            Some(a) => cs.push(__exr_c_path::<()>(a.as_bytes())),
+            None => cs.push(__exr_c_path::<()>(self.prog.as_bytes())),
+        }
         for a in self.args.iter() {
             cs.push(__exr_c_path::<()>(a.as_bytes()));
         }
         let mut argv: Vec<*const u8> = Vec::new();
-        for c in cs.iter() {
+        for c in cs.iter().skip(1) {
             argv.push(c.as_ptr());
         }
         argv.push(core::ptr::null());
-        let (_env_entries, envp) = self.__child_env()?;
-        let mut out = [0i32; 2];
-        let mut err = [0i32; 2];
-        let mut ex = [0i32; 2];
-        // (exec の失敗は close-on-exec の pipe で親に errno を送る)
+        (cs, argv)
+    }
+    // What the child does before the program takes over, and the exec: the three streams from `cfd` (-1: as they
+    // are), the directory, the ids, the environment, the pre_exec closures. Returns only when one of them failed,
+    // with its errno
+    unsafe fn __exec_here(&mut self, file: *const u8, argv: &[*const u8], envp: &[*const u8], cwd: &[u8], cfd: [i32; 3]) -> i32 {
         unsafe {
-            if capture && (__exr_pipe2(out.as_mut_ptr(), 0x80000) != 0 || __exr_pipe2(err.as_mut_ptr(), 0x80000) != 0) {
-                return Err(IoError::last_os_error());
+            let mut cfd = cfd;
+            // (a descriptor that sits where another stream goes is moved above the three first)
+            for k in 0..3 {
+                if cfd[k] >= 0 && cfd[k] < 3 && cfd[k] != k as i32 {
+                    let d = __exr_fcntl(cfd[k], 1030, 3);
+                    if d < 0 {
+                        return *__exr_errno_location();
+                    }
+                    cfd[k] = d;
+                }
             }
-            if __exr_pipe2(ex.as_mut_ptr(), 0x80000) != 0 {
-                return Err(IoError::last_os_error());
+            for k in 0..3 {
+                if cfd[k] < 0 {
+                    continue;
+                }
+                if cfd[k] == k as i32 {
+                    // (already in place: only kept open across the exec)
+                    __exr_fcntl(cfd[k], 2, 0);
+                } else if __exr_dup2(cfd[k], k as i32) < 0 {
+                    return *__exr_errno_location();
+                }
             }
-            let pid = __exr_fork();
-            if pid < 0 {
-                return Err(IoError::last_os_error());
+            if !cwd.is_empty() && __exr_chdir(cwd.as_ptr()) != 0 {
+                return *__exr_errno_location();
+            }
+            if self.__ids[2] >= 0 && __exr_setpgid(0, self.__ids[2] as i32) != 0 {
+                return *__exr_errno_location();
+            }
+            if self.__ids[1] >= 0 && __exr_setgid(self.__ids[1] as u32) != 0 {
+                return *__exr_errno_location();
+            }
+            if self.__ids[0] >= 0 && __exr_setuid(self.__ids[0] as u32) != 0 {
+                return *__exr_errno_location();
+            }
+            // Update the environment before execvp searches PATH.
+            if !envp.is_empty() {
+                __exr_environ = envp.as_ptr();
+            }
+            for f in self.__pre.iter_mut() {
+                if let Err(e) = f() {
+                    return if e.os { e.code } else { 22 };
+                }
+            }
+            __exr_execvp(file, argv.as_ptr());
+            *__exr_errno_location()
+        }
+    }
+    // Starts the child. A stream the Command says nothing of is a pipe if `piped`, else inherited. Returns the
+    // child's pid and the parent's ends of the pipes made (-1: none)
+    fn __spawn_io(&mut self, piped: bool) -> Result<(i32, [i32; 3]), IoError> {
+        let (cs, argv) = self.__argv();
+        let (_env_entries, envp) = self.__child_env()?;
+        let cwd: Vec<u8> = match &self.__cwd {
+            Some(d) => __exr_c_path::<()>(d.as_bytes()),
+            None => Vec::new(),
+        };
+        // (the child's ends, the parent's ends, and which of the child's the parent closes after the fork)
+        let mut cfd = [-1i32; 3];
+        let mut pfd = [-1i32; 3];
+        let mut own = [false; 3];
+        let mut ex = [0i32; 2];
+        let mut failed: Option<IoError> = None;
+        unsafe {
+            for k in 0..3 {
+                let kind = if self.__io[k] == 0 { if piped { 3 } else { 1 } } else { self.__io[k] };
+                if kind == 3 {
+                    let mut p = [0i32; 2];
+                    if __exr_pipe2(p.as_mut_ptr(), 0x80000) != 0 {
+                        failed = Some(IoError::last_os_error());
+                        break;
+                    }
+                    if k == 0 {
+                        cfd[k] = p[0];
+                        pfd[k] = p[1];
+                    } else {
+                        cfd[k] = p[1];
+                        pfd[k] = p[0];
+                    }
+                    own[k] = true;
+                } else if kind == 2 {
+                    let d = __exr_open(b"/dev/null\0".as_ptr(), 2 | 0x80000, 0);
+                    if d < 0 {
+                        failed = Some(IoError::last_os_error());
+                        break;
+                    }
+                    cfd[k] = d;
+                    own[k] = true;
+                } else if kind == 4 {
+                    cfd[k] = self.__io_fd[k];
+                }
+            }
+            // (exec の失敗は close-on-exec の pipe で親に errno を送る)
+            if failed.is_none() && __exr_pipe2(ex.as_mut_ptr(), 0x80000) != 0 {
+                failed = Some(IoError::last_os_error());
+            }
+            let pid = if failed.is_none() { __exr_fork() } else { -1 };
+            if failed.is_none() && pid < 0 {
+                failed = Some(IoError::last_os_error());
+                __exr_close(ex[0]);
+                __exr_close(ex[1]);
+            }
+            if let Some(e) = failed {
+                for k in 0..3 {
+                    if own[k] {
+                        __exr_close(cfd[k]);
+                    }
+                    if pfd[k] >= 0 {
+                        __exr_close(pfd[k]);
+                    }
+                }
+                return Err(e);
             }
             if pid == 0 {
-                // Update the forked child's environment before execvp searches PATH.
-                if !envp.is_empty() {
-                    __exr_environ = envp.as_ptr();
-                }
-                if capture {
-                    __exr_dup2(out[1], 1);
-                    __exr_dup2(err[1], 2);
-                }
-                __exr_execvp(argv[0], argv.as_ptr());
-                let e = *__exr_errno_location();
+                let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &cwd, cfd);
                 __exr_write(ex[1], &e as *const i32 as *const u8, 4);
                 __exr_exit_now(127);
             }
             __exr_close(ex[1]);
-            if capture {
-                __exr_close(out[1]);
-                __exr_close(err[1]);
+            for k in 0..3 {
+                if own[k] {
+                    __exr_close(cfd[k]);
+                }
             }
             let mut e = 0i32;
-            let n = __exr_read(ex[0], &mut e as *mut i32 as *mut u8, 4);
+            let mut n = __exr_read(ex[0], &mut e as *mut i32 as *mut u8, 4);
+            while n < 0 && *__exr_errno_location() == 4 {
+                n = __exr_read(ex[0], &mut e as *mut i32 as *mut u8, 4);
+            }
             __exr_close(ex[0]);
             if n == 4 {
-                let mut st = 0i32;
-                __exr_waitpid(pid, &mut st as *mut i32, 0);
-                if capture {
-                    __exr_close(out[0]);
-                    __exr_close(err[0]);
+                let _ = __exr_proc_wait::<()>(pid, 0);
+                for k in 0..3 {
+                    if pfd[k] >= 0 {
+                        __exr_close(pfd[k]);
+                    }
                 }
                 return Err(IoError { code: e, os: true, cx: 0 });
             }
-            Ok((pid, out[0], err[0]))
+            Ok((pid, pfd))
         }
     }
+    pub fn spawn(&mut self) -> Result<__Child, IoError> {
+        let (pid, p) = self.__spawn_io(false)?;
+        Ok(__Child {
+            stdin: if p[0] >= 0 { Some(__ChildStdin { __ci_fd: p[0] }) } else { None },
+            stdout: if p[1] >= 0 { Some(__ChildStdout { __co_fd: p[1] }) } else { None },
+            stderr: if p[2] >= 0 { Some(__ChildStderr { __ce_fd: p[2] }) } else { None },
+            __c_pid: pid,
+            __c_done: false,
+            __c_st: 0,
+        })
+    }
     pub fn status(&mut self) -> Result<__ExitStatus, IoError> {
-        let (pid, _, _) = self.__spawn(false)?;
-        let mut st = 0i32;
-        unsafe {
-            __exr_waitpid(pid, &mut st as *mut i32, 0);
+        let (pid, p) = self.__spawn_io(false)?;
+        for k in 0..3 {
+            if p[k] >= 0 {
+                unsafe {
+                    __exr_close(p[k]);
+                }
+            }
         }
+        let (_, st) = __exr_proc_wait::<()>(pid, 0)?;
         Ok(__ExitStatus { raw: st })
     }
     pub fn output(&mut self) -> Result<__ProcOutput, IoError> {
-        let (pid, o, e) = self.__spawn(true)?;
-        let mut so: Vec<u8> = Vec::new();
-        let mut se: Vec<u8> = Vec::new();
-        // (両方を poll で読む: 片方が詰まっても止まらない)
-        let mut open = [true, true];
-        let mut buf = [0u8; 4096];
-        while open[0] || open[1] {
-            let mut fds = [o, if open[0] { 1 } else { 0 }, e, if open[1] { 1 } else { 0 }];
-            if !open[0] {
-                fds[0] = -1;
-            }
-            if !open[1] {
-                fds[2] = -1;
-            }
+        let (pid, p) = self.__spawn_io(true)?;
+        // (the child's stdin, a pipe when nothing else was asked for, is at its end at once)
+        if p[0] >= 0 {
             unsafe {
-                __exr_poll(fds.as_mut_ptr(), 2, -1);
-            }
-            for k in 0..2 {
-                if !open[k] || (fds[k * 2 + 1] >> 16) == 0 {
-                    continue;
-                }
-                let fd = if k == 0 { o } else { e };
-                let n = unsafe { __exr_read(fd, buf.as_mut_ptr(), 4096) };
-                if n <= 0 {
-                    open[k] = false;
-                    unsafe {
-                        __exr_close(fd);
-                    }
-                } else if k == 0 {
-                    so.__extend_copy(&buf[..n as usize]);
-                } else {
-                    se.__extend_copy(&buf[..n as usize]);
-                }
+                __exr_close(p[0]);
             }
         }
-        let mut st = 0i32;
-        unsafe {
-            __exr_waitpid(pid, &mut st as *mut i32, 0);
-        }
+        let (so, se) = __exr_proc_collect::<()>(p[1], p[2]);
+        let (_, st) = __exr_proc_wait::<()>(pid, 0)?;
         Ok(__ProcOutput { status: __ExitStatus { raw: st }, stdout: so, stderr: se })
+    }
+}
+
+// (std::os::unix::process's: a Command's methods only where the program names the trait, as rustc asks for its `use`)
+pub trait CommandExt {
+    fn uid(&mut self, id: u32) -> &mut Command;
+    fn gid(&mut self, id: u32) -> &mut Command;
+    fn process_group(&mut self, pgroup: i32) -> &mut Command;
+    fn arg0<S: __AsPathStr>(&mut self, a: S) -> &mut Command;
+    unsafe fn pre_exec<F: FnMut() -> Result<(), IoError> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command;
+    fn exec(&mut self) -> IoError;
+}
+impl CommandExt for Command {
+    fn uid(&mut self, id: u32) -> &mut Command {
+        self.__ids[0] = id as i64;
+        self
+    }
+    fn gid(&mut self, id: u32) -> &mut Command {
+        self.__ids[1] = id as i64;
+        self
+    }
+    fn process_group(&mut self, pgroup: i32) -> &mut Command {
+        self.__ids[2] = pgroup as i64;
+        self
+    }
+    fn arg0<S: __AsPathStr>(&mut self, a: S) -> &mut Command {
+        self.__arg0 = Some(String::from(a.__as_path_str()));
+        self
+    }
+    unsafe fn pre_exec<F: FnMut() -> Result<(), IoError> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command {
+        self.__pre.push(Box::new(f));
+        self
+    }
+    // (std::os::unix::process::CommandExt's: the program in place of this process. Returns only the error)
+    fn exec(&mut self) -> IoError {
+        let (cs, argv) = self.__argv();
+        let (_env_entries, envp) = match self.__child_env() {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let cwd: Vec<u8> = match &self.__cwd {
+            Some(d) => __exr_c_path::<()>(d.as_bytes()),
+            None => Vec::new(),
+        };
+        let mut cfd = [-1i32; 3];
+        unsafe {
+            for k in 0..3 {
+                if self.__io[k] == 2 {
+                    cfd[k] = __exr_open(b"/dev/null\0".as_ptr(), 2 | 0x80000, 0);
+                    if cfd[k] < 0 {
+                        return IoError::last_os_error();
+                    }
+                } else if self.__io[k] == 4 {
+                    cfd[k] = self.__io_fd[k];
+                }
+            }
+            let e = self.__exec_here(cs[0].as_ptr(), &argv, &envp, &cwd, cfd);
+            IoError { code: e, os: true, cx: 0 }
+        }
     }
 }
 
@@ -21722,6 +22416,18 @@ impl Write for File {
     }
 }
 
+// (a shared File reads and writes too, as std's `impl Read for &File`: the descriptor is the system's to guard)
+impl Read for &File {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        __exr_fd_read::<()>(self.__f_fd, buf)
+    }
+}
+impl Write for &File {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_fd_write::<()>(self.__f_fd, buf)
+    }
+}
+
 impl IsTerminal for File {
     fn is_terminal(&self) -> bool {
         unsafe { __exr_isatty(self.__f_fd) == 1 }
@@ -21729,6 +22435,21 @@ impl IsTerminal for File {
 }
 
 impl Seek for File {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
+        let (off, whence) = match pos {
+            SeekFrom::Start(n) => (n as i64, 0),
+            SeekFrom::Current(n) => (n, 1),
+            SeekFrom::End(n) => (n, 2),
+        };
+        let r = unsafe { __exr_lseek(self.__f_fd, off, whence) };
+        if r < 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(r as u64)
+    }
+}
+
+impl Seek for &File {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
         let (off, whence) = match pos {
             SeekFrom::Start(n) => (n as i64, 0),
@@ -24186,6 +24907,42 @@ pub fn __core_temp_dir() -> PathBuf {
         Some(t) if !t.is_empty() => PathBuf { s: t },
         _ => PathBuf { s: String::from("/tmp") },
     }
+}
+
+unsafe extern "C" {
+    #[link_name = "getcwd"]
+    fn __exr_getcwd(buf: *mut u8, size: usize) -> *mut u8;
+}
+
+// `env::current_dir()`: getcwd(3), into a buffer that grows while the path does not fit (ERANGE)
+pub fn __core_current_dir() -> Result<PathBuf, IoError> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.resize(512, 0u8);
+    loop {
+        if !unsafe { __exr_getcwd(buf.as_mut_ptr(), buf.len()) }.is_null() {
+            let n = unsafe { __exr_strlen(buf.as_ptr()) };
+            buf.truncate(n);
+            return Ok(PathBuf { s: String { vec: buf } });
+        }
+        let e = IoError::last_os_error();
+        if e.code != 34 {
+            return Err(e);
+        }
+        let n = buf.len() * 2;
+        buf.resize(n, 0u8);
+    }
+}
+
+// `env::set_current_dir(path)`: chdir(2)
+pub fn __core_set_current_dir<P>(path: P) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    if unsafe { __exr_chdir(c.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
 }
 
 fn __exr_buf_read_line<B: BufRead + ?Sized>(reader: &mut B, line: &mut String) -> Result<usize, IoError> {

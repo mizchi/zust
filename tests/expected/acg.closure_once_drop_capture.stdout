@@ -1,0 +1,18 @@
+ok 3 80
+drop Fd(3)
+--
+drop Fd(3)
+err no
+--
+in closure
+picked true
+drop Fd(11)
+drop Fd(10)
+--
+drop Fd(11)
+drop Fd(10)
+picked false
+back 20
+drop Fd(21)
+end
+drop Fd(20)

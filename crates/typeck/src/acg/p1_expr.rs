@@ -1728,7 +1728,19 @@ impl Cx<'_> {
                                         return Ok((Some(v), t));
                                     }
                                 }
-                                return err(SP, "moving a captured value out of a closure is not supported");
+                                // (one that zeros cannot empty, a type with a Drop impl of its own (`.map(|a| (stream, a))`
+                                // of a socket, mio's accept): in the body that owns its environment it is a local with
+                                // its drop flag, moved as any local is. The entry that borrows the environment is not
+                                // the one a call that takes such a closure runs (the by-value call's and a `dyn
+                                // FnOnce`'s are the owning one): it stops there, as its caller would drop the value
+                                // a second time)
+                                if c.2 {
+                                    return err(SP, "moving a captured value out of a closure is not supported");
+                                }
+                                if !self.once_env {
+                                    self.b.ins().trap(TrapCode::unwrap_user(1));
+                                    let _ = self.dead();
+                                }
                             }
                         }
                     }
@@ -4218,8 +4230,15 @@ impl Cx<'_> {
             }
         }
         // (a closure that moves what it captures out of itself is `FnOnce`)
-        if self.bk.fnonce_sure.contains(&(c as *const Expr as usize)) && !self.bk.fnonce.contains(&st) {
-            self.bk.fnonce.push(st);
+        if self.bk.fnonce_sure.contains(&(c as *const Expr as usize)) {
+            if !self.bk.fnonce.contains(&st) {
+                self.bk.fnonce.push(st);
+            }
+            // (told to every body: another closure that holds this one calls it by value in its own body)
+            let mut g = self.insts.lock().unwrap();
+            if g.fnonce_clo.insert(cid) {
+                g.fx_log.push(cid);
+            }
         }
         // (a closure that mutates its captures is `FnMut`; one that holds a `&mut` of them is not `Copy`)
         if self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) && !self.bk.fnonce_exprs.contains(&(c as *const Expr as usize)) {
@@ -4257,11 +4276,22 @@ impl Cx<'_> {
                     // (the cap binding is the first one of that name: a later `let` shadows it)
                     let first = self.scopes.iter().flat_map(|s| s.iter()).find(|b| b.0 == cd.captures[i]).map(|b| b.1);
                     if let Some(c) = self.caps.iter().find(|c| c.0 == cd.captures[i] && first == Some(loc)) {
-                        if c.2 || !self.zeroable(t) {
+                        // (in the body that owns its environment the capture is a local with its drop flag: moved
+                        // as one, with no need to empty it)
+                        let zeroable = self.zeroable(t);
+                        if c.2 {
                             return err(SP, "moving a captured value out of a closure is not supported");
                         }
-                        if let Some(dst) = self.loc_addr(loc) {
-                            self.zero(dst, t);
+                        // (the entry that borrows the environment: not run for a closure that gives away such a
+                        // capture, see the read of one)
+                        if !zeroable && !self.once_env {
+                            self.b.ins().trap(TrapCode::unwrap_user(1));
+                            let _ = self.dead();
+                        }
+                        if zeroable {
+                            if let Some(dst) = self.loc_addr(loc) {
+                                self.zero(dst, t);
+                            }
                         }
                     }
                     self.mark_moved_loc(loc);
@@ -4518,7 +4548,13 @@ impl Cx<'_> {
                     let Ty::Struct(sid) = t else { unreachable!() };
                     let args = self.prog.structs[sid as usize].args.clone();
                     let mut g = self.insts.lock().unwrap();
-                    let iid = g.request(self.prog, cid, args).or_else(|e| err(span, e))?;
+                    let mut iid = g.request(self.prog, cid, args).or_else(|e| err(span, e))?;
+                    // (a `dyn FnOnce(..)`'s call takes the closure: the entry that owns the environment, which
+                    // drops what the body leaves of its captures. The object's drop entry is for one never called)
+                    if crate::ast_summary::parse_fn_bound(tr).is_some_and(|b| b.0 == "FnOnce") {
+                        self.requested.push(iid);
+                        iid = g.request_once(self.prog, iid);
+                    }
                     drop(g);
                     self.requested.push(iid);
                     fns.push(iid);
@@ -5765,7 +5801,7 @@ impl Cx<'_> {
         let Ty::Struct(sid) = ty else { return false };
         let base = self.prog.base_of(sid);
         let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
-        if self.bk.fnonce.contains(&ty) { return true; }
+        if self.bk.fnonce.contains(&ty) || self.insts.lock().unwrap().fnonce_clo.contains(cid) { return true; }
         // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
         if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
             if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
@@ -5995,6 +6031,17 @@ impl Cx<'_> {
                     self.rg_late_on();
                 }
                 let r = self.dyn_fn_call(v, s, &args, SP);
+                // (a `Box<dyn FnOnce(..)>` called: the call took the closure, whose entry dropped its captures. The
+                // allocation is freed here, and the box left empty (a null data pointer, as one moved out of), so that
+                // its owner's drop does nothing)
+                if matches!(t, Ty::Box(_)) && matches!(&r, Ok((_, rt)) if *rt != Ty::Never)
+                    && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0).is_some_and(|b| b.0 == "FnOnce")
+                {
+                    let data = self.b.ins().load(PTR, mf(), v, 0);
+                    self.free(data);
+                    let null = self.b.ins().iconst(PTR, 0);
+                    self.b.ins().store(mf(), null, v, 0);
+                }
                 self.rg_dyn_fn_args(s, &args);
                 // (its result holds the loans of the arguments it borrows by the bound's lifetimes, as a generic
                 // `F: Fn(&i32) -> &i32`'s: `let r = f(&x);` with `f: &dyn Fn(&i32) -> &i32`)
@@ -6401,6 +6448,44 @@ impl Cx<'_> {
                     let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
                     return self.expr(ne, expected);
+                }
+            }
+        }
+        // (`libc::c_int::try_from(x)` / `ffi::c_uint::from(x)`: a function of a primitive named by its alias through
+        // the alias's modules is the primitive's, as `c_int::try_from(x)` under a `use` is (mio's epoll selector))
+        if let Expr::Path(None, p) = strip_paren(func) {
+            let n = p.segs.len();
+            if n >= 3 && !p.global && p.segs[..n - 1].iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+                && p.segs[..n - 2].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
+                && Ty::prim(&p.segs[n - 2].name).is_none()
+                && self.fn_item(func).is_none()
+            {
+                let tp = crate::parse::Path { call_origin: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: p.pos };
+                let prim = self.parse_ty(&crate::parse::Ty::Path(None, tp)).ok().filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char));
+                if let Some(t) = prim {
+                    let name = self.prog.tn(t);
+                    let head = crate::parse::Seg { name: name.clone(), args: vec![], fn_args: None, text: name };
+                    let np = crate::parse::Path { call_origin: None, global: false, segs: vec![head, p.segs[n - 1].clone()], pos: p.pos };
+                    let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+                    return self.expr(ne, expected);
+                }
+            }
+        }
+        // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`)
+        if let Expr::Path(Some(q), p) = strip_paren(func) {
+            if let (crate::parse::Ty::Path(None, tp), [m]) = (&**q, p.segs.as_slice()) {
+                let n = tp.segs.len();
+                if n >= 2 && !tp.global && tp.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+                    && tp.segs[..n - 1].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
+                    && Ty::prim(&tp.segs[n - 1].name).is_none()
+                {
+                    if let Some(t) = self.parse_ty(q).ok().filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
+                        let name = self.prog.tn(t);
+                        let head = crate::parse::Seg { name: name.clone(), args: vec![], fn_args: None, text: name };
+                        let np = crate::parse::Path { call_origin: None, global: false, segs: vec![head, m.clone()], pos: p.pos };
+                        let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+                        return self.expr(ne, expected);
+                    }
                 }
             }
         }
