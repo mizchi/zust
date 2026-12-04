@@ -2667,6 +2667,36 @@ fn method_signature_mismatch() {
 }
 
 #[test]
+fn unused_mut_reports_parameter_binding_positions() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = r#"#![deny(unused_mut)]
+struct Data(u32);
+impl Data {
+    fn by_value(mut self) -> u32 { self.0 }
+    fn boxed(mut self: Box<Data>) -> u32 { self.0 }
+    fn by_ref(&mut self) { self.0 += 1; }
+}
+fn update(
+    mut value: u32,
+    mut _quiet: u32,
+) -> u32 {
+    value
+}
+fn main() {}
+"#;
+    let errors = session.check(source);
+    let positions: Vec<_> = errors.iter().map(|d| (d.line, d.col)).collect();
+    assert_eq!(positions, [(4, 17), (5, 14), (9, 5)], "{errors:?}");
+    assert!(errors.iter().all(|d| d.msg.contains("variable does not need to be mutable")));
+
+    let valid = source
+        .replace("-> u32 { self.0 }", "-> u32 { self.0 += 1; self.0 }")
+        .replace("    value\n", "    value += 1;\n    value\n");
+    let errors = session.check(&valid);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn unused_variables_where_the_lint_is_denied() {
     // (unused_variables at the levels its attributes give: the crate's, the fn's, a statement's or an arm's; each
     // expected line and column is rustc 1.100's on the same source)

@@ -230,7 +230,7 @@ fn fixpoint_does_not_give_up() {
     bk.evs.push((b3, Ev::Acc(place(0), Acc::Write, sp(1000))));
     bk.evs.push((b3, Ev::Acc(place(r(K)), Acc::Read, sp(1001))));
     bk.edges = vec![(b0, b1), (b1, b2), (b2, b1), (b1, b3)];
-    let e = bk.check(4).expect("E0506 not found");
+    let e = bk.check(4, false).expect("E0506 not found");
     assert_eq!(e.sp, sp(1000), "{}", e.msg);
     assert!(e.msg.contains("because it is borrowed"), "{}", e.msg);
 }
