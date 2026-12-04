@@ -2725,6 +2725,11 @@ pub fn __exr_box_as_mut<T: ?Sized>(b: &mut Box<T>) -> &mut T {
     &mut **b
 }
 
+pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
+    let (ptr, len) = unsafe { __core_transmute::<Box<[T]>, (*mut T, usize)>(boxed) };
+    Vec { ptr, cap: len, len }
+}
+
 // (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
 pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
@@ -16976,9 +16981,11 @@ pub trait BitXor {
 }
 pub trait Index {
     type Output;
+    #[track_caller]
     fn index(&self, i: Self) -> &Self::Output;
 }
 pub trait IndexMut {
+    #[track_caller]
     fn index_mut(&mut self, i: Self) -> &mut Self;
 }
 pub trait AddAssign {

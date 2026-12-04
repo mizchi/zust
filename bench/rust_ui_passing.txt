@@ -340,6 +340,7 @@ run-pass	associated-types/issue-18655.rs
 check-pass	associated-types/issue-19081.rs
 check-pass	associated-types/issue-19129-1.rs
 check-pass	associated-types/issue-19129-2.rs
+compile-fail	associated-types/issue-20005.rs
 check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
@@ -1120,6 +1121,7 @@ compile-fail	borrowck/issue-17718-static-move.rs
 compile-fail	borrowck/issue-20801.rs
 run-pass	borrowck/issue-23338-params-outlive-temps-of-body.rs
 compile-fail	borrowck/issue-24267-flow-exit.rs
+run-pass	borrowck/issue-29166.rs
 compile-fail	borrowck/issue-31287-drop-in-guard.rs
 compile-fail	borrowck/issue-33819.rs
 compile-fail	borrowck/issue-36082.rs
@@ -2936,6 +2938,7 @@ compile-fail	error-codes/E0620.rs
 compile-fail	error-codes/E0621-does-not-trigger-for-closures.rs
 compile-fail	error-codes/E0624.rs
 compile-fail	error-codes/E0637.rs
+compile-fail	error-codes/E0642.rs
 compile-fail	error-codes/E0646.rs
 compile-fail	error-codes/E0648.rs
 compile-fail	error-codes/E0657.rs
@@ -4098,6 +4101,7 @@ compile-fail	indexing/index-with-wrong-type.rs
 compile-fail	indexing/index_message.rs
 compile-fail	indexing/indexing-integral-types.rs
 compile-fail	indexing/indexing-requires-a-uint.rs
+run-pass	indexing/indexing-spans-caller-location.rs
 compile-fail	indexing/point-at-index-for-obligation-failure.rs
 run-pass	indexing/ref-array-indexing.rs
 compile-fail	inference/ambiguity-errors-single-diagnostic.rs
@@ -5431,6 +5435,7 @@ check-pass	modules/pub-use-module-alias-5950.rs
 compile-fail	modules/special_module_name.rs
 run-pass	modules/special_module_name_ignore.rs
 compile-fail	modules/super-at-crate-root.rs
+run-pass	modules/use-keyword-reexport-type-alias.rs
 run-pass	modules/use-statement-duplicate-check-7663.rs
 compile-fail	moves/arc-consumed-in-looped-closure.rs
 compile-fail	moves/borrow-closures-instead-of-move.rs
@@ -6792,6 +6797,7 @@ compile-fail	pattern/move-ref-patterns/move-ref-patterns-default-binding-modes.r
 compile-fail	pattern/move-ref-patterns/pattern-ref-bindings-reassignment.rs
 compile-fail	pattern/multiple-bindings-on-var.rs
 compile-fail	pattern/mut-pattern-of-immutable-borrow.rs
+compile-fail	pattern/no-patterns-in-args-2.rs
 compile-fail	pattern/no-patterns-in-args.rs
 compile-fail	pattern/or-pattern-binding-mismatch.rs
 compile-fail	pattern/or-pattern-mismatched-variable-and-variant.rs
@@ -9428,6 +9434,7 @@ run-pass	unsized/nonnull-unsized-slice.rs
 compile-fail	unsized/param-mentioned-by-different-field.rs
 compile-fail	unsized/relaxed-bounds-invalid-places.rs
 compile-fail	unsized/thin-ptr-to-unsized-projection.rs
+compile-fail	unsized/trait-method-unsized-self-param.rs
 run-pass	unsized/unchanged-param.rs
 check-pass	unsized/unsize-coerce-multiple-adt-params.rs
 compile-fail	unsized/unsized-bare-typaram.rs

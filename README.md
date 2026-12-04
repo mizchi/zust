@@ -134,7 +134,8 @@ zustc workspace ([docs/zago.md](docs/zago.md)).
 zago run
 ```
 
-- Commands: `build`, `run`, `test`, `metadata` (the JSON of `cargo metadata`), `clean`, with cargo's flags for them.
+- Commands: `build`, `run`, `check`, `test`, `metadata` (the JSON of `cargo metadata`), `clean`, with cargo's flags
+  for them. `zago check` checks every crate a build compiles and lists each one's errors, writing no objects.
   `zago test` runs each test in a process of its own, all at once, as cargo-nextest does.
 - Output goes to `target/zust/<profile>/`. With `--target wasm32-unknown-unknown`, each bin is a wasm module in
   `target/zust/wasm32-unknown-unknown/<profile>/`, and `zago run` runs it with
@@ -248,7 +249,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-04, 2751df9<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-04, 70547e5<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -260,13 +261,21 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 2125 (88.4%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1638 (90.3%) |
+| run-pass (builds, runs, same output) | 2403 | 2128 (88.6%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1639 (90.4%) |
 | build-pass | 135 | 123 (91.1%) |
-| compile-fail (rejected at an annotated line) | 7386 | 5933 (80.3%) |
+| compile-fail (rejected at an annotated line) | 7386 | 5935 (80.4%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
+
+### Crates from crates.io
+
+CI builds crates.io's most-downloaded crates with `zago` after each push to main (the crate survey).
+[CRATES_SUPPORT.md](CRATES_SUPPORT.md) has the count of those that build, each failing crate's first errors and the
+fixes ranked by the downloads they hold back; the [crate dashboard](https://mizchi.github.io/zust/crates/) shows the
+same over time. [TODO.md](TODO.md#crate-coverage-what-to-fix-next) keeps the order of work, and where serde, tokio,
+anyhow, syn and regex stand.
 
 ### Speed
 
@@ -276,10 +285,10 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 151 ms | 609 ms |
-| no-op build | 0.7 ms | 0.8 ms |
-| build after editing one function | 18.5 ms | 73.2 ms |
-| `check` | 44 ms | 198 ms |
+| cold build | 152 ms | 621 ms |
+| no-op build | 0.8 ms | 0.8 ms |
+| build after editing one function | 18.9 ms | 70.2 ms |
+| `check` | 44 ms | 201 ms |
 <!-- /auto:kpi-summary -->
 
 Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an
@@ -296,8 +305,14 @@ What is planned and what blocks it: [CONTRIBUTING.md](CONTRIBUTING.md#roadmap) a
 - [docs/architecture.md](docs/architecture.md): crate layout, the pipeline, how incremental builds work, value representation
 - [docs/reports/](docs/reports/README.md): work log, as dated reports (benchmark results and what was done at each step)
 - [SUPPORT.md](SUPPORT.md): what is supported, by area, with rustc's tests/ui pass rates
+- [CRATES_SUPPORT.md](CRATES_SUPPORT.md): the crate survey (which of crates.io's top crates build, and what stops the rest)
+- [TODO.md](TODO.md): what is known to be left
 - [PERFORMANCE.md](PERFORMANCE.md): the KPIs, and comparisons with rustc, relax, blaze and rust-analyzer
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to develop (setting up a clone, tests, KPIs, benchmarks, reports) and the roadmap
+- On [mizchi.github.io/zust](https://mizchi.github.io/zust/): the [playground](https://mizchi.github.io/zust/playground/)
+  (zustc in the browser), the [crate dashboard](https://mizchi.github.io/zust/crates/), the
+  [development dashboard](https://mizchi.github.io/zust/dashboard/) (commits, pass rates and KPIs over time) and the
+  [benchmark history](https://mizchi.github.io/zust/dev/bench/)
 
 ## License
 

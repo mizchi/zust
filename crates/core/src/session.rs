@@ -1558,7 +1558,7 @@ impl Session {
         let mut fpriv: Option<Box<crate::program::FieldPriv>> = None;
         let mut late_err: Option<String> = None;
         if let Some(toks) = &src0_toks {
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, &mut fpriv, &mut late_err, None) {
                 return Err(e);
             }
         }
@@ -2598,7 +2598,13 @@ impl Session {
         let mut prog = match kept {
             Some(p) => p,
             None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, deny_bare, item_editions)
-                .map_err(|e| name_line(&e, &src, &items))?,
+                .map_err(|e| {
+                    if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
+                        AMBIGUOUS_MAIN.to_owned()
+                    } else {
+                        name_line(&e, &src, &items)
+                    }
+                })?,
         };
         if let (Some(k), Some(f)) = (&mut self.prog_keep, prog_fp) {
             if k.last == f && k.prog.as_ref().is_none_or(|(fp, _)| *fp != f) {
@@ -7488,6 +7494,27 @@ fn use_leaves(
     end
 }
 
+const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
+
+/// Resolve the implicit reference to `main` in the root's value namespace.
+#[cold]
+fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], edition: u16) -> bool {
+    if !src.contains("main") || !src.contains("::") {
+        return false;
+    }
+    let fresh;
+    let tokens = match tokens {
+        Some(tokens) => tokens,
+        None => {
+            fresh = crate::lexer::tokenize(src.as_bytes());
+            &fresh
+        }
+    };
+    let mut ambiguous = false;
+    let _ = private_path(src, tokens, externs, edition < 2018, &mut None, &mut None, Some(&mut ambiguous));
+    ambiguous
+}
+
 /// E0603: a path through the program's own inline modules (`a::b::f()`, `use crate::a::f;`, `super::m::C`) to a
 /// module or item that is not visible where the path is written: "function `f` is private", at that segment, the
 /// first in the text. A path is read only as far as it names the program's own modules and items: one that starts at
@@ -7506,6 +7533,7 @@ fn private_path(
     injected: bool,
     fpriv: &mut Option<Box<crate::program::FieldPriv>>,
     late: &mut Option<String>,
+    entry: Option<&mut bool>,
 ) -> Option<String> {
     let b = src.as_bytes();
     let n = toks.len();
@@ -7898,6 +7926,7 @@ fn private_path(
     // (E0659: read where some module has more than one glob import, and every module is in this text)
     let globs = imps.iter().flatten().filter(|x| x.glob == 2).count();
     let amb_on = globs >= 2 && !unknown_mods && !src.contains("ambiguous_glob_imports");
+    let entry_needs_lookup = globs >= 2 && entry.is_some() && !unknown_mods && imps[0].iter().filter(|imp| imp.glob == 2).take(2).count() == 2;
     // (E0451: read where a struct or union of a module other than the crate root has a field that is not `pub`; the
     // names of those)
     let mut hidden_structs: FxSet<&[u8]> = FxSet::default();
@@ -7945,7 +7974,7 @@ fn private_path(
     // or a glob of `self` / `super` / `crate`)
     let cycle_on = !unknown_mods && imps.iter().flatten().any(|x| x.glob == 0 && x.segs.len() >= 2 && !matches!(x.vis, PVis::Priv))
         || !unknown_mods && imps.iter().flatten().any(|x| x.glob == 2 && x.segs.first().is_some_and(|&f| matches!(t(f), b"self" | b"super" | b"crate")));
-    let mut amb = (amb_on || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(|| Ambiguity {
+    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(|| Ambiguity {
         b,
         toks,
         close: &close,
@@ -8381,6 +8410,11 @@ fn private_path(
         let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
         format!("{line}:{col}: {msg}")
     };
+    if entry_needs_lookup && found.is_none()
+        && let (Some(entry), Some(resolver)) = (entry, amb.as_mut())
+    {
+        *entry = resolver.lookup(0, b"main", 0, 2).is_some_and(|defs| ambiguous_in(&defs, 2));
+    }
     *late = found_late.map(place);
     found.map(place)
 }
@@ -12324,14 +12358,16 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
         return toks.get(a).map(|t| t.1);
     }
     let parameter = part.strip_prefix('m');
-    let index = parameter.or_else(|| part.strip_prefix('p'))?.parse::<usize>().ok()?;
+    let receiver = part == "self";
+    let index = if receiver { 0 } else { parameter.or_else(|| part.strip_prefix('p'))?.parse::<usize>().ok()? };
     let (a, b) = *params.get(index)?;
     if parameter.is_some() {
         return (a..b).find(|&k| tk(k) == "mut").map(|k| toks[k].1);
     }
     // (the type after the pattern's `:`, not a path's `::`; a receiver without one (`&self`), itself)
     let colon = (a..b).find(|&c| tk(c) == ":" && (c + 1 >= b || tk(c + 1) != ":") && (c == a || tk(c - 1) != ":"));
-    Some(toks[colon.filter(|&c| c + 1 < b).map_or(a, |c| c + 1)].1)
+    let start = if receiver && tk(a) == "mut" { a + 1 } else { a };
+    Some(toks[colon.filter(|&c| c + 1 < b).map_or(start, |c| c + 1)].1)
 }
 
 /// compile_id と、コード生成が要求した (総称関数の) インスタンス
@@ -20601,6 +20637,48 @@ fn header_text(text: &str) -> &str {
     }
 }
 
+/// Follow both colon supertraits and `where Self` bounds. The normal trait summary omits
+/// marker bounds such as `Sized` and some bounds written in a where clause.
+fn trait_self_implies_sized(
+    src: &str, items: &[SrcItem], declarations: &FxMap<&str, usize>, bound: &str,
+    implies_sized: &impl Fn(&[String]) -> bool,
+) -> bool {
+    use crate::parse::{Bound, ItemKind as ParsedItem, Ty as ParsedType};
+    let mut seen = FxSet::default();
+    let mut pending = vec![bound.to_string()];
+    while let Some(bound) = pending.pop() {
+        if implies_sized(std::slice::from_ref(&bound)) {
+            return true;
+        }
+        let name = bound.split('<').next().unwrap_or(&bound).trim();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        let Some(&index) = declarations.get(name) else { continue };
+        if !seen.insert(index) {
+            continue;
+        }
+        let item = &items[index];
+        let text = &src[item.start..item.end];
+        let text = if item.kind == ItemKind::TraitHeader {
+            format!("{text}}}")
+        } else {
+            text.to_string()
+        };
+        let Ok(parsed) = crate::parse::parse_file(&text) else { continue };
+        let Some(ParsedItem::Trait(_, generics, supers, _)) = parsed.items.first().map(|item| &item.kind) else { continue };
+        let self_bounds = generics.preds.iter().filter(|(ty, _)| {
+            matches!(ty, ParsedType::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self")
+        }).flat_map(|(_, bounds)| bounds);
+        pending.extend(supers.iter().chain(self_bounds).filter_map(|bound| {
+            if let Bound::Trait(false, path) = bound {
+                bound_trait_name(path)
+            } else {
+                None
+            }
+        }));
+    }
+    false
+}
+
 /// E0277, Sized: the program's definitions and signatures that put a maybe-unsized type where only a sized one may be
 fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
     // (a type that names a projection of a type other than the fn's parameters: `Big::Bytes`, `Vec<Big::Item>`)
@@ -20666,7 +20744,57 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
     // (the first declaration of each trait of the program's, by name: built at the first impl of a trait. A search of
     // every summary for each impl was quadratic in a program of many impls)
     let mut decl_of: Option<FxMap<&str, usize>> = None;
+    let mut unsized_fn_params = None;
+    let mut sized_trait_bounds: FxMap<&str, bool> = FxMap::default();
+    let trait_declarations = || {
+        let mut declarations = FxMap::default();
+        for (index, summary) in sums[..user.min(sums.len())].iter().enumerate() {
+            if let Some(name) = summary.trait_decl.as_deref() {
+                declarations.entry(name).or_insert(index);
+            }
+        }
+        declarations
+    };
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if let ItemKind::TraitMember(_) = items[ii].kind {
+            for (_, sig) in &sm.fns {
+                if !sig.has_body {
+                    continue;
+                }
+                let is_self = |ty: &crate::types::TySyn| matches!(ty, crate::types::TySyn::Named(name) if name == "Self");
+                let param = sig.params.iter().position(is_self).filter(|_| {
+                    !*unsized_fn_params.get_or_insert_with(|| {
+                        items[..user].iter().take_while(|it| it.kind == ItemKind::InnerAttr)
+                            .map(|it| &src[it.start..it.end])
+                            .any(|attr| attr.contains("unsized_fn_params") && enabled_features(attr).iter().any(|f| f == "unsized_fn_params"))
+                    })
+                });
+                let part = match param {
+                    Some(0) if sig.has_self => "self".to_string(),
+                    Some(index) => format!("p{index}"),
+                    None if is_self(&sig.ret) => "r".to_string(),
+                    None => continue,
+                };
+                let Some((_, bounds)) = sig.generics.iter().find(|(name, _)| name == "Self") else { continue };
+                if implies_sized(bounds) {
+                    continue;
+                }
+                let decls = decl_of.get_or_insert_with(trait_declarations);
+                if bounds.iter().any(|bound| {
+                    *sized_trait_bounds.entry(bound).or_insert_with(|| {
+                        trait_self_implies_sized(src, items, decls, bound, &implies_sized)
+                    })
+                }) {
+                    continue;
+                }
+                let item = &items[ii];
+                let at = sig_part(&src[item.start..item.end], &part).map_or(item.start, |offset| item.start + offset);
+                let line = src[..at].matches('\n').count() + 1;
+                let column = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
+                return Some(format!("{line}:{column}: {}", size_msg(Ty::Param(0), &["Self"])));
+            }
+            continue;
+        }
         if items[ii].kind == ItemKind::Normal {
             // A standalone constant or static stores a value of its declared type.
             let storage = sm.consts.iter().map(|(_, ty, _)| ty)
@@ -20702,15 +20830,7 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                 // `impl<T: ?Sized> Tr<T> for ()` with `trait Tr<T> {}`)
                 let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
                 let tr = tr.map(|t| t.rsplit("::").next().unwrap_or(t));
-                let decls = decl_of.get_or_insert_with(|| {
-                    let mut m: FxMap<&str, usize> = FxMap::default();
-                    for (di, d) in sums[..user.min(sums.len())].iter().enumerate() {
-                        if let Some(t) = d.trait_decl.as_deref() {
-                            m.entry(t).or_insert(di);
-                        }
-                    }
-                    m
-                });
+                let decls = decl_of.get_or_insert_with(trait_declarations);
                 if let Some((di, d)) = tr.and_then(|tr| decls.get(tr)).map(|&di| (di, &sums[di])) {
                     let tparams: Vec<&String> = d.trait_generics.iter().map(|g| &g.0).filter(|g| !g.starts_with('#') && *g != "Self").collect();
                     // (the arguments written fill the leading parameters: the rest have defaults, `trait Tr<T, U = ()>`)

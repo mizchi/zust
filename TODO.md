@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-04 21:40 UTC on `2751df9`: 130 of 273 crates build (52.1% of their downloads); 1558 errors in 106 packages.
+Survey of 2026-12-04 22:36 UTC on `ad54dc9`: 130 of 273 crates build (52.1% of their downloads); 1420 errors in 106 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 3 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.4% | 3 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.8% | 1 |
 | 3 | build: in `…`: `…` cannot be formatted | none yet | 2.3% | 5 |
 | 4 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 3 |
 | 5 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
@@ -38,19 +38,19 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 5.8% | 23 | prelude: type `DefaultFormatter` |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 5.7% | 22 | prelude: type `DefaultFormatter` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.4% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.8% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 1 | parser: syntax zustc does not parse |
 | T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
 | T1 | [#254](https://github.com/mizchi/zust/issues/254) | 1.6% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T1 | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T1 | [#262](https://github.com/mizchi/zust/issues/262) | 1.0% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
+| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#662](https://github.com/mizchi/zust/issues/662) | 0.9% | 1 | a const generic parameter in an associated const / repeat length |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.8% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.8% | 1 | x86_64 intrinsics zustc lacks |
-| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.5% | 1 | `**x` through a Deref impl |
@@ -67,6 +67,34 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 No issue yet, the next to file: build: in `…`: `…` cannot be formatted (2.3%); build: unsupported expression in constant (1.8%); lifetime may not live long enough (`…` must outlive `…`) (1.4%); unsupported raw pointer method `…` (0.8%); cannot find struct `…` for impl (0.8%).
 
 <!-- /crate-priorities -->
+
+### The named crates: serde, tokio, anyhow, syn, regex
+
+Where each stands on main at `bb2ec16` (2026-12-04). "check" is `zago check` of a package that depends on the crate;
+"build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean can still fail to
+build: the build compiles every body for the instances the program uses.
+
+| crate | check | build | what is left |
+|---|---|---|---|
+| serde, serde_core, serde with `derive` | clean | builds | |
+| syn, quote, proc-macro2 | clean | builds | |
+| serde_json | clean | fails | its dependency zmij: "in static `zmij__STATIC_DATA`: unsupported expression in constant" (no issue yet, the survey's row) |
+| regex (regex-syntax, regex-automata, aho-corasick) | clean | fails | memchr: "`__m256` cannot be formatted" in a derived `Debug` (no issue yet, the survey's row) |
+| anyhow | 9 errors | | in `error.rs`: "expected `NonNull<T0>`, found `NonNull<BoxedError<..>>`" (3), a `Box<ErrorImpl<..>>` where the prelude's `dyn Error` box is expected (3), two borrow-check errors rustc does not give; `source` on a `dyn Error` (`wrapper.rs`). Its build script needs `cfg!` |
+| tokio (default features) | 2 errors | | "borrowed data escapes outside of closure" in a macro's expansion (rustc gives none); a `poll_fn(..)` where its `.await`'s value is expected (the async question below) |
+| tokio (`full`) | 134 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
+
+What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842)):
+
+- About 60 are one question: `.await` on a hand-written future. zustc compiles `async` as plain code, so `.await` is
+  the value itself ([#8](https://github.com/mizchi/zust/issues/8), [docs/language.md](docs/language.md)); tokio awaits
+  its own `Future` types (`Acquire`, `Sleep`, `JoinHandle`, `poll_fn(..)`) and gives async blocks to `F: Future`.
+  This needs a decision on the async model before more code.
+- About 25 borrow-check false positives (E0515 / E0506 / E0373 / E0507 through guards and `Arc` derefs).
+- 9 "moving a captured value out of a closure is not supported" ([#823](https://github.com/mizchi/zust/issues/823)),
+  3 closure result inferences.
+- std gaps: `File::set_permissions`, `DirEntryExt::ino`, `io::Error::get_ref`, `Vec::as_mut`, `panic::resume_unwind`,
+  `thread::available_parallelism`, `array::from_fn`, `Box::into_raw` / `Path::to_owned` as path values.
 
 ## Security: holes zustc does not catch yet (`tests/security/`)
 
@@ -107,9 +135,8 @@ OS threads since [report 2026-11-27-01](docs/reports/2026-11-27-01-native-thread
   threads that wait for it wait forever (std's is unlocked and poisoned; `lock` then gives `Err`). The other values of
   that thread are not dropped either. Both need unwinding (SUPPORT.md, "Large features"). (A Once or OnceLock the
   thread was running, and a StdoutLock it held, are let go: the thread's context keeps them.)
-- Not there: `thread::scope`, `Condvar::wait_timeout`, `Mutex::try_lock`, `sync::Weak`,
-  `std::time::Instant`. `JoinHandle::join`'s Err is not a `Box<dyn Any + Send>` (no downcast of the payload).
-  `Builder::spawn_scoped` needs `thread::scope`.
+- Not there: `thread::scope` (and `Builder::spawn_scoped`, which needs it). `JoinHandle::join`'s Err is not a
+  `Box<dyn Any + Send>` (no downcast of the payload).
 - A closure's capture held by reference is known to be mutable only when the body assigns to it or takes a `&mut` of
   it (ast_closure::mutates_capture). One it changes only through a `&mut self` method (`|| v.push(Cell::new(1))`)
   may be either kind, so the auto traits ask both rules of it (Send needs the value to be Sync and Send): such a
@@ -268,10 +295,9 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   - a proc macro among a build script's build-dependencies (rustc builds that script);
   - zustc alone (`zustc build` with no `pm=` dylib, or without the server) still drops an unknown attribute silently
     (`#[wasm_bindgen]`, `#[component]`).
-- Crates that zago now reaches and that stop on zustc: anyhow 1.0.104 (`error.rs:808`, E0106), libc 0.2.191 and
-  serde_core 1.0.229 (`mod x;` inside a `macro_rules!` body: rustc finds the file where the macro is expanded, zustc
-  beside the macro's own file). Their build scripts compile with rustc only (`env::vars()`, `Command` with an
-  `OsString`, `Output` and other std gaps).
+- libc 0.2.191 and serde_core 1.0.229 build now, and serde_core's build script compiles with zustc. anyhow 1.0.105
+  stops at 9 errors ("The named crates" above); its build script compiles with rustc only (`cfg!` in a build script
+  is not supported).
 - wasm-bindgen-shared 0.2.130 (W0 of [#38](https://github.com/mizchi/zust/issues/38)) builds with zago for x86-64 and
   for wasm32. An app that calls its whole API prints, under node, what its cargo build prints
   (`crates/zago/tests/zago.rs`). Next, the wasm-bindgen crate itself (W1). Its `#[wasm_bindgen]` uses expand
@@ -375,13 +401,11 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either does not build under zago yet. The first error is its `read_write` test's `Left(io::stdin())` read as a
-  Read: `the trait bound \`Stdin: Read\` is not satisfied` (the prelude's Stdin / Stdout have no Read / Write impls; the
-  test writes to `Left(io::stdout())` too). Its `seek` test (the empty array `Left(io::Cursor::new([]))` typed by the
-  one Read impl of Cursor that fits, tests/probe/empty_array_by_impl.rs), its `deref` test
-  (tests/probe/deref_either.rs) and its `fmt_traits` test (tests/probe/fmt_radix_traits.rs) are right in a single
-  file. Then serde_core, through the dev-dependency serde_json: #197, #198, and std types
-  the prelude lacks (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`).
+- either's tests do not build under zago yet. Stdin and Stdout have their Read / Write impls now, and serde_core and
+  the std types it wanted (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`)
+  are there. The build stops in the dev-dependency serde_json's own dependency: "crate `zmij`: in static
+  `zmij__STATIC_DATA`: unsupported expression in constant" (the row of that name in the survey's table above; no
+  issue yet). `cratebench/test_result.md` still shows the earlier error until `cratebench/test.py --write` runs again.
 - A method of a trait with several impls for one type that differ only in the trait's arguments is not chosen by a
   bound: `fn f<T: AsMut<[u8]>>(t: &mut T) { t.as_mut() }` with `T = Either<..>` (either's `AsMut<str>` /
   `AsMut<[Target]>` / `AsMut<Target>` ..) takes the first impl's `as_mut`, or cannot infer `Target`. The expected
@@ -397,9 +421,10 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 ## Tooling
 
 - `tests/selfhost.sh`: rustc builds every step's combined source, but zustc compiles only the `link` and `minclif`
-  steps (the script stops at `lexer`). zustc's own sources use what zustc does not support yet: `[u8]::starts_with`
-  and `Option::get_or_insert` (lexer.rs), `as_deref` on an `Option<Box<Vec<_>>>` (parse.rs `Spos::entries`),
-  `str::get(..2)`, `String::ends_with` with a closure, `std::process::Child` (pm.rs), and maybe more behind these.
+  steps (the script stops at `lexer`). zustc's own sources use what zustc does not support yet: the `lexer` step
+  stops at `Vec::partition_point` (lexer.rs), and `Option::get_or_insert` is still missing; maybe more behind these.
+  (`[u8]::starts_with`, `as_deref` on an `Option<Box<Vec<_>>>`, `str::get(..2)`, `String::ends_with` with a closure
+  and `std::process::Child`, which this list named before, work now.)
   The `enc` step's own `main` stops at `"x".into()` in a struct literal with `..Default::default()`.
 - `tests/selfhost_compiler.sh --bootstrap-only` currently stops in stage 1. The combined source type-checks with
   rustc, but zustc reports E0434 on the `None` in the nested `ann` function in `ast_consteval.rs`.

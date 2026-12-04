@@ -1196,6 +1196,7 @@ pub struct Parser<'a> {
     in_async: bool,
     /// Inside an `extern "C" { .. }` block: a `static X: T;` without a value is allowed there only
     in_extern: bool,
+    trait_member: bool,
     /// A validation error rustc reports after parsing (a binder's bounds or type parameter, `for<'a: 'b>`): returned by
     /// parse_file, marked `\u{7}`, when nothing fails to parse
     deferred: Option<String>,
@@ -1291,29 +1292,33 @@ pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String
 }
 
 pub fn parse_file(src: &str) -> R<File> {
-    parse_file_recording(src, None, false, None).map(|(f, _)| f)
+    parse_file_recording(src, None, false, None, false).map(|(f, _)| f)
 }
 
 /// Parse a slice of a source with macro span provenance in the full source.
+pub(crate) fn parse_trait_member(src: &str) -> R<File> {
+    parse_file_recording(src, None, false, None, true).map(|(file, _)| file)
+}
+
 pub fn parse_file_with_macro_spans(src: &str, spans: &crate::macro_spans::MacroSpans, offset: usize) -> R<File> {
-    parse_file_recording(src, None, false, Some((spans, offset))).map(|(f, _)| f)
+    parse_file_recording(src, None, false, Some((spans, offset)), false).map(|(f, _)| f)
 }
 
 pub fn parse_file_with_parens(src: &str) -> R<(File, ParsedParens)> {
-    let (f, parens) = parse_file_recording(src, Some(Box::default()), false, None)?;
+    let (f, parens) = parse_file_recording(src, Some(Box::default()), false, None, false)?;
     Ok((f, *parens.unwrap()))
 }
 
 pub(crate) fn validate_disabled_item(src: &str) -> R<()> {
-    parse_file_recording(src, None, true, None).map(|_| ())
+    parse_file_recording(src, None, true, None, false).map(|_| ())
 }
 
 fn parse_file_recording(
     src: &str, parens: Option<Box<ParsedParens>>, fragment: bool,
-    macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>,
+    macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, trait_member: bool,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1335,7 +1340,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1379,7 +1384,7 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 
 fn parse_expression(src: &str, base: Pos, fragment: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(true)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1399,7 +1404,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -4157,7 +4162,7 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    fn fn_sig(&mut self, quals: Vec<String>) -> R<FnSig> {
+    fn fn_sig(&mut self, quals: Vec<String>, trait_member: bool) -> R<(FnSig, Option<(Pos, bool)>)> {
         let name = self.decl_ident()?;
         let mut g = self.generics()?;
         if !self.gdefaults.is_empty() {
@@ -4167,6 +4172,7 @@ impl Parser<'_> {
         let mut recv = None;
         let mut recv_ty: Option<Ty> = None;
         let mut params = Vec::new();
+        let mut bodyless_pattern = None;
         let mut first = true;
         let mut variadic = false;
         let in_params = std::mem::replace(&mut self.in_params, true);
@@ -4265,6 +4271,15 @@ impl Parser<'_> {
                 let t = &self.toks[save];
                 return Err(format!("{}:{}: patterns aren't allowed in foreign function declarations (E0130)", t.line, t.col + 1));
             }
+            if trait_member && bodyless_pattern.is_none() {
+                let token = &self.toks[save];
+                let simple = matches!(&p, Pat::Wild | Pat::Ident(false, _, _, None))
+                    || matches!(&p, Pat::Path(q) if !q.global && q.segs.len() == 1 && q.segs[0].args.is_empty());
+                if !simple || token.text == "(" {
+                    let simple_reference = matches!(&p, Pat::Ref(false, inner) if matches!(&**inner, Pat::Ident(false, false, _, None)));
+                    bodyless_pattern = Some((self.shift(token.line, token.col), simple_reference || simple));
+                }
+            }
             self.expect_punct(":")?;
             let t = if self.punct_at(0, "...") {
                 self.i += 3;
@@ -4330,7 +4345,7 @@ impl Parser<'_> {
             }
         }
         self.where_clause(&mut g)?;
-        Ok(FnSig { name: name, generics: g, recv: recv, recv_ty: recv_ty, params: params, ret: ret, quals: quals })
+        Ok((FnSig { name, generics: g, recv, recv_ty, params, ret, quals }, bodyless_pattern))
     }
 
     fn items_in_braces(&mut self) -> R<Vec<Item>> {
@@ -4381,12 +4396,13 @@ impl Parser<'_> {
             None
         };
         let mut enum_default = None;
-        let kind = self.item_kind(derive_default, &mut enum_default)?;
+        let trait_member = std::mem::take(&mut self.trait_member);
+        let kind = self.item_kind(derive_default, &mut enum_default, trait_member)?;
         let init_text = std::mem::take(&mut self.init_text);
         Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, init_text: init_text, enum_default })
     }
 
-    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>) -> R<ItemKind> {
+    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, trait_member: bool) -> R<ItemKind> {
         if self.fragment && (self.punct_at(0, "::")
             || self.is_ident("union") && self.punct_at(1, "!")
             || self.is_ident("macro_rules") && self.punct_at(1, "!") && self.tok(2).is_some_and(|t| t.kind == TokKind::Open))
@@ -4433,8 +4449,12 @@ impl Parser<'_> {
         match kw {
             "fn" => {
                 self.i += 1;
-                let sig = self.fn_sig(quals)?;
+                let (sig, bodyless_pattern) = self.fn_sig(quals, trait_member)?;
                 if self.eat_punct(";") {
+                    if let Some((at, simple_pattern)) = bodyless_pattern {
+                        let kind = if simple_pattern { "functions" } else { "methods" };
+                        return Err(format!("{}:{}: patterns aren't allowed in {kind} without bodies (E0642)", at.line, at.col + 1));
+                    }
                     return Ok(ItemKind::Fn(sig, None));
                 }
                 // (E0415: a name bound by two parameters of a fn with a body; a declaration (a trait's, an extern
