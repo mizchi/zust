@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796346229641,
+  "lastUpdate": 1796346233947,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -158848,6 +158848,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.727,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2bdb388d8d50074843a1b7ce1551d39a6eea892b",
+          "message": "#80: Check inherent calls and deref coercions in constants (#763)\n\n* Check inherent calls and deref coercions in constants\n\n* Require const Deref with the const trait feature enabled\n\n* Report const call errors once at the initializer\n\n* Keep const call diagnostics within their initializer spans",
+          "timestamp": "2026-12-04T09:57:44+09:00",
+          "tree_id": "d94d4d67b6d2c360a5766e375aced842b3972485",
+          "url": "https://github.com/mizchi/zust/commit/2bdb388d8d50074843a1b7ce1551d39a6eea892b"
+        },
+        "date": 1796346233236,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.227,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.945,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.662,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 18.119,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.273,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.045,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.594,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 236.924,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.227,
             "unit": "MiB"
           }
         ]
