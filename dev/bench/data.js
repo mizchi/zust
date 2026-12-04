@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796421623200,
+  "lastUpdate": 1796421628934,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -174808,6 +174808,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 231.277,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9a6e6630b6eb13e84ccd35af46d63dd098b3cf52",
+          "message": "Support prefix ranges as values (#837)\n\n* Support prefix ranges as values\n\n* Exercise range type selection through the prelude\n\n* Skip prelude range and Ref scans on unrelated source\n\n* Reuse prelude source checks across related helpers\n\n* Select prefix ranges through borrows, comments, and Debug bounds\n\n* Avoid scanning the upper side of infix ranges\n\n* Select open range Debug impls independently of bounded ranges",
+          "timestamp": "2026-12-05T06:49:40+09:00",
+          "tree_id": "5e931e017a15c9855fef37cef6df3188bb383f6d",
+          "url": "https://github.com/mizchi/zust/commit/9a6e6630b6eb13e84ccd35af46d63dd098b3cf52"
+        },
+        "date": 1796421627991,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.87,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.386,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.05,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 37.177,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 30.263,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.62,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 23.286,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 412.512,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 231.375,
             "unit": "MiB"
           }
         ]
