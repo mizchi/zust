@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-04, 70547e5<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-04, 8d97099<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -39,7 +39,7 @@ same run.
 | parser | <!-- ui:parser -->93.9% (93 / 99) | <!-- cf:parser -->91.4% (689 / 754) | |
 | closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->88.5% (170 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->87.1% (122 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->97.7% (43 / 44) | <!-- cf:derives,deriving -->75.6% (34 / 45) | |
-| associated types | <!-- ui:associated-types -->93.0% (133 / 143) | <!-- cf:associated-types -->64.0% (73 / 114) | |
+| associated types | <!-- ui:associated-types -->93.0% (133 / 143) | <!-- cf:associated-types -->64.9% (74 / 114) | |
 | generics | <!-- ui:generics -->95.2% (40 / 42) | <!-- cf:generics -->90.7% (49 / 54) | a type parameter known only from the expected type is not inferred. An integer literal for `T: Foo` takes the one integer type that implements Foo |
 | consts | <!-- ui:consts -->88.6% (242 / 273) | <!-- cf:consts -->60.8% (149 / 245) | heap values, generic `const fn`; a const of a generic impl (`const C: Option<T> = None`) takes its type at each use |
 | drop | <!-- ui:drop -->84.1% (58 / 69) | <!-- cf:drop -->69.2% (9 / 13) | drops during unwinding ([drop-trait-enum](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop-trait-enum.rs)); a `Vec` drops its elements last to first; a plain block that is another block's tail drops its tail's temporaries at its own end (before edition 2024) |
@@ -253,11 +253,11 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>associated-types</code>: 51 failing (pass tests 133 / 143 · compile-fail 73 / 114)</summary>
+<details><summary><code>associated-types</code>: 50 failing (pass tests 133 / 143 · compile-fail 74 / 114)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 36 | [associated-type-as-value.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-as-value.rs), [associated-type-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-macro.rs), [associated-type-projection-ambig-between-bound-and-where-clause.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-projection-ambig-between-bound-and-where-clause.rs) |
+| fail | accepted: no error reported | 35 | [associated-type-as-value.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-as-value.rs), [associated-type-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-macro.rs), [associated-type-projection-ambig-between-bound-and-where-clause.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-type-projection-ambig-between-bound-and-where-clause.rs) |
 | fail, wrong line | unsupported impl self type | 2 | [associated-types-coherence-failure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-types-coherence-failure.rs), [issue-43784-associated-type.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/issue-43784-associated-type.rs) |
 | run | mismatched types: expected `…`, found `…` | 2 | [associated-types-ref-in-struct-literal.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/associated-types-ref-in-struct-literal.rs), [nested-fnonce-output-projection.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/nested-fnonce-output-projection.rs) |
 | check | cannot find associated type `…` for `…` | 1 | [issue-91234.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-types/issue-91234.rs) |
@@ -910,17 +910,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>unsized</code>: 7 failing (pass tests 9 / 13 · compile-fail 25 / 28)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 3 | [issue-30355.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-30355.rs), [return-unsized-from-trait-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/return-unsized-from-trait-method.rs), [trait-method-unsized-self-param.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/trait-method-unsized-self-param.rs) |
-| check | mismatched types: expected `…`, found `…` | 2 | [issue-40231-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-40231-1.rs), [issue-75899-but-gats.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-75899-but-gats.rs) |
-| check | cannot infer type parameter `…` | 1 | [issue-40231-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-40231-2.rs) |
-| run | mismatched types: expected `…`, found `…` | 1 | [issue-23649-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-23649-2.rs) |
-
-</details>
-
 <details><summary><code>dst</code>: 6 failing (pass tests 13 / 16 · compile-fail 17 / 20)</summary>
 
 | kind | reason | tests | examples |
@@ -1045,6 +1034,17 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>unsized</code>: 6 failing (pass tests 9 / 13 · compile-fail 26 / 28)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| check | mismatched types: expected `…`, found `…` | 2 | [issue-40231-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-40231-1.rs), [issue-75899-but-gats.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-75899-but-gats.rs) |
+| fail | accepted: no error reported | 2 | [issue-30355.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-30355.rs), [return-unsized-from-trait-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/return-unsized-from-trait-method.rs) |
+| check | cannot infer type parameter `…` | 1 | [issue-40231-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-40231-2.rs) |
+| run | mismatched types: expected `…`, found `…` | 1 | [issue-23649-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/unsized/issue-23649-2.rs) |
+
+</details>
+
 <details><summary><code>use</code>: 6 failing (pass tests 3 / 3 · compile-fail 15 / 21)</summary>
 
 | kind | reason | tests | examples |
@@ -1063,17 +1063,6 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | cannot find trait `…` | 1 | [allocator-args.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/allocator/allocator-args.rs) |
 | fail, wrong line | cannot find type `…` | 1 | [two-allocators.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/allocator/two-allocators.rs) |
 | run | cannot find value `…` | 1 | [dyn-compatible.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/allocator/dyn-compatible.rs) |
-
-</details>
-
-<details><summary><code>modules</code>: 5 failing (pass tests 26 / 27 · compile-fail 6 / 10)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail, wrong line | file not found for module `…` (E0583) | 2 | [path-invalid-form.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/path-invalid-form.rs), [path-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/path-macro.rs) |
-| fail | accepted: no error reported | 1 | [mod_file_disambig.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/mod_file_disambig.rs) |
-| fail, wrong line | unsupported item | 1 | [issue-56411.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/issue-56411.rs) |
-| run | cannot find value `…` (unsupported path) | 1 | [use-keyword-reexport-type-alias.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/use-keyword-reexport-type-alias.rs) |
 
 </details>
 
@@ -1224,6 +1213,16 @@ at no annotated line. Each reason links to some of the tests.
 | kind | reason | tests | examples |
 |---|---|---:|---|
 | fail | accepted: no error reported | 4 | [keyword-self-as-identifier.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/keyword/keyword-self-as-identifier.rs), [keyword-super-as-identifier.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/keyword/keyword-super-as-identifier.rs), [keyword-super.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/keyword/keyword-super.rs) |
+
+</details>
+
+<details><summary><code>modules</code>: 4 failing (pass tests 27 / 27 · compile-fail 6 / 10)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail, wrong line | file not found for module `…` (E0583) | 2 | [path-invalid-form.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/path-invalid-form.rs), [path-macro.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/path-macro.rs) |
+| fail | accepted: no error reported | 1 | [mod_file_disambig.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/mod_file_disambig.rs) |
+| fail, wrong line | unsupported item | 1 | [issue-56411.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/modules/issue-56411.rs) |
 
 </details>
 
