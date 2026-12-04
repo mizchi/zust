@@ -4213,6 +4213,24 @@ fn a_name_a_macro_argument_writes_is_reported_at_the_argument() {
 }
 
 #[test]
+fn an_unimported_constant_does_not_make_a_match_non_exhaustive() {
+    let src = r#"
+mod vals {
+    pub const lowercase: i32 = 2;
+}
+
+fn main() {
+    match 3i32 {
+        lowercase => { let _ = lowercase; }
+    }
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = s.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn literal_patterns_wrap_to_the_scrutinee_type() {
     // (rustc 1.100: with overflowing_literals allowed, `256` and `512` of a `u8` are both 0, so the second arm is
     // unreachable under deny(unreachable_patterns))
