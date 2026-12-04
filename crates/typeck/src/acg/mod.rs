@@ -2692,6 +2692,40 @@ impl Cx<'_> {
         self.b.ins().call(f, args);
     }
 
+    fn alloc_box(&mut self, size: Value, align: u32) -> R<Value> {
+        if align > 16 {
+            return Ok(self.alloc_overaligned_box(size, align));
+        }
+        let Some(&alloc) = self.prog.index.get(crate::prelude::BOX_ALLOC) else {
+            return Err("internal: the allocator is missing from the prelude".into());
+        };
+        let sig = self.prog.sigs[alloc as usize].clone();
+        let function = self.fref(alloc, &sig);
+        let call = self.b.ins().call(function, &[size]);
+        Ok(self.b.inst_results(call)[0])
+    }
+
+    /// Heap storage for a Box whose value needs more than malloc's alignment.
+    /// `size` is a multiple of `align`, except that empty values may request one byte.
+    #[cold]
+    fn alloc_overaligned_box(&mut self, size: Value, align: u32) -> Value {
+        let alignment = self.b.ins().iconst(types::I64, align as i64);
+        let size = self.b.ins().umax(size, alignment);
+        let alloc = self.b.import_function("aligned_alloc", vec![PTR]);
+        let call = self.b.ins().call(alloc, &[alignment, size]);
+        let ptr = self.b.inst_results(call)[0];
+        let failure = self.b.create_block();
+        let allocated = self.b.create_block();
+        self.b.set_cold_block(failure);
+        self.b.ins().brif(ptr, allocated, &[], failure, &[]);
+        self.b.switch_to_block(failure);
+        let abort = self.b.import_function("abort", vec![]);
+        self.b.ins().call(abort, &[]);
+        self.b.ins().trap(TrapCode::unwrap_user(4));
+        self.b.switch_to_block(allocated);
+        ptr
+    }
+
     pub fn copy(&mut self, dst: Value, src: Value, t: Ty) {
         self.copy_at(dst, src, t, 0, 0);
     }
