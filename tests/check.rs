@@ -5682,6 +5682,10 @@ fn type_alias_cycles_are_errors() {
     ] {
         assert_eq!(first(src), Some((line, cycle(name))), "{src}");
     }
+    let recursive_default = "type Defaulted<T = Defaulted> = Option<T>;\nfn use_alias(_: &Defaulted) {}\nfn main() {}";
+    assert_eq!(first(recursive_default), Some((2, cycle("Defaulted"))));
+    let finite_default = "type Defaulted<T = Defaulted<u8>> = Option<T>;\nfn main() { let _: Defaulted = Some(Some(7)); }";
+    assert_eq!(first(finite_default), None);
     // (each alias inside the one before: 200 deep, past the count after which the names are kept)
     let mut chain = String::from("type A0 = u8;\n");
     for i in 1..200 {
