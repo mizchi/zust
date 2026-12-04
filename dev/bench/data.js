@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796414757484,
+  "lastUpdate": 1796414762399,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -232630,6 +232630,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.292,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9e21a55c05e8cc58432ca8dfc114839617c3fea7",
+          "message": "formal: check zustc's AArch64 and RV64 code with NoCompiler (spike) (#833)\n\n* formal: check zustc's RV64 code with NoCompiler (spike)\n\nformal/nocompiler/ compiles each function's minclif recording a second time\nwith Cranelift's riscv64 backend (build.rs copies crates/clif and retargets\nit), writes an RV64 object, and checks hand-written contracts with\nNoCompiler's typed assembly checker (safe skeleton / check / verify-text).\nsum and read_at are checked; an unchecked read and an off-by-one read are\nrejected (mem-bounds). Report: docs/reports/2026-12-04-01-nocompiler-spike.md\n(with the Japanese version), including why NoCompiler's Lean proofs carry\nover only to RV64 / AArch64 code, not to x86-64 or minclif's IR.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n* Bind RV64 recordings to their exact ELF symbols\n\n* formal: check zustc's AArch64 code with NoCompiler too\n\nThe spike (now formal/nocompiler/spike, `zust-ncspike <aarch64|riscv64>`)\ncompiles the minclif recording for AArch64 as well, with the same kind of\nchanges as for RV64 (udf -> bl __zust_trap, GOT calls -> bl). run.sh checks\nboth targets: sum_raw is checked and sum_raw_oob rejected on both; the slice\nfunctions that call are rejected on AArch64 because NoCompiler's AArch64\nprofile has no stores beside field capabilities, which zustc's slice ABI\n(the address of a (pointer, length) pair) needs.\n\nFunction names now need an exact match of the x86-64 code apart from\nrelocations (8 differing bytes let sum_raw_oob pass for sum_raw).\n\nReport: docs/reports/2026-12-04-02-nocompiler-aarch64.md (and docs/ja/),\nwith what a macOS (Apple Silicon) port of zustc would need: all 3934\nfunctions of examples/ lower to AArch64 with Cranelift.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T04:53:36+09:00",
+          "tree_id": "52c0a7e9d2e3a98d0d7c1b5e20d34bdb77bdad47",
+          "url": "https://github.com/mizchi/zust/commit/9e21a55c05e8cc58432ca8dfc114839617c3fea7"
+        },
+        "date": 1796414761470,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.645,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.232,
             "unit": "%"
           }
         ]
