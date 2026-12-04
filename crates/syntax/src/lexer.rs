@@ -6641,7 +6641,8 @@ fn rename_module_collisions_pass(
             items.extend(glob_items);
         }
         // (a `pub use`: a glob of this module brings what it imports)
-        if pub_before(&toks, s, k) {
+        let reexport = pub_before(&toks, s, k);
+        if reexport {
             import_pub.extend(items.iter().filter(|it| !matches!(it.1.as_slice(), b"*" | b"_")).map(|it| (sc, it.1.clone())));
         }
         let own_brace = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
@@ -6823,8 +6824,10 @@ fn rename_module_collisions_pass(
                 } else if !def_set.contains(&(m, name[0].clone())) {
                     // (`pub use` で取り込み直した名前かもしれない: 後で解く)
                     pending.push((sc, local, m, name[0].clone(), in_block, want));
-                } else if local != name[0] || in_block.is_some() && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint") {
-                    // Keep an explicit inner import ahead of any enclosing standard glob.
+                } else if local != name[0] || reexport && in_block.is_none()
+                    || in_block.is_some() && matches!(local.as_slice(), b"atomic" | b"spin_loop_hint")
+                {
+                    // A same-named re-export still defines a binding that another import can name.
                     add(local, name[0].clone(), ns);
                 }
             }
