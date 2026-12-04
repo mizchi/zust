@@ -6451,18 +6451,21 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`libc::c_int::try_from(x)` / `ffi::c_uint::from(x)`: a function of a primitive named by its alias through
-        // the alias's modules is the primitive's, as `c_int::try_from(x)` under a `use` is (mio's epoll selector))
+        // (`core::ffi::c_int::try_from(x)` / `std::os::raw::c_uint::from(x)`: a function of a primitive named by one of
+        // core::ffi's C types through std's modules is the primitive's, as `c_int::try_from(x)` under a `use` is. The
+        // lexer writes `libc::c_int::try_from(x)` so (mio's epoll selector), and a program's own alias through the
+        // module that has it by the alias's name alone; a module without the alias is left an unknown path)
         if let Expr::Path(None, p) = strip_paren(func) {
             let n = p.segs.len();
-            if n >= 3 && !p.global && p.segs[..n - 1].iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
-                && p.segs[..n - 2].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
-                && Ty::prim(&p.segs[n - 2].name).is_none()
-                && self.fn_item(func).is_none()
-            {
-                let tp = crate::parse::Path { call_origin: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: p.pos };
-                let prim = self.parse_ty(&crate::parse::Ty::Path(None, tp)).ok().filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char));
-                if let Some(t) = prim {
+            let seg = |k: usize| p.segs[k].name.as_str();
+            // (by the path's length first: most calls are of one or two names)
+            let std_ffi = match n {
+                4 if matches!(seg(0), "std" | "core") && seg(1) == "ffi" => crate::ast_types::ffi_alias(seg(2)),
+                5 if seg(0) == "std" && seg(1) == "os" && seg(2) == "raw" => crate::ast_types::ffi_alias(seg(3)),
+                _ => None,
+            };
+            if let Some(t) = std_ffi.filter(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
+                if !p.global && p.segs[..n - 1].iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) && self.fn_item(func).is_none() {
                     let name = self.prog.tn(t);
                     let head = crate::parse::Seg { name: name.clone(), args: vec![], fn_args: None, text: name };
                     let np = crate::parse::Path { call_origin: None, global: false, segs: vec![head, p.segs[n - 1].clone()], pos: p.pos };

@@ -7126,6 +7126,9 @@ fn rename_module_collisions_pass(
     let mut repl: Vec<(usize, usize, Vec<u8>)> = vec![]; // (開始トークン, 終了トークン (含む), 新しいテキスト)
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
+    // (what a path names of an alias: an integer's bounds, or a function of the aliased type, `libc::c_int::try_from(x)`
+    // (mio's epoll selector))
+    let alias_item = |w: &[u8]| matches!(w, b"MAX" | b"MIN" | b"BITS") || w.first().is_some_and(|c| c.is_ascii_lowercase());
     let libc_crate = if crates.iter().any(|name| name == "libc") {
         mod_of_path.get(&vec![b"libc".to_vec()]).copied()
     } else {
@@ -7346,7 +7349,7 @@ fn rename_module_collisions_pass(
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
                         done = true;
                     } else if cut + 2 == segs.len() && !module_aliases.is_empty()
-                        && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
+                        && alias_item(&segs[cut + 1])
                         && let GlobHit::Own(owner) = names.item_at(sc, m, &segs[cut], NS_TYPE)
                         && module_aliases.contains(&(owner, segs[cut].as_slice()))
                     {
@@ -7354,7 +7357,7 @@ fn rename_module_collisions_pass(
                         repl.push((start, k + 3 * cut, segs[cut].clone()));
                         done = true;
                     } else if libc_crate == Some(m) && cut + 2 == segs.len()
-                        && segs[cut].starts_with(b"c_") && matches!(segs[cut + 1].as_slice(), b"MAX" | b"MIN" | b"BITS")
+                        && segs[cut].starts_with(b"c_") && alias_item(&segs[cut + 1])
                     {
                         // libc re-exports these aliases from core::ffi through its platform modules.
                         let mut path = b"core::ffi::".to_vec();
