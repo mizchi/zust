@@ -3909,6 +3909,14 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     Ok(())
 }
 
+/// A fixed symbol cannot represent the distinct code of each monomorphization.
+fn check_exported_generics(item: &Item, sig: &SigSyn) -> R<()> {
+    if !sig.generics.is_empty() && (has_attr(&item.attrs, "no_mangle") || export_name(&item.attrs).is_some()) {
+        return Err(format!("\u{7}{}:1: functions generic over types or consts must be mangled", item.line));
+    }
+    Ok(())
+}
+
 /// [`summarize`] of a fn with a body in a trait or an impl: its signature with the owner's generics, and the closures in it
 fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let ow = owner.unwrap();
@@ -3939,6 +3947,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
     }
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
+    check_exported_generics(item, &sig)?;
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
     if fs.recv_ty.is_none() && !fs.name.starts_with("__") {
@@ -4512,6 +4521,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    check_exported_generics(item, &sig)?;
     let result_ret = matches!(&sig.ret, TySyn::App(n, _) if n == "Result");
     let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret));
     // (an `async fn main` cannot be the entry either (E0752): its symbol tells it from the others)
