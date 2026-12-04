@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796357305177,
+  "lastUpdate": 1796357310880,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -160900,6 +160900,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 196.934,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "779b15bf489015253c66a1e43950bdf17ed0fa03",
+          "message": "Add Monaco completion and live diagnostics to the Rust playground (#772)\n\n* Add Monaco completion and live diagnostics to the Rust playground\n\n* Include standard methods in Playground completion",
+          "timestamp": "2026-12-04T12:46:18+09:00",
+          "tree_id": "b243bc03d6affb1d351c3267f65cc9fcbe192e5a",
+          "url": "https://github.com/mizchi/zust/commit/779b15bf489015253c66a1e43950bdf17ed0fa03"
+        },
+        "date": 1796357309851,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.397,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.326,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 1.985,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.595,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 2.362,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 290.679,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 196.312,
             "unit": "MiB"
           }
         ]
