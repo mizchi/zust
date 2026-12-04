@@ -1,1 +1,1 @@
-[{"pr": 859, "title": "Diagnose type-dependent array lengths and const arguments", "head": "compat/dependent-const-arguments", "base": "main", "draft": false, "commit": "afe60441", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 860, "title": "Return aligned dangling pointers from empty Vec accessors", "head": "compat/empty-vec-pointers", "base": "main", "draft": false, "commit": "9da44e21", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
