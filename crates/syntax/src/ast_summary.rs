@@ -4895,6 +4895,9 @@ pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<
                 if matches!(t, Some(crate::parse::Ty::Path(None, tp)) if tp.segs.len() == 1 && tp.segs[0].name == "Self" && tp.segs[0].args.is_empty()) {
                     sm.self_consts.push(format!("{}::{}", ow.base, n));
                 }
+                if let Some(t) = t.as_ref().and_then(|t| tysyn(t, None).ok()) {
+                    sm.assoc_const_decl = Some(Box::new((n.clone(), t)));
+                }
                 if let (Some(t), Some(_)) = (t, e) {
                     sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
                 }
