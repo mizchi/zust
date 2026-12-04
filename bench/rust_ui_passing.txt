@@ -3253,6 +3253,7 @@ check-pass	fn/anonymous-parameters-trait-13105.rs
 compile-fail	fn/bad-main.rs
 compile-fail	fn/bad-turbofish-hints-issue-121901.rs
 compile-fail	fn/coerce-suggestion-infer-region.rs
+run-pass	fn/dyn-fn-alignment.rs
 compile-fail	fn/error-recovery-mismatch.rs
 run-pass	fn/expr-fn.rs
 compile-fail	fn/fn-bad-block-type.rs
@@ -7956,6 +7957,7 @@ compile-fail	str/str-idx.rs
 compile-fail	str/str-lit-type-mismatch.rs
 compile-fail	str/str-mut-idx.rs
 run-pass	str/str-static-literal.rs
+run-pass	structs-enums/align-struct.rs
 run-pass	structs-enums/borrow-tuple-fields.rs
 run-pass	structs-enums/call-tuple-struct-ctor-as-fn.rs
 check-pass	structs-enums/class-dtor.rs
