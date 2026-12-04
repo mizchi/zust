@@ -2243,7 +2243,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["metadata", "create_dir", "Metadata"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
-    if need.contains(UNIX_ADDR) && sc.has("as_pathname")
+    if need.contains("current_exe") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
         .iter()
         .any(|n| sc.has(n))
@@ -3336,7 +3336,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
                     // brings neither function)
-                    Some("current_dir" | "set_current_dir") => *env_text.get_or_insert_with(|| {
+                    Some("current_dir" | "set_current_dir" | "current_exe") => *env_text.get_or_insert_with(|| {
                         sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
                     Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => *layout_text.get_or_insert_with(|| sc.has("Layout")),
@@ -3956,4 +3956,15 @@ fn slice_index_bound_selects_the_trait_and_its_impls() {
     assert!(selected.contains("pub trait SliceIndex<T: ?Sized> {"));
     assert!(selected.contains("impl<T> SliceIndex<[T]> for usize {"));
     assert!(selected.contains("impl<T> SliceIndex<[T]> for RangeFull {"));
+}
+
+
+#[test]
+fn the_stdin_buffer_is_selected_only_for_stdin() {
+    let source = "use std::io::Read; fn read<R: Read>(r: &mut R, b: &mut [u8]) { let _ = r.read(b); } fn main() {}";
+    let items = crate::lexer::split(source).unwrap();
+    assert!(!select(source, &items).contains("struct __ExrStdinBuffer"));
+    let source = "use std::io::{self, Read}; fn main() { let _ = io::stdin().read(&mut [0u8; 8]); }";
+    let items = crate::lexer::split(source).unwrap();
+    assert!(select(source, &items).contains("struct __ExrStdinBuffer"));
 }
