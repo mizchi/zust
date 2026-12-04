@@ -1,1 +1,1 @@
-[{"pr": 794, "title": "Evaluate associated const functions in static initializers", "head": "fix/static-associated-const-fn", "base": "main", "draft": false, "commit": "f9608992", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[]
