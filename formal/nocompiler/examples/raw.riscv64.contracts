@@ -1,0 +1,19 @@
+# Contracts for examples/raw.rs compiled for riscv64 (see slices.riscv64.contracts for the format).
+
+fn sum_raw [ρ, n]
+  in     a0: int(ρ), a1: u64(n)
+  borrow ρ ↦ bytes[8n] ro
+  where  n < 2^60, 8 ∣ ρ
+  out    a0: int
+  stack  0
+inv .Lsum_raw_c inv [k] a2: u64(k), a3: int(ρ) where 0 ≤ k ≤ n decreases n − k
+expect sum_raw checked
+
+fn sum_raw_oob [ρ, n]
+  in     a0: int(ρ), a1: u64(n)
+  borrow ρ ↦ bytes[8n] ro
+  where  n < 2^60, 8 ∣ ρ
+  out    a0: int
+  stack  0
+inv .Lsum_raw_oob_c inv [k] a2: u64(k), a3: int(ρ) where 0 ≤ k ≤ n + 1 decreases n + 1 − k
+expect sum_raw_oob reject mem-bounds
