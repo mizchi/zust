@@ -724,6 +724,8 @@ pub struct Program {
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
     pub tail_syn: FxMap<u32, (Vec<String>, TySyn)>,
+    /// Definitions with no type arguments whose last field is dynamically sized.
+    named_dst: FxSet<u32>,
     /// the program's source declares modules (`mod m { .. }`), whose scopes are flattened away: a name's item may then
     /// be out of scope where the name is written
     pub has_mods: bool,
@@ -2146,6 +2148,7 @@ impl Program {
             fn_unsized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
+            named_dst: FxSet::default(),
             has_mods: false,
             field_priv: None,
             trait_clone_fns: false,
@@ -2526,12 +2529,13 @@ impl Program {
                 if !sm.adt_defaults.is_empty() {
                     p.struct_defaults.insert(sdefs.len() as u32, sm.adt_defaults.clone());
                 }
-                if !sm.adt_unsized.is_empty() {
-                    if let AdtShape::Struct(fs) = &shape {
-                        if let Some((_, last)) = fs.last() {
-                            p.tail_syn.insert(sdefs.len() as u32, (sm.adt_generics.clone(), last.clone()));
-                        }
-                    }
+                if let AdtShape::Struct(fs) = &shape
+                    && let Some((_, last)) = fs.last()
+                    && (!sm.adt_unsized.is_empty()
+                        || sm.adt_generics.is_empty() && !p.unions.contains(name)
+                            && matches!(last, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_) | TySyn::Named(_) | TySyn::App(..)))
+                {
+                    p.tail_syn.insert(sdefs.len() as u32, (sm.adt_generics.clone(), last.clone()));
                 }
                 sdefs.push((ii, name.clone(), shape, sm.adt_generics.clone()));
             }
@@ -2570,6 +2574,10 @@ impl Program {
             d.generics = g.clone();
             p.structs.push(d);
         }
+        // References in earlier declarations need to know whether their pointee is fat.
+        p.named_dst = p.tail_syn.iter().filter_map(|(&id, (generics, _))| {
+            (generics.is_empty() && p.tail_syn_unsized(id, &|_| false, 0)).then_some(id)
+        }).collect();
         // (associated types without generic structs, `impl Tr for i32 { type Ty = i32; }`, before the fields: a field
         // or a const may be `<i32 as Tr>::Ty`. The others below, once the definitions are laid out)
         // (the traits the program declares, known before the associated types are read: a qualified path's
@@ -6890,7 +6898,9 @@ impl Program {
                     }
                 }
                 match self.struct_index.get(n) {
-                    Some(&id) if self.structs[id as usize].generics.is_empty() => Ty::Struct(id),
+                    Some(&id) if self.structs[id as usize].generics.is_empty() => {
+                        Ty::Struct(if self.named_dst.contains(&id) { id | DST_TAG } else { id })
+                    }
                     // (every parameter with a default: `W` for `struct W<T = u8>`, as `W<>`)
                     Some(&id) if self.struct_defaults.get(&id).is_some_and(|ds| ds.iter().all(Option::is_some)) => {
                         return r(&TySyn::App(n.clone(), vec![]));
@@ -9095,7 +9105,7 @@ impl Program {
 
     /// For an instance, its base definition
     pub fn base_of(&self, sid: u32) -> u32 {
-        self.structs[sid as usize].base.unwrap_or(sid)
+        self.structs[sid as usize].base.unwrap_or(sid & !DST_TAG)
     }
 
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
@@ -9270,7 +9280,16 @@ impl Program {
                 self.structs.replace(pid, d);
                 pid
             }
-            None => self.structs.push(d) | tag,
+            None => {
+                // An associated type can reveal an unsized field only after substitution.
+                let projected_tail = self.structs[base as usize].fields.last().is_some_and(|&(_, tail, _)| matches!(tail, Ty::Assoc(_)));
+                let tag = if projected_tail && d.fields.last().is_some_and(|&(_, tail, _)| tail.is_unsized()) {
+                    DST_TAG
+                } else {
+                    tag
+                };
+                self.structs.push(d) | tag
+            }
         };
         g.insert(key, id);
         Ok(id)
@@ -9373,6 +9392,9 @@ impl Program {
                     let inner = |k: u8| args.get(k as usize).is_some_and(|a| syn_unsized(p, gens, a, may, pu, depth + 1));
                     syn_unsized(p, ag, body, &|_| true, &inner, depth + 1)
                 }
+                TySyn::Named(n) if depth < 64 => p.struct_index.get(n).is_some_and(|&sid| {
+                    p.structs[sid as usize].generics.is_empty() && p.tail_syn_unsized(sid, &|_| false, depth + 1)
+                }),
                 TySyn::App(n, args) if depth < 64 => {
                     let Some(&sid) = p.struct_index.get(n) else { return false };
                     let inner = |k: u8| args.get(k as usize).is_some_and(|a| syn_unsized(p, gens, a, may, pu, depth + 1));

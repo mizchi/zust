@@ -2413,7 +2413,7 @@ impl Cx<'_> {
             }
             match r {
                 (_, Ty::Never) => return Ok((None, Ty::Never)),
-                (Some(a), t) if t.is_agg() => Place::Mem(a, 0, t),
+                (Some(a), t) if t.is_agg() && !(matches!(t, Ty::Ptr(..)) && method == "cast") => Place::Mem(a, 0, t),
                 (Some(v), t @ (Ty::Ref(_, i) | Ty::Box(i))) => {
                     through_ref |= matches!(t, Ty::Ref(..));
                     if matches!(t, Ty::Box(_)) {

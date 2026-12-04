@@ -881,28 +881,39 @@ impl Cx<'_> {
     /// A field (type fty, offset off) of a struct with an unsized tail, whose place is its pair at a + o: a sized
     /// field is at the data address + off; the tail is a pair of its own (its address, the same length or vtable).
     /// A tail that is (or ends in) `dyn Tr` is placed by the concrete type's alignment, which the vtable holds
-    pub(crate) fn dst_field(&mut self, a: Value, o: i32, fty: Ty, off: u32) -> Place {
+    pub(crate) fn dst_field(&mut self, a: Value, o: i32, sid: u32, fty: Ty, off: u32) -> Place {
         let data = self.b.ins().load(PTR, mf(), a, o);
         if !fty.is_unsized() {
             return Place::Mem(data, off as i32, fty);
         }
         let meta = self.b.ins().load(types::I64, mf(), a, o + 8);
-        let p = self.dst_tail_addr(data, meta, fty, off);
+        let p = self.dst_tail_addr(data, meta, sid, fty, off);
         Place::Mem(self.make_fat_v(p, meta), 0, fty)
     }
 
     /// The address of an unsized tail (type fty, static offset off) of the struct at data, with meta the pair's
     /// second word: a `dyn` tail's offset is rounded up to its type's alignment, from the vtable
-    fn dst_tail_addr(&mut self, data: Value, meta: Value, fty: Ty, off: u32) -> Value {
+    fn dst_tail_addr(&mut self, data: Value, meta: Value, sid: u32, fty: Ty, off: u32) -> Value {
         match self.tail_dyn_align(meta, fty) {
             // (off rounded up to the alignment: (off + al - 1) & -al)
             Some(al) => {
+                let al = self.cap_dst_field_align(sid, al);
                 let x = self.b.ins().iadd_imm(al, off as i64 - 1);
                 let neg = self.b.ins().ineg(al);
                 let off = self.b.ins().band(x, neg);
                 self.b.ins().iadd(data, off)
             }
             None => self.b.ins().iadd_imm(data, off as i64),
+        }
+    }
+
+    fn cap_dst_field_align(&mut self, sid: u32, align: Value) -> Value {
+        let base = &self.prog.structs[self.prog.base_of(sid) as usize];
+        if let Some(&pack) = self.prog.packed.get(&base.name) {
+            let cap = self.b.ins().iconst(types::I64, pack as i64);
+            self.b.ins().umin(align, cap)
+        } else {
+            align
         }
     }
 
@@ -930,6 +941,7 @@ impl Cx<'_> {
                     (tt, toff, d.align)
                 };
                 let (ts, ta) = self.unsized_size_align(meta, tt);
+                let ta = self.cap_dst_field_align(s, ta);
                 let sa = self.b.ins().iconst(types::I64, sa as i64);
                 let align = self.b.ins().umax(ta, sa);
                 let round = |me: &mut Self, x: Value, a: Value| {
@@ -981,7 +993,7 @@ impl Cx<'_> {
                 self.drop_in_place(a, ft);
             }
         }
-        let tail = self.dst_tail_addr(data, meta, *tt, *toff);
+        let tail = self.dst_tail_addr(data, meta, s, *tt, *toff);
         match *tt {
             Ty::Slice(e) if self.needs_drop(*e) => self.drop_elems(tail, meta, *e),
             Ty::Dyn(tr) => self.vtable_drop_call(meta, tr.as_str(), tail),
@@ -1045,6 +1057,7 @@ impl Cx<'_> {
                     (d.fields.last()?.1, d.align)
                 };
                 let a = self.tail_dyn_align(vt, inner)?;
+                let a = self.cap_dst_field_align(s, a);
                 let sa = self.b.ins().iconst(types::I64, sa as i64);
                 Some(self.b.ins().umax(a, sa))
             }
@@ -1056,7 +1069,7 @@ impl Cx<'_> {
     /// 合わない: `let Ok(0) = 42u8;`) なら型の不一致のエラー
     pub(crate) fn field_place(&mut self, p: Place, fty: Ty, off: u32) -> R<Place> {
         match p {
-            Place::Mem(a, o, t) if t.is_dst_struct() => Ok(self.dst_field(a, o, fty, off)),
+            Place::Mem(a, o, t @ Ty::Struct(sid)) if t.is_dst_struct() => Ok(self.dst_field(a, o, sid, fty, off)),
             Place::Mem(a, o, _) => Ok(Place::Mem(a, o + off as i32, fty)),
             _ => err(SP, "mismatched types: this pattern does not match the type of the value"),
         }

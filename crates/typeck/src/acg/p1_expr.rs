@@ -598,7 +598,7 @@ impl Cx<'_> {
                         // (a struct with an unsized tail is a place of its (data, length) pair: a field is at the data
                         // address, the tail is a pair of its own (its address, the same length))
                         if Ty::Struct(sid).is_dst_struct() {
-                            Ok(self.dst_field(a, o, ft, foff))
+                            Ok(self.dst_field(a, o, sid, ft, foff))
                         } else {
                             Ok(Place::Mem(a, o + foff as i32, ft))
                         }
