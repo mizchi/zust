@@ -2178,6 +2178,19 @@ impl Solver<'_> {
             let tb = self.prog.tuple_base(2);
             let t = self.adt(tb, vec![vars[0], vars[1]]);
             self.unify(item, t);
+        } else if self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+            // (std's other collections, whose `FromIterator` is of their own element as well: a literal in the
+            // iterator is of the element's type, `(1..4).collect::<BTreeSet<u8>>()`. Not a program's type of the name,
+            // whose impls are its own)
+            match (crate::prelude::unrenamed(&name), vars.len()) {
+                ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) => self.unify(item, vars[0]),
+                ("BTreeMap", 2) => {
+                    let tb = self.prog.tuple_base(2);
+                    let t = self.adt(tb, vec![vars[0], vars[1]]);
+                    self.unify(item, t);
+                }
+                _ => {}
+            }
         }
         true
     }

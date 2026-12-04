@@ -1377,6 +1377,16 @@ pub fn std_renames(src: &str) -> Option<String> {
             })
         });
         let bare = imported && !other && !defined;
+        // (the program's own module of that name with the name in it, `mod btree_map { pub struct Entry(u8); }` or a
+        // `mod fmt` with a `trait Write`: a path through it is its own, `crate::btree_map::Entry`, and only one from a
+        // crate's root is std's, `std::collections::btree_map::Entry`. Looked for at the first such path)
+        let own_mod_cell: std::cell::OnceCell<bool> = std::cell::OnceCell::new();
+        let own_mod = || {
+            *own_mod_cell.get_or_init(|| {
+                let pat = format!("mod {m}");
+                defined && src.match_indices(&pat).any(|(i, _)| (i == 0 || !is_id(b[i - 1])) && src[i + pat.len()..].trim_start().starts_with(['{', ';']))
+            })
+        };
         // (when some `use` imports the name from that module, each block's own `use`s decide for it: a fn's
         // `use std::fmt::Write;` is that fn's, and a module's are that module's (a crate's files, loaded as
         // `mod name { .. }`). The scan above is the answer only without one: it reads every statement that starts with
@@ -1389,7 +1399,12 @@ pub fn std_renames(src: &str) -> Option<String> {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
-            let after_m = cur[..at].ends_with(&m_path) || cur[..at].ends_with(&m_spaced);
+            let mut after_m = cur[..at].ends_with(&m_path) || cur[..at].ends_with(&m_spaced);
+            if after_m && own_mod() {
+                let head = cur[..at].trim_end().trim_end_matches("::").trim_end();
+                let head = head[..head.len() - m.len()].trim_end();
+                after_m = head.ends_with("::") && !["crate", "self", "super"].iter().any(|k| head.trim_end_matches("::").trim_end().ends_with(k));
+            }
             let qualified = cur[..at].ends_with("::") || cur[..at].ends_with(":: ");
             out.push_str(&cur[i..at]);
             let bare = match &scoped {

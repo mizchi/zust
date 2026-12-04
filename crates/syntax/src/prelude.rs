@@ -3121,6 +3121,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut layout_text: Option<bool> = None;
     // (whether the program writes `get_mut` / `as_ptr` / `make_mut`, for Rc's: asked once, the first time one is wanted)
     let mut rc_fn_text: [Option<bool>; 3] = [None; 3];
+    // (whether the program names a map entry's kind, as the match that gives it one does (`Entry::Occupied(e)`,
+    // `OccupiedEntry<..>`), and whether it calls a `key(..)` (by the text the source's index answers: a look at each
+    // `key` of a program costs more than the methods do): asked once, of a program that has an entry at all)
+    let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
         // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
@@ -3391,6 +3395,16 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if let Some(o) = owner(h as usize) {
                     if !need.contains(o) {
                         continue;
+                    }
+                    // (the methods of a map entry's two kinds, of names every program has (`get`, `insert`, `remove`,
+                    // `key`): only for a program that names a kind, as the match that gives it one does, or asks an
+                    // entry its key. `entry(k).or_insert(v)` calls none of them)
+                    let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE");
+                    if kind || (matches!(o, "Entry" | "__BtE") && name.as_deref() == Some("key")) {
+                        let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
+                        if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| sc.has("key(") || sc.has("key ("))) {
+                            continue;
+                        }
                     }
                     // (eq too, as `==` does not appear as an identifier)
                     drop_member = name.as_deref() == Some("eq") || is_drop_impl(h as usize);

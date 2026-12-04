@@ -1,0 +1,18 @@
+drop v1
+len 2 (2, Some(2))
+drop k1
+drop k2
+drop v2
+drop k3
+drop v3
+--
+drop k1
+len 2 (2, Some(2))
+drop v1
+drop k2
+drop v2
+drop k3
+drop v3
+--
+[3, 2, 1]
+Some(10) Some(30) Some(20) None

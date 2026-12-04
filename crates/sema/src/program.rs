@@ -249,6 +249,46 @@ thread_local! {
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The type aliases whose bodies are being resolved, one inside another: how many, and the names of those past
+    /// ALIAS_UNNAMED
+    static ALIAS_EXPANDING: std::cell::RefCell<(u32, Vec<String>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
+/// a count and no more
+const ALIAS_UNNAMED: u32 = 64;
+
+/// One type alias's body being resolved (resolve_with_edition). An alias whose body comes back to it (`type A = B;
+/// type B = A;`, `type A<T> = Vec<A<T>>;`) is rustc's E0391, and was a resolution without an end
+struct AliasExpansion;
+
+impl AliasExpansion {
+    fn enter(n: &str) -> R<AliasExpansion> {
+        ALIAS_EXPANDING.with_borrow_mut(|(depth, names)| {
+            if *depth >= ALIAS_UNNAMED {
+                if names.iter().any(|x| x == n) {
+                    return Err(format!("cycle detected when expanding type alias `{n}`"));
+                }
+                names.push(n.to_string());
+            }
+            *depth += 1;
+            Ok(AliasExpansion)
+        })
+    }
+}
+
+impl Drop for AliasExpansion {
+    fn drop(&mut self) {
+        ALIAS_EXPANDING.with_borrow_mut(|(depth, names)| {
+            *depth -= 1;
+            if *depth >= ALIAS_UNNAMED {
+                names.pop();
+            }
+        });
+    }
+}
+
 /// The struct / enum table. Instances such as `Option<i64>` can be added later (also during parallel codegen).
 /// Elements are boxed and never removed or moved, so a reference to an element can be returned from `&self`
 pub struct AdtTable {
@@ -6895,6 +6935,7 @@ impl Program {
                 if let Some((g, t)) = self.aliases.get(n) {
                     if g.is_empty() {
                         let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                        let _expanding = AliasExpansion::enter(n)?;
                         return self.resolve_with_edition(t, names, alias_edition);
                     }
                     // (every parameter with a default: `Bytes` for `type Bytes<T = u8>`, as `Bytes<>`)
@@ -6970,6 +7011,7 @@ impl Program {
                     let bvals = bargs.iter().map(|a| self.resolve_with_edition(a, &sub, alias_edition)).collect::<R<Vec<Ty>>>()?;
                     return Ok(Ty::Struct(self.instantiate(id, bvals)?));
                 }
+                let _expanding = AliasExpansion::enter(n)?;
                 return self.resolve_with_edition(&t, &sub, alias_edition);
             }
             // (`Result<T>` that is not an alias of the program's: `std::io::Result` imported by name, Err the prelude's IoError)
