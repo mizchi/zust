@@ -1,0 +1,6 @@
+program: InvalidInput / nul byte found in provided data
+argument: InvalidInput / nul byte found in provided data
+directory: InvalidInput / nul byte found in provided data
+spawn: InvalidInput / nul byte found in provided data
+output: InvalidInput / nul byte found in provided data
+file: InvalidInput / file name contained an unexpected NUL byte

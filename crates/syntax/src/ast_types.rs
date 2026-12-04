@@ -392,8 +392,6 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
         PTy::Infer => TySyn::Infer,
         // `<T as Iterator>::Item`
         PTy::Path(Some(q), p) if !p.segs.is_empty() => {
-            // (`<T as Tr>::Out<u8>`, a generic associated type in a qualified path, is not taken apart yet: only
-            // `T::Out<u8>` is)
             let name = p.segs.last().unwrap().name.clone();
             // (`<i32 as Local>::Output` of a trait other than std's operators / Deref: an impl must give it, not std's
             // impls for the numbers, which Program answers `<i32 as Add>::Output` with)
@@ -436,6 +434,18 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     _ => None,
                 })
                 .collect();
+            // A qualified GAT is selected by the self type, the trait, and the trait's arguments.
+            let last = p.segs.last().unwrap();
+            if let Some(tr) = tr.filter(|_| last.fn_args.is_none()
+                && last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))))
+            {
+                let trait_args = lowered.ok_or("unsupported trait argument of a generic associated type")?;
+                let TySyn::Assoc(base, gat) = gat_app(tysyn(q, self_ty)?, last, self_ty)? else { unreachable!() };
+                let TySyn::Tuple(mut parts) = *base else { unreachable!() };
+                let count = trait_args.len();
+                parts.splice(1..1, trait_args);
+                return Ok(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{TRAIT_ASSOC}{tr}:{gat}:{count}")));
+            }
             // (an operator trait's too: Program::resolve leaves its arguments out again unless an impl of the program's
             // gives the type by them, `impl<U> Add<U> for UTerm { type Output = U; }`)
             if let (Some(tr), false, Some(lowered)) = (tr, targs.is_empty(), lowered) {
@@ -477,6 +487,15 @@ pub fn split_trait_assoc(n: &str) -> (&str, Option<&str>) {
     match n.strip_prefix(TRAIT_ASSOC).and_then(|r| r.split_once(':')) {
         Some((t, rest)) => (rest, Some(t)),
         None => (n, None),
+    }
+}
+
+/// The GAT's member name and the number of trait arguments before its own arguments.
+pub fn gat_name(name: &str) -> Option<(&str, usize)> {
+    let name = name.strip_prefix(GAT_PREFIX)?;
+    match name.rsplit_once(':') {
+        Some((name, count)) => Some((name, count.parse().ok()?)),
+        None => Some((name, 0)),
     }
 }
 
@@ -531,6 +550,14 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             "ChildStderr" => return Ok(TySyn::Named("__ChildStderr".into())),
             _ => {}
         }
+    }
+    // `std::rc::Weak<T>` / `std::sync::Weak<T>` (and through `rc` / `sync`): the prelude's __RcWeak / __ArcWeak
+    if n >= 2 && last.name == "Weak" && matches!(p.segs[n - 2].name.as_str(), "rc" | "sync") && (n == 2 || (n == 3 && matches!(p.segs[0].name.as_str(), "std" | "alloc"))) {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`Weak` needs a type argument".to_string());
+        };
+        let nm = if p.segs[n - 2].name == "rc" { "__RcWeak" } else { "__ArcWeak" };
+        return Ok(TySyn::App(nm.into(), vec![tysyn(a, self_ty)?]));
     }
     // `io::Error` / `io::Result<T>` (the prelude's IoError)
     if n >= 2 && p.segs[n - 2].name == "io" && (last.name == "Result" || last.name == "Error") {

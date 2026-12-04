@@ -1280,7 +1280,7 @@ fn aliased_head(p: &Program, s: &Summary, gn: &[&str], user: usize, own: &OwnAli
 /// A written type as Rust writes it, each path by its last segment (`std::ffi::OsString` and `OsString` are one type):
 /// `[OsString; 2]`, `&mut (u8, OsString)`, `*const Path`, `fn(u8) -> OsString`, `<T as Tr>::A`
 fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
-    use crate::ast_types::{split_trait_assoc, GAT_PREFIX, NO_STD_ASSOC, TARGS_PREFIX};
+    use crate::ast_types::{gat_name, split_trait_assoc, NO_STD_ASSOC, TARGS_PREFIX};
     use crate::types::{ArrLen, TySyn as S};
     if depth > 32 {
         return "_".into();
@@ -1310,14 +1310,20 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
             None => "fn()".into(),
         },
         // (`P::Pointer<String>`, `<S as Trait<usize>>::Assoc`, `<&J as BitAnd>::Output`, `T::Item`)
-        S::Assoc(b, n) => match (&**b, n.strip_prefix(GAT_PREFIX), n.strip_prefix(TARGS_PREFIX)) {
-            (S::Tuple(parts), Some(g), _) if !parts.is_empty() => format!("{}::{g}<{}>", ty_text(&parts[0], depth + 1), list(&parts[1..])),
+        S::Assoc(b, n) => match (&**b, gat_name(n), n.strip_prefix(TARGS_PREFIX)) {
+            (S::Tuple(parts), Some((g, _)), _) if !parts.is_empty() => format!("{}::{g}<{}>", ty_text(&parts[0], depth + 1), list(&parts[1..])),
             (S::Tuple(parts), _, Some(rest)) if !parts.is_empty() => {
                 let (tr, name) = rest.split_once('#').unwrap_or(("", rest));
                 format!("<{} as {}<{}>>::{}", ty_text(&parts[0], depth + 1), last(tr), list(&parts[1..]), name.strip_prefix(NO_STD_ASSOC).unwrap_or(name))
             }
             _ => {
                 let (name, tr) = split_trait_assoc(n);
+                if let (Some(tr), Some((member, count)), S::Tuple(parts)) = (tr, gat_name(name), &**b) {
+                    if parts.len() > count {
+                        let args = if count == 0 { String::new() } else { format!("<{}>", list(&parts[1..1 + count])) };
+                        return format!("<{} as {}{args}>::{member}<{}>", ty_text(&parts[0], depth + 1), last(tr), list(&parts[1 + count..]));
+                    }
+                }
                 let name = name.strip_prefix(NO_STD_ASSOC).unwrap_or(name);
                 match (tr, &**b) {
                     (Some(tr), b) => format!("<{} as {}>::{name}", ty_text(b, depth + 1), last(tr)),
@@ -2046,7 +2052,7 @@ impl Cx<'_> {
                     return match name {
                         // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                         n if n.starts_with("Atomic") => Ans::Yes,
-                        "Rc" => Ans::No,
+                        "Rc" | "__RcWeak" => Ans::No,
                         "Cell" | "RefCell" | "OnceCell" if sync => Ans::No,
                         // (std's stdout guard holds a reentrant lock owned by its thread: not Send)
                         "StdoutLock" | "StderrLock" if !sync => Ans::No,
@@ -2054,7 +2060,8 @@ impl Cx<'_> {
                             all(self, &each(sync), stack)
                         }
                         // (Arc<T> is Send and Sync when T is both; Mutex<T> when T is Send)
-                        "Arc" => {
+                        // (and std::sync::Weak<T>, as its Arc)
+                        "Arc" | "__ArcWeak" => {
                             let mut v = each(false);
                             v.extend(each(true));
                             all(self, &v, stack)

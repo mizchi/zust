@@ -7919,6 +7919,11 @@ fn part90_gat_shorthands_of_higher_ranked_bounds() {
     // gat.rs, rustc 1.97))
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\n\nfn escaping<T: for<'r> Outer<'r>>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[(4, "cannot use the associated type of a trait with uninferred generic parameters")], "a GAT applied to a type");
     errors_at("trait Outer<'a> { type Ty<T: 'a + ?Sized>; }\ntrait Inner {}\ntrait Plain { type Ty<T: ?Sized>; }\n\nfn ok<'b, T: for<'r> Outer<'r>>(_: <T as Outer<'b>>::Ty<dyn Inner + 'b>) {}\nfn ok2<'b, T: Outer<'b>>(_: T::Ty<u8>) {}\nfn ok3<T: Plain>(_: T::Ty<dyn Inner>) {}\n\nfn main() {}\n", &[], "the trait's lifetime given, or the trait without one");
+    // (a generic associated type's arguments are no tuple's elements: two `?Sized` ones, in the shorthand and in the
+    // qualified form, whose impl has a parameter its self type does not say (object-lifetime/object-lifetime-default-
+    // resolved-gat.rs); a slice of an unsized type in one is still refused)
+    errors_at("trait Inner {}\ntrait Outer<'a, P> {\n    type Ty<P1, T: 'a + ?Sized, P2, U: ?Sized>;\n}\nimpl<'a, P> Outer<'a, P> for () {\n    type Ty<P1, T: 'a + ?Sized, P2, U: ?Sized> = ();\n}\nfn h<'r>(_: <() as Outer<'r, u8>>::Ty<(), dyn Inner, (), dyn Inner>) {}\nfn g<'r, X: Outer<'r, u8>>(_: X::Ty<(), dyn Inner, (), [u8]>) {}\nfn main() {}\n", &[], "unsized arguments of a generic associated type");
+    errors_at("trait Inner {}\ntrait Outer {\n    type Ty<T: ?Sized, U: ?Sized>;\n}\nimpl Outer for () {\n    type Ty<T: ?Sized, U: ?Sized> = ();\n}\nfn g<X: Outer>(_: X::Ty<[dyn Inner], u8>) {}\nfn main() {}\n", &[(8, "the size for values of type `(dyn Inner + 'static)` cannot be known")], "a slice of trait objects as an argument");
 }
 
 #[test]

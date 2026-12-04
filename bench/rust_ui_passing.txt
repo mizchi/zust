@@ -35,6 +35,7 @@ build-pass	abi/return-ref-as-immediate-in-codegen.rs
 run-pass	abi/statics/static-mut-foreign.rs
 run-pass	abi/union/union-c-interop.rs
 run-pass	allocator/empty-alloc-nonnull-guarantee.rs
+run-pass	allocator/weak-uninhabited-type.rs
 compile-fail	anon-params/anon-params-denied-2018.rs
 check-pass	anon-params/anon-params-deprecated.rs
 check-pass	anon-params/anon-params-trait-method-multiple.rs
@@ -3405,6 +3406,9 @@ compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
 check-pass	generic-associated-types/bugs/issue-80626.rs
 check-pass	generic-associated-types/bugs/issue-88460.rs
 compile-fail	generic-associated-types/collectivity-regression.rs
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-2.rs
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
@@ -3451,6 +3455,7 @@ check-pass	generic-associated-types/issue-86483.rs
 check-pass	generic-associated-types/issue-87429-2.rs
 check-pass	generic-associated-types/issue-87429.rs
 check-pass	generic-associated-types/issue-87748.rs
+check-pass	generic-associated-types/issue-87750.rs
 check-pass	generic-associated-types/issue-88405.rs
 check-pass	generic-associated-types/issue-88459.rs
 check-pass	generic-associated-types/issue-89352.rs
@@ -7932,6 +7937,7 @@ compile-fail	statics/unsized-static-without-body-index-141804.rs
 compile-fail	statics/unsizing-wfcheck-issue-127299.rs
 run-pass	std/issue-3563-3.rs
 run-pass	std/park-timeout-wakeup-59020.rs
+run-pass	std/stdio-from.rs
 run-pass	std/thread-sleep-ms.rs
 run-pass	stdlib-unit-tests/matches2021.rs
 compile-fail	stdlib-unit-tests/not-sync.rs

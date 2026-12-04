@@ -1193,7 +1193,7 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
     }
 }
 
-/// t with the names ns (type parameters) replaced by args
+/// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
         return t.clone();
@@ -1207,7 +1207,19 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
         TySyn::Slice(i) => TySyn::Slice(Box::new(r(i))),
-        TySyn::Array(i, n) => TySyn::Array(Box::new(r(i)), n.clone()),
+        TySyn::Array(i, len) => {
+            let arg = match len {
+                ArrLen::Const(name) => ns.iter().position(|n| n == name).and_then(|k| args.get(k)),
+                ArrLen::Lit(_) => None,
+            };
+            let len = match arg {
+                // Const arguments use a unit array to carry their length.
+                Some(TySyn::Array(unit, len)) if **unit == TySyn::Prim(Ty::Unit) => len.clone(),
+                Some(TySyn::Named(name)) => ArrLen::Const(name.clone()),
+                _ => len.clone(),
+            };
+            TySyn::Array(Box::new(r(i)), len)
+        }
         TySyn::App(n, v) => TySyn::App(n.clone(), v.iter().map(r).collect()),
         TySyn::Tuple(v) => TySyn::Tuple(v.iter().map(r).collect()),
         TySyn::FnPtr(v) => TySyn::FnPtr(v.iter().map(r).collect()),
@@ -4608,6 +4620,14 @@ impl Program {
                 Some(definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields))
                     .all(|f| self.implements(f.1, need)))
             }
+            // (the prelude's `NonNull<T>` is Copy for every T, as std's `impl<T: ?Sized> Copy for NonNull<T>`: tokio's
+            // `impl Copy for RawTask {}` over a `NonNull<Header>` was E0204. By std_items_from: the E0204 check runs
+            // in the build, before prelude_from is set)
+            (Ty::Struct(sid), "Copy")
+                if base_name(t) == Some("NonNull") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from) =>
+            {
+                Some(true)
+            }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
             (Ty::Struct(sid), "Copy")
@@ -5603,7 +5623,7 @@ impl Program {
                     "RwLockReadGuard" => return arg(0, true),
                     n if n.starts_with("Atomic") => return true,
                     "UnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "LazyCell" => return !refs && arg(0, false),
-                    "Rc" | "Arc" => return arg(0, true),
+                    "Rc" | "Arc" | "__RcWeak" | "__ArcWeak" => return arg(0, true),
                     _ => {}
                 }
                 let prelude = self.struct_item.get(b as usize).is_some_and(|&i| i >= self.prelude_from);
@@ -5647,11 +5667,11 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
-                    "Rc" | "Ref" | "RefMut" if ours => return false,
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
-                    "Arc" | "RwLock" | "OnceLock" if ours && (sync || name == "Arc") => {
+                    "Arc" | "__ArcWeak" | "RwLock" | "OnceLock" if ours && (sync || matches!(name, "Arc" | "__ArcWeak")) => {
                         return args.iter().all(|&a| self.auto_trait(a, false, d + 1) && self.auto_trait(a, true, d + 1));
                     }
                     // (the prelude's own types hold raw pointers: what they hold decides)
@@ -7101,7 +7121,7 @@ impl Program {
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if n == "Owned" || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
+                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
                         _ => n.to_string(),
@@ -10139,12 +10159,12 @@ impl Program {
         // (a projection is taken apart before it is resolved: resolve_g would look `<u8 as Q>::A`, whose base is
         // concrete, up by the name A alone, whatever trait gives it)
         if let crate::types::TySyn::Assoc(bsyn, name) = syn {
-            if name.starts_with(crate::ast_types::GAT_PREFIX) {
-                return None;
-            }
             // (a qualified path's trait is marked in the name, `#tr:Tr:A` of `<X as Tr>::A` (tysyn): the name without
             // it, and that trait when the caller has none)
             let (name, mtr) = crate::ast_types::split_trait_assoc(name);
+            if name.starts_with(crate::ast_types::GAT_PREFIX) {
+                return None;
+            }
             let qtr = if qtr.is_empty() { mtr.unwrap_or("") } else { qtr };
             // (`<i32 as Local>::Output` is marked as not std's: normalize asks the impls of the trait it names anyway)
             let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
@@ -10471,6 +10491,9 @@ impl Program {
     }
 
     fn assoc_of_qualified(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
+        if let Some((member, count)) = crate::ast_types::gat_name(name) {
+            return self.assoc_of_gat(t, member, tr, count);
+        }
         let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
         if name == "Owned" && tr.is_some() {
             return qualified;
@@ -10491,6 +10514,52 @@ impl Program {
         qualified.or_else(|| self.assoc_of0(t, name, std_impls))
     }
 
+    fn assoc_of_gat(&self, t: Ty, member: &str, tr: Option<&str>, trait_args: usize) -> Option<Ty> {
+        let Ty::Struct(sid) = t else { return None };
+        if !self.is_tuple(sid) {
+            return None;
+        }
+        let parts = self.structs[sid as usize].args.clone();
+        let (&base, args) = parts.split_first()?;
+        if args.len() < trait_args {
+            return None;
+        }
+        let (trait_args, gat_args) = args.split_at(trait_args);
+        let tr = tr.map(|name| name.rsplit("::").next().unwrap_or(name));
+        let mut found = None;
+        for a in &self.assocs {
+            if a.name != member || a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
+                continue;
+            }
+            let mut sol = vec![None; a.ngen];
+            let matched = if tr.is_some() && !trait_args.is_empty() {
+                let Some(formal) = &a.trait_args else { continue };
+                formal.len() == trait_args.len() && crate::traits::mtch(self, a.self_ty, base, &mut sol, false, 0)
+                    && formal.iter().zip(trait_args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0))
+            } else {
+                // Do not let the coercions in match_ty choose a different receiver's impl.
+                let coercion = matches!((a.self_ty, base), (Ty::Ptr(..), Ty::Ref(..)))
+                    || matches!((a.self_ty, base), (Ty::Ref(m, _), Ty::Ref(n, _)) | (Ty::Ptr(m, _), Ty::Ptr(n, _)) if m != n);
+                !coercion && self.match_ty(a.self_ty, base, &mut sol)
+            };
+            if !matched || sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(a.value, i as u8)) {
+                continue;
+            }
+            let mut args: Vec<Ty> = sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect();
+            args.push(Ty::Unit); // The GAT marker before the associated type's own parameters.
+            args.extend_from_slice(gat_args);
+            let value = self.subst(a.value, &args);
+            if tr.is_none() {
+                return Some(value);
+            }
+            if found.is_some_and(|other| other != value) {
+                return None;
+            }
+            found = Some(value);
+        }
+        found
+    }
+
     fn assoc_of0(&self, t: Ty, name: &str, std_impls: bool) -> Option<Ty> {
         // (`#targs:Tr#Assoc` of `(S, A..)`: the projection `<S as Tr<A..>>::Assoc` that kept its trait's arguments
         // (resolve_with), now known: the impl whose self type and arguments match)
@@ -10507,46 +10576,6 @@ impl Program {
             // (targ_traits): std's impls, `<i32 as Add<i32>>::Output`, are not written out, and are by the self type)
             let std_tr = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut");
             return by_args.or_else(|| if std_tr { self.assoc_of_with(base, &format!("{}{tr}:{nm}", crate::ast_types::TRAIT_ASSOC), std_impls) } else { None });
-        }
-        // (`P::Pointer<String>`: the associated type `#gat:Pointer` of `(P, String)`, the impl's for P with its own
-        // parameters String)
-        if let Some(gname) = name.strip_prefix(crate::ast_types::GAT_PREFIX) {
-            let Ty::Struct(sid) = t else { return None };
-            if !self.is_tuple(sid) {
-                return None;
-            }
-            let parts = self.structs[sid as usize].args.clone();
-            let (&base, gargs) = parts.split_first()?;
-            for a in &self.assocs {
-                if a.name != gname || a.ngat != gargs.len() {
-                    continue;
-                }
-                // (match_ty lets `&mut` meet `&` (a coercion): an impl for `&T` and one for `&mut T` are two)
-                if let (Ty::Ref(m1, _), Ty::Ref(m2, _)) = (a.self_ty, base) {
-                    if m1 != m2 {
-                        continue;
-                    }
-                }
-                // (nor a pointer's impl a reference's: match_ty lets `*const T` meet `&x`, a coercion)
-                if matches!((a.self_ty, base), (Ty::Ptr(..), Ty::Ref(..))) {
-                    continue;
-                }
-                // (and `*const T`'s impl is not `*mut T`'s)
-                if let (Ty::Ptr(m1, _), Ty::Ptr(m2, _)) = (a.self_ty, base) {
-                    if m1 != m2 {
-                        continue;
-                    }
-                }
-                let mut sol = vec![None; a.ngen];
-                if self.match_ty(a.self_ty, base, &mut sol) {
-                    let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
-                    // (the mark's place, then the associated type's own arguments)
-                    args.push(Ty::Unit);
-                    args.extend_from_slice(gargs);
-                    return Some(self.subst(a.value, &args));
-                }
-            }
-            return None;
         }
         // (a trait object's own binding: `<dyn Y<F = u8> as Y>::F` is u8, and `dyn for<'x> X<'x, G = fn(&i32) -> &'x
         // i32>`'s G that fn pointer)
@@ -10742,6 +10771,20 @@ impl Program {
             return None;
         }
         self.assoc_of(it, "Item")
+    }
+
+    /// t names the type parameter i
+    fn names_param(&self, t: Ty, i: u8) -> bool {
+        match t {
+            Ty::Param(j) => j == i,
+            Ty::Array(x, n) => n.checked_sub(CONST_LEN_BASE) == Some(i as _) || self.names_param(*x, i),
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) => self.names_param(*x, i),
+            Ty::Struct(sid) => self.structs[sid as usize].args.iter().any(|&a| self.names_param(a, i)),
+            Ty::Assoc(a) => self.names_param(a.base, i),
+            Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&p| self.names_param(p, i)),
+            Ty::Dyn(s) => s.contains(PMARK) && dyn_marks(s).any(|j| j == i),
+            _ => false,
+        }
     }
 
     /// t names a type parameter numbered `from` or above
@@ -14264,6 +14307,21 @@ impl Program {
                 _ => "",
             };
             if !ty.is_empty() {
+                if let Some(&i) = self.index.get(&format!("{ty}::{}", name(n - 1))) {
+                    return Some(i);
+                }
+            }
+        }
+        // (`std::rc::Weak::new()` / `sync::Weak::new()`, as a `use`d `Weak` is written: the prelude's two Weak types,
+        // unless the path is the program's own module's)
+        if n >= 3 && name(n - 2) == "Weak" && matches!(name(n - 3), "rc" | "sync") {
+            let std_weak = match n {
+                3 => !self.struct_index.contains_key(&format!("{}__Weak", name(0))),
+                4 => matches!(name(0), "std" | "alloc"),
+                _ => false,
+            };
+            if std_weak {
+                let ty = if name(n - 3) == "rc" { "__RcWeak" } else { "__ArcWeak" };
                 if let Some(&i) = self.index.get(&format!("{ty}::{}", name(n - 1))) {
                     return Some(i);
                 }

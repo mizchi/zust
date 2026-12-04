@@ -1352,18 +1352,10 @@ pub fn std_renames(src: &str) -> Option<String> {
         // holds for every one the scans below take): those read the whole source several times, for a program that
         // has the name only otherwise (`Write` a variant, and `fmt` a module). A macro's expansion writes the path
         // spaced, `core :: fmt :: Write`: a crate's (build_workspace) is expanded before this rename (#264))
-        let (m_path, m_spaced) = (format!("{m}::"), format!("{m} :: "));
         let has_imports = imports_from(src, m, name);
-        if !src.contains(&format!("{m_path}{name}")) && !src.contains(&format!("{m_spaced}{name}")) && !has_imports {
+        if !crate::lexer::may_have_module_function(src, m, name) && !has_imports {
             continue;
         }
-        let defined = ["struct", "enum", "trait", "type", "union"].iter().any(|k| {
-            let pat = format!("{k} {name}");
-            src.match_indices(&pat).any(|(i, _)| {
-                let e = i + pat.len();
-                e == b.len() || !is_id(b[e])
-            })
-        });
         let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
             let end = at + keyword.len();
             if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
@@ -1382,7 +1374,6 @@ pub fn std_renames(src: &str) -> Option<String> {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
-            let after_m = cur[..at].ends_with(&m_path) || cur[..at].ends_with(&m_spaced);
             out.push_str(&cur[i..at]);
             // All replacements preserve byte offsets. The lexer excludes comments and literal contents.
             let token = || {
@@ -1392,7 +1383,14 @@ pub fn std_renames(src: &str) -> Option<String> {
             };
             let rename = word && scoped.as_ref().and_then(|sc| sc.rename_in_import(at))
                 .unwrap_or_else(|| {
-                    if after_m {
+                    let follows_module = token().is_some_and(|(t, k)| {
+                        if k < 3 || t[k - 3].0 != 0 || &src[t[k - 2].1..t[k - 1].2] != "::" {
+                            return false;
+                        }
+                        let spelled = &src[t[k - 3].1..t[k - 3].2];
+                        spelled.strip_prefix("r#").unwrap_or(spelled) == m
+                    });
+                    if follows_module {
                         token().is_some_and(|(t, k)| {
                             let (start, absolute) = qualified_path_start(src, t, k);
                             absolute || scoped.as_ref().is_none_or(|sc| {
@@ -1401,8 +1399,14 @@ pub fn std_renames(src: &str) -> Option<String> {
                             })
                         })
                     } else {
-                        !defined && !cur[..at].trim_end().ends_with("::")
-                            && scoped.as_ref().is_some_and(|sc| sc.bare_at(at))
+                        // (a definition of the name in the source is a binding of its own block (use_scopes): tokio's
+                        // `struct Write` in one module leaves `use std::fmt::Write; impl Write for X` in another's fn)
+                        // (by the tokens: a comment may stand between a path's `::` and the name, and an enum's
+                        // variant of the name is declared, not a use of the import)
+                        token().is_some_and(|(t, k)| {
+                            !(k >= 2 && t[k - 1].0 == 1 && &src[t[k - 2].1..t[k - 1].2] == "::")
+                                && scoped.as_ref().is_some_and(|sc| sc.bare_at(at) && !sc.variant_decl(src, t, k))
+                        })
                     }
                 });
             if rename && token().is_some() {
@@ -1446,6 +1450,8 @@ struct UseScopes<'a> {
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
     modules: Vec<(usize, &'a str, ModuleTarget)>,
+    /// by block: whether it is an enum's body
+    enum_bodies: Vec<bool>,
 }
 
 impl UseScopes<'_> {
@@ -1524,6 +1530,27 @@ impl UseScopes<'_> {
             };
         }
         Some(target)
+    }
+
+    /// Whether token k is the name of a variant in its enum's declaration (`enum Op { Write, Read(u8) }`): directly
+    /// in the enum's body, and in no parentheses or brackets of a variant's fields or attributes
+    fn variant_decl(&self, src: &str, toks: &[(u8, usize, usize)], k: usize) -> bool {
+        let slot = self.block_at(toks[k].1);
+        if slot == 0 || !self.enum_bodies[slot - 1] {
+            return false;
+        }
+        let open = self.blocks[slot - 1].0;
+        let mut depth = 0i32;
+        for &(kind, a, b) in toks[..k].iter().rev().take_while(|t| t.1 > open) {
+            if kind == 1 {
+                match &src[a..b] {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        depth == 0 && k >= 1 && toks[k - 1].0 == 1 && matches!(&src[toks[k - 1].1..toks[k - 1].2], "{" | "," | "]")
     }
 
     /// Resolve a bare name against the closest block that imports it.
@@ -1698,16 +1725,28 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
     let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
     // (every brace block, with whether it is a module's body: a `use` in a fn body is that body's)
     let mut blocks: Vec<(usize, usize, bool)> = vec![];
+    // (a macro call's braces, `name! {` / `macro_rules! name {`: what they hold is the enclosing block's)
+    let mut macro_blocks: Vec<bool> = vec![];
     let mut open: Vec<usize> = vec![];
+    // (an enum's body: the first brace after the keyword, before any `;` or `}`)
+    let mut enum_bodies: Vec<bool> = vec![];
+    let mut after_enum = false;
     for k in 0..toks.len() {
         if sym(k, "{") {
             let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
             open.push(blocks.len());
             blocks.push((toks[k].1, b.len(), is_mod));
+            macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
+            enum_bodies.push(std::mem::take(&mut after_enum));
         } else if sym(k, "}") {
+            after_enum = false;
             if let Some(o) = open.pop() {
                 blocks[o].1 = toks[k].1;
             }
+        } else if sym(k, ";") {
+            after_enum = false;
+        } else if toks[k].0 == 0 && tk(k) == "enum" {
+            after_enum = true;
         }
     }
     let mut sc = UseScopes {
@@ -1717,6 +1756,7 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         imports: vec![],
         from_module: vec![],
         modules: vec![],
+        enum_bodies,
     };
     let mut imports = vec![];
     let mut k = 0;
@@ -1772,6 +1812,14 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
         sc.from_module.extend(segments);
         sc.uses[slot].0 |= from_m;
         sc.uses[slot].1 |= elsewhere;
+    }
+    // (a definition of the name is its block's binding, and not from m: the name is the definition's there and in
+    // the blocks inside, and an import in another module or in a fn's body is still that scope's)
+    for k in 0..toks.len().saturating_sub(1) {
+        if toks[k].0 == 0 && toks[k + 1].0 == 0 && tk(k + 1) == name && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
+            let slot = sc.enclosing_blocks(toks[k].1).map(|(slot, _)| slot).find(|&slot| !macro_blocks[slot - 1]).unwrap_or(0);
+            sc.uses[slot].1 = true;
+        }
     }
     sc
 }
@@ -2075,6 +2123,23 @@ mod tests {
             assert_eq!(got.as_deref(), Some(format!("{head_to}{want}{text}").as_str()), "{head:?}");
         }
         assert_eq!(super::std_renames(text), None);
+    }
+
+    /// A definition of the name is its own block's: another module's import of std's is still renamed, and a
+    /// definition a macro's braces hold is the enclosing module's
+    #[test]
+    fn std_renames_scope_definitions() {
+        let src = "mod a { pub struct Write; pub fn f(w: Write) {} }\nmod b { pub fn g() { use std::fmt::Write; struct W; impl Write for W {} } }\n";
+        let want = "mod a { pub struct Write; pub fn f(w: Write) {} }\nmod b { pub fn g() { use std::fmt::__FWr; struct W; impl __FWr for W {} } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        // (the import is the root's, the module sees it through `super::*`, and its own definition wins there)
+        let src = "use std::fmt::Write;\nfn r<W: Write>(w: W) {}\nmod a { use super::*; m! { pub struct Write; } pub fn f(w: Write) {} }\n";
+        let want = "use std::fmt::__FWr;\nfn r<W: __FWr>(w: W) {}\nmod a { use super::*; m! { pub struct Write; } pub fn f(w: Write) {} }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        // (a fn's own definition, under the root's import)
+        let src = "use std::fmt::Write;\nfn r<W: Write>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
+        let want = "use std::fmt::__FWr;\nfn r<W: __FWr>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
     }
 
     #[test]

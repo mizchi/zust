@@ -20343,6 +20343,9 @@ fn hr_assoc_found(prog: &Program, found: Vec<(&str, &str)>, generics: &[(String,
                 let abs = (it.start + i).min(src.len());
                 (it.line + text[..i].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |n| n + 1) + 1)
             }
+            // (`<T as Outer<'b>>::Ty<dyn Inner + 'b>`: the qualified form names the trait's lifetime itself, and is the
+            // same application in a summary as the shorthand is)
+            None if text.contains(&format!("<{x} as ")) => continue,
             None => (it.line, 1),
         };
         return Some(format!("{line}:{col}: cannot use the associated type of a trait with uninferred generic parameters: `{x}::{a}` is of a bound whose binder's lifetimes are not known here (E0212)"));
@@ -20383,6 +20386,12 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
                 a.iter().any(|x| (unsized_ty(x) && !open) || may(x))
             }
             TySyn::Slice(i) | TySyn::Array(i, _) => unsized_ty(i) || may(i),
+            // (`X::Ty<dyn A, dyn B>`: a generic associated type's arguments are no tuple's elements, though kept in
+            // one; its parameters say `?Sized` or not in the trait, which is not looked at here)
+            TySyn::Assoc(i, n) if crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
+                TySyn::Tuple(ts) => ts.iter().any(may),
+                i => may(i),
+            },
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Assoc(i, _) => may(i),
             TySyn::Tuple(ts) => ts.iter().enumerate().any(|(k, x)| (k + 1 < ts.len() && unsized_ty(x)) || may(x)),
             _ => false,
@@ -20456,6 +20465,10 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
         match t {
             TySyn::App(n, a) => a.iter().enumerate().find_map(|(k, x)| if unsized_ty(x) && needs(n, k) { Some((Some(n.as_str()), x)) } else { find(x, needs) }),
             TySyn::Slice(i) | TySyn::Array(i, _) => if unsized_ty(i) { Some((None, &**i)) } else { find(i, needs) },
+            TySyn::Assoc(i, n) if crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX) => match &**i {
+                TySyn::Tuple(ts) => ts.iter().find_map(|x| find(x, needs)),
+                i => find(i, needs),
+            },
             TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Assoc(i, _) => find(i, needs),
             TySyn::Tuple(ts) => ts.iter().enumerate().find_map(|(k, x)| if k + 1 < ts.len() && unsized_ty(x) { Some((None, x)) } else { find(x, needs) }),
             _ => None,

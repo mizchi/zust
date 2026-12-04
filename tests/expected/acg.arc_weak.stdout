@@ -1,0 +1,19 @@
+1 0
+1 2 1 2
+Some(5) (Weak)
+1 true
+None 0 0
+None 0 0
+Holder { w: (Weak), n: 0 } None 0
+true
+false
+Some(10)
+None
+Ok(10) None
+Some("in") None
+loud 2
+true drops=1
+Some("text")
+made 1600 still 0 live<=made true
+drops=1601
+true drops=1602
