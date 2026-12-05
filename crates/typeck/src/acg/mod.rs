@@ -290,17 +290,32 @@ pub struct Blob {
 }
 
 /// The relocation kinds a Blob keeps: (its number in a Blob, the ELF type the backends give, x86-64's: PLT32,
-/// GOTPCREL, PC32, 64). A kind not here is an error where the Blob is made, never another kind
+/// GOTPCREL, PC32, 64). A kind not here is an error where the Blob is made, never another kind. (blob_reloc_kind
+/// and elf_reloc_kind are this table as matches: they run for every relocation a build or a cache read touches)
 pub const RELOC_KINDS: [(u8, u32); 4] = [(4, 4), (5, 9), (6, 2), (7, 1)];
 
 /// A backend's relocation type → its number in a Blob (RELOC_KINDS)
+#[inline]
 pub fn blob_reloc_kind(elf: u32) -> Option<u8> {
-    RELOC_KINDS.iter().find(|k| k.1 == elf).map(|k| k.0)
+    match elf {
+        4 => Some(4),
+        9 => Some(5),
+        2 => Some(6),
+        1 => Some(7),
+        _ => None,
+    }
 }
 
 /// A Blob's relocation number → the relocation type of the object (RELOC_KINDS)
+#[inline]
 pub fn elf_reloc_kind(kind: u8) -> Option<u32> {
-    RELOC_KINDS.iter().find(|k| k.0 == kind).map(|k| k.1)
+    match kind {
+        4 => Some(4),
+        5 => Some(9),
+        6 => Some(2),
+        7 => Some(1),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6087,6 +6102,17 @@ fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloc_kinds_are_the_table() {
+        for (blob, elf) in RELOC_KINDS {
+            assert_eq!(blob_reloc_kind(elf), Some(blob));
+            assert_eq!(elf_reloc_kind(blob), Some(elf));
+        }
+        // (AArch64's CALL26, a type no Blob keeps yet: an error, not PLT32)
+        assert_eq!(blob_reloc_kind(283), None);
+        assert_eq!(elf_reloc_kind(0), None);
+    }
 
     #[test]
     fn dyn_call_result_preserves_nested_lifetime_binders() {
