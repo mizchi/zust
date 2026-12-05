@@ -1304,7 +1304,9 @@ run-pass	box/unit/unique-in-tag.rs
 run-pass	box/unit/unique-in-vec-copy.rs
 run-pass	box/unit/unique-kinds.rs
 run-pass	box/unit/unique-object-move.rs
+compile-fail	box/unit/unique-object-noncopyable.rs
 run-pass	box/unit/unique-pat-3.rs
+compile-fail	box/unit/unique-pinned-nocopy.rs
 run-pass	box/unit/unique-send-2.rs
 run-pass	box/unit/unique-send.rs
 run-pass	box/unit/unique-swap.rs
