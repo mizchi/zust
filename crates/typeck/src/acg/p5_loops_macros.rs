@@ -2436,6 +2436,67 @@ impl Cx<'_> {
         Ok((param, oty))
     }
 
+    /// A layout query does not materialize its argument type. Compute array
+    /// layouts in the target's word size even when Ty::Array cannot store the length.
+    fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
+        if let Some(layout) = self.wide_array_layout(syntax)? {
+            return Ok(layout);
+        }
+        let ty = self.parse_ty(syntax)?;
+        if self.user_code && self.prog.maybe_unsized(ty) {
+            let name = crate::traits::display_ty(self.prog, ty);
+            return err(SP, format!("the size for values of type `{name}` cannot be known at compilation time {}", crate::traits::SOLVED_NO));
+        }
+        self.query_layout_ty(ty)
+    }
+
+    /// Inspect lengths before converting a written array to Ty::Array. A
+    /// resolved length can otherwise lose its high bits, including for a const
+    /// such as `COUNT: usize = 1 << 32`.
+    fn wide_array_layout(&self, syntax: &crate::parse::Ty) -> R<Option<(u64, u32)>> {
+        let crate::parse::Ty::Array(element, length) = syntax else { return Ok(None) };
+        let length = strip_paren(length);
+        if self.peek(length).is_some_and(|ty| ty != Ty::Usize)
+            || matches!(length, Expr::Path(..) if self.static_of(length).is_some())
+        {
+            return Ok(None);
+        }
+        let count = self.const_generic(length).map(u64::from).or_else(|| {
+            self.prog.eval_const_as(length, Ty::Usize).ok().and_then(|n| u64::try_from(n).ok())
+        });
+        let Some(count) = count else { return Ok(None) };
+        let inner = self.wide_array_layout(element)?;
+        if count <= u64::from(u32::MAX) && inner.is_none() {
+            return Ok(None);
+        }
+        let (size, align) = match inner {
+            Some(layout) => layout,
+            None => self.queried_layout(element)?,
+        };
+        Self::query_array_layout(size, count, align).map(Some)
+    }
+
+    fn query_layout_ty(&self, ty: Ty) -> R<(u64, u32)> {
+        match ty {
+            Ty::Array(element, count) => {
+                let (stride, align) = self.query_layout_ty(*element)?;
+                Self::query_array_layout(stride, u64::from(count), align)
+            }
+            ty => {
+                let (size, align) = self.prog.size_align(ty);
+                Ok((u64::from(size), align))
+            }
+        }
+    }
+
+    fn query_array_layout(stride: u64, count: u64, align: u32) -> R<(u64, u32)> {
+        // Match rustc's 61-bit object size bound for the 64-bit target.
+        match stride.checked_mul(count).filter(|&bytes| bytes < 1 << 61) {
+            Some(bytes) => Ok((bytes, align)),
+            None => err(SP, "values of this array type are too big for the target architecture (E0080)"),
+        }
+    }
+
     /// Functions the compiler handles itself: `size_of::<T>()` / `align_of::<T>()` / `ptr::null::<T>()` / `null_mut`
     pub(crate) fn intrinsic_call(&mut self, c: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::Call(func, cargs) = c else {
@@ -2756,25 +2817,19 @@ impl Cx<'_> {
         if matches!(&**func, Expr::Path(Some(_), _)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some()) {
             return Ok(None);
         }
+        if matches!(name.as_str(), "size_of" | "align_of") {
+            let Some(GArg::Ty(ty)) = last.args.first() else {
+                return err(SP, format!("`{name}` needs a type: `{name}::<T>()`"));
+            };
+            let (size, align) = self.queried_layout(ty)?;
+            let value = if name == "size_of" { size } else { u64::from(align) };
+            return Ok(Some((Some(self.b.ins().iconst(types::I64, value as i64)), Ty::Usize)));
+        }
         let targ = match last.args.first() {
             Some(GArg::Ty(t)) => Some(self.parse_ty(t)?),
             _ => None,
         };
         Ok(Some(match name.as_str() {
-            "size_of" | "align_of" => {
-                let Some(t) = targ else {
-                    return err(SP, format!("`{name}` needs a type: `{name}::<T>()`"));
-                };
-                // (E0277: `size_of::<str>()`, `size_of::<T>()` of a `T: ?Sized`; the prelude's own uses are of its
-                // instances, `size_of_val`'s T among them)
-                if self.user_code && self.prog.maybe_unsized(t) {
-                    let n = crate::traits::display_ty(self.prog, t);
-                    return err(SP, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO));
-                }
-                let (sz, al) = self.prog.size_align(t);
-                let v = if name == "size_of" { sz } else { al };
-                (Some(self.b.ins().iconst(types::I64, v as i64)), Ty::Usize)
-            }
             // `__exr_int_kind::<T>()`: 0 = not an integer, 1 = unsigned, 2 = signed (used by the prelude's radix sort)
             "__exr_int_kind" => {
                 let Some(t) = targ else {
