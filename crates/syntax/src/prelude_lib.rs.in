@@ -12747,6 +12747,20 @@ impl<T> From<Vec<T>> for Arc<[T]> {
     }
 }
 
+impl<T> __FromIter for Rc<[T]> {
+    fn __from_iter<I: Iterator>(it: I) -> Rc<[T]> {
+        let values = <Vec<T> as __FromIter>::__from_iter(it);
+        Rc { p: __rc_vec(values) }
+    }
+}
+
+impl<T> __FromIter for Arc<[T]> {
+    fn __from_iter<I: Iterator>(it: I) -> Arc<[T]> {
+        let values = <Vec<T> as __FromIter>::__from_iter(it);
+        Arc { p: __rc_vec(values) }
+    }
+}
+
 impl<T: ?Sized> AsRef<T> for Rc<T> {
     fn as_ref(&self) -> &T {
         unsafe { &*self.p }

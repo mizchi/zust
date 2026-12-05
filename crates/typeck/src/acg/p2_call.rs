@@ -6528,12 +6528,18 @@ impl Cx<'_> {
         Some((Some(v), t))
     }
 
-    fn check_box_collect_item(&self, result: Ty, item: Ty, span: Sp) -> R<()> {
+    fn check_collect_item(&self, result: Ty, item: Ty, span: Sp) -> R<()> {
         if self.prog.has_param(item) || has_hole(self.prog, item) {
             return Ok(());
         }
         let fits = match result {
             Ty::Box(Ty::Slice(element)) => **element == item,
+            Ty::Struct(id) if matches!(self.std_struct_name(id), "Rc" | "Arc") => {
+                match self.prog.structs[id as usize].args.as_slice() {
+                    [Ty::Slice(element)] => **element == item,
+                    _ => true,
+                }
+            }
             Ty::Box(Ty::Str) => match item {
                 Ty::Char | Ty::Ref(false, Ty::Char | Ty::Str) | Ty::Box(Ty::Str) => true,
                 Ty::Struct(id) => matches!(self.std_struct_name(id), "String" | "__CowStr"),
@@ -7730,12 +7736,12 @@ impl Cx<'_> {
         let r = self.resolve_call(id, &arg_tys, sol0, expected, span);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, sig) = r?;
-        if self.user_code && matches!(sig.ret, Ty::Box(Ty::Slice(_) | Ty::Str))
+        if self.user_code && matches!(sig.ret, Ty::Box(Ty::Slice(_) | Ty::Str) | Ty::Struct(_))
             && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
         {
             if let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item")) {
-                self.check_box_collect_item(sig.ret, item, if span.line == 0 { rg_sp } else { span })?;
+                self.check_collect_item(sig.ret, item, if span.line == 0 { rg_sp } else { span })?;
             }
         }
         if once {
