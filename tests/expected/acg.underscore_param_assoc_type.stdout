@@ -1,0 +1,4 @@
+Ok(1)
+Err("negative: -5")
+Some(2)
+57 [97, 98]

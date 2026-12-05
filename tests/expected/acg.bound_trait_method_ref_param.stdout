@@ -1,0 +1,17 @@
+Some(5) Some(6) Some(7)
+Some(16) Some(6)
+Some(4) Some(43) Some(42)
+Some(1002) Some(1002)
+Some(5) Some(6) Some(5)
+10 1 1
+100 210 201
+Some(6) Some(5) Some(3)
+(Some(6), 1) (Some(1004), 1)
+None None None None
+None None None None
+None None None
+1 201 201 201
+None None None
+None (None, 1) (None, 1)
+None Some(6) Some(7)
+(None, 1) (Some(7), 1)

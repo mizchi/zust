@@ -3037,6 +3037,41 @@ impl Cx<'_> {
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 
+    /// `Tr::f` (a fn a trait declares, by the trait's path) where a fn of the type ft is expected: `<X as Tr>::f`, X
+    /// the type Self is when the declaration's parameters and result are ft's. None when the path is not a trait's
+    /// fn, or ft leaves Self open
+    #[cold]
+    #[inline(never)]
+    fn trait_fn_for_expected(&mut self, p: &crate::parse::Path, ft: &crate::types::FnTy) -> Option<&'static Expr> {
+        if p.segs.len() < 2 || p.segs.iter().any(|s| !s.args.is_empty()) {
+            return None;
+        }
+        let id = self.prog.fn_by_p(&PPath::of(p), self.self_sid)?;
+        let sg = &self.prog.sigs[id as usize];
+        let tr = sg.trait_of.as_deref()?;
+        // (the path's type segment is the trait itself, not a type that implements it; a trait with arguments of its
+        // own would lose them in the rewrite)
+        let named = &p.segs[p.segs.len() - 2].name;
+        if sg.impl_trait.is_some() || tr != named || tr.contains('<') || self.prog.trait_ngen.get(tr).is_some_and(|&n| n > 1) {
+            return None;
+        }
+        if sg.generics.first().is_none_or(|g| g.0 != "Self") || sg.params.len() != ft.params.len() || self.prog.has_param(ft.ret) {
+            return None;
+        }
+        let mut sol: Vec<Option<Ty>> = vec![None; sg.generics.len()];
+        if !self.prog.match_ty(sg.ret, ft.ret, &mut sol) {
+            return None;
+        }
+        for (&d, &x) in sg.params.iter().zip(&ft.params) {
+            if !self.prog.has_param(x) {
+                self.prog.match_ty(d, x, &mut sol);
+            }
+        }
+        let this = sol[0].filter(|&t| !self.prog.has_param(t))?;
+        let ne = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{}", self.prog.tn(this), p.segs[p.segs.len() - 1].name), p.pos).ok()?;
+        Some(self.keep_expr(ne))
+    }
+
     pub(crate) fn fn_item(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         if qself.is_some() {
@@ -3414,6 +3449,15 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
+        // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
+        if q.is_none() {
+            if let Some(Ty::Fn(ft)) = _expected {
+                if let Some(ne) = self.trait_fn_for_expected(p, ft) {
+                    return self.expr(ne, _expected);
+                }
+            }
+        }
         if let Some(id) = self.fn_item(e) {
             return self.fn_value(e, id, _expected);
         }
@@ -3516,7 +3560,8 @@ impl Cx<'_> {
             return Ok(self.read(p));
         }
         // (a unit struct through a module path, including `crate::facade::fmt::Error` through a re-export)
-        if q.is_none() && segs.len() >= 2 && p.segs.iter().all(|s| s.args.is_empty()) {
+        // (with its type arguments on the last segment, `_serde::__private::PhantomData::<Point>` of serde's derives)
+        if q.is_none() && segs.len() >= 2 && p.segs[..p.segs.len() - 1].iter().all(|s| s.args.is_empty()) {
             let names: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
             let last = &crate::types::std_unit_name(&names).to_string();
             let unit = self.prog.struct_index.get(last.as_str()).is_some_and(|&sid| {
@@ -3527,7 +3572,12 @@ impl Cx<'_> {
             let std_path = matches!(segs[0].as_str(), "std" | "core" | "alloc") && !segs.iter().skip(1).any(|s| s == "crate");
             let real = std_path || self.strip_mods_path(p).is_some_and(|q| q.segs.len() == 1);
             if unit && real && self.lookup(last).is_none() {
-                let ne: &Expr = self.keep_expr(path_expr(last));
+                let mut one = path_expr(last);
+                if let (Expr::Path(_, np), Some(written)) = (&mut one, p.segs.last()) {
+                    np.segs[0].args = written.args.clone();
+                    np.pos = p.pos;
+                }
+                let ne: &Expr = self.keep_expr(one);
                 // (the instance inference chose for the written path, for a generic one (`PhantomData<T>`))
                 if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);

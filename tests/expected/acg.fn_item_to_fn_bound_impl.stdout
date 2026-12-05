@@ -1,0 +1,3 @@
+Ok(12) Ok(13) Err("bad")
+Some(12) Some(13)
+Some(3)

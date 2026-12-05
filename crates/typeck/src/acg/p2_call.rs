@@ -5793,6 +5793,11 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (a parameter only another one's Fn bound says, `impl<F, T> Parser for F where F: FnOnce(Stream) ->
+                // Result<T>` (syn's `Parser::parse2(T::parse, tokens)`): from what the solved one is called as)
+                if s2.iter().any(Option::is_none) {
+                    self.solve_from_fn_bounds(isig, &mut s2);
+                }
                 let Some(iargs) = s2.into_iter().collect::<Option<Vec<Ty>>>() else {
                     return err(span, format!("cannot infer the type parameters of `{}`", self.prog.names[imp as usize]));
                 };
@@ -8360,6 +8365,17 @@ impl Cx<'_> {
                 Some(t) => Some(Ty::Ref(*m, intern(t))),
                 None => self.peek(e).filter(|t| matches!(t, Ty::Ref(..))),
             },
+            // (an element of a slice or an array of them, `xs[0]` of `xs: &[T]`; not a range's part of it)
+            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) => {
+                let mut g = self.gen_ty(b, depth + 1)?;
+                while let Ty::Ref(_, i) = g {
+                    g = *i;
+                }
+                match g {
+                    Ty::Slice(t) | Ty::Array(t, _) => Some(*t),
+                    _ => None,
+                }
+            }
             // (the result of a fn that returns an opaque type, `make(&s)` of `fn make(s: &S) -> impl Name`: as a value of
             // a type parameter, whose bound's method rustc calls whatever type the fn returns (OPAQUE))
             // (a declared result with no type parameter in it is that type, which no opaque type stands for)
@@ -8742,7 +8758,7 @@ impl Cx<'_> {
     pub(crate) fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
         if self.env.params.is_empty() { return None; }
         let declared_param = || -> Option<String> {
-            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) { return None; }
+            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -8779,7 +8795,11 @@ impl Cx<'_> {
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
         let unit_ref = matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
-        if !(unit_ref || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
+        // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
+        // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
+        let ref_multi = !unit_ref && matches!(t, Ty::Ref(..)) && self.prog.multi_blanket_methods.contains(method);
+        if !(unit_ref || ref_multi || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -9747,6 +9767,33 @@ impl Cx<'_> {
                 builtin && self.pure_place(b) && (matches!(&**i, Expr::Lit(..)) || self.pure_place(i))
             }
             _ => false,
+        }
+    }
+}
+
+impl Cx<'_> {
+    /// The parameters of a fn that only another parameter's Fn bound names (`F: FnOnce(A) -> Result<T>`), from what
+    /// that one, solved, is called as: a closure's, a fn's or a fn pointer's parameters and result
+    #[cold]
+    #[inline(never)]
+    fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for (k, (_, bs)) in sig.generics.iter().enumerate() {
+            let Some((ps, r)) = sol.get(k).copied().flatten().and_then(|ct| self.prog.callable_sig(ct)) else { continue };
+            for b in bs {
+                let Some((_, bps, bret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
+                if bps.len() != ps.len() {
+                    continue;
+                }
+                for (bp, &x) in bps.iter().zip(&ps) {
+                    if let Ok(bp) = self.prog.resolve_bound_g(bp, &names, sig.self_ty) {
+                        self.prog.match_ty(bp, x, sol);
+                    }
+                }
+                if let Ok(bret) = self.prog.resolve_bound_g(&bret, &names, sig.self_ty) {
+                    self.prog.match_ty(bret, r, sol);
+                }
+            }
         }
     }
 }
