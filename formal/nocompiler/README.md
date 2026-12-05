@@ -7,11 +7,12 @@ Background and results: [docs/reports/2026-12-04-01-nocompiler-spike.md](../../d
 (RV64) and [docs/reports/2026-12-04-02-nocompiler-aarch64.md](../../docs/reports/2026-12-04-02-nocompiler-aarch64.md)
 (AArch64).
 
-This is a spike: nothing here is part of the zust workspace or of the zustc build, and the contracts are written by
-hand.
+**Status: optional.** Nothing here is part of the zust workspace or of the zustc build, so it costs zustc nothing at
+compile time or at run time (the build KPIs and the runtime benchmarks do not see it), and neither CI nor
+`formal/run.sh` with no argument runs it. Run it on demand. The contracts are written by hand.
 
 ```bash
-formal/nocompiler/run.sh
+formal/run.sh nocompiler   # or formal/nocompiler/run.sh
 ```
 
 It clones NoCompiler at a pinned commit into `NoCompiler/` (or uses `NOCOMPILER=/path/to/nocompiler`), builds it
@@ -76,3 +77,20 @@ a compiler writes for a call or a PC-relative address. Cranelift's output needs 
   a value loaded from memory has none there.
 - Only NoCompiler's Rust checker is run. Its Lean proof (`safe prove`) needs Lean 4 v4.35.0 (`lake`), which this
   script does not install.
+
+## Next: a deeper look
+
+This is kept as an optional check on purpose, and the intent is to look into it further, at NoCompiler or a checker
+like it, before deciding whether zust should depend on one. The questions open now:
+
+- Contracts from zustc: write each function's contract from what zustc knows (its signature, the borrows it
+  checked, the length of a slice) instead of by hand, so that every function can be checked and not only the
+  examples here.
+- AArch64: fields in a capability (asked upstream), and a call that does not return as a function's last instruction
+  (`cfg` above). Until both, a slice function is checked on RV64 only.
+- x86-64, the target zustc ships: NoCompiler has no model of it. Either a checker that has one, or an argument that
+  the AArch64 / RV64 code made from the same minclif recording stands for it.
+- The Lean proof (`safe prove`) besides the Rust checker, and what is left trusted (the panic reporter, the runtime).
+- What it costs to check every function of a real program, and whether that can stay out of the compile path (a
+  separate, optional pass) as it is here.
+

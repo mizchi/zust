@@ -3,6 +3,8 @@
 # implementation against the models), `formal/run.sh kani` (minutes, needs
 # `cargo install --locked kani-verifier && cargo kani setup`), `formal/run.sh lean` (the trait solver's proofs, needs
 # Lean 4 (`lake`) on PATH, version in lean/lean-toolchain), no argument: all of them.
+# `formal/run.sh nocompiler` (optional, never part of `all`: clones and builds NoCompiler, then checks zustc's
+# AArch64 / RV64 code against the contracts in nocompiler/examples).
 # Each check has an expected result: configurations that model a design zustc does not use must find its bug.
 set -u
 cd "$(dirname "$0")"
@@ -75,5 +77,8 @@ if [ "${1:-all}" = all ] || [ "${1:-all}" = kani ]; then
             if [ $r = verified ]; then echo "ok   kani $h ($r)"; else echo "FAIL kani $h ($r, expected verified)"; fail=1; fi
         done < <(echo "$out" | sed -n 's/^Checking harness \(.*\)\.\.\.$/\1/p')
     done
+fi
+if [ "${1:-all}" = nocompiler ]; then
+    nocompiler/run.sh || fail=1
 fi
 exit $fail
