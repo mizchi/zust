@@ -8329,12 +8329,14 @@ impl Cx<'_> {
             if cls.is_empty() {
                 continue;
             }
+            // (scalars past the registers go on the stack alone: a struct is refused only for the kind it needs)
             let floats = cls.iter().filter(|c| c.is_float()).count();
-            ngrn += cls.len() - floats;
-            nsrn += floats;
-            if ngrn > gprs || nsrn > fprs {
+            let ints = cls.len() - floats;
+            if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
                 return err(span, "passing a struct by value to an extern fn after the argument registers are used up is not supported (it would go on the stack)");
             }
+            ngrn += ints;
+            nsrn += floats;
             let tmp = self.temp(pair);
             self.copy(tmp, v, pt);
             for (k, &ct) in cls.iter().enumerate() {

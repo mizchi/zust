@@ -161,6 +161,7 @@ double p3f_sum(P3f p, P2d q) { return p.a + p.b + p.c + q.x + q.y; }
 typedef union { double a; double b; } Ud;
 Ud ud_half(Ud u) { Ud r; r.a = u.b / 2; return r; }
 double six_p2d(double a, double b, double c, double d, double e, double f, P2d p) { return a + b + c + d + e + f + p.x * p.y; }
+long nine_p2d(long a, long b, long c, long d, long e, long f, long g, long h, long i, P2d p) { return a + b + c + d + e + f + g + h + i + (long)(p.x * p.y); }
 "#;
 
 const CABI_RS: &str = r#"
@@ -179,6 +180,7 @@ unsafe extern "C" {
     fn p3f_sum(p: P3f, q: P2d) -> f64;
     fn ud_half(u: Ud) -> Ud;
     fn six_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, p: P2d) -> f64;
+    fn nine_p2d(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, p: P2d) -> i64;
 }
 fn main() {
     unsafe {
@@ -189,11 +191,13 @@ fn main() {
         println!("{}", p3f_sum(P3f { a: 0.5, b: 0.25, c: 0.125 }, P2d { x: 10.0, y: 20.0 }));
         println!("{}", ud_half(Ud { a: 9.0 }).b);
         println!("{}", six_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, P2d { x: 0.5, y: 4.0 }));
+        // (the general registers used up by scalars: a struct of doubles still goes in FP registers)
+        println!("{}", nine_p2d(1, 2, 3, 4, 5, 6, 7, 8, 9, P2d { x: 2.0, y: 50.0 }));
     }
 }
 "#;
 
-const CABI_STDOUT: &str = "P2d { x: 4.5, y: -6.0 }\nP4f { a: 4.0, b: 3.0, c: 2.0, d: 1.0 }\nMix { a: 109, b: 7.0 }\nSmall { a: 42, b: 10 }\n30.875\n4.5\n23\n";
+const CABI_STDOUT: &str = "P2d { x: 4.5, y: -6.0 }\nP4f { a: 4.0, b: 3.0, c: 2.0, d: 1.0 }\nMix { a: 109, b: 7.0 }\nSmall { a: 42, b: 10 }\n30.875\n4.5\n23\n145\n";
 
 /// Builds CABI_RS against CABI_C compiled by cc for target (None: the host), and gives the program's stdout
 fn cabi(dir: &Path, cc: &str, target: Option<&str>) -> String {
