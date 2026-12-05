@@ -9742,6 +9742,22 @@ impl Program {
         self.structs.any_placeholder.load(std::sync::atomic::Ordering::Relaxed) && self.structs[sid as usize].placeholder.is_some()
     }
 
+    /// The prelude's `Bound<T>` declaration, including after prelude name mangling.
+    pub fn is_std_bound(&self, sid: u32) -> bool {
+        let base = self.base_of(sid) as usize;
+        self.struct_item.get(base).is_some_and(|&item| item >= self.prelude_from)
+            && crate::prelude::unrenamed(&self.structs[base].name) == "Bound"
+    }
+
+    pub fn is_slice_bound_pair(&self, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let def = &self.structs[sid as usize];
+        self.structs[self.base_of(sid) as usize].name == "#tuple2"
+            && matches!(def.args.as_slice(), [Ty::Struct(start), Ty::Struct(end)]
+                if [start, end].into_iter().all(|&bound| self.is_std_bound(bound)
+                    && self.structs[bound as usize].args.as_slice() == [Ty::Usize]))
+    }
+
     /// `<i as SliceIndex<s>>::Output` of an index type not known yet (a parameter, or its placeholder in a generic
     /// body checked as written): the projection with its trait's argument, which subst normalizes once i is known
     pub fn slice_index_output(&self, i: Ty, s: Ty) -> Ty {
