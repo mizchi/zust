@@ -11746,9 +11746,9 @@ impl Program {
         })
     }
 
-    /// t as text that resolves to t again, in a `dyn` type's text: a type parameter as its mark (named `name`, or
-    /// `T{i}` where empty), a struct the program cannot name (a placeholder) as `__zs{id}`. None for an associated type
-    fn dyn_src(&self, t: Ty, name: &str) -> Option<String> {
+    /// A type spelling that resolves back to `t`, with internal names for placeholders and type parameters.
+    /// An unresolved associated type has no such spelling.
+    pub fn dyn_src(&self, t: Ty, name: &str) -> Option<String> {
         let r = |t: Ty| self.dyn_src(t, "");
         Some(match t {
             Ty::Param(HOLE) => "_".into(),
