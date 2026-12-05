@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796509495711,
+  "lastUpdate": 1796509501163,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -301383,6 +301383,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0132ad520625245d830ba4a96845dc647951368e"
         },
         "date": 1796508846134,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a46a4e6d39ad7ad2637580c4aa94d4a3f188f1e",
+          "message": "Merge pull request #924 from mizchi/codex/format-unsized-display\n\nFormat fat references to slice-tailed structs",
+          "timestamp": "2026-12-06T07:12:03+09:00",
+          "tree_id": "48b418003d80132fe738a5a0f6908b1d5556acc4",
+          "url": "https://github.com/mizchi/zust/commit/0a46a4e6d39ad7ad2637580c4aa94d4a3f188f1e"
+        },
+        "date": 1796509500084,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
