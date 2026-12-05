@@ -11156,6 +11156,24 @@ impl Program {
             && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
     }
 
+    /// `<t as Future>::Output`, when `t.await` polls t (`__exr_await`): t is a type with a Future impl, other than
+    /// std's Ready (which `.await` takes apart itself). An async fn's or block's result is its value, not a future
+    /// (see `async` in docs/language.md), so this is a future the program implements or gets (`poll_fn`, a
+    /// hand-written `impl Future`)
+    pub fn future_output(&self, t: Ty) -> Option<Ty> {
+        // (`(&mut fut).await`: std's `impl Future for &mut F` polls F (`__exr_await_mut`))
+        if let Ty::Ref(true, inner) = t {
+            return self.future_output(*inner).filter(|_| self.index.contains_key("__exr_await_mut"));
+        }
+        if !matches!(t, Ty::Struct(_)) || !self.index.contains_key("__exr_await") || !self.traits.contains_key("Future") {
+            return None;
+        }
+        if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
+            return None;
+        }
+        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
+    }
+
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its

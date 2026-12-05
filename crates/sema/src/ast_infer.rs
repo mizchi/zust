@@ -2386,6 +2386,8 @@ impl Inf<'_> {
                         Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
                             self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
                         }
+                        // (a future the program implements or gets, polled where it stands: its Output)
+                        Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
                         _ => v,
                     }
                 } else {
@@ -3427,6 +3429,10 @@ impl Inf<'_> {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 return self.with(Shape::Bx(avs[0]));
+            }
+            // (`Box::pin(fut)`: the value itself, as the code generator takes it)
+            if callee.is_none() && n == 2 && p.segs[1].name == "pin" && p.segs[0].name == "Box" && avs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
+                return avs[0];
             }
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
