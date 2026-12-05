@@ -14520,15 +14520,16 @@ impl Program {
             // A variant brought in by `use Expr::*;` (it starts uppercase, and no other enum has the name)
             // (a struct of the same name wins: `TokenTree::Punct(Punct { .. })`)
             _ if n.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                // (but not a struct of the prelude with named fields (its iterator `Skip { .. }`), which a program
-                // never writes as a value: `use Ord::*;`'s unit variant `Skip` is the variant)
+                // (but not a struct with named fields, the prelude's iterator `Skip { .. }` or tokio's `struct
+                // Acquire<'a> { .. }`, which only names a type, never a value: `use Ord::*;`'s unit variant `Skip`,
+                // `use Ordering::*;`'s `Acquire`, is the variant)
                 let v = self.variant_names.get(n).copied().flatten();
                 let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
-                let prelude_named = |id: u32| {
+                let named = |id: u32| {
                     let sd = &self.structs[id as usize];
-                    !sd.fields.is_empty() && sd.fields[0].0 != "0" && self.struct_item.get(id as usize).is_some_and(|&ii| ii >= self.prelude_from)
+                    !sd.fields.is_empty() && sd.fields[0].0 != "0"
                 };
-                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && prelude_named(id))) {
+                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && named(id))) {
                     return None;
                 }
                 return v;

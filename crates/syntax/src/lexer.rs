@@ -7888,6 +7888,48 @@ fn rename_module_collisions_pass(
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
+            // (a value's place, a call's argument or an operand, names no type-only item: tokio's `load(Acquire)` with
+            //  `use std::sync::atomic::Ordering::*;` beside its `struct Acquire<'a> { .. }` is the glob's variant, which
+            //  the scope's names do not hold, so the name stays as it is written)
+            //  (not a type alias's right side, `type Target = TimerShared;`: a type)
+            let alias_rhs = || {
+                let mut q = k;
+                while q > 0 && !(is_sym(q - 1, b';') || is_sym(q - 1, b'{') || is_sym(q - 1, b'}')) {
+                    q -= 1;
+                }
+                if is_id(q, b"pub") {
+                    q += 1;
+                    if q < k && is_sym(q, b'(') {
+                        while q < k && !is_sym(q, b')') {
+                            q += 1;
+                        }
+                        q += 1;
+                    }
+                }
+                is_id(q, b"type")
+            };
+            //  (nor a parenthesized type or a fn pointer's parameter, `&mut (TimerShared)` / `fn(Acquire)`: the `(` after
+            //  `mut` / `fn` / `dyn` / `impl` opens no call)
+            let type_paren = || {
+                let (mut q, mut d) = (k, 0i32);
+                while q > 0 {
+                    q -= 1;
+                    if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+                        d += 1;
+                    } else if is_sym(q, b'(') || is_sym(q, b'[') || is_sym(q, b'{') {
+                        if d == 0 {
+                            break;
+                        }
+                        d -= 1;
+                    }
+                }
+                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe")
+            };
+            let nn = nn.filter(|_| {
+                leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg()) || alias_rhs() || type_paren()
+                    || in_block().is_some() || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
+            });
             // These future types always need a type argument and have no publicly accessible value constructor.
             let nn = nn.filter(|name| {
                 !is_standard_future_type(name)
