@@ -2049,6 +2049,7 @@ compile-fail	consts/const-err-multi.rs
 run-pass	consts/const-err-rpass.rs
 compile-fail	consts/const-eval-fail-too-big.rs
 compile-fail	consts/const-eval/array-len-mismatch-type.rs
+compile-fail	consts/const-eval/assign-to-static-within-other-static.rs
 compile-fail	consts/const-eval/const-eval-overflow-2.rs
 compile-fail	consts/const-eval/const-eval-overflow-3.rs
 compile-fail	consts/const-eval/const-eval-overflow-3b.rs
@@ -2084,6 +2085,7 @@ run-pass	consts/const-eval/issue-64970.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
 build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
 compile-fail	consts/const-eval/match-test-ptr-null.rs
+compile-fail	consts/const-eval/mod-static-with-const-fn.rs
 check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
 check-pass	consts/const-eval/nonnull_as_ref.rs
 run-pass	consts/const-eval/nrvo.rs
@@ -2324,6 +2326,7 @@ check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
 check-pass	consts/raw-ptr-const.rs
 check-pass	consts/raw_pointer_promoted.rs
 compile-fail	consts/recursive-const-stack-overflow.rs
+compile-fail	consts/recursive-static-write.rs
 check-pass	consts/recursive-type.rs
 run-pass	consts/references.rs
 run-pass	consts/repeat_match.rs
@@ -2342,6 +2345,8 @@ run-pass	consts/static-mut-refs.rs
 check-pass	consts/static-promoted-to-mutable-static.rs
 run-pass	consts/static-raw-pointer-interning.rs
 run-pass	consts/static-ref-to-const-array-element.rs
+compile-fail	consts/static_mut_containing_mut_ref2.rs
+compile-fail	consts/static_mut_containing_mut_ref3.rs
 compile-fail	consts/std/conjure_zst.rs
 run-pass	consts/std/iter.rs
 run-pass	consts/transmute-const.rs
@@ -2349,6 +2354,7 @@ compile-fail	consts/transmute-size-mismatch-before-typeck.rs
 check-pass	consts/unnormalized-param-env.rs
 check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
+compile-fail	consts/write-to-static-mut-in-static.rs
 compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
@@ -7099,6 +7105,7 @@ compile-fail	recursion/recursion_limit/overflow.rs
 compile-fail	recursion/recursion_limit/zero.rs
 run-pass	recursion/recursive-enum-box.rs
 compile-fail	recursion/recursive-enum.rs
+compile-fail	recursion/recursive-static-definition.rs
 run-pass	recursion/recursive-struct-with-raw-pointer-field.rs
 compile-fail	recursion/recursive-types-are-not-uninhabited.rs
 compile-fail	reflection/feature_gate.rs

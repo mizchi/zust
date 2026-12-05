@@ -6352,3 +6352,38 @@ fn main() {}
     let errors = check(assumed_bounds);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn direct_static_access_during_initialization() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let invalid = r#"
+static mut STATE: u8 = 0;
+static WRITES_STATE: () = unsafe {
+    STATE = 1;
+};
+static RECURSIVE: u8 = RECURSIVE;
+static WRITES_ITSELF: (u8, ()) = (0, unsafe {
+    (&raw const WRITES_ITSELF.0).cast_mut().write(1);
+});
+fn main() {}
+"#;
+    let errors = check(invalid);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(errors.iter().map(|e| e.line).collect::<Vec<_>>(), [4, 6, 8]);
+    assert!(errors[0].msg.contains("modifying a static's initial value"), "{errors:?}");
+    for error in &errors[1..] {
+        assert!(error.msg.contains("access itself during initialization"), "{errors:?}");
+    }
+
+    let valid = r#"
+static mut STATE: u8 = 0;
+static ZST: () = ();
+static EMPTY_WRITE: () = unsafe { (&raw const ZST).cast_mut().write(()) };
+static UNTAKEN_WRITE: () = unsafe { if false { STATE = 1; } };
+static REFERENT: u8 = 4;
+static REFERENCE: &u8 = &REFERENT;
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+}
