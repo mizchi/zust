@@ -3937,6 +3937,14 @@ impl Cx<'_> {
             refs += 1;
             t = *i;
         }
+        // (a Vec's `AsRef<Vec<T>>`: `&*v` through the receiver's references, `&**r` of an `r: &&Vec<T>`)
+        if target == "Vec" {
+            let mut x = r;
+            for _ in 0..refs {
+                x = paren(Expr::Unary("*".into(), Box::new(x), Default::default()));
+            }
+            return Some(Expr::Ref(false, Box::new(x)));
+        }
         if target == "str" && t == Ty::Str && refs >= 2 {
             let mut x = r;
             for _ in 1..refs {
@@ -4179,19 +4187,8 @@ impl Cx<'_> {
             Some(Ty::Ref(true, _)) => return None,
             _ => {}
         }
-        let name = match strip_paren(recv) {
-            Expr::Path(None, p) => ident_of(p),
-            _ => None,
-        };
-        let declared = name
-            .filter(|&n| self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == n)) == Some(0))
-            .and_then(|n| self.generic_args.iter().find(|a| a.0 == n))
-            .map(|a| a.1.as_str());
+        let declared = self.declared_param(recv);
         let sig = &self.prog.sigs[self.root as usize];
-        let declared = declared.or_else(|| match self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty)) {
-            Some(Ty::Param(i)) => sig.generics.get(i as usize).map(|g| g.0.as_str()),
-            _ => None,
-        });
         let (mut slice, mut itself) = (false, false);
         for (pn, bs) in &sig.generics {
             let matches_receiver = match declared {
@@ -4200,7 +4197,7 @@ impl Cx<'_> {
             };
             if !matches_receiver { continue; }
             for b in bs {
-                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                let Some(b) = self.bound_or_super(b, "AsMut") else { continue };
                 if let Some(x) = b.strip_prefix("AsMut<") {
                     slice |= x.starts_with('[');
                     itself |= x.starts_with("Vec<");
@@ -4214,9 +4211,42 @@ impl Cx<'_> {
         }
     }
 
+    /// The type parameter recv is declared with: a parameter of the fn written as one (`b: B`, `b: &B`), or a value
+    /// whose generic type gen_ty follows to one. None where it is not known
+    fn declared_param(&self, recv: &Expr) -> Option<&str> {
+        let name = match strip_paren(recv) {
+            Expr::Path(None, p) => ident_of(p),
+            _ => None,
+        };
+        let declared = name
+            .filter(|&n| self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == n)) == Some(0))
+            .and_then(|n| self.generic_args.iter().find(|a| a.0 == n))
+            .map(|a| a.1.as_str());
+        let sig = &self.prog.sigs[self.root as usize];
+        declared.or_else(|| match self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Param(i)) => sig.generics.get(i as usize).map(|g| g.0.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Bound b of a type parameter as written, without spaces, when it is std's trait tr (`AsMut<Vec<u8>>`), or tr as
+    /// a supertrait of the program's trait b names writes it (`V: VecU8` of `trait VecU8: AsMut<Vec<u8>>`). Some(b)
+    /// itself for any other bound with arguments
+    fn bound_or_super(&self, b: &str, tr: &str) -> Option<String> {
+        let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+        if b.contains('<') || self.prog.trait_super_args.is_empty() {
+            return Some(b);
+        }
+        let s = self.prog.super_written(b.rsplit("::").next().unwrap_or(&b), &[], tr)?;
+        Some(s.chars().filter(|c| !c.is_whitespace()).collect())
+    }
+
     /// 組み込みの AsRef の結果の型
     pub(crate) fn as_ref_ty(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
         let (target, _, seq) = self.as_ref_target(recv, expected)?;
+        if target == "Vec" {
+            return Some(Ty::Ref(false, intern(self.strip_refs(self.peek(recv)?))));
+        }
         if target == "str" {
             return Some(Ty::Ref(false, intern(Ty::Str)));
         }
@@ -4256,14 +4286,22 @@ impl Cx<'_> {
             Some(Ty::Ref(_, Ty::Str)) => Some("str".into()),
             Some(Ty::Ref(_, Ty::Slice(e))) if **e == Ty::U8 => Some("[u8]".into()),
             Some(Ty::Ref(_, Ty::Slice(_))) => Some("[T]".into()),
+            // (a Vec's `AsRef<Vec<T>>`, the Vec itself: `let r: &Vec<u8> = v.as_ref();`)
+            Some(Ty::Ref(_, x)) if *x == base && seq && !matches!(base, Ty::Array(..) | Ty::Slice(_)) => Some("Vec".into()),
             _ => None,
         };
         if target.is_none() {
             let sig = &self.prog.sigs[self.root as usize];
+            // (the receiver's own type parameter's bounds where it is known: of `fn f<A: AsRef<Vec<u8>>, B: AsRef<[u8]>>`
+            // at A = B = Vec<u8>, `b.as_ref()` is B's slice)
+            let declared = self.declared_param(recv);
             let mut cands: Vec<(Option<Ty>, String)> = vec![];
             for (pn, bs) in &sig.generics {
+                if declared.is_some_and(|d| d != pn) {
+                    continue;
+                }
                 for b in bs {
-                    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                    let Some(b) = self.bound_or_super(b, "AsRef") else { continue };
                     if let Some(x) = b.strip_prefix("AsRef<").and_then(|x| x.strip_suffix('>')) {
                         let pt = self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
                         cands.push((pt, x.to_string()));
@@ -4277,6 +4315,13 @@ impl Cx<'_> {
                 .map(|c| c.1.clone());
         }
         let target = target.unwrap_or_else(|| if seq { "[T]".into() } else { "str".into() });
+        // (a bound `AsRef<Vec<T>>` (also through a supertrait, `trait VecU8: AsRef<Vec<u8>>`) at a Vec: the Vec itself;
+        // at an array or a slice, which have no such impl, as before)
+        let target = match target.strip_prefix("Vec<") {
+            Some(_) if matches!(base, Ty::Array(..) | Ty::Slice(_)) => "[T]".into(),
+            Some(_) => "Vec".into(),
+            None => target,
+        };
         // (`AsRef<Path>` / `AsRef<OsStr>`: std's, which the prelude has as str)
         let target = if self.prog.std_text_alias(&target) { "str".into() } else { target };
         Some((target, is_string, seq))
