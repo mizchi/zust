@@ -5239,6 +5239,8 @@ impl Counts {
     pub fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Lit(_, _) => self.lits += 1,
+            // This AST represents an inferred const as a single-segment path.
+            Expr::Path(..) if crate::ast_types::infer_array_len(e) => {}
             Expr::Path(..) => self.paths += 1,
             Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) => self.expr(x),
             Expr::Ref(_, x) | Expr::RawRef(_, x) => {
