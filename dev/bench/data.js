@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796510983207,
+  "lastUpdate": 1796510988286,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -186208,6 +186208,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 235.59,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6a98ec4a38ce90f9f221ac0eb128892a0668b3a6",
+          "message": "Merge pull request #928 from mizchi/codex/recursive-associated-constants\n\nDistinguish generic associated constant instances during evaluation",
+          "timestamp": "2026-12-06T07:33:56+09:00",
+          "tree_id": "0ec2a0d582bb74ae99afd066f73e35f2ec04d2dc",
+          "url": "https://github.com/mizchi/zust/commit/6a98ec4a38ce90f9f221ac0eb128892a0668b3a6"
+        },
+        "date": 1796510987478,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.289,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.034,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.871,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.658,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.664,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.182,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 15.308,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 290.781,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 235.227,
             "unit": "MiB"
           }
         ]
