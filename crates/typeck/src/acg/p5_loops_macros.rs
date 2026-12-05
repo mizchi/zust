@@ -3037,6 +3037,41 @@ impl Cx<'_> {
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 
+    /// `Tr::f` (a fn a trait declares, by the trait's path) where a fn of the type ft is expected: `<X as Tr>::f`, X
+    /// the type Self is when the declaration's parameters and result are ft's. None when the path is not a trait's
+    /// fn, or ft leaves Self open
+    #[cold]
+    #[inline(never)]
+    fn trait_fn_for_expected(&mut self, p: &crate::parse::Path, ft: &crate::types::FnTy) -> Option<&'static Expr> {
+        if p.segs.len() < 2 || p.segs.iter().any(|s| !s.args.is_empty()) {
+            return None;
+        }
+        let id = self.prog.fn_by_p(&PPath::of(p), self.self_sid)?;
+        let sg = &self.prog.sigs[id as usize];
+        let tr = sg.trait_of.as_deref()?;
+        // (the path's type segment is the trait itself, not a type that implements it; a trait with arguments of its
+        // own would lose them in the rewrite)
+        let named = &p.segs[p.segs.len() - 2].name;
+        if sg.impl_trait.is_some() || tr != named || tr.contains('<') || self.prog.trait_ngen.get(tr).is_some_and(|&n| n > 1) {
+            return None;
+        }
+        if sg.generics.first().is_none_or(|g| g.0 != "Self") || sg.params.len() != ft.params.len() || self.prog.has_param(ft.ret) {
+            return None;
+        }
+        let mut sol: Vec<Option<Ty>> = vec![None; sg.generics.len()];
+        if !self.prog.match_ty(sg.ret, ft.ret, &mut sol) {
+            return None;
+        }
+        for (&d, &x) in sg.params.iter().zip(&ft.params) {
+            if !self.prog.has_param(x) {
+                self.prog.match_ty(d, x, &mut sol);
+            }
+        }
+        let this = sol[0].filter(|&t| !self.prog.has_param(t))?;
+        let ne = crate::parse::parse_expr_at(&format!("<{} as {tr}>::{}", self.prog.tn(this), p.segs[p.segs.len() - 1].name), p.pos).ok()?;
+        Some(self.keep_expr(ne))
+    }
+
     pub(crate) fn fn_item(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         if qself.is_some() {
@@ -3410,6 +3445,15 @@ impl Cx<'_> {
             if let Some(tr) = tr.filter(|tr| !tr.contains('<') && self.prog.trait_ngen.get(tr).is_none_or(|&n| n <= 1)) {
                 if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", p.segs[0].name, p.segs[1].name)) {
                     let ne: &Expr = self.keep_expr(ne);
+                    return self.expr(ne, _expected);
+                }
+            }
+        }
+        // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
+        // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
+        if q.is_none() {
+            if let Some(Ty::Fn(ft)) = _expected {
+                if let Some(ne) = self.trait_fn_for_expected(p, ft) {
                     return self.expr(ne, _expected);
                 }
             }

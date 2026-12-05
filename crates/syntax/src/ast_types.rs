@@ -522,18 +522,25 @@ fn no_args(s: &crate::parse::Seg) -> bool {
     s.args.is_empty() && s.fn_args.is_none()
 }
 
+/// Whether a path's first segment reads as a type's name, not a module's: an uppercase letter first, after any
+/// underscores (`T`, `Self`, `__S` / `__D` of serde's derives)
+fn type_like(n: &str) -> bool {
+    n.trim_start_matches('_').starts_with(|c: char| c.is_ascii_uppercase())
+}
+
 fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     let n = p.segs.len();
-    // `Self::Item` / `I::Item` (a two-segment path starting with an uppercase letter)
+    // `Self::Item` / `I::Item` (a two-segment path starting with an uppercase letter; `__S::Ok` too, a derive's name
+    // for its type parameter)
     // (`Self::F<'a>`: a generic associated type with lifetime arguments only is the same type for every lifetime)
     let lifetimes_only = |s: &crate::parse::Seg| s.fn_args.is_none() && s.args.iter().all(|a| matches!(a, GArg::Lifetime(_)));
-    if !p.global && n == 2 && no_args(&p.segs[0]) && lifetimes_only(&p.segs[1]) && p.segs[0].name.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if !p.global && n == 2 && no_args(&p.segs[0]) && lifetimes_only(&p.segs[1]) && type_like(&p.segs[0].name) {
         let b = p.segs[0].name.clone();
         let base = if b == "Self" { self_ty.cloned().unwrap_or(TySyn::Named("Self".into())) } else { TySyn::Named(b) };
         return Ok(TySyn::Assoc(Box::new(base), p.segs[1].name.clone()));
     }
     // (`P::Pointer<String>` / `Self::Output<O>`: a generic associated type applied to type arguments)
-    if !p.global && n == 2 && no_args(&p.segs[0]) && p.segs[1].fn_args.is_none() && p.segs[0].name.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if !p.global && n == 2 && no_args(&p.segs[0]) && p.segs[1].fn_args.is_none() && type_like(&p.segs[0].name) {
         let b = p.segs[0].name.clone();
         let base = if b == "Self" { self_ty.cloned().unwrap_or(TySyn::Named("Self".into())) } else { TySyn::Named(b) };
         return gat_app(base, &p.segs[1], self_ty);
