@@ -17175,9 +17175,9 @@ pub trait Add {
     type Output;
     fn add(self, rhs: Self) -> Self::Output;
 }
-pub trait Sub {
+pub trait Sub<Rhs = Self> {
     type Output;
-    fn sub(self, rhs: Self) -> Self::Output;
+    fn sub(self, rhs: Rhs) -> Self::Output;
 }
 pub trait Mul {
     type Output;
