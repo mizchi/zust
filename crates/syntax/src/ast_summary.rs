@@ -2691,6 +2691,28 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
 fn ret_from(sig: &PSig) -> u64 {
     const KNOWN: u64 = 1 << 63;
+    // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
+    // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
+    if sig.quals.iter().any(|q| q == "async") {
+        let mut inputs: Vec<&PTy> = vec![];
+        if let Some(r) = &sig.recv_ty {
+            inputs.push(r);
+        }
+        inputs.extend(sig.params.iter().map(|p| &p.1));
+        if inputs.len() > 62 {
+            return 0;
+        }
+        let mut mask = KNOWN;
+        for (i, t) in inputs.iter().enumerate() {
+            let (mut l, mut e, mut o) = (vec![], false, false);
+            lifetimes(t, &mut l, &mut e, &mut o);
+            l.retain(|x| x != "'static");
+            if e || o || !l.is_empty() {
+                mask |= 1 << i;
+            }
+        }
+        return mask;
+    }
     let Some(ret) = &sig.ret else { return KNOWN };
     let (mut rl, mut relided, mut opaque) = (vec![], false, false);
     lifetimes(ret, &mut rl, &mut relided, &mut opaque);

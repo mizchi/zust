@@ -980,7 +980,7 @@ impl Solver<'_> {
                     continue;
                 }
                 // (and `F: Future<Output = R>`, an `async` block's `__AsyncFut<?T>` given: R is its T)
-                let future = b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Future"));
+                let future = is_future_bound(b);
                 if !(b.contains("Item") || future) || !b.contains('=') {
                     continue;
                 }
@@ -992,7 +992,13 @@ impl Solver<'_> {
                     let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("IntoIterator"));
                     let r = self.find(v);
                     let array_item = into_iter_item && matches!(self.shape[r as usize], Some(Shape::Arr(..)));
-                    let actual = match if array_item { self.elem_of(v) } else { self.assoc_var(v, &an) } {
+                    let actual = match if array_item {
+                        self.elem_of(v)
+                    } else if future && an == "Output" {
+                        self.future_output_var(v)
+                    } else {
+                        self.assoc_var(v, &an)
+                    } {
                         Some(a) => Some(a),
                         None if into_iter_item => {
                             let r = self.find(v);
@@ -1644,8 +1650,20 @@ impl Solver<'_> {
     /// 関連型の境界 (`U: __Flat<Item = B>`) は、クロージャの本体を推論した後でもう一度見る
     pub fn late_bounds(&mut self, id: u32, pv: Vec<Option<u32>>) {
         let gs = &self.prog.sigs[id as usize].generics;
-        if gs.iter().any(|g| g.1.iter().any(|b| b.contains("Item") && b.contains('='))) {
+        if gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('='))) {
             self.late.push((id, pv));
+        }
+    }
+
+    /// `<v as Future>::Output`: of Future's impl only, not another trait's `Output` the type has too
+    fn future_output_var(&mut self, v: u32) -> Option<u32> {
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            Some(Shape::Known(t)) => {
+                let o = self.prog.future_output(t)?;
+                Some(self.known(o))
+            }
+            _ => self.assoc_var(v, &format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC)),
         }
     }
 
@@ -2426,4 +2444,9 @@ pub fn shape_tag(s: &Option<Shape>) -> u8 {
 /// or other type that a coercion or a type parameter may stand for
 fn scalar_ty(t: Ty) -> bool {
     !matches!(t, Ty::Struct(_) | Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Assoc(_) | Ty::Param(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Never)
+}
+
+/// Whether a bound's text is `Future<..>` (`std::future::Future<Output = T>`)
+fn is_future_bound(b: &str) -> bool {
+    b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Future"))
 }

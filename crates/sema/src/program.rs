@@ -11150,6 +11150,12 @@ impl Program {
             && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
     }
 
+    /// The prelude's `Pin<P>` (not a program's own type of that name)
+    pub fn is_prelude_pin(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// The prelude's `__AsyncFut<T>`: the future an `async fn` / block / closure gives (its body run at the first poll)
     pub fn is_async_fut(&self, sid: u32) -> bool {
         let base = self.base_of(sid);

@@ -376,7 +376,10 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   an `async fn`'s body that look at the fn's signature (lifetime elision and `'a` mismatches of what it returns, a
   closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
   futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
-  `F: 'static`, two async blocks given as one `F`, and a non-`move` async closure's `clone()` are not caught.
+  `F: 'static`, two async blocks given as one `F`, and a non-`move` async closure's `clone()` are not caught. A
+  non-`move` async closure's future copies the `Copy` values it uses instead of borrowing them (a write to one while
+  the future lives is not an error), and every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its
+  captures: an async block holding an `Rc` given to `F: Send` is not caught).
   rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
   self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
   spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,

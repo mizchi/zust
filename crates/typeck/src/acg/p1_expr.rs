@@ -1386,8 +1386,8 @@ impl Cx<'_> {
         // where it stands at the first poll
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
             && ws != gs
-            && self.prog.structs[self.prog.base_of(ws) as usize].name == "__AsyncFut"
-            && self.prog.structs[self.prog.base_of(gs) as usize].name == "Pin"
+            && self.prog.is_async_fut(ws)
+            && self.prog.is_prelude_pin(gs)
             && matches!(self.prog.structs[gs as usize].args.first(), Some(Ty::Box(_)))
             && let Some(m) = self.prog.method(gs, "__into_async")
         {
@@ -1400,7 +1400,7 @@ impl Cx<'_> {
         // stands at the first poll (`__exr_async_from`)
         if let (Some(want @ Ty::Struct(ws)), Some(v)) = (expected, v)
             && t != want
-            && self.prog.structs[self.prog.base_of(ws) as usize].name == "__AsyncFut"
+            && self.prog.is_async_fut(ws)
             && self.prog.index.contains_key("__exr_async_from")
             && !self.prog.has_param(t)
             && self.prog.future_output(t).is_some_and(|o| self.prog.structs[ws as usize].args.first() == Some(&o))

@@ -8464,6 +8464,7 @@ compile-fail	suggestions/issue-105645.rs
 compile-fail	suggestions/issue-105761-suggest-self-for-closure.rs
 compile-fail	suggestions/issue-106443-sugg-clone-for-arg.rs
 compile-fail	suggestions/issue-106443-sugg-clone-for-bound.rs
+compile-fail	suggestions/issue-107860.rs
 compile-fail	suggestions/issue-108470.rs
 compile-fail	suggestions/issue-109291.rs
 compile-fail	suggestions/issue-109396.rs
