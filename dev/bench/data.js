@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796482296052,
+  "lastUpdate": 1796482301363,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -297673,6 +297673,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f8f2aa5b7c05f9a95b8583f9c4b6a67d9d12d800"
         },
         "date": 1796479451963,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.39,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2148,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5981,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1a41e0b994947eb40b97ece27dfec5c0942cb269",
+          "message": "KPI: count instructions without glibc's `rep movsb` (#909)\n\nglibc's memcpy copies a large block with `rep movsb` or with a vector\nloop, by the block's size and where it lies, and cachegrind counts each\nbyte `rep movsb` moves as an instruction. So where the heap and the\nstack happen to lie moved one zustc's count: the same binary's patterns\nedit build counted 260.98M to 261.75M (±0.3%) with only the size of its\nenvironment changed, and a change of code layout moves it the same way.\n#908 failed its patterns edit ceiling on this alone (+0.16% in CI; the\nchange itself counts -0.003% once the variance is out).\n\nEvery count now runs with glibc.cpu.x86_rep_movsb_threshold set past\nany copy (ci_bench.VG_ENV, also in the LSP session's wrapper). The same\nbinary then counts within ±0.01% across environments. Counts drop\n(patterns edit -2.5%, crates no-op -5.9%, edit one fn -1.6%); main's\nratchet lowers the ceilings after the merge.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T14:42:05Z",
+          "tree_id": "7cf72abeb395ae8665a0fd0098b4d3ae6d4f9fbb",
+          "url": "https://github.com/mizchi/zust/commit/1a41e0b994947eb40b97ece27dfec5c0942cb269"
+        },
+        "date": 1796482300459,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
