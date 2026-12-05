@@ -11634,45 +11634,54 @@ impl Program {
                 }
             }
             AdtShape::Enum(vs) => {
-                let mut discrs = vec![];
-                // (the implicit successor, as a value of the repr type: None past its range)
-                let mut next: Option<i128> = Some(0);
+                let mut discrs = vec![0; vs.len()];
+                let name = &sdefs[id].1;
+                let order = enum_discriminant_order(vs, name, line)?;
                 // (a discriminant is a value of the repr type, isize without one: `(1 << 63) >> 63` is -1)
                 let dt = self.reprs.get(&self.structs[id as u32 as usize].name).copied().unwrap_or(Ty::Isize);
                 let dit = It::of_ty(dt);
                 let mut env: Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)> = vec![];
-                for v in vs {
+                let needs_env = vs.iter().any(|v| !v.discr_src.is_empty());
+                for i in 0..vs.len() {
+                    let idx = order.as_ref().map_or(i, |order| order[i]);
+                    let v = &vs[idx];
+                    let next = || {
+                        let Some(prev) = idx.checked_sub(1) else { return Some(0) };
+                        let d = discrs[prev] as i128;
+                        dit.map_or(d, |it| it.wrap(d)).checked_add(1)
+                    };
                     let d = if v.discr_src.is_empty() {
                         match v.discr {
                             Some(x) => x,
                             // (an implicit one past the repr type's range is E0370: `#[repr(u8)]`'s `A = 255, B`)
-                            None => match next.filter(|&n| dit.is_none_or(|it| it.fits(n))) {
+                            None => match next().filter(|&n| dit.is_none_or(|it| it.fits(n))) {
                                 Some(n) => n as i64,
                                 None => return Err(format!("{line}:1: enum discriminant overflowed (E0370): `{}`", v.name)),
                             },
                         }
                     } else {
-                        // (other constants, and the variants before it: `Y = Foo::X as isize - 3`)
+                        // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
                         let x = self.eval_const_as(&subst_consts(&e, &env), dt).map_err(|e| {
                             format!("{line}:1: \u{6}discriminant {}\u{6}{e}", v.name)
                         })?;
                         i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
                     };
-                    if !v.discr_src.is_empty() || vs.iter().any(|w| !w.discr_src.is_empty()) {
+                    if needs_env {
                         // (as a value of the repr type: `#[repr(u64)]`'s `1 << 63` is 2^63, not i64::MIN)
                         let it = It::of_ty(dt);
                         let val = it.map_or(d as i128, |it| it.wrap(d as i128));
-                        env.push((format!("{}::{}", sdefs[id].1, v.name), val, it, None));
+                        env.push((format!("{name}::{}", v.name), val, it, None));
                         env.push((format!("Self::{}", v.name), val, it, None));
                     }
-                    if discrs.contains(&d) {
+                    discrs[idx] = d;
+                }
+                for (i, d) in discrs.iter().enumerate() {
+                    if discrs[..i].contains(d) {
                         return Err(format!(
                             "{line}:1: discriminant value `{d}` assigned more than once"
                         ));
                     }
-                    discrs.push(d);
-                    next = dit.map_or(d as i128, |it| it.wrap(d as i128)).checked_add(1);
                 }
                 let repr = self.reprs.get(&self.structs[id as u32 as usize].name).copied();
                 let tag = if let Some(t) = repr {
@@ -14794,6 +14803,70 @@ pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate
 }
 
 /// e with the names bound in env (the latest binding of each) replaced by their values (typed literals)
+/// Discriminants can name later variants of the same fieldless enum.
+fn enum_discriminant_order(variants: &[VariantSyn], name: &str, line: usize) -> R<Option<Vec<usize>>> {
+    if !variants.iter().any(|v| v.discr_src.contains("::"))
+        || variants.iter().any(|v| v.kind != VariantKind::Unit)
+    {
+        return Ok(None);
+    }
+
+    let mut deps = vec![Vec::new(); variants.len()];
+    let mut forward = false;
+    for (i, variant) in variants.iter().enumerate() {
+        if variant.discr_src.is_empty() {
+            if variant.discr.is_none() && let Some(previous) = i.checked_sub(1) {
+                deps[i].push(previous);
+            }
+            continue;
+        }
+
+        let source = &variant.discr_src;
+        let tokens = crate::lexer::tokenize(source.as_bytes());
+        let text = |(_, start, end)| &source[start..end];
+        for (j, window) in tokens.windows(4).enumerate() {
+            if window[0].0 != 0 || window[3].0 != 0
+                || !matches!(text(window[0]), "Self") && text(window[0]) != name
+                || text(window[1]) != ":" || text(window[2]) != ":"
+                || j > 0 && text(tokens[j - 1]) == ":"
+            {
+                continue;
+            }
+            if let Some(dep) = variants.iter().position(|v| v.name == text(window[3])) {
+                deps[i].push(dep);
+                forward |= dep >= i;
+            }
+        }
+    }
+    if !forward {
+        return Ok(None);
+    }
+
+    let mut pending: Vec<usize> = deps.iter().map(Vec::len).collect();
+    let mut users = vec![Vec::new(); variants.len()];
+    for (i, depends_on) in deps.into_iter().enumerate() {
+        for dep in depends_on {
+            users[dep].push(i);
+        }
+    }
+    let mut order: Vec<usize> = (0..variants.len()).filter(|&i| pending[i] == 0).collect();
+    let mut i = 0;
+    while let Some(&variant) = order.get(i) {
+        for &user in &users[variant] {
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                order.push(user);
+            }
+        }
+        i += 1;
+    }
+    if let Some((i, _)) = pending.iter().enumerate().find(|&(i, &count)| count != 0 && !variants[i].discr_src.is_empty()) {
+        let variant = &variants[i].name;
+        return Err(format!("{line}:1: \u{6}discriminant {variant}\u{6}cycle detected when evaluating an enum discriminant (E0391)"));
+    }
+    Ok(Some(order))
+}
+
 fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)]) -> crate::parse::Expr {
     use crate::parse::Expr;
     let r = |x: &Expr| Box::new(subst_consts(x, env));
