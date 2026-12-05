@@ -17,6 +17,7 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::sync::OnceLock;
 
 use crate::lexer::{ItemKind, SrcItem};
+use crate::prelude_names::{ITER_NAMES, method_call_at};
 
 /// A prelude item: SrcItem's fields, the identifiers borrowed from build.rs's table (copying them for every item was
 /// most of a small program's prelude setup)
@@ -26,6 +27,7 @@ pub(crate) struct PItem {
     pub line: usize,
     pub hash: crate::key::Key,
     pub idents: &'static [(u32, u32)],
+    dependencies: &'static [&'static str],
     pub kind: ItemKind,
     owner: Option<&'static str>,
     trait_gate: Option<&'static str>,
@@ -125,23 +127,6 @@ fn iter_chain(src: &str) -> bool {
         }
     }
     false
-}
-
-/// Whether the identifier src[a..b] is at a method call (`.name(` / `.name::<`), not a field (`.next`)
-fn method_call_at(src: &[u8], a: usize, b: usize) -> bool {
-    if a > 0 && src[a - 1] == b'.' && b < src.len() && (src[b] == b'(' || src[b] == b':') {
-        return true;
-    }
-    // (macro expansions put spaces between the tokens: `p1 . zip (p2)`)
-    let mut i = a;
-    while i > 0 && src[i - 1] == b' ' {
-        i -= 1;
-    }
-    let mut j = b;
-    while j < src.len() && src[j] == b' ' {
-        j += 1;
-    }
-    (i < a || j > b) && i > 0 && src[i - 1] == b'.' && (i < 2 || src[i - 2] != b'.') && j < src.len() && (src[j] == b'(' || src[j] == b':')
 }
 
 fn entry_key_use(src: &str) -> bool {
@@ -583,30 +568,6 @@ fn nonliteral_to_string(src: &str) -> bool {
         i = at + 1;
     }
     false
-}
-
-/// When these names appear, the program is taken to use Iterator
-const ITER_NAMES: &[&str] = &[
-    "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",
-    "fold", "for_each", "any", "all", "find", "position", "rposition", "partition", "cycle", "nth", "zip", "chain", "take", "skip",
-    "take_while", "copied", "cloned", "into_iter", "flat_map", "flatten", "step_by", "peekable", "skip_while", "scan",
-    "inspect", "find_map", "unzip",
-];
-
-/// Adds a prelude item's identifiers to need (Iterator method names only in a method call's position)
-fn add_idents(need: &mut crate::fxhash::FxSet<&'static str>, idents: &[(u32, u32)]) {
-    let bytes = PRELUDE.as_bytes();
-    for &(a, b) in idents {
-        let w = &PRELUDE[a as usize..b as usize];
-        if w != "Iterator" && ITER_NAMES.contains(&w) && !method_call_at(bytes, a as usize, b as usize) {
-            continue;
-        }
-        if matches!(w, "width" | "precision" | "fill" | "sign_plus") && !method_call_at(bytes, a as usize, b as usize) {
-            continue;
-        }
-        // (`__core_replace`, whose definition is looked up as `replace`)
-        need.insert(w.strip_prefix("__core_").unwrap_or(w));
-    }
 }
 
 fn bucket(first: u8, len: usize) -> usize {
@@ -3610,10 +3571,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     if need.contains("__exr_seq_eq") && owner(h as usize).is_none_or(|o| need.contains(o)) {
                         chosen[i] = true;
                         changed = true;
-                        add_idents(&mut need, it.idents);
+                        need.extend(it.dependencies.iter().copied());
                         if !chosen[h as usize] {
                             chosen[h as usize] = true;
-                            add_idents(&mut need, all[h as usize].0.idents);
+                            need.extend(all[h as usize].0.dependencies.iter().copied());
                         }
                     }
                     continue;
@@ -3686,7 +3647,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 let declaration_only = btree_len_only && !need.contains("size_hint")
                     && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
                         if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
-                add_idents(&mut need, it.idents);
+                need.extend(it.dependencies.iter().copied());
                 if declaration_only {
                     need.remove("size_hint");
                 }
@@ -3694,7 +3655,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     if !chosen[h as usize] {
                         chosen[h as usize] = true;
                         let hit = &all[h as usize].0;
-                        add_idents(&mut need, hit.idents);
+                        need.extend(hit.dependencies.iter().copied());
                     }
                 }
             }

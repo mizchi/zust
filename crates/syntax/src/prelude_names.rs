@@ -1,0 +1,24 @@
+/// When these names appear, the program is taken to use Iterator
+pub(crate) const ITER_NAMES: &[&str] = &[
+    "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",
+    "fold", "for_each", "any", "all", "find", "position", "rposition", "partition", "cycle", "nth", "zip", "chain", "take", "skip",
+    "take_while", "copied", "cloned", "into_iter", "flat_map", "flatten", "step_by", "peekable", "skip_while", "scan",
+    "inspect", "find_map", "unzip",
+];
+
+/// Whether the identifier src[a..b] is at a method call (`.name(` / `.name::<`), not a field (`.next`)
+pub(crate) fn method_call_at(src: &[u8], a: usize, b: usize) -> bool {
+    if a > 0 && src[a - 1] == b'.' && b < src.len() && (src[b] == b'(' || src[b] == b':') {
+        return true;
+    }
+    // (macro expansions put spaces between the tokens: `p1 . zip (p2)`)
+    let mut i = a;
+    while i > 0 && src[i - 1] == b' ' {
+        i -= 1;
+    }
+    let mut j = b;
+    while j < src.len() && src[j] == b' ' {
+        j += 1;
+    }
+    (i < a || j > b) && i > 0 && src[i - 1] == b'.' && (i < 2 || src[i - 2] != b'.') && j < src.len() && (src[j] == b'(' || src[j] == b':')
+}
