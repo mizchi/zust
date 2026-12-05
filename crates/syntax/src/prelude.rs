@@ -2206,6 +2206,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("format_args") {
         need.insert("__exr_fmt_arguments");
     }
+    if need.contains("Write") && (need.contains("write") || need.contains("writeln") || need.contains("write_fmt")) {
+        need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
+    }
     if need.contains("into_vec") {
         need.extend(["__exr_box_slice_into_vec", "Vec"]);
     }
