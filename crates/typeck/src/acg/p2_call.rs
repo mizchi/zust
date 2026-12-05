@@ -2730,6 +2730,8 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (where the receiver's sources start in the frame: recv_apart takes them out)
+        let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |f| f.len()));
         let mut p = if recv_is_place {
             self.place(recv)?
         } else {
@@ -3637,7 +3639,23 @@ impl Cx<'_> {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
         let call_pos = if defer_unsafe { msp.start } else { SP };
+        // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
+        // the call, not in the result)
+        let apart_t0 = self.bk.call_temps.len();
+        let apart = self.bk_on()
+            && !via_deref
+            && !matches!(recv_ty, Ty::Ref(..))
+            && self.bk.frames.len() == recv_mark.0
+            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+            && self.recv_apart(id, recv_ty);
+        if apart {
+            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+            self.bk_call_temp_all(&srcs);
+        }
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
+        if apart {
+            self.bk_call_temps_end(apart_t0);
+        }
         self.peek_ret = peek0;
         // (the prelude's AsRef / AsMut / Borrow / BorrowMut are declared by name only, `fn as_ref(&self) -> &Self`: of a
         // placeholder whose bound writes the target, `L: AsRef<Target>`, the result is a `&Target`, as std's (either's
@@ -8238,9 +8256,13 @@ impl Cx<'_> {
     }
 
     /// System V x86-64: how a struct of at most 16 bytes goes in registers (one scalar per eightbyte: SSE when every
-    /// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped)
+    /// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped). On AArch64, AAPCS64's
+    /// (c_classes_a64)
     fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
         let (size, _) = self.prog.size_align(t);
+        if self.prog.aarch64 {
+            return self.c_classes_a64(t, size);
+        }
         if size > 16 {
             return None;
         }
@@ -8260,6 +8282,34 @@ impl Cx<'_> {
         )
     }
 
+    /// AAPCS64: a homogeneous floating-point aggregate (one to four floats of one type) goes in that many FP
+    /// registers, one member each; another struct of at most 16 bytes in one or two general registers, whatever its
+    /// members are. None: in memory (larger: passed by a pointer to a copy, returned through x8, which c_call does
+    /// not do)
+    fn c_classes_a64(&self, t: Ty, size: u32) -> Option<Vec<Type>> {
+        let mut leaves = vec![];
+        self.c_leaves(t, 0, &mut leaves)?;
+        // (a union's members share an address: one float there is one member of an HFA)
+        leaves.sort_by_key(|l| l.0);
+        leaves.dedup();
+        let width = leaves.first().map_or(0, |l| l.2);
+        let hfa = (1..=4).contains(&leaves.len())
+            && leaves.iter().enumerate().all(|(k, l)| l.1 && l.2 == width && l.0 == k as u32 * width)
+            && size == width * leaves.len() as u32;
+        if hfa {
+            return Some(vec![if width == 4 { types::F32 } else { types::F64 }; leaves.len()]);
+        }
+        if size > 16 {
+            return None;
+        }
+        Some(vec![types::I64; size.div_ceil(8) as usize])
+    }
+
+    /// Where the k-th register of a struct's c_classes is in it: its eightbyte, or an AAPCS64 HFA's k-th float
+    fn c_class_off(&self, k: usize, ct: Type) -> i32 {
+        if self.prog.aarch64 && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
+    }
+
     /// A call of a foreign fn with structs by value: a struct of at most 16 bytes is passed as its eightbytes and
     /// returned in rax / rdx / xmm0 / xmm1; a larger return comes through the hidden pointer (our sret, as in C)
     fn c_call(&mut self, target: u32, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
@@ -8270,6 +8320,10 @@ impl Cx<'_> {
                 let p = it.next().unwrap();
                 match self.c_classes(sig.ret) {
                     Some(c) => Some(c),
+                    // (AAPCS64 passes the result's address in x8, not as the first argument)
+                    None if self.prog.aarch64 => {
+                        return err(span, "returning a struct of more than 16 bytes from an extern fn is not supported on aarch64");
+                    }
                     None => {
                         args.push(p);
                         None
@@ -8278,13 +8332,24 @@ impl Cx<'_> {
             }
             None => None,
         };
-        let pair = Ty::Array(intern(Ty::U64), 2);
+        // (the registers' bytes: 16, or 32 for AAPCS64's HFA of four doubles)
+        let pair = Ty::Array(intern(Ty::U64), if self.prog.aarch64 { 4 } else { 2 });
+        // (the argument registers taken so far, general and FP: a struct goes whole in registers or whole on the
+        // stack, which the struct's scalars, each a Cranelift argument, would not do)
+        let (gprs, fprs) = if self.prog.aarch64 { (8, 8) } else { (6, 8) };
+        let (mut ngrn, mut nsrn) = (args.len(), 0);
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
                 continue;
             }
             let v = it.next().unwrap();
             if !pt.is_agg() {
+                match clif_ty(pt) {
+                    Some(t) if t.is_float() => nsrn += 1,
+                    // (AAPCS64 starts an i128 at an even register)
+                    Some(types::I128) => ngrn = if self.prog.aarch64 { ngrn.next_multiple_of(2) } else { ngrn } + 2,
+                    _ => ngrn += 1,
+                }
                 args.push(v);
                 continue;
             }
@@ -8294,10 +8359,19 @@ impl Cx<'_> {
             if cls.is_empty() {
                 continue;
             }
+            // (scalars past the registers go on the stack alone: a struct is refused only for the kind it needs)
+            let floats = cls.iter().filter(|c| c.is_float()).count();
+            let ints = cls.len() - floats;
+            if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
+                return err(span, "passing a struct by value to an extern fn after the argument registers are used up is not supported (it would go on the stack)");
+            }
+            ngrn += ints;
+            nsrn += floats;
             let tmp = self.temp(pair);
             self.copy(tmp, v, pt);
             for (k, &ct) in cls.iter().enumerate() {
-                args.push(self.b.ins().load(ct, mf(), tmp, 8 * k as i32));
+                let off = self.c_class_off(k, ct);
+                args.push(self.b.ins().load(ct, mf(), tmp, off));
             }
         }
         // (a variadic fn's arguments past its named ones, in their order: scalars, as E0617 leaves them)
@@ -8319,8 +8393,9 @@ impl Cx<'_> {
             let rs: Vec<Value> = self.b.inst_results(call).to_vec();
             if !c.is_empty() {
                 let tmp = self.temp(pair);
-                for (k, r) in rs.into_iter().enumerate() {
-                    self.b.ins().store(mf(), r, tmp, 8 * k as i32);
+                for (k, (r, &ct)) in rs.into_iter().zip(c.iter()).enumerate() {
+                    let off = self.c_class_off(k, ct);
+                    self.b.ins().store(mf(), r, tmp, off);
                 }
                 self.copy(a, tmp, sig.ret);
             }
@@ -9882,6 +9957,55 @@ impl Cx<'_> {
             && plain(*bret)
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+}
+
+impl Cx<'_> {
+    /// A `self` taken by value whose regions the signature keeps apart from the result's: none of the lifetimes
+    /// its type names is one of the result's (or outlives one of them), and every type parameter both name is
+    /// given a type here (recv_ty) that holds no reference. What the receiver holds then cannot reach the result
+    /// (anyhow's `Mut::extend<'b>(self) -> Mut<'b, T>`, whose result is of a lifetime of its own)
+    pub(crate) fn recv_apart(&mut self, id: u32, recv_ty: Ty) -> bool {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if !sig.has_self || matches!(sig.params.first(), Some(Ty::Ref(..)) | None) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+            return false;
+        }
+        let Some(rs) = sig.regions.as_deref() else { return false };
+        let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
+        if rs.slots.len() != sig.params.len() + 1 {
+            return false;
+        }
+        // (only regions written by name or 'static: an elided or unknown one follows other rules)
+        let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
+        if !named(p0) || !named(ret) {
+            return false;
+        }
+        let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(a, b) in &rs.outlives {
+                if a < crate::types::R_STATIC && reach.contains(&b) && !reach.contains(&a) {
+                    reach.push(a);
+                    changed = true;
+                }
+            }
+        }
+        if p0.iter().any(|c| reach.contains(c)) {
+            return false;
+        }
+        let (pt, rt) = (sig.params[0], sig.ret);
+        let n = sig.generics.len().min(64);
+        let shared: Vec<u8> = (0..n as u8).filter(|&k| names_param(prog, pt, k, 0) && names_param(prog, rt, k, 0)).collect();
+        if shared.is_empty() {
+            return true;
+        }
+        let mut sol = vec![None; n];
+        if !prog.match_ty(pt, recv_ty, &mut sol) {
+            return false;
+        }
+        shared.iter().all(|&k| sol.get(k as usize).copied().flatten().is_some_and(|t| !prog.has_param(t) && !self.bk_ty(t).1))
     }
 }
 

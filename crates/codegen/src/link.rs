@@ -141,3 +141,36 @@ pub fn link_many(requested: Option<&str>, objs: &[&Path], out: &Path) -> Result<
     }
     Ok(linker.file_name().unwrap().to_string_lossy().into_owned())
 }
+
+/// The C compiler driver that links for target triple, when it is not the host's: `ZUSTC_CC_<ARCH>` (e.g.
+/// ZUSTC_CC_AARCH64), else `<arch>-linux-gnu-gcc`. None for the host's own architecture (`link_many`'s path)
+pub fn cross_cc(arch: &str) -> Option<String> {
+    if arch == std::env::consts::ARCH {
+        return None;
+    }
+    let var = format!("ZUSTC_CC_{}", arch.to_ascii_uppercase());
+    Some(std::env::var(var).unwrap_or_else(|_| format!("{arch}-linux-gnu-gcc")))
+}
+
+/// link_many for another architecture: its C compiler driver links, with the same flags (no saved link line: a
+/// cross build is not the edit loop the direct linker call is for). `requested` is passed as `-fuse-ld=`
+pub fn link_many_with(cc: &str, requested: Option<&str>, objs: &[&Path], out: &Path) -> Result<String, String> {
+    let mut c = Command::new(cc);
+    // (ZUSTC_NO_STRIP keeps the symbols, as link_many does)
+    let keep = std::env::var_os("ZUSTC_NO_STRIP").is_some();
+    c.args(objs).arg("-o").arg(out).args(DRIVER_FLAGS.iter().filter(|f| !(keep && **f == "-s")));
+    if let Some(l) = requested {
+        // (the driver takes a linker by its -fuse-ld name, not its executable's: ld.lld is lld)
+        let name = std::path::Path::new(l).file_name().and_then(|n| n.to_str()).unwrap_or(l);
+        let sel = match name.strip_prefix("ld.").unwrap_or(name) {
+            s @ ("bfd" | "gold" | "lld" | "mold" | "wild") => s,
+            _ => return Err(format!("the linker `{l}` cannot be selected through {cc} (-fuse-ld takes bfd, gold, lld, mold or wild)")),
+        };
+        c.arg(format!("-fuse-ld={sel}"));
+    }
+    let st = c.status().map_err(|e| format!("failed to run {cc}: {e}"))?;
+    if !st.success() {
+        return Err(format!("{cc} failed: {st}"));
+    }
+    Ok(cc.to_string())
+}

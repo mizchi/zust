@@ -8,7 +8,7 @@ share. The LSP uses core with the feature `build` (the workspace check) and zago
 | crate | Contents | Depends on |
 |---|---|---|
 | `crates/base` (`zust-base`) | fxhash (FxMap / FxSet), key (cache keys), prof (time per stage) | none |
-| `crates/syntax` (`zust-syntax`) | front (the flow preprocessing → splitting into items (diff) → attaching the prelude, plus FrontMemo, the memory kept across edits) / lexer / parse (own syntax tree) / cfg / macros / ctors / prep (preprocessing diff) / srcmap / stub / target (the target: its cfg values, its part of cache keys) / types (item summary types), types_enc / enc (serialization) / ast_types / ast_closure / ast_summary (item summaries) / prelude (selection and prelude_lib.rs.in, build.rs) | base, proc-macro2 |
+| `crates/syntax` (`zust-syntax`) | front (the flow preprocessing → splitting into items (diff) → attaching the prelude, plus FrontMemo, the memory kept across edits) / lexer / parse (own syntax tree) / cfg / macros / ctors / prep (preprocessing diff) / srcmap / stub / target (the target: x86-64 Linux, AArch64 Linux, wasm32; its cfg values, its part of cache keys) / types (item summary types), types_enc / enc (serialization) / ast_types / ast_closure / ast_summary (item summaries) / prelude (selection and prelude_lib.rs.in, build.rs) | base, proc-macro2 |
 | `crates/sema` (`zust-sema`) | program (tables of names, types, traits and impls; instances) / solver / ast_infer (type inference) / ast_consteval | syntax |
 | `crates/ir` (`zust-ir`) | Types for the instruction sequence (Type / Value / Block / Op …), and Recorder, which only records instructions (it remembers the types of values) | none |
 | `crates/typeck` (`zust-typeck`) | acg (records the syntax tree as an instruction sequence; type checking errors come out here) / build_cache (Blob serialization) | sema, ir, proc-macro2 |
@@ -113,7 +113,7 @@ src.rs ──srcmap (mod x; files)──▶ macros (macro_rules!) ──▶ flat
   - It is copied at let, assignment, argument passing and return (the size is known statically, so it expands to load/store).
   - Arguments: the caller copies into a temporary area and passes its address.
   - Return values: the caller passes the address of an area it allocated as a hidden first argument (sret).
-  - Structs cannot be passed by value to or from extern "C" functions (it is an error).
+  - With an extern "C" function, a struct goes by value as the target's C ABI puts it in registers (`Cx::c_call` in `crates/typeck/src/acg/p2_call.rs`): on x86-64, SysV's classes of a struct of up to 16 bytes; on AArch64, AAPCS64's (a homogeneous aggregate of up to four floats or doubles, one per FP register; another struct of up to 16 bytes in general registers). A larger argument is an error; a larger result comes through the hidden pointer on x86-64 and is an error on AArch64 (AAPCS64 passes its address in x8).
 - **Fat pointers** (`&[T]`, `&str`, `&dyn Trait`, `Box<[T]>`, `Box<dyn Trait>`, raw pointers to them, `&` to a struct with an unsized tail): two words, (data pointer, length or vtable address).
   - Inside codegen, a fat pointer is held like a struct: in memory, as the address of its 16-byte pair.
   - At the machine level they are passed and returned in their two words, like rustc: a parameter takes two registers, and a fat result is returned in two registers, not through sret.

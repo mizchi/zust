@@ -864,6 +864,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
+    /// The target is AArch64 Linux: C calls follow AAPCS64 (structs by value: acg's c_classes)
+    pub aarch64: bool,
     item_editions: Vec<u16>,
     alias_editions: FxMap<String, u16>,
     /// The source writes a lifetime in a path's generic arguments (regions::src_path_lts)
@@ -2281,6 +2283,7 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
+            aarch64: false,
             item_editions,
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,

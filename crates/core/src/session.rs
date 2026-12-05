@@ -90,6 +90,8 @@ pub struct Analysis {
     pub cl: Option<Backend>,
     /// The backend and target salt shared by all function cache keys in this analysis.
     backend_id: u8,
+    /// The target the object is written for (its machine and relocation types)
+    pub target: crate::target::Target,
     /// prelude の先頭の行 (結合したソースの行)
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
@@ -858,6 +860,16 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Links objs into the executable out: the host's linker, or for another architecture its C compiler driver
+    /// (crate::link::cross_cc)
+    #[cfg(feature = "build")]
+    pub fn link(&self, objs: &[&std::path::Path], out: &std::path::Path) -> Result<String, String> {
+        match crate::link::cross_cc(self.target.arch()) {
+            Some(cc) => crate::link::link_many_with(&cc, self.linker.as_deref(), objs, out),
+            None => crate::link::link_many(self.linker.as_deref(), objs, out),
+        }
+    }
+
     /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
     /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
     pub fn backend_id(&self) -> u8 {
@@ -2724,6 +2736,13 @@ impl Session {
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
+        // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
+        prog.aarch64 = self.opts.target.is_aarch64();
+        if prog.aarch64 {
+            if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
+                prog.consts[ci as usize].expr = "true".to_string();
+            }
+        }
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.deny_unused_alloc = deny_unused_alloc;
         // (not where an item or a statement may allow it: any `allow` / `warn` / `expect` of unused_mut, unused or
@@ -3742,7 +3761,7 @@ impl Session {
                 }
             }
         }
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);

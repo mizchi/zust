@@ -3678,7 +3678,9 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             while q < end {
                 if is_sym(q, b'{') {
                     let after_op = toks[q - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[q - 1].1]);
-                    if q != from && pending == 0 && !after_op { break; }
+                    let labeled = q >= from + 2 && is_sym(q - 1, b':') && toks[q - 2].0 == 0
+                        && (s[..toks[q - 2].1].ends_with(b"'") || s[..toks[q - 2].1].ends_with(b"'r#"));
+                    if q != from && pending == 0 && !after_op && !labeled { break; }
                     pending = pending.saturating_sub(1);
                 } else if is_sym(q, b';') || is_sym(q, b'}') {
                     break;
@@ -3730,6 +3732,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let b = body_start(pe + 1);
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
+            let mut loop_bindings = vec![];
             for q in pattern_names(p + 1, pe, &parameter_binding) {
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
@@ -3799,7 +3802,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if body < be && is_sym(body, b'{') && close[body] != usize::MAX {
                         for j in names {
                             bound.push((tok(j), j, j));
-                            bound.push((tok(j), body + 1, close[body]));
+                            loop_bindings.push((tok(j), body, close[body]));
                         }
                     }
                 } else if is_sym(q, b'|') && !is_sym(q + 1, b'|') && closure_opens(q) {
@@ -3848,7 +3851,6 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             let inherited_types = has_generic_aliases && local_tok[k + 2..be].contains(&NS_TYPE);
             if !bound.is_empty() || inherited_types {
-                let is_bound = |q: usize| bound.iter().any(|&(nm, from, until)| nm == tok(q) && q >= from && q <= until);
                 // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
                 //  not the parameter)
                 let type_only = |q: usize| {
@@ -3888,6 +3890,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 // (and the items in the body, `fn inner(x: N)`, `struct W(N);`, `impl`, `use`, ..: they never see the
                 // fn's locals, so none of its bindings holds in them; their own fns are read on their own)
                 let mut in_item = vec![false; be - b.min(be) + 1];
+                let mut value_items = vec![];
                 let item_at = |q: usize| -> Option<bool> {
                     // (Some(true): the item ends at its `;` only (its `{ .. }` is a value in it); Some(false): at a `;` or
                     // its `{ .. }` body)
@@ -3910,6 +3913,30 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 let mut q = b + 1;
                 while body && q < be {
                     if let Some(semi_only) = item_at(q) {
+                        if !loop_bindings.is_empty() {
+                            let mut head = q;
+                            if is_id(head, b"const") && (is_id(head + 1, b"fn") || is_id(head + 1, b"unsafe")) {
+                                head += 1;
+                                if is_id(head, b"unsafe") { head += 1; }
+                            }
+                            let name = if is_id(head, b"static") && is_id(head + 1, b"mut") { head + 2 } else { head + 1 };
+                            let value_item = matches!(tok(head), b"fn" | b"const" | b"static")
+                                || is_id(head, b"struct") && (is_sym(name + 1, b';') || is_sym(name + 1, b'('));
+                            if value_item && name < be && loop_bindings.iter().any(|&(n, _, _)| n == tok(name)) {
+                                // Items are visible throughout their block, even before their declaration.
+                                let (mut open, mut depth) = (head, 0usize);
+                                while open > b {
+                                    open -= 1;
+                                    if is_sym(open, b'}') {
+                                        depth += 1;
+                                    } else if is_sym(open, b'{') {
+                                        if depth == 0 { break; }
+                                        depth -= 1;
+                                    }
+                                }
+                                value_items.push((tok(name), open, close[open]));
+                            }
+                        }
                         let mut j = q + 1;
                         while j < be && !is_sym(j, b';') {
                             if is_sym(j, b'{') && close[j] != usize::MAX {
@@ -3961,7 +3988,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             }
                             mark_type(&mut type_ctx, k, c0 + 1, j.min(be));
                         }
-                    } else if (!generic_names.is_empty() || inherited_types) && is_id(q, b"as") {
+                    } else if (!loop_bindings.is_empty() || !generic_names.is_empty() || inherited_types) && is_id(q, b"as") {
                         // The cast consumes a type, including pointer prefixes and generic arguments.
                         // Leave the next binary operand in its value context.
                         let first = q + 1;
@@ -4070,6 +4097,14 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 }
                 let in_type_ctx = |q: usize| type_ctx[q - k];
                 let in_item = |q: usize| q > b && q - b < in_item.len() && in_item[q - b];
+                let is_bound = |q: usize| {
+                    let name = tok(q);
+                    bound.iter().any(|&(n, from, until)| n == name && from <= q && q <= until)
+                        || loop_bindings.iter().any(|&(n, from, until)| {
+                            n == name && from < q && q < until
+                                && !value_items.iter().any(|&(n, open, close)| n == name && from <= open && open < q && q < close)
+                        })
+                };
                 for q in k + 2..be {
                     if in_item(q) {
                         continue;
@@ -5842,6 +5877,16 @@ fn unaliased_future_type_imports_keep_their_module() {
     let source = "use std::future::{Ready as R, Future}; type Output = <R<u8> as Future>::Output;";
     let renamed = rename_module_collisions(source).unwrap();
     assert!(renamed.contains("<::std::future::Ready<u8> as Future>::Output"), "{renamed}");
+}
+
+#[cfg(test)]
+#[test]
+fn parenthesized_loop_binding_in_const_closure_keeps_its_name() {
+    let source = "mod m { struct Name { n: u8 } const F: fn() -> u8 = || { \
+                  for (Name) in [7u8] { return Name; } 0 }; } mod n { struct Name { n: u8 } }";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("struct m__Name"), "{renamed}");
+    assert!(renamed.contains("for (Name) in [7u8] { return Name; }"), "{renamed}");
 }
 
 #[cfg(test)]
@@ -8001,7 +8046,20 @@ fn rename_module_collisions_pass(
                     }
                 }
                 if q == 0 || !is_sym(q, b'(') { return false; }
-                matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
+                match tok(q - 1) {
+                    b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" => true,
+                    // A loop outside a named function, such as in a const's
+                    // closure, has no local binding mask from this pass.
+                    b"for" => {
+                        let mut depth = 1;
+                        let end = (q + 1..toks.len()).find(|&i| {
+                            depth += i32::from(is_sym(i, b'(')) - i32::from(is_sym(i, b')'));
+                            depth == 0
+                        });
+                        end.is_none_or(|i| !is_id(i + 1, b"in") && !is_sym(i + 1, b'|'))
+                    }
+                    _ => false,
+                }
             };
             //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
             //  are `T: ..`)

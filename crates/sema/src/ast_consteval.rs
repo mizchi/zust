@@ -26,9 +26,31 @@ pub struct StaticVtable {
     pub function_item: bool,
 }
 
+thread_local! {
+    /// The instances of generic fns the paths of a promoted value name (by the path expression's address): set by
+    /// the lowering of a generic fn's body, which knows the type arguments (`&Vtable { drop: object_drop::<E> }`)
+    static FN_INSTANCES: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Evaluates e (eval) with the instances of the generic fns its paths name (FN_INSTANCES)
+pub fn eval_with_instances(prog: &Program, e: &Expr, ty: Ty, instances: Vec<(usize, u32)>) -> R<DataVal> {
+    FN_INSTANCES.with(|f| *f.borrow_mut() = instances);
+    let r = eval(prog, e, ty);
+    FN_INSTANCES.with(|f| f.borrow_mut().clear());
+    r
+}
+
 /// The function a constant of a fn pointer type names (`f` / `f as fn(..)` / `m::f`): a non-generic function with a
 /// body, possibly named through another constant.
 pub fn fn_of(prog: &Program, e: &Expr) -> Option<u32> {
+    let mut stripped = e;
+    while let Expr::Paren(x) | Expr::Cast(x, _) = stripped {
+        stripped = x;
+    }
+    let addr = stripped as *const Expr as usize;
+    if let Some(id) = FN_INSTANCES.with(|f| f.borrow().iter().find(|x| x.0 == addr).map(|x| x.1)) {
+        return Some(id);
+    }
     let mut expr = e;
     let mut initializer;
     for _ in 0..=64 {
