@@ -7888,6 +7888,78 @@ fn rename_module_collisions_pass(
             } else {
                 in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
             };
+            // (a value's place, a call's argument or an operand, names no type-only item: tokio's `load(Acquire)` with
+            //  `use std::sync::atomic::Ordering::*;` beside its `struct Acquire<'a> { .. }` is the glob's variant, which
+            //  the scope's names do not hold, so the name stays as it is written)
+            //  (not a type alias's right side, `type Target = TimerShared;`: a type)
+            let alias_rhs = || {
+                let mut q = k;
+                while q > 0 && !(is_sym(q - 1, b';') || is_sym(q - 1, b'{') || is_sym(q - 1, b'}')) {
+                    q -= 1;
+                }
+                if is_id(q, b"pub") {
+                    q += 1;
+                    if q < k && is_sym(q, b'(') {
+                        while q < k && !is_sym(q, b')') {
+                            q += 1;
+                        }
+                        q += 1;
+                    }
+                }
+                is_id(q, b"type")
+            };
+            //  (nor a parenthesized type or a fn pointer's parameter, `&mut (TimerShared)` / `fn(Acquire)`: the `(` after
+            //  `mut` / `fn` / `dyn` / `impl` opens no call)
+            let type_paren = || {
+                let (mut q, mut d) = (k, 0i32);
+                while q > 0 {
+                    q -= 1;
+                    if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+                        d += 1;
+                    } else if is_sym(q, b'(') || is_sym(q, b'[') || is_sym(q, b'{') {
+                        if d == 0 {
+                            break;
+                        }
+                        d -= 1;
+                    }
+                }
+                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
+            };
+            //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
+            //  are `T: ..`)
+            let generic_default = || {
+                // (a lone `=`, not a comparison's or a compound assignment's, `order == Acquire`)
+                if !is_sym(k - 1, b'=') || (k >= 2 && toks[k - 2].0 == 1 && toks[k - 2].2 == toks[k - 1].1 && b"=!<>+-*/%&|^".contains(&s[toks[k - 2].1])) {
+                    return false;
+                }
+                let (mut q, mut d) = (k - 1, 0i32);
+                while q > 0 {
+                    q -= 1;
+                    if is_sym(q, b'>') || is_sym(q, b')') || is_sym(q, b']') {
+                        d += 1;
+                    } else if is_sym(q, b'(') || is_sym(q, b'[') || (is_sym(q, b'<') && d > 0) {
+                        if d == 0 {
+                            return false;
+                        }
+                        d -= 1;
+                    } else if d == 0 && (is_sym(q, b'<') || is_sym(q, b',')) {
+                        // (`T:` with one colon, not a path's `u8::`, and a `<` after a name, `<T: Sized = ..>` of a
+                        //  struct / fn / impl, not a comparison's `0 < u8::MAX`)
+                        let one_colon = !(q + 3 < k && is_sym(q + 3, b':') && toks[q + 3].1 == toks[q + 2].2);
+                        let list = !is_sym(q, b'<') || (q >= 1 && toks[q - 1].0 == 0);
+                        return q + 2 < k && toks[q + 1].0 == 0 && is_sym(q + 2, b':') && one_colon && list;
+                    } else if is_sym(q, b';') || is_sym(q, b'{') || is_sym(q, b'}') {
+                        return false;
+                    }
+                }
+                false
+            };
+            let nn = nn.filter(|_| {
+                leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg())
+                    || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
+                    || alias_rhs() || type_paren() || generic_default()
+            });
             // These future types always need a type argument and have no publicly accessible value constructor.
             let nn = nn.filter(|name| {
                 !is_standard_future_type(name)

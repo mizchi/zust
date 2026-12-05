@@ -100,12 +100,19 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
-    /// The key type K of `r`, a prelude `HashMap<K, _>` (through references) whose K is a program's type with an
-    /// `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q (#304)
-    fn borrow_key_fns(&self, r: &Expr) -> Option<(Ty, Vec<(u32, Ty)>)> {
+    /// The key type K of `r`, a prelude `HashMap<K, _>` / `BTreeMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
+    /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
+    /// (#304). Only where m is a lookup of that collection: a map's `get` / `get_mut` / `contains_key` / `remove`, a
+    /// set's `contains` / `remove`
+    fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
         let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
         let base = self.prog.base_of(ms);
-        if self.prog.structs[base as usize].name != "HashMap" || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
+        let lookup = match self.prog.structs[base as usize].name.as_str() {
+            "HashMap" | "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
+            _ => false,
+        };
+        if !lookup || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
             return None;
         }
         let kt @ Ty::Struct(ks) = *self.prog.structs[ms as usize].args.first()? else { return None };
@@ -192,14 +199,15 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
+        // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
+        // BTreeMap, HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
         // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
         // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
         // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
-                if let Some((kt, fs)) = self.borrow_key_fns(r) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+                if let Some((kt, fs)) = self.borrow_key_fns(r, m) {
                     // (a place through an index is taken before the argument, as the receiver is: a reference the
                     // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
                     // into the slot does not change the map searched); a map in the place is borrowed (`&maps[0]`: an
@@ -207,7 +215,7 @@ impl Cx<'_> {
                     // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
                     // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let mutable = m == "get_mut";
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
@@ -240,6 +248,23 @@ impl Cx<'_> {
                             }
                             // (`get_mut` through a `&` the place holds: rejected by the call, as written)
                             Some(_) => r.clone(),
+                        }
+                    } else if let Some(Ty::Ref(rm, _)) = self.peek(r).filter(|_| {
+                        // (a reference the place holds, with an argument that may assign it, `r.remove({ r = &mut
+                        // b; &k })`: reborrowed first, as Rust takes the receiver before the argument)
+                        let x = if let Expr::Ref(_, i) = &a[0] { &**i } else { &a[0] };
+                        !(matches!(x, Expr::Lit(..)) || self.pure_place(x))
+                    }) {
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        if mutable && !rm {
+                            r.clone()
+                        } else {
+                            let re: &Expr = self.keep_expr(Expr::Ref(mutable, Box::new(Expr::Unary("*".into(), r.clone(), *sp))));
+                            let (rv, rt) = self.expr(re, None)?;
+                            let Some(rv) = rv else { return Ok((None, Ty::Never)) };
+                            let rn = format!("__bk_recv{}", self.keep.len());
+                            self.bind(rn.clone(), rt, Some(rv));
+                            Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
                         }
                     } else {
                         r.clone()
@@ -577,6 +602,23 @@ impl Cx<'_> {
             return Ok(Some((Some(self.b.ins().bxor_imm_u(v, 1)), Ty::Bool)));
         }
         Ok(Some((v, t)))
+    }
+
+    /// The type a struct's Deref impl reaches, of this instance (`W<Vec<u8>>` with `impl<T> Deref for W<T> { type
+    /// Target = T; }`: `Vec<u8>`), when it is known
+    pub(crate) fn deref_target(&self, sid: u32) -> Option<Ty> {
+        let did = self.prog.method(sid, "deref")?;
+        let sig = &self.prog.sigs[did as usize];
+        let Ty::Ref(_, t) = sig.ret else { return None };
+        if !self.prog.has_param(*t) {
+            return Some(*t);
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        if !self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol) {
+            return None;
+        }
+        let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+        Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
     }
 
     /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
@@ -7698,8 +7740,19 @@ impl Cx<'_> {
             }
             // (`&Box<T>` も `&T` に)
             while let (Ty::Ref(_, _), Ty::Ref(m, inner @ (Ty::Ref(..) | Ty::Box(_))), Some(val)) = (want, t, v) {
-                if t == want || self.prog.has_param(want) {
+                if t == want {
                     break;
+                }
+                // (a parameter of type parameters not known yet, `&Vec<T>` for a `&Box<Vec<u8>>`: a step only where the
+                //  argument does not fit as it is and the type it reaches does)
+                if self.prog.has_param(want) {
+                    let next = match inner {
+                        Ty::Box(x) => Ty::Ref(m, x),
+                        i => *i,
+                    };
+                    if !matches!(inner, Ty::Box(_)) || self.prog.match_ty(pt, t, &mut sol.clone()) || !self.prog.match_ty(pt, next, &mut sol.clone()) {
+                        break;
+                    }
                 }
                 // fat な参照 (`&str` / `&[T]`) はメモリ上の 16 byte のアドレスが値なのでそのまま
                 v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
@@ -7725,6 +7778,28 @@ impl Cx<'_> {
                                 v = Some(r);
                                 t = Ty::Ref(false, intern(u));
                             }
+                        }
+                    }
+                } else if self.prog.has_param(want) && self.prog.has_deref(*sid) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
+                    // (the same through any type's Deref impl, a user's `W<Vec<u8>>` for `&Vec<T>`, tokio's
+                    //  `ManuallyDrop<Arc<T>>` for `&Arc<Self>`: the first target in the chain that P fits)
+                    let (mut s0, mut target) = (*sid, None);
+                    for _ in 0..4 {
+                        let Some(u) = self.deref_target(s0) else { break };
+                        if self.prog.match_ty(*pi, u, &mut sol.clone()) {
+                            target = Some(u);
+                            break;
+                        }
+                        let Ty::Struct(s2) = u else { break };
+                        if !self.prog.has_deref(s2) {
+                            break;
+                        }
+                        s0 = s2;
+                    }
+                    if let Some(u) = target {
+                        if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
+                            v = Some(r);
+                            t = Ty::Ref(false, intern(u));
                         }
                     }
                 }

@@ -97,6 +97,11 @@ fn split_diff(old: &str, items: &[SrcItem], new: &str) -> Option<Vec<SrcItem>> {
         return None;
     }
     let mid = &new[a..b_new];
+    // (a doc comment before `a` documents what the middle starts with: an item, unless the edit left `}` / `;` / `,`
+    // there (E0585), which the full split reports)
+    if a > 0 && mid.trim_start().starts_with(['}', ';', ',']) {
+        return None;
+    }
     let mut mids = lexer::split(mid).ok()?;
     // (after the items at the end of the middle: if there is anything that may have left a comment or string open, do not use it)
     let last_end = mids.last().map(|x| x.end).unwrap_or(0);
@@ -271,5 +276,16 @@ mod tests {
             }
         }
         assert!(checked > 20, "only {checked} programs selected prelude items");
+    }
+
+    /// An edit that leaves a doc comment before `;` (the item it documented replaced by `;`) is E0585 there too
+    #[test]
+    fn split_inc_doc_before_semicolon() {
+        let old = "fn a() {}\n\n/// doc\nconst C: u8 = 1;\nfn b() {}\n";
+        let new = "fn a() {}\n\n/// doc\n;\nfn b() {}\n";
+        let mut memo = None;
+        assert!(super::split_inc(old, &mut memo).is_ok());
+        assert!(crate::lexer::split(new).is_err());
+        assert!(super::split_inc(new, &mut memo).is_err());
     }
 }

@@ -878,6 +878,9 @@ pub struct Program {
     /// The names a `use` of the program's has a path through (`E` of `use E::*;` / `use m::E::{A, B};`): an enum of
     /// one of these names may have its variants in scope, so a binding of a variant's name may be the variant
     pub use_prefixes: Vec<String>,
+    /// What those `use`s name through each such prefix, unrenamed: (`E`, `A`) of `use E::A;`, (`E`, `*`) of
+    /// `use E::*;` (`use E::A as B;` names no `A`)
+    pub use_leaves: Vec<(String, String)>,
     /// The individual variants imported from lowercase enums and enums checked under explicit variant-binding lint levels: (the enum, the variant's name, or `*` for a
     /// glob): `use color::{red, green};` brings red and green, not color's other variants
     pub imported_variants: Vec<(String, String)>,
@@ -2286,6 +2289,7 @@ impl Program {
             deny_unused_mut: false,
             allow_overflowing_literals: false,
             use_prefixes: Vec::new(),
+            use_leaves: Vec::new(),
             imported_variants: vec![],
             fn_traits: false,
             const_trait_impl: false,
@@ -14520,15 +14524,29 @@ impl Program {
             // A variant brought in by `use Expr::*;` (it starts uppercase, and no other enum has the name)
             // (a struct of the same name wins: `TokenTree::Punct(Punct { .. })`)
             _ if n.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                // (but not a struct of the prelude with named fields (its iterator `Skip { .. }`), which a program
-                // never writes as a value: `use Ord::*;`'s unit variant `Skip` is the variant)
+                // (but not a struct with named fields, the prelude's iterator `Skip { .. }` or tokio's `struct
+                // Acquire<'a> { .. }`, which only names a type, never a value: `use Ord::*;`'s unit variant `Skip`,
+                // `use Ordering::*;`'s `Acquire`, is the variant)
                 let v = self.variant_names.get(n).copied().flatten();
                 let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
-                let prelude_named = |id: u32| {
+                let named = |id: u32| {
                     let sd = &self.structs[id as usize];
-                    !sd.fields.is_empty() && sd.fields[0].0 != "0" && self.struct_item.get(id as usize).is_some_and(|&ii| ii >= self.prelude_from)
+                    !sd.fields.is_empty() && sd.fields[0].0 != "0"
                 };
-                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && prelude_named(id))) {
+                // (only a variant a `use` brings in, `use E::*;` / `use E::Acquire;` (of a std enum, whose name in the
+                // prelude is its own, through any path), and no fn or constant of the program's of the name, which the
+                // glob does not shadow: `fn Acquire()` is the fn, and with only `use E::Other;`, `let Acquire = 7;`
+                // binds)
+                let imported = || {
+                    v.is_some_and(|(sid, _)| {
+                        let user = self.struct_item.get(sid as usize).is_some_and(|&ii| ii < self.prelude_from);
+                        let en = &self.structs[sid as usize].name;
+                        self.use_leaves.iter().any(|(o, m)| (!user || o == en) && (m == "*" || m == n))
+                    })
+                };
+                let value_free = || !self.index.contains_key(n) && !self.const_index.contains_key(n);
+                let variant_wins = |id: u32| unit && named(id) && value_free() && imported();
+                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !variant_wins(id)) {
                     return None;
                 }
                 return v;

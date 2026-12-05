@@ -18345,6 +18345,15 @@ impl<K, V> HashMap<K, V> {
     pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
         self.__find_by_borrow(q, f).is_some()
     }
+    pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<V> {
+        let i = self.__find_by_borrow(q, f)?;
+        unsafe {
+            self.st.add(i).write(2);
+            __exr_drop_in_place(self.ks.add(i));
+        }
+        self.len -= 1;
+        unsafe { Some(self.vs.add(i).read()) }
+    }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         if self.len == 0 {
             return None;
@@ -18808,6 +18817,13 @@ impl<T> HashSet<T> {
     pub fn remove(&mut self, x: &T) -> bool {
         self.m.remove(x).is_some()
     }
+    // (a lookup through a program's `impl Borrow<Q> for T` (#304), as HashMap's)
+    pub fn __contains_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.m.__contains_key_by_borrow(q, f)
+    }
+    pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&mut self, q: &Q, f: F) -> bool {
+        self.m.__remove_by_borrow(q, f).is_some()
+    }
     pub fn len(&self) -> usize {
         self.m.len()
     }
@@ -19000,6 +19016,38 @@ impl<K, V> BTreeMap<K, V> {
         } else {
             None
         }
+    }
+    // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (#304): acg passes the
+    // impl's `borrow` as f. The keys are compared through it one by one, as HashMap's are)
+    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
+        let mut i = 0;
+        while i < self.ks.len {
+            if unsafe { f(&*self.ks.ptr.add(i)) == q } {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => Some(unsafe { &*self.vs.ptr.add(i) }),
+            None => None,
+        }
+    }
+    pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => Some(unsafe { &mut *self.vs.ptr.add(i) }),
+            None => None,
+        }
+    }
+    pub fn __contains_key_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.__find_by_borrow(q, f).is_some()
+    }
+    pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<V> {
+        let i = self.__find_by_borrow(q, f)?;
+        self.ks.remove(i);
+        Some(self.vs.remove(i))
     }
     pub fn len(&self) -> usize {
         self.ks.len
@@ -19553,6 +19601,29 @@ impl<T> BTreeSet<T> {
             self.v.remove(i);
         }
         found
+    }
+    // (a lookup through a program's `impl Borrow<Q> for T` (#304): the elements compared through it one by one)
+    fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
+        let mut i = 0;
+        while i < self.v.len {
+            if unsafe { f(&*self.v.ptr.add(i)) == q } {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn __contains_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> bool {
+        self.__find_by_borrow(q, f).is_some()
+    }
+    pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&mut self, q: &Q, f: F) -> bool {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => {
+                self.v.remove(i);
+                true
+            }
+            None => false,
+        }
     }
     pub fn len(&self) -> usize {
         self.v.len

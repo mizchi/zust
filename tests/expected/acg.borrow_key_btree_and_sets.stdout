@@ -1,0 +1,14 @@
+Some(2) false
+drop [1]
+Some(11)
+None 1
+drop [5]
+Some(5) None 0
+true false
+drop [7]
+true 0
+drop [4]
+true true
+false {Key([3])}
+drop [3]
+drop [2]

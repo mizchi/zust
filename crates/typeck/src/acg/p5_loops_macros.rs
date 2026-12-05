@@ -2982,6 +2982,20 @@ impl Cx<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid).is_some()
     }
 
+    /// variant_on for a record pattern's path (`P { .. }`): a struct pattern `Acquire { n }` on a value of `struct
+    /// Acquire { n: u8 }` beside a glob's unit variant `Acquire` is the struct's, whose name the variant only takes as
+    /// a value. (A bare `Acquire` pattern stays the variant, a mismatch on such a value)
+    pub(crate) fn variant_on_record(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
+        let (sid, vi) = self.variant_on(p, t)?;
+        if let (Ty::Struct(x), [seg]) = (t, &p.segs[..]) {
+            let own = self.prog.struct_index.get(&seg.name).is_some_and(|&id| id == self.prog.base_of(x) && !self.prog.structs[id as usize].is_enum);
+            if own && self.prog.structs[sid as usize].variants[vi].fields.is_empty() {
+                return None;
+            }
+        }
+        Some((sid, vi))
+    }
+
     /// Looks up the variant of a pattern's path, matched to the scrutinee's type t (an instance)
     pub(crate) fn variant_on(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
         // (a variant a fn's `use E::*` brings in over a type of that name the module imports, `PatternID { .. }` of
