@@ -4722,6 +4722,23 @@ impl Cx<'_> {
         }
         // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
         if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
+            // In a slice trait implementation, use its own method on `self` before the prelude's I/O fallback.
+            if self.user_code && self.explicit_trait.is_none()
+                && matches!(strip_paren(recv), Expr::Path(None, p) if ident_of(p) == Some("self"))
+                && let Some(trait_name) = self.prog.sigs.get(self.root as usize)
+                    .and_then(|sig| sig.impl_trait.as_deref()).and_then(|name| name.split('<').next())
+                && let Some(id) = self.trait_candidate_where(&format!("__slice::__ref_{method}"), trait_name.trim(), |id| {
+                    self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                        && self.prog.sigs[id as usize].params.first() == Some(&t)
+                })
+            {
+                let args = std::iter::once(recv).chain(margs).cloned().collect();
+                let call = Expr::Call(Box::new(path_expr(&self.prog.names[id as usize])), args);
+                let previous = self.keep_overload.replace(Some(id));
+                let result = self.expr(&call, expected);
+                self.keep_overload.set(previous);
+                return result.map(Some);
+            }
             for tr in ["Read", "BufRead"] {
                 if self.explicit_trait.as_ref().is_some_and(|(m, named)| m == method && named != tr) { continue; }
                 if let Some(call) = self.slice_io_ufcs(tr, method, recv, margs) {

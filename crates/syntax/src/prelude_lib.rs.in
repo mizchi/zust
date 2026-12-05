@@ -7362,7 +7362,7 @@ impl Read for &[u8] {
             *self = &[];
             return Err(IoError { code: -3, os: false, cx: 0 });
         }
-        (*self).read(buf)?;
+        <&[u8] as Read>::read(self, buf)?;
         Ok(())
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> {
