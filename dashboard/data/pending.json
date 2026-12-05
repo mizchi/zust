@@ -1,1 +1,1 @@
-[]
+[{"pr": 865, "title": "Reject cycles of directly awaited async functions", "head": "compat/direct-async-recursion", "base": "main", "draft": false, "commit": "a0067346", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
