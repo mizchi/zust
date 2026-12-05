@@ -15891,6 +15891,41 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
     __PollFn { f, _t: None }
 }
 
+// (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
+// where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
+// waits for that thread, yielding to it)
+pub fn __exr_await<F: Future>(mut f: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match Future::poll(unsafe { Pin::new_unchecked(&mut f) }, &mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => __core_yield_now(),
+        }
+    }
+}
+pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match F::poll(unsafe { Pin::new_unchecked(&mut *f) }, &mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => __core_yield_now(),
+        }
+    }
+}
+// (std's for an `Unpin` F; zustc has no Unpin, nothing moves a value behind the program's back)
+impl<F: Future + ?Sized> Future for &mut F {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(Pin::new(&mut **self.get_mut()), cx)
+    }
+}
+impl<'a, F: Future + ?Sized> Future for Pin<&'a mut F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(self.get_mut().as_mut(), cx)
+    }
+}
+
 impl<P> Pin<P> {
     pub fn new(pointer: P) -> Pin<P> {
         Pin { pointer }
@@ -15939,6 +15974,24 @@ impl<'a, T: ?Sized> Pin<&'a mut T> {
 impl<'a, T> Pin<&'a mut T> {
     pub fn set(&mut self, value: T) {
         *self.pointer = value;
+    }
+}
+// (std's `Option::as_pin_mut` / `as_pin_ref`, whose receiver is `self: Pin<&mut Self>`: here a pinned Option's
+//  own, which is how they are called, `self.project().timer.as_pin_mut()`)
+impl<'a, T> Pin<&'a mut Option<T>> {
+    pub fn as_pin_mut(self) -> Option<Pin<&'a mut T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
+    }
+}
+impl<'a, T> Pin<&'a Option<T>> {
+    pub fn as_pin_ref(self) -> Option<Pin<&'a T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
     }
 }
 impl<'a, T: ?Sized> Pin<&'a T> {

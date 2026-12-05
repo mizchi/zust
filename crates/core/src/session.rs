@@ -69,6 +69,8 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
+    /// Bare variant names whose resolution depends on an import, and their resolved owner.
+    imported_variant_owners: FxMap<String, String>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
     /// Each group's part of a cache key (Session::group_key), once per analysis: of the keys that keep every fn and of
@@ -3740,7 +3742,21 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut imported_variant_owners = FxMap::default();
+        if !prog.use_leaves.is_empty() {
+            for name in prog.variant_names.keys() {
+                if matches!(name.as_str(), "Some" | "None" | "Ok" | "Err") { continue; }
+                if name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !prog.struct_index.get(name).is_some_and(|&id| !prog.structs[id as usize].is_enum)
+                {
+                    continue;
+                }
+                if let Some((id, _)) = prog.variant_by_name(name) {
+                    imported_variant_owners.insert(name.clone(), prog.structs[id as usize].name.clone());
+                }
+            }
+        }
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_owners, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11897,6 +11913,16 @@ impl Session {
         let op_assign_mask = || (a.prog.op_assign_imports != 0
             && a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("_assign")))
             .then_some(a.prog.op_assign_imports);
+        let hash_variant_imports = |ii: usize, h: &mut KeyHasher| {
+            if ii >= pf || a.imported_variant_owners.is_empty() { return; }
+            for &(start, end) in &a.items[ii].idents {
+                let name = &a.src[start as usize..end as usize];
+                if let Some(owner) = a.imported_variant_owners.get(name) {
+                    h.add(&name);
+                    h.add(owner);
+                }
+            }
+        };
         // 閉じた依存するクレートの関数 (と、型引数に依存するクレートの型を持つ prelude の関数): 本体・自分のシグネチャと、
         // 見えるクレートの中の参照先だけ (prelude はコンパイラで決まる、ほかのクレートのものは呼べない)
         if let Some(u) = closed.filter(|u| ii < pf || u.iter().any(|&x| x)) {
@@ -11912,6 +11938,7 @@ impl Session {
             if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
+            hash_variant_imports(ii, &mut h);
             h.add(&a.sig_key(id as u32));
             let uk = {
                 let mut uh = KeyHasher::new();
@@ -12011,6 +12038,7 @@ impl Session {
         if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
         h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
+        hash_variant_imports(ii, &mut h);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
         // item: a `use` changed elsewhere changes it, with the body the same)
         if let Some(vis) = a.prog.traits_at_item(ii as u32) {
@@ -12038,15 +12066,17 @@ impl Session {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
+                    hash_variant_imports(ri as usize, h);
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if !a.prog.trait_scopes.is_empty() {
+                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_owners.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) {
-                                if let Some(vis) = a.prog.item_of[r2 as usize].and_then(|ri2| a.prog.traits_at_item(ri2)) {
+                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
+                                hash_variant_imports(ri2 as usize, h);
+                                if let Some(vis) = a.prog.traits_at_item(ri2) {
                                     h.add(&vis.join(","));
                                 }
                             }

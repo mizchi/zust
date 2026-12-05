@@ -1133,7 +1133,14 @@ impl Cx<'_> {
             if pin && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(_, Ty::Ref(..)))) {
                 let suffix = format!("::__ref_{method}");
                 let pt = Ty::Struct(sid);
-                let cand = (0..self.prog.names.len()).find(|&i| self.prog.names[i].ends_with(&suffix) && self.prog.sigs[i].params.first() == Some(&pt));
+                // (also of an impl over a parameter, std's `impl<F: Future + ?Sized> Future for &mut F`: `f.as_mut().poll(cx)`
+                //  of a `Pin<&mut &mut Receiver>` in a block_on given `&mut rx`)
+                let fits = |i: usize| {
+                    let sg = &self.prog.sigs[i];
+                    sg.params.first().is_some_and(|&p0| p0 == pt || (!sg.generics.is_empty() && self.prog.match_ty_exact(p0, pt, &mut vec![None; sg.generics.len()])))
+                };
+                let cand = (0..self.prog.names.len()).find(|&i| self.prog.names[i].ends_with(&suffix) && self.prog.sigs[i].params.first() == Some(&pt))
+                    .or_else(|| (0..self.prog.names.len()).find(|&i| self.prog.names[i].ends_with(&suffix) && fits(i)));
                 if let Some(c) = cand {
                     // (an `unsafe fn` of the impl: E0133 at the method call outside `unsafe`, as the path call below has no
                     // position of its own)

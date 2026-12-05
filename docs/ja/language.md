@@ -295,7 +295,7 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
 ## 未対応
 
 - async: `async fn` / `async {}` / `.await` は受け付けるが、ただのコードとしてコンパイルする。`async fn` は呼ばれた時に本体を実行してその値を返す（future ではない）。そのため一度も poll されない future も実行され、async ブロックに対する `pin!` / `Future::poll` は動かない
-  - 手書きの `impl Future` とその `poll` 関数はただのコードなので動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。ただしそうした型への `.await` は poll し続けるループではなく値そのものなので、型が自分の `Output` と異なる場合は型検査を通らない
+  - 手書きの `impl Future` とその `poll` 関数はただのコードなので動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>`、`Box::pin` したもの）への `.await` は、no-op waker でその場で ready になるまで poll し（`Pending` のたびにスレッドを譲る）、値は impl の `Output` になる。まだ動かないもの: async fn の値を poll するプログラム自身の executor（`fn block_on<F: Future>(f: F)` での `block_on(run())`）。ここではその値は future ではないため
 - `Box<[T]>`、`Box::into_raw` などの Box の関数（`new` 以外）
 - `String + &str` / `Vec` のスライスメソッドの一部（prelude に書いたもの以外。`&v` を `&[T]` にすれば組み込みのスライスメソッドは使える）
 - イテレータの制限：`DoubleEndedIterator` / `ExactSizeIterator` の trait（`rev` は next_back を持つ prelude の型だけ）、`collect` は Vec / String / HashMap / HashSet / BTreeMap / `Option<Vec<T>>` / `Result<Vec<T>, E>` など prelude にあるもの
