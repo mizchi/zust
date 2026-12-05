@@ -1386,17 +1386,22 @@ pub fn parse_expr_at(src: &str, base: Pos) -> R<Expr> {
 }
 
 pub(crate) fn parse_expr_at_with_macro_spans(src: &str, base: Pos, spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
-    parse_expression(src, base, false, spans)
+    parse_expression(src, base, false, true, spans)
 }
 
 pub(crate) fn valid_expr_fragment(src: &str) -> bool {
-    parse_expression(src, Pos::default(), true, None).is_ok()
+    parse_expression(src, Pos::default(), true, true, None).is_ok()
 }
 
-fn parse_expression(src: &str, base: Pos, fragment: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
+/// The iterator expression in a `for` header forbids unparenthesized struct literals.
+pub(crate) fn valid_for_iterator(src: &str) -> bool {
+    parse_expression(src, Pos::default(), false, false, None).is_ok()
+}
+
+fn parse_expression(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
     let toks = tokenize(src)?;
     let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
-    let e = p.expr(true)?;
+    let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
     }

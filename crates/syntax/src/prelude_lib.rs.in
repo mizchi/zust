@@ -9510,7 +9510,33 @@ pub struct PathBuf {
 
 unsafe extern "C" {
     #[link_name = "stat"]
-    fn __exr_stat(path: *const u8, buf: *mut u8) -> i32;
+    fn __exr_stat_c(path: *const u8, buf: *mut u8) -> i32;
+}
+
+// stat(2) into buf (at least 144 bytes), in x86-64 Linux's layout of struct stat whatever the target's is: as words,
+// st_dev 0, st_ino 1, st_nlink 2, st_mode | st_uid << 32 3, st_gid 4, st_rdev 5, st_size 6, st_blksize 7,
+// st_blocks 8, then the times' seconds and nanoseconds 9..15 (Metadata reads these words)
+unsafe fn __exr_stat(path: *const u8, buf: *mut u8) -> i32 {
+    let r = unsafe { __exr_stat_c(path, buf) };
+    __exr_stat_layout(r, buf)
+}
+
+// AArch64 Linux's struct stat (the generic one, 128 bytes: st_dev 0, st_ino 1, st_mode | st_nlink << 32 2,
+// st_uid | st_gid << 32 3, st_rdev 4, padding 5, st_size 6, st_blksize (i32) 7, st_blocks 8, the times 9..15) made
+// x86-64's, in place, after a call that returned r (0: it filled buf)
+fn __exr_stat_layout(r: i32, buf: *mut u8) -> i32 {
+    if __EXR_AARCH64 && r == 0 {
+        unsafe {
+            let w = buf as *mut u64;
+            let (mode_nlink, uid_gid, rdev, blksize) = (*w.add(2), *w.add(3), *w.add(4), *w.add(7));
+            *w.add(2) = mode_nlink >> 32;
+            *w.add(3) = (mode_nlink & 0xFFFF_FFFF) | (uid_gid << 32);
+            *w.add(4) = uid_gid >> 32;
+            *w.add(5) = rdev;
+            *w.add(7) = blksize & 0xFFFF_FFFF;
+        }
+    }
+    r
 }
 
 unsafe extern "C" {
@@ -13885,29 +13911,39 @@ unsafe extern "C" {
     fn __exr_syscall(n: i64, a: *mut u32, op: i32, v: u32, t: usize, b: usize, c: u32) -> i64;
 }
 
+// Whether the target is AArch64 Linux: `false` here, `true` where Session builds for aarch64-unknown-linux-gnu (it
+// sets this constant's initializer: the prelude is not configured by `#[cfg]`). What differs between the two Linux
+// ABIs reads it: syscall numbers, the layouts of libc's structs
+const __EXR_AARCH64: bool = false;
+// A thread's least stack: 64 KiB, and PTHREAD_STACK_MIN on AArch64 (128 KiB), below which pthread_attr_setstacksize
+// refuses a size
+const __EXR_STACK_LEAST: usize = if __EXR_AARCH64 { 131072 } else { 65536 };
+// futex(2)'s number: x86-64's, AArch64's (the generic table's)
+const __EXR_SYS_FUTEX: i64 = if __EXR_AARCH64 { 98 } else { 202 };
+
 // futex(2) on a u32 (the private ops: no other process shares it): wait while *p is v (a wakeup may be spurious, so
 // the caller checks again), and wake up to n waiters
 fn __exr_futex_wait(p: *mut u32, v: u32) {
     unsafe {
-        __exr_syscall(202, p, 128, v, 0, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, 0, 0, 0);
     }
 }
 fn __exr_futex_wake(p: *mut u32, n: u32) {
     unsafe {
-        __exr_syscall(202, p, 129, n, 0, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p, 129, n, 0, 0, 0);
     }
 }
 // (as __exr_futex_wait, for at most ts (seconds, nanoseconds))
 fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
     unsafe {
-        __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
     }
 }
 // (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
 fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
     // (libc's syscall returns -1 and sets errno: ETIMEDOUT is 110)
     unsafe {
-        let r = __exr_syscall(202, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        let r = __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
         r == -110 || (r == -1 && *__exr_errno_location() == 110)
     }
 }
@@ -14401,11 +14437,12 @@ fn __exr_spawn<T, F: FnOnce() -> T>(f: F, name: Option<String>, stack: usize) ->
         (*c).run = Some(run);
     }
     let mut pt: u64 = 0;
-    // (a pthread_attr_t: 56 bytes in glibc on x86-64. 2 MiB of stack by default, as std's)
+    // (a pthread_attr_t: 56 bytes in glibc on x86-64, 64 on AArch64. 2 MiB of stack by default, as std's)
     let mut attr = [0u64; 8];
-    // (a size whose rounding would overflow is the largest whole number of pages: pthread_create fails on it then)
-    let size = if stack < 65536 {
-        65536
+    // (at least __EXR_STACK_LEAST; a size whose rounding would overflow is the largest whole number of pages:
+    // pthread_create fails on it then)
+    let size = if stack < __EXR_STACK_LEAST {
+        __EXR_STACK_LEAST
     } else if stack > 18446744073709551615 - 4095 {
         18446744073709551615 / 4096 * 4096
     } else {
@@ -23355,7 +23392,13 @@ impl __BoolThen for bool {
 
 unsafe extern "C" {
     #[link_name = "fstat"]
-    fn __exr_fstat(fd: i32, buf: *mut u8) -> i32;
+    fn __exr_fstat_c(fd: i32, buf: *mut u8) -> i32;
+}
+
+// fstat(2), in x86-64's layout (__exr_stat)
+unsafe fn __exr_fstat(fd: i32, buf: *mut u8) -> i32 {
+    let r = unsafe { __exr_fstat_c(fd, buf) };
+    __exr_stat_layout(r, buf)
 }
 
 unsafe extern "C" {
@@ -25727,7 +25770,13 @@ pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
 
 unsafe extern "C" {
     #[link_name = "lstat"]
-    fn __exr_lstat(path: *const u8, buf: *mut u8) -> i32;
+    fn __exr_lstat_c(path: *const u8, buf: *mut u8) -> i32;
+}
+
+// lstat(2), in x86-64's layout (__exr_stat)
+unsafe fn __exr_lstat(path: *const u8, buf: *mut u8) -> i32 {
+    let r = unsafe { __exr_lstat_c(path, buf) };
+    __exr_stat_layout(r, buf)
 }
 
 // `fs::symlink_metadata(p)`: lstat(2), the link's own
@@ -25992,10 +26041,13 @@ pub fn __core_remove_dir_all<P>(path: P) -> Result<(), IoError> {
     __exr_remove_at::<()>(-100, &c, true)
 }
 
+// O_DIRECTORY | O_NOFOLLOW: x86-64's, AArch64's (the generic values)
+const __EXR_O_DIR_NOFOLLOW: i32 = if __EXR_AARCH64 { 0o40000 | 0o100000 } else { 0o200000 | 0o400000 };
+
 // (name: NUL-terminated, relative to parent. O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; ENOTDIR (20) / ELOOP (40):
 // a child that is not a directory, unlinked; the root, an error. AT_REMOVEDIR 0x200)
 fn __exr_remove_at<G>(parent: i32, name: &Vec<u8>, root: bool) -> Result<(), IoError> {
-    let fd = unsafe { __exr_openat(parent, name.as_ptr(), 0o200000 | 0o400000 | 0o2000000, 0) };
+    let fd = unsafe { __exr_openat(parent, name.as_ptr(), __EXR_O_DIR_NOFOLLOW | 0o2000000, 0) };
     if fd < 0 {
         let e = IoError::last_os_error();
         if !root && (e.code == 20 || e.code == 40) {

@@ -160,6 +160,69 @@ fn main() {{ println!("{{}}", unrelated(pick(E::Other))); }}
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn variant_import_invalidates_constant_users() {
+    let dir = std::env::temp_dir().join(format!("d2cache_variant_const_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    for opt in [false, true] {
+        let cache = dir.join(if opt { "opt.cache" } else { "debug.cache" });
+        let run = |import: &str| {
+            let src = format!(r#"
+#![allow(bindings_with_variant_name, unreachable_patterns, non_snake_case, unused_variables)]
+enum E {{ Acquire, Other }}
+struct Acquire {{ n: u8 }}
+{import}
+const PICK: u8 = match E::Other {{ Acquire => 1, _ => 2 }};
+const INDIRECT: u8 = PICK;
+fn direct() -> u8 {{ PICK }}
+fn indirect() -> u8 {{ INDIRECT }}
+fn main() {{ println!("{{}} {{}}", direct(), indirect()); }}
+"#);
+            let mut session = Session::new(Options { jobs: 1, opt, ..Default::default() });
+            session.load_cache(&cache);
+            let report = session.build(&src, &out).unwrap();
+            session.save_cache(&cache).unwrap();
+            let result = std::process::Command::new(&out).output().unwrap();
+            assert!(result.status.success());
+            (report.fns_compiled, result.stdout)
+        };
+        assert_eq!(run("use E::*;").1, b"2 2\n");
+        assert_eq!(run("").1, b"1 1\n");
+        assert_eq!(run(""), (0, b"1 1\n".to_vec()));
+        assert_eq!(run("use E::*;").1, b"2 2\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imported_variant_discriminant_invalidates() {
+    let dir = std::env::temp_dir().join(format!("d2cache_variant_discr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |discr: i64| {
+        let src = format!(r#"
+enum E {{ Acquire = {discr}, Other }}
+struct Acquire {{ n: u8 }}
+use E::*;
+fn pick() -> isize {{ Acquire as isize }}
+fn main() {{ println!("{{}}", pick()); }}
+"#);
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let report = session.build(&src, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let result = std::process::Command::new(&out).output().unwrap();
+        assert!(result.status.success());
+        (report.fns_compiled, result.stdout)
+    };
+    assert_eq!(run(1).1, b"1\n");
+    assert_eq!(run(9), (1, b"9\n".to_vec()));
+    assert_eq!(run(9), (0, b"9\n".to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An associated type's value changed, the function that writes the projection the same: it is compiled and checked
 /// again (`type Out = u32;` to `u64` changes its size; `&'a u32` to `&'static u32` makes its `let` an error)
 #[test]

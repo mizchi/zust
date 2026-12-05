@@ -107,6 +107,35 @@ jobs:
       - name: Run tests/ui against the baseline
         run: python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check
 
+  aarch64:
+    # (`--target aarch64-unknown-linux-gnu`: the example programs built for AArch64 run under qemu as tests/expected
+    # says (tests/compare_aarch64.sh), and tests/aarch64.rs with its tools. Optional while the port is new: a failure
+    # here does not fail the run. The test job checks the AArch64 objects without qemu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # (as in the test job: kache for what rustc makes, rust-cache for the registry and the tools)
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: v2.3.1
+          cache-executables: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+      - name: Install qemu and an AArch64 C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Build zustc
+        run: cargo build --release --bin zustc
+      - name: tests/aarch64.rs
+        run: cargo test --release --test aarch64
+      - name: Example programs under qemu
+        run: tests/compare_aarch64.sh
+
   docs:
     # (英語の文書と日本語訳: 組がそろっているか・記録した jev-lint の判定が今の文書のものか。API キーは要らない)
     runs-on: ubuntu-24.04
