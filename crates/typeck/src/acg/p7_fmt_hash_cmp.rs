@@ -443,7 +443,7 @@ impl Cx<'_> {
         let sty = self.string_ty().or_else(|e| err(span, e))?;
         let sref = Ty::Ref(true, intern(sty));
         let mut owned_string = None;
-        let mut writer: Option<(Value, Ty, u32)> = None;
+        let mut writer: Option<(Value, Ty, u32, bool)> = None;
         let f = match &dest {
             Some(d) => {
                 let (v, t) = self.read_no_move(d)?;
@@ -471,13 +471,14 @@ impl Cx<'_> {
                     }
                 } else if t == sty {
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
-                } else if let Some(id) = match t {
-                    Ty::Struct(sid) => self.prog.method(sid, "write_str"),
+                } else if let Some((id, takes_arguments)) = match t {
+                    Ty::Struct(sid) => self.prog.method(sid, "write_str").map(|id| (id, false)).or_else(|| {
+                        self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))
+                    }),
                     _ => None,
                 } {
-                    // A destination that has `write_str` (Stdout / BufWriter / a type implementing fmt::Write):
-                    // write to a String first, then pass it
-                    writer = Some((v, t, id));
+                    // Format into a String, then call the destination with text or fmt::Arguments.
+                    writer = Some((v, t, id, takes_arguments));
                     let (s, _) = self.call_named("String::new", vec![], &[], span)?;
                     let s = s.unwrap();
                     owned_string = Some(s);
@@ -770,11 +771,21 @@ impl Cx<'_> {
                 }
             }
         }
-        if let Some((wv, wt, id)) = writer {
+        if let Some((wv, wt, id, takes_arguments)) = writer {
             let s = owned_string.unwrap();
+            let recv = (wv, Ty::Ref(true, intern(wt)));
+            if takes_arguments {
+                let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(s, sty)], span)?;
+                let values = [recv, (args.unwrap(), args_ty)];
+                if self.prog.sigs[id as usize].trait_of.as_deref() == Some("Write") {
+                    let name = self.prog.names[id as usize].clone();
+                    return self.call_named(&name, vec![wt], &values, span);
+                }
+                return self.call_fn_vals(id, &values, span);
+            }
             let str_ref = Ty::Ref(false, intern(Ty::Str));
             let (sv, _) = self.call_named("String::as_str", vec![], &[(s, Ty::Ref(false, intern(sty)))], span)?;
-            let r = self.call_fn_vals(id, &[(wv, Ty::Ref(true, intern(wt))), (sv.unwrap(), str_ref)], span)?;
+            let r = self.call_fn_vals(id, &[recv, (sv.unwrap(), str_ref)], span)?;
             self.own_temp_at(s, sty);
             return Ok(r);
         }
