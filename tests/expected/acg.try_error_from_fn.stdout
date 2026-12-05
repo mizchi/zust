@@ -1,0 +1,3 @@
+Ok((3, "s"))
+Ok((0, "s"))
+Err(Fail("missing field `y`"))

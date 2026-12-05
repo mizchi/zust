@@ -3560,7 +3560,8 @@ impl Cx<'_> {
             return Ok(self.read(p));
         }
         // (a unit struct through a module path, including `crate::facade::fmt::Error` through a re-export)
-        if q.is_none() && segs.len() >= 2 && p.segs.iter().all(|s| s.args.is_empty()) {
+        // (with its type arguments on the last segment, `_serde::__private::PhantomData::<Point>` of serde's derives)
+        if q.is_none() && segs.len() >= 2 && p.segs[..p.segs.len() - 1].iter().all(|s| s.args.is_empty()) {
             let names: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
             let last = &crate::types::std_unit_name(&names).to_string();
             let unit = self.prog.struct_index.get(last.as_str()).is_some_and(|&sid| {
@@ -3571,7 +3572,12 @@ impl Cx<'_> {
             let std_path = matches!(segs[0].as_str(), "std" | "core" | "alloc") && !segs.iter().skip(1).any(|s| s == "crate");
             let real = std_path || self.strip_mods_path(p).is_some_and(|q| q.segs.len() == 1);
             if unit && real && self.lookup(last).is_none() {
-                let ne: &Expr = self.keep_expr(path_expr(last));
+                let mut one = path_expr(last);
+                if let (Expr::Path(_, np), Some(written)) = (&mut one, p.segs.last()) {
+                    np.segs[0].args = written.args.clone();
+                    np.pos = p.pos;
+                }
+                let ne: &Expr = self.keep_expr(one);
                 // (the instance inference chose for the written path, for a generic one (`PhantomData<T>`))
                 if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);

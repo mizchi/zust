@@ -283,6 +283,9 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
+    /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
+    /// gives the operand's, it is the fn's (finish_try_errs)
+    try_errs: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
@@ -461,6 +464,7 @@ fn infer_block(
             .collect(),
         into_of: vec![],
         box_try_into: vec![],
+        try_errs: vec![],
         char_try_into: vec![],
         ptr_casts: vec![],
         gen_root,
@@ -569,6 +573,15 @@ fn infer_block(
                 let known = s.known(Ty::Struct(id));
                 s.unify(error, known);
             }
+        }
+    }
+    // (a `?` whose operand's error type nothing else gave, `missing_field("x")?` of `fn missing_field<V, E: Error>(..)
+    // -> Result<V, E>` (serde's derives): the fn's own error type, by the reflexive `From` that rustc finds as the one
+    // impl there)
+    for (ev, rv) in std::mem::take(&mut s.try_errs) {
+        let r = s.find(ev);
+        if s.shape[r as usize].is_none() && !s.int_lit[r as usize] && !s.float_lit[r as usize] {
+            s.unify(ev, rv);
         }
     }
     let lets = std::mem::take(&mut s.lets);
@@ -2092,6 +2105,17 @@ impl Inf<'_> {
                             let ret = self.ret;
                             let rv = self.adt_view(ret, b);
                             self.unify(rv[1], vars[1]);
+                        } else {
+                            let ret_err = match self.shape[r as usize] {
+                                Some(Shape::Adt(rb, st, len)) if rb == b => Some(self.adt_vars_of(st, len)[1]),
+                                Some(Shape::Known(Ty::Struct(rs))) if self.prog.base_of(rs) == b => {
+                                    self.prog.structs[rs as usize].args.get(1).copied().map(|t| self.known(t))
+                                }
+                                _ => None,
+                            };
+                            if let Some(re) = ret_err {
+                                self.try_errs.push((vars[1], re));
+                            }
                         }
                         vars[0]
                     }
