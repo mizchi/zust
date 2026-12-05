@@ -2873,7 +2873,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (an `async fn` / `async { .. }`'s value, and `Pin<Box<dyn Future<Output = T>>>`: `__AsyncFut<T>`, which the parser
     // names)
     if sc.has("async") || (sc.has("Future") && (sc.has("dyn") || sc.has("impl"))) {
-        need.extend(["__AsyncFut", "__exr_async", "__exr_async_from", "Future", "poll", "__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin", "__into_async", "as_mut", "get_unchecked_mut", "Deref", "deref", "deref_mut"]);
+        need.extend(["__AsyncFut", "__exr_async", "__exr_async_args", "__exr_async_from", "Future", "poll", "__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin", "__into_async", "as_mut", "get_unchecked_mut", "Deref", "deref", "deref_mut"]);
     }
     // (`Box::pin(x)`: `__exr_box_pin(x)`, a `Pin<Box<T>>`)
     if sc.has("Box::pin") || (sc.has("Box::<") && sc.has("pin")) {

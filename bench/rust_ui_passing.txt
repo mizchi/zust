@@ -449,7 +449,6 @@ compile-fail	async-await/async-borrowck-escaping-closure-error.rs
 build-pass	async-await/async-closure-matches-expr.rs
 compile-fail	async-await/async-closures/ambiguous-arg.rs
 compile-fail	async-await/async-closures/async-future-out-must-be-sized.rs
-compile-fail	async-await/async-closures/cast-as-infer-self-borrows.rs
 check-pass	async-await/async-closures/different-projection-lengths-for-different-upvars.rs
 compile-fail	async-await/async-closures/dont-ice-when-body-tainted-by-errors.rs
 compile-fail	async-await/async-closures/fn-exception-target-features.rs
@@ -459,6 +458,7 @@ build-pass	async-await/async-closures/implements-fnmut.rs
 compile-fail	async-await/async-closures/kind-due-to-arg-with-box-wrap.rs
 check-pass	async-await/async-closures/mac-body.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
+compile-fail	async-await/async-closures/not-clone-closure.rs
 compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
 compile-fail	async-await/async-closures/suggest-async-block-issue-140265.rs

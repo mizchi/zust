@@ -3200,8 +3200,22 @@ impl Parser<'_> {
                     Expr::Block(None, false, b) => b,
                     e => Block { stmts: vec![Stmt::Expr(e, false)], spos: Spos::default() },
                 };
-                // (the inner closure at the `async`, a position of its own)
-                let inner = async_expr(true, b, async_at);
+                // (the inner closure at the `async`, a position of its own. Only an `async move` closure's future
+                //  moves what the closure captures; a plain one's uses the captured variables themselves (`n += 1`
+                //  in it changes the caller's `n`), so its future is not `move` and takes the call's arguments as its
+                //  own: `|a, b| __exr_async_args((a, b), |(a, b)| body)`)
+                let (ps, inner) = if mv || ps.is_empty() {
+                    (ps, async_expr(mv, b, async_at))
+                } else {
+                    let arg = |i: usize| format!("__exr_a{i}");
+                    let tuple_ty = ps.iter().map(|(_, t)| t.clone()).collect::<Option<Vec<Ty>>>().map(Ty::Tuple);
+                    let args = Expr::Tuple((0..ps.len()).map(|i| Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: arg(i), args: vec![], fn_args: None, text: String::new() }], pos: async_at })).collect());
+                    let outer = ps.iter().enumerate().map(|(i, (_, t))| (Pat::Ident(false, false, arg(i), None), t.clone())).collect();
+                    let pats = Pat::Tuple(ps.into_iter().map(|(p, _)| p).collect());
+                    let f = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "__exr_async_args".into(), args: vec![], fn_args: None, text: String::new() }], pos: async_at });
+                    let c = Expr::Closure(false, vec![(pats, tuple_ty)], None, Box::new(Expr::Block(None, false, b)), async_at);
+                    (outer, Expr::Call(Box::new(f), vec![args, c]))
+                };
                 let ret = ret.map(|t| Box::new(async_fut_ty(*t, start)));
                 Ok(Expr::Closure(mv, ps, ret, Box::new(inner), start))
             }

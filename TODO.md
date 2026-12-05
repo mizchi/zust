@@ -376,15 +376,15 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   an `async fn`'s body that look at the fn's signature (lifetime elision and `'a` mismatches of what it returns, a
   closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
   futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
-  `F: 'static`, two async blocks given as one `F`, and a non-`move` async closure's `clone()` are not caught. A
-  non-`move` async closure's future copies the `Copy` values it uses instead of borrowing them (a write to one while
-  the future lives is not an error), and every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its
-  captures: an async block holding an `Rc` given to `F: Send` is not caught).
+  `F: 'static` and two async blocks given as one `F` are not caught; and every future is `Send` / `Sync` whatever it
+  captures (`__AsyncFut` erases its captures: an async block holding an `Rc` given to `F: Send` is not caught).
   rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
   self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
   spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
-  issue-74497-lifetime-in-opaque, async-closures/not-clone-closure}, async-await/issues/{issue-62097, issue-63388-1,
-  issue-63388-2, issue-78938-async-block}, suggestions/lifetimes/type-param-missing-lifetime.
+  issue-74497-lifetime-in-opaque}, async-await/issues/{issue-62097, issue-63388-1,
+  issue-63388-2, issue-78938-async-block}, suggestions/lifetimes/type-param-missing-lifetime. And
+  async-closures/cast-as-infer-self-borrows, which passed only through a wrong E0507 (its E0282 for `x as _` is not
+  made, as for a plain closure).
 - wasm-bindgen's ABI (32-bit pointers, imports and exports for JS, its custom section): W2 / W3 of
   [#38](https://github.com/mizchi/zust/issues/38).
 - Macros: larger tt-munchers (`pin_project!`, `bitflags!`), `#[macro_use] extern crate`, `#[macro_use] mod` in a file

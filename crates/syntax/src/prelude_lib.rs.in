@@ -15985,6 +15985,10 @@ unsafe impl<T> Sync for __AsyncFut<T> {}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
     __AsyncFut { f: Some(Box::new(f)) }
 }
+// (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
+pub fn __exr_async_args<A, T, F: FnOnce(A) -> T>(a: A, f: F) -> __AsyncFut<T> {
+    __exr_async(move || f(a))
+}
 // (`Box::pin(fut)` where a `Pin<Box<dyn Future<Output = T>>>` is wanted: fut polled where it stands at the first poll)
 pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
     __exr_async(move || __exr_await(f))
