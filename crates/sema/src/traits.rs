@@ -948,6 +948,54 @@ impl TraitDb {
         found
     }
 
+    /// An impl can supply an associated type after its where-clause
+    /// bindings determine type parameters that were absent from the head.
+    pub(crate) fn open_assoc_bounds_hold(&self, p: &Program, a: &crate::program::AssocDef, sol: &[Option<Ty>]) -> bool {
+        let Some(clauses) = self.clauses.get(&a.trait_name) else { return false };
+        let mut matching = clauses.iter().filter(|clause| {
+            clause.n == sol.len() && clause.self_ty == Some(a.self_ty) && clause.args == a.trait_args
+                && clause.assocs.iter().any(|(name, value)| *name == a.name && *value == a.value)
+        });
+        let Some(clause) = matching.next() else { return false };
+        if matching.next().is_some() || !clause.where_ok {
+            return false;
+        }
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut sol = sol.to_vec();
+        for pred in &clause.body {
+            if !pred.eqs_read || (pred.args.is_none() && self.user.contains(&pred.tr)) {
+                return false;
+            }
+            if pred.eqs.is_empty() {
+                continue;
+            }
+            let Some(subject) = cx.isubst(pred.ty, &sol, 0) else { return false };
+            for (name, formal) in &pred.eqs {
+                let actual = if self.user.contains(&pred.tr) {
+                    cx.normalize(subject, name, Some(&pred.tr))
+                } else if pred.tr == "Iterator" && name == "Item" && p.implements(subject, "Iterator") {
+                    p.assocs.iter().filter(|assoc| assoc.name == "Item" && assoc.trait_name == "Iterator")
+                        .find_map(|assoc| {
+                            let mut item_sol = vec![None; assoc.ngen];
+                            if !p.match_ty_exact(assoc.self_ty, subject, &mut item_sol) {
+                                return None;
+                            }
+                            cx.isubst(assoc.value, &item_sol, 0)
+                        })
+                } else {
+                    None
+                };
+                let Some(actual) = actual else { return false };
+                if let Ty::Param(i) = *formal && let Some(binding @ None) = sol.get_mut(i as usize) {
+                    *binding = Some(actual);
+                } else if cx.isubst(*formal, &sol, 0) != Some(actual) {
+                    return false;
+                }
+            }
+        }
+        sol.iter().all(Option::is_some) && cx.body(FUEL, clause, &sol) == Ans::Yes
+    }
+
     /// holds_in of the trait named `tr` with the type arguments `args`, given as types
     pub fn holds_with(&self, p: &Program, t: Ty, tr: &str, args: Vec<Ty>) -> Ans {
         let Some(mut pr) = pred_of(p, t, tr, &[]) else { return Ans::Overflow };
