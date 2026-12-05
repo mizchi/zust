@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796470390450,
+  "lastUpdate": 1796470396151,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -246083,6 +246083,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/223e9f61ceef028adfcd4ec0bf2039b88dd1a301"
         },
         "date": 1796468616743,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.575,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ce169c47543490c3416dc3da84d7497a21fdfde",
+          "message": "Pass and return fat pointers in two registers (#905)\n\n* docs: NoCompiler's AArch64 checker does not support fields at all\n\nA load does not take a field's value there, besides no stores or calls\nbeside a field capability. So on AArch64 no slice function can be checked,\nand the mem-bounds rejections of get_nocheck / get_off_by_one would happen\nfor a correct read too (a clang-compiled C function over a struct holding a\npointer and a length is rejected the same way, and checked on RV64).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n* Pass and return fat pointers in two registers\n\n`&[T]`, `&str`, `&dyn Trait`, `Box<[T]>`, `Box<dyn Trait>` and raw pointers\nto them were passed as the address of their 16-byte (data, length or\nvtable) pair, and returned through sret. They are now passed and returned\nin their two words, as rustc does.\n\nacg keeps holding a fat pointer as the address of its pair; only calls and\nfunction entries convert (Cx::abi_args, Cx::fat_result, Cx::entry_params,\nCx::return_place). A call no longer copies a fat argument into a temporary\nfirst; an inlined body copies the pair it takes.\n\nThe Cranelift backend no longer creates a stack slot whose every access\nbecame a Variable (it is made on demand if its address is used), so the\nslot an entry stores its two words in costs no frame once promoted.\n\nMeasured against main (eed160f), instruction counts with cachegrind:\n- run time of bench/rt and examples (56 programs): Cranelift -0.18%\n  (geomean; -O -0.10%), binaries -4.9%; minclif +0.19% (-O +0.06%)\n- compile KPIs (bench/kpi_track.py --dry-run): all within +-0.2%\n\nThe build cache MAGIC goes to CRCD0006.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n* formal: NoCompiler contracts for slices passed in two registers\n\nA slice's contract is now the bytes it points to, with no fields, so\nNoCompiler's AArch64 checker (which has no field support) reads it: the\nout-of-bounds reads of get_nocheck and get_off_by_one are rejected where\nthey read, and sum and read_at stop only at their last instruction, a call\nof the trap (`cfg`: the AArch64 checker takes no call as a function's last\ninstruction). On riscv64 all four give their verdicts as before.\n\nThe spike also relaxes a GOT call on riscv64 when instructions sit between\nits ld and jalr (as it does on AArch64).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n* Trim compile-time cost of the fat-pointer ABI\n\nThe KPI ratchet flagged traits edit and patterns edit just over their\nceilings. Profiling put the extra cost in clif_sig and in cloning the\nSROA promotion vector:\n\n- clif: move the promotion vector instead of cloning it, and create a\n  promoted slot on demand by scanning the function's ops rather than\n  keeping a side map.\n- acg: build the signature in one pass, share the return lowering\n  (abi_rets) between clif_sig and fref, and drop abi_param.\n\nLocally every KPI is now at or below main.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n* formal/nocompiler: an optional check, to be looked into further\n\nNoCompiler stays outside the workspace and the zustc build, so it costs\nzustc nothing at compile or run time. Make it an explicit opt-in:\n`formal/run.sh nocompiler` runs it, and `formal/run.sh` with no argument\nand CI do not. The README now says so, and records the intent to look\ndeeper (contracts from zustc, the AArch64 gaps, x86-64, the Lean proof,\nthe cost of checking a whole program) before zust depends on a checker.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T11:23:17Z",
+          "tree_id": "53af3ca2677d302f9a3e1140d1788ebb0cf8fa7b",
+          "url": "https://github.com/mizchi/zust/commit/5ce169c47543490c3416dc3da84d7497a21fdfde"
+        },
+        "date": 1796470395099,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
