@@ -2501,6 +2501,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and of a borrowed slice, `s.to_vec().into_boxed_slice()`)
         need.extend(["into_boxed_slice", "into_boxed_str", "to_vec", "__exr_slice_to_vec", "Vec"]);
     }
+    if need.contains("collect") && sc.has("Box")
+        && (box_of_slice_or_str(sc.src)
+            || user_items.iter().any(|item| {
+                if item.kind != ItemKind::Normal {
+                    return false;
+                }
+                let mut words = item.idents.iter().map(|&(start, end)| &user_src[start as usize..end as usize]);
+                let first = words.find(|&word| matches!(word, "type" | "use" | "fn" | "struct" | "enum" | "const" | "static"));
+                first == Some("type") || first == Some("use") && words.skip_while(|&word| word != "Box").nth(1) == Some("as")
+            }))
+    {
+        need.insert("__boxed_from_iter");
+    }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
     if sc.has("char::try_from") || sc.has("char :: try_from") {
         need.extend(["__exr_char_try_from", "__exr_char_from_u32_checked", "__CharCode", "CharTryFromError", "Infallible", "Result"]);

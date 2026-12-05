@@ -2207,7 +2207,7 @@ impl Solver<'_> {
         let cs = std::mem::take(&mut self.collects);
         for (recv, r) in cs {
             let root = self.find(r);
-            let known = matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_))));
+            let known = matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Bx(_) | Shape::Known(Ty::Struct(_) | Ty::Box(_))));
             let rr = self.find(recv);
             if !known || self.shape[rr as usize].is_none() || !self.collect_into(recv, r) {
                 self.collects.push((recv, r));
@@ -2219,6 +2219,24 @@ impl Solver<'_> {
     fn collect_into(&mut self, recv: u32, r: u32) -> bool {
         let Some(item) = self.assoc_var(recv, "Item") else { return false };
         let root = self.find(r);
+        match self.shape[root as usize] {
+            Some(Shape::Bx(inner)) => {
+                let inner = self.find(inner);
+                let element = match self.shape[inner as usize] {
+                    Some(Shape::Slc(el)) => el,
+                    Some(Shape::Known(Ty::Slice(el))) => self.known(*el),
+                    _ => return false,
+                };
+                self.unify(item, element);
+                return true;
+            }
+            Some(Shape::Known(Ty::Box(Ty::Slice(el)))) => {
+                let element = self.known(**el);
+                self.unify(item, element);
+                return true;
+            }
+            _ => {}
+        }
         let (b, vars) = match self.shape[root as usize] {
             Some(Shape::Adt(b, st, l)) => (b, self.adt_vars_of(st, l)),
             Some(Shape::Known(Ty::Struct(sid))) => {
