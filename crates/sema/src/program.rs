@@ -7933,6 +7933,45 @@ impl Program {
         Ok(self.eval_t(e, depth, None).map_err(unplaced)?.0)
     }
 
+    fn eval_enum_discriminant(&self, expr: &crate::parse::Expr, ty: Ty) -> R<i128> {
+        use crate::parse::Expr;
+        if let Expr::Unary(op, operand, _) = strip_parens(expr) && op == "*"
+            && let Expr::Index(base, index, _) = strip_parens(operand)
+            && let Expr::Repeat(value, length) = strip_parens(base)
+            && let Expr::Ref(false, referent) = strip_parens(value)
+        {
+            let integer = |e: &Expr, ty| -> R<i128> {
+                let expect = It::of_ty(ty).ok_or("invalid integer type in discriminant")?;
+                if let Expr::Path(None, p) = e && p.segs.len() == 1 {
+                    let name = p.segs[0].name.as_str();
+                    let &id = self.const_index.get(name).ok_or_else(|| format!("cannot find constant `{name}`"))?;
+                    if self.consts[id as usize].stat.is_some()
+                        || self.static_ty(e).or_else(|| self.early_syn.get(&id).and_then(|t| self.early_prim_ty(t)).and_then(It::of_ty)) != Some(expect)
+                    {
+                        return Err(format!("expected a constant of type `{}` (E0308)", expect.name()));
+                    }
+                }
+                let (value, actual) = self.eval_t(e, 0, Some(expect)).map_err(unplaced)?;
+                if actual.is_some_and(|it| it != expect) {
+                    return Err(format!("expected `{}` in enum discriminant (E0308)", expect.name()));
+                }
+                Ok(value)
+            };
+            let value = integer(referent, ty)?;
+            let length = integer(length, Ty::Usize)?;
+            let element_size = self.size_align(Ty::Ref(false, intern(ty))).0;
+            if length > i128::from(i64::MAX) / i128::from(element_size) {
+                return Err("array is too large for the target architecture (E0080)".into());
+            }
+            let index = integer(index, Ty::Usize)?;
+            if index >= length {
+                return Err(format!("index out of bounds: the length is {length} but the index is {index} (E0080)"));
+            }
+            return Ok(value);
+        }
+        self.eval_const_as(expr, ty)
+    }
+
     /// e's value as type t (an integer type: unsuffixed literals in e are t's, the value is wrapped to t)
     pub fn eval_const_as(&self, e: &crate::parse::Expr, t: Ty) -> R<i128> {
         self.eval_const_placed(e, t).map_err(unplaced)
@@ -11723,7 +11762,7 @@ impl Program {
                     } else {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
-                        let x = self.eval_const_as(&subst_consts(&e, &env), dt).map_err(|e| {
+                        let x = self.eval_enum_discriminant(&subst_consts(&e, &env), dt).map_err(|e| {
                             format!("{line}:1: \u{6}discriminant {}\u{6}{e}", v.name)
                         })?;
                         i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
