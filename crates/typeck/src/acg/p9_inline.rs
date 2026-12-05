@@ -239,9 +239,15 @@ impl<'p> Cx<'p> {
                 self.bind(name, ty, None);
                 continue;
             }
-            let Some(v) = params.next() else {
+            let Some(mut v) = params.next() else {
                 return Err("internal: parameter count mismatch (inline)".into());
             };
+            if ty.is_fat() {
+                // (the caller passes a fat pointer's pair as it is (push_arg): the body takes a copy of its own)
+                let tmp = self.temp(ty);
+                self.copy(tmp, v, ty);
+                v = tmp;
+            }
             if ty.is_agg() {
                 // (already copied by the caller: use that memory and drop it at the end of the body)
                 self.scopes.last_mut().unwrap().push((name, Loc::Ptr(v), ty));

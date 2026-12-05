@@ -114,6 +114,11 @@ src.rs ──srcmap (mod x; files)──▶ macros (macro_rules!) ──▶ flat
   - Arguments: the caller copies into a temporary area and passes its address.
   - Return values: the caller passes the address of an area it allocated as a hidden first argument (sret).
   - Structs cannot be passed by value to or from extern "C" functions (it is an error).
+- **Fat pointers** (`&[T]`, `&str`, `&dyn Trait`, `Box<[T]>`, `Box<dyn Trait>`, raw pointers to them, `&` to a struct with an unsized tail): two words, (data pointer, length or vtable address).
+  - Inside codegen, a fat pointer is held like a struct: in memory, as the address of its 16-byte pair.
+  - At the machine level they are passed and returned in their two words, like rustc: a parameter takes two registers, and a fat result is returned in two registers, not through sret.
+  - Only calls and function entries convert between the two forms (`Cx::abi_args` and `Cx::entry_params` in `crates/typeck/src/acg/mod.rs`): a call loads the two words from the pair, and an entry stores its two parameters in a slot of the frame.
+  - A fat pointer inside a struct, an array or an enum (`Option<&str>`) stays in that value's memory.
 - **Layout**: fields are laid out in declaration order with natural alignment (equivalent to repr(C)).
 - **Closures** (`crates/syntax/src/ast_closure.rs`)
   - At the item summary stage, the k-th closure (pre-order) of a body is lifted into the following two (lambda lifting).

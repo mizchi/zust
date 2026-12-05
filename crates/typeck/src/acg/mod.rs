@@ -53,7 +53,7 @@ pub use p8_misc::*;
 use crate::fxhash::{FxMap as HashMap, FxSet as HashSet};
 use std::sync::Mutex;
 
-use crate::acg::clif::{AbiParam, FuncRef, FunctionBuilder, Signature, TrapCode, types};
+use crate::acg::clif::{AbiParam, FuncRef, FunctionBuilder, Inst, Signature, TrapCode, types};
 use crate::ir::{Block, IntCC, StackSlot, Type, Value, Variable};
 pub use crate::ir::FloatCC;
 use lit::Lit;
@@ -366,16 +366,34 @@ fn abi_param(t: Ty) -> AbiParam {
     AbiParam::new(clif_ty(t).unwrap())
 }
 
+/// The result is written to a place the caller gives (acg's view: an aggregate result, a fat pointer's included, has
+/// its place as the first of a call's arguments; [`abi_sret`] says whether the machine call passes it too)
 pub fn is_sret(s: &FnSig) -> bool {
     s.ret.is_agg() && !s.is_main
 }
 
+/// The machine call passes the result's place as a hidden first parameter. A fat pointer is not: it is returned in
+/// its two words, as it is passed (acg holds a fat pointer as the address of its (data, length or vtable) pair; calls
+/// and function entries convert: [`Cx::abi_args`], [`Cx::entry_params`])
+pub fn abi_sret(s: &FnSig) -> bool {
+    is_sret(s) && !s.ret.is_fat()
+}
+
+/// sig passes or returns a fat pointer (its machine form differs from acg's)
+pub(crate) fn has_fat(s: &FnSig) -> bool {
+    (s.ret.is_fat() && !s.is_main) || s.params.iter().any(|p| p.is_fat())
+}
+
 pub fn clif_sig(s: &FnSig) -> Signature {
     let mut sig = Signature::default();
-    if is_sret(s) {
+    if abi_sret(s) {
         sig.params.push(AbiParam::new(PTR));
     }
     for &p in &s.params {
+        if p.is_fat() {
+            sig.params.extend([AbiParam::new(PTR), AbiParam::new(PTR)]);
+            continue;
+        }
         if !p.is_agg() && clif_ty(p).is_none() {
             continue;
         }
@@ -383,6 +401,8 @@ pub fn clif_sig(s: &FnSig) -> Signature {
     }
     if s.is_main {
         sig.returns.push(AbiParam::new(types::I32));
+    } else if s.ret.is_fat() {
+        sig.returns.extend([AbiParam::new(PTR), AbiParam::new(PTR)]);
     } else if !is_sret(s) && clif_ty(s.ret).is_some() {
         sig.returns.push(abi_param(s.ret));
     }
@@ -449,11 +469,18 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
     // (what it requested: the instances pending since it began (a session that records checks one fn at a time))
     let new: Vec<u32> = g.pending.get(n0..).unwrap_or(&[]).to_vec();
     g.record_only.extend(new);
-    let (sig, ret) = { let s = g.sig(prog, id); (s.params.iter().filter_map(|&t| clif_ty(t)).collect(), vec![]) };
-    drop(g);
     Ok(match r {
-        Ok((c, req)) => (c, req),
-        Err(_) => (Compiled { rec: crate::ir::Recorder::new(sig, ret), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![]),
+        Ok((c, req)) => {
+            drop(g);
+            (c, req)
+        }
+        Err(_) => {
+            // (the parameters' machine types, without the result's place: a fat pointer is two words)
+            let s = g.sig(prog, id);
+            let sig = s.params.iter().flat_map(|&t| if t.is_fat() { [Some(PTR), Some(PTR)] } else { [clif_ty(t), None] }).flatten().collect();
+            drop(g);
+            (Compiled { rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![])
+        }
     })
 }
 
@@ -2806,6 +2833,97 @@ impl Cx<'_> {
         self.copy_at(dst, src, t, 0, 0);
     }
 
+    // --- the machine form of calls (a fat pointer in its two words) ----------
+
+    /// The machine arguments of a call by sig whose arguments in acg's form are cv (the result's place first when
+    /// is_sret, then one value per parameter that has one): a fat pointer's pair is loaded into its two words, and
+    /// the place of a fat result is left out (the call returns the pair: [`Cx::fat_result`])
+    pub(crate) fn abi_args(&mut self, sig: &FnSig, cv: &[Value]) -> Vec<Value> {
+        let mut cv = cv.iter().copied();
+        let mut out = Vec::with_capacity(cv.len() + 2);
+        if is_sret(sig) {
+            let dst = cv.next().expect("internal: the result's place is missing");
+            if abi_sret(sig) {
+                out.push(dst);
+            }
+        }
+        for &p in &sig.params {
+            if !p.is_agg() && clif_ty(p).is_none() {
+                continue;
+            }
+            let Some(v) = cv.next() else { break };
+            if p.is_fat() {
+                let d = self.b.ins().load(PTR, mf(), v, 0);
+                let m = self.b.ins().load(PTR, mf(), v, 8);
+                out.extend([d, m]);
+            } else {
+                out.push(v);
+            }
+        }
+        // (values past the parameters: a variadic C fn's)
+        out.extend(cv);
+        out
+    }
+
+    /// After a call by sig with acg's arguments cv: a fat result's two words are stored at its place (cv's first)
+    pub(crate) fn fat_result(&mut self, call: Inst, sig: &FnSig, cv: &[Value]) {
+        if sig.ret.is_fat() && !sig.is_main {
+            let r = self.b.inst_results(call).to_vec();
+            self.b.ins().store(mf(), r[0], cv[0], 0);
+            self.b.ins().store(mf(), r[1], cv[0], 8);
+        }
+    }
+
+    /// A direct call of f by sig, with its arguments in acg's form (see [`Cx::abi_args`])
+    pub(crate) fn call_abi(&mut self, f: FuncRef, sig: &FnSig, cv: &[Value]) -> Inst {
+        if !has_fat(sig) {
+            return self.b.ins().call(f, cv);
+        }
+        let args = self.abi_args(sig, cv);
+        let call = self.b.ins().call(f, &args);
+        self.fat_result(call, sig, cv);
+        call
+    }
+
+    /// The parameters of the function being lowered by sig, in acg's form: a fat pointer's two words are stored in a
+    /// slot of the frame and given as its address, and a fat result gets a place of its own (the first, as for
+    /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
+    pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
+        if !has_fat(sig) {
+            return self.b.func_params();
+        }
+        let mut ps = self.b.func_params().into_iter();
+        let mut out = Vec::with_capacity(sig.params.len() + 1);
+        if is_sret(sig) {
+            out.push(if abi_sret(sig) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
+        }
+        for &p in &sig.params {
+            if p.is_fat() {
+                let (Some(d), Some(m)) = (ps.next(), ps.next()) else { break };
+                let a = self.temp(p);
+                self.b.ins().store(mf(), d, a, 0);
+                self.b.ins().store(mf(), m, a, 8);
+                out.push(a);
+            } else if p.is_agg() || clif_ty(p).is_some() {
+                let Some(v) = ps.next() else { break };
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Returns from the function being lowered the result of type ret held at v (its place, for an is_sret result):
+    /// a fat pointer's two words, else nothing (the value is already in the caller's place)
+    pub(crate) fn return_place(&mut self, v: Value, ret: Ty) {
+        if ret.is_fat() {
+            let d = self.b.ins().load(PTR, mf(), v, 0);
+            let m = self.b.ins().load(PTR, mf(), v, 8);
+            self.b.ins().return_(&[d, m]);
+        } else {
+            self.b.ins().return_(&[]);
+        }
+    }
+
     /// src + so にある t を dst + doff に写す。struct (enum でない) はフィールドごとにその型で写す
     /// (minclif がスタックの struct のフィールドをレジスタに置けるように: 読み書きの幅をフィールドと揃える)
     fn copy_at(&mut self, dst: Value, src: Value, t: Ty, doff: u32, soff: u32) {
@@ -2975,7 +3093,7 @@ impl Cx<'_> {
         }
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
-        let mut params = self.b.func_params();
+        let mut params = self.entry_params(sig);
         if is_sret(sig) {
             self.sret = Some(params.remove(0));
         }
@@ -3471,6 +3589,11 @@ impl Cx<'_> {
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
         } else if let Some(dst) = self.sret {
+            if self.ret.is_fat() {
+                // (a fat pointer is returned in its two words: read where it is)
+                self.return_place(v.unwrap_or(dst), self.ret);
+                return;
+            }
             // (呼び出しが sret の場所に直接書いたものはコピーしない)
             if v != Some(dst) {
                 self.copy(dst, v.unwrap(), self.ret);

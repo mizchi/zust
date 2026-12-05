@@ -1145,7 +1145,7 @@ impl Cx<'_> {
                     (id, sig0)
                 };
                 let f = self.fref(fid, &sig);
-                let call = self.b.ins().call(f, &[a, b]);
+                let call = self.call_abi(f, &sig, &[a, b]);
                 return Ok(self.b.inst_results(call)[0]);
             }
         }

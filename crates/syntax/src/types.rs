@@ -85,7 +85,8 @@ impl Ty {
         matches!(self, Ty::Struct(_) | Ty::Array(..)) || self.is_fat()
     }
     /// A reference represented by the 2 words (pointer, length)
-    /// (raw pointers to them too: `*const [T]` / `*const dyn Tr` are the same two words)
+    /// (raw pointers to them too: `*const [T]` / `*const dyn Tr` are the same two words). Calls pass and return it in
+    /// its two words (acg's `clif_sig`); inside a function acg holds it as the address of the pair
     #[inline]
     pub fn is_fat(self) -> bool {
         match self {

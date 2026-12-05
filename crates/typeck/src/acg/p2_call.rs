@@ -7769,7 +7769,7 @@ impl Cx<'_> {
                     self.requested.push(iid);
                     let fs = self.insts.lock().unwrap().sig(self.prog, iid).clone();
                     let f = self.fref(iid, &fs);
-                    self.b.ins().call(f, &[vals[0].0]);
+                    self.call_abi(f, &fs, &[vals[0].0]);
                     return Ok((None, Ty::Unit));
                 }
             }
@@ -8037,7 +8037,7 @@ impl Cx<'_> {
             self.restore_caller();
         }
         let f = self.fref(target, &sig);
-        let call = self.b.ins().call(f, &cv);
+        let call = self.call_abi(f, &sig, &cv);
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
@@ -8195,6 +8195,13 @@ impl Cx<'_> {
 
     pub(crate) fn push_arg(&mut self, vals: &mut Vec<Value>, v: Value, pt: Ty) {
         if !pt.is_agg() && clif_ty(pt).is_none() {
+            return;
+        }
+        if pt.is_fat() {
+            // (a fat pointer is passed in its two words, read from its pair when the call is made (abi_args): no
+            // copy; an inlined body copies the pair it takes (inline_body))
+            let _ = self.take_fresh(v);
+            vals.push(v);
             return;
         }
         if pt.is_agg() {

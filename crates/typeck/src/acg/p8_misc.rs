@@ -579,7 +579,7 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let mut ps = self.b.func_params();
+        let mut ps = self.entry_params(sig);
         let Some(Ty::Ref(_, t)) = sig.params.first() else {
             return Err("internal: bad clone glue signature".into());
         };
@@ -588,7 +588,7 @@ impl Cx<'_> {
             let dst = ps.remove(0);
             let src = ps[0];
             self.clone_into(src, dst, t)?;
-            self.b.ins().return_(&[]);
+            self.return_place(dst, t);
         } else {
             let src = ps[0];
             match clif_ty(t) {
@@ -630,9 +630,9 @@ impl Cx<'_> {
                     };
                     let f = self.fref(fid, &sig);
                     if is_sret(&sig) {
-                        self.b.ins().call(f, &[dst, src]);
+                        self.call_abi(f, &sig, &[dst, src]);
                     } else {
-                        let call = self.b.ins().call(f, &[src]);
+                        let call = self.call_abi(f, &sig, &[src]);
                         if let Some(&v) = self.b.inst_results(call).first() {
                             self.b.ins().store(mf(), v, dst, 0);
                         }
@@ -880,11 +880,11 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let ps = self.b.func_params();
+        let ps = self.entry_params(sig);
         let t = sig.ret;
         if is_sret(sig) {
             self.default_into(ps[0], t)?;
-            self.b.ins().return_(&[]);
+            self.return_place(ps[0], t);
         } else {
             match clif_ty(t) {
                 Some(ct) => {
@@ -917,9 +917,9 @@ impl Cx<'_> {
                 };
                 let f = self.fref(fid, &sig);
                 if is_sret(&sig) {
-                    self.b.ins().call(f, &[dst]);
+                    self.call_abi(f, &sig, &[dst]);
                 } else {
-                    let call = self.b.ins().call(f, &[]);
+                    let call = self.call_abi(f, &sig, &[]);
                     if let Some(&v) = self.b.inst_results(call).first() {
                         self.b.ins().store(mf(), v, dst, 0);
                     }

@@ -4931,7 +4931,13 @@ impl Cx<'_> {
             let (line, column) = self.loc(pos);
             self.store_tc_caller(((line as i64) << 16) | column as i64);
         }
-        let call = self.b.ins().call_indirect(sr, fp, &cv);
+        let call = if has_fat(&sig) {
+            let args = self.abi_args(&sig, &cv);
+            self.b.ins().call_indirect(sr, fp, &args)
+        } else {
+            self.b.ins().call_indirect(sr, fp, &cv)
+        };
+        self.fat_result(call, &sig, &cv);
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());

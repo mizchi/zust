@@ -852,7 +852,7 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let ps = self.b.func_params().to_vec();
+        let ps = self.entry_params(sig);
         let (x, f) = (ps[0], ps[1]);
         let Some(Ty::Ref(_, t)) = sig.params.first() else {
             return Err("internal: bad fmt glue signature".into());
@@ -1028,7 +1028,7 @@ impl Cx<'_> {
                     }
                     cv.push(x);
                     cv.push(f);
-                    self.b.ins().call(fr, &cv);
+                    self.call_abi(fr, &fs, &cv);
                 } else if debug {
                     self.fmt_derived(sid, x, f)?;
                 } else {
@@ -1168,7 +1168,7 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let x = self.b.func_params()[0];
+        let x = self.entry_params(sig)[0];
         let Some(Ty::Ref(_, t)) = sig.params.first() else {
             return Err("internal: bad hash glue signature".into());
         };
@@ -1392,8 +1392,8 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let a = self.b.func_params()[0];
-        let b = self.b.func_params()[1];
+        let ps = self.entry_params(sig);
+        let (a, b) = (ps[0], ps[1]);
         let Some(Ty::Ref(_, t)) = sig.params.first() else {
             return Err("internal: bad cmp glue signature".into());
         };
@@ -1407,8 +1407,8 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let a = self.b.func_params()[0];
-        let b = self.b.func_params()[1];
+        let ps = self.entry_params(sig);
+        let (a, b) = (ps[0], ps[1]);
         let Some(Ty::Ref(_, t)) = sig.params.first() else {
             return Err("internal: bad eq glue signature".into());
         };
