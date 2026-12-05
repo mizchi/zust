@@ -3308,6 +3308,7 @@ impl Cx<'_> {
                 "new" => Some("__exr_box_new"),
                 "as_ref" => Some("__exr_box_as_ref"),
                 "as_mut" => Some("__exr_box_as_mut"),
+                "into_raw" => Some("__exr_box_into_raw"),
                 _ => None,
             };
             if let Some((f, &id)) = f.and_then(|f| self.prog.index.get(f).map(|id| (f, id))) {
@@ -3623,6 +3624,18 @@ impl Cx<'_> {
                 Err(er) if er.ends_with("(unsupported path)") => unsupported_path(q.as_deref(), p),
                 r => r,
             };
+        }
+        // (`Info::default` as a value, of a type whose Default is a derive's or std's, which has no fn of the name
+        // (`repeat_with(Info::default)`, `unwrap_or_else(Vec::default)`): the prelude's `__exr_default::<Info>`, whose
+        // body the code generator makes for the type, as a call `Info::default()` is)
+        if q.is_none() && segs.len() == 2 && segs[1] == "default" && p.segs[1].args.is_empty() && self.lookup(&segs[0]).is_none() {
+            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
+            if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
+                let mut np = crate::acg::path_of("__exr_default");
+                np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
         if q.is_some() {

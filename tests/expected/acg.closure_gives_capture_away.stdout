@@ -1,0 +1,10 @@
+true
+13 Some("w")
+[1, 2, 3]
+[4]
+[5] true
+continue 1
+true 1 ["stored"]
+break 2 false ["stored", "capped"]
+true
+3 1

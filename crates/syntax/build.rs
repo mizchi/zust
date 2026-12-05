@@ -248,6 +248,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "From", .., "for", "String"] => Some("__string_from"),
         // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
         ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
+        // (the payload of `io::Error::new` as a `dyn Error`: only for a program that asks for it, `e.get_ref()`)
+        ["impl", "Display" | "Debug" | "Error", "for", "__IoCustom"] => Some("get_ref"),
         // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
         // as_deref: only for a program that names Rc / Arc with those)
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),

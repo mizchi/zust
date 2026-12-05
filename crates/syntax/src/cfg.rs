@@ -259,6 +259,13 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
                 k = m + 1;
                 continue;
             }
+            // (an expression statement that goes on after its block with a method call, a field or a `?`:
+            //  `unsafe { w.as_ref() }.trace(n);`, `match x { .. }.unwrap();`. rustc reads such a statement on past the
+            //  block; a `..` there starts a range of its own)
+            if b == b"{" && !semi_item && !keyword_item && (t(m + 1) == b"?" || t(m + 1) == b"." && !joint(s, toks, m + 1, b'.')) {
+                k = m + 1;
+                continue;
+            }
             if b == b"{" && !semi_item {
                 // (Things that end with a block. A following `,` is removed too: variants, match arms)
                 return if t(m + 1) == b"," { m + 1 } else { m };
@@ -1134,6 +1141,23 @@ mod tests {
     fn cfg_on_if_keeps_the_next_reference_statement() {
         let src = "fn f() { #[cfg(any())] if true {} &&side_effect(); }";
         assert_eq!(run(src, &[]), "fn f() { &&side_effect(); }");
+    }
+
+    #[test]
+    fn cfg_on_a_block_statement_takes_the_method_call_after_it() {
+        for (src, want) in [
+            ("fn f() { #[cfg(any())] unsafe { w.get() }.trace(n); g(); }", "fn f() { g(); }"),
+            ("fn f() { #[cfg(any())] { w.get() }.trace(n); g(); }", "fn f() { g(); }"),
+            ("fn f() { #[cfg(any())] match x { _ => w }.trace(n)?; g(); }", "fn f() { g(); }"),
+            ("fn f() { #[cfg(any())] if c { a } else { b }.trace(n); g(); }", "fn f() { g(); }"),
+            ("fn f() { #[cfg(any())] unsafe { h() }?; g(); }", "fn f() { g(); }"),
+            // (a range after a block is a statement of its own; an item's block ends it)
+            ("fn f() { #[cfg(any())] unsafe { h() } ..g(); }", "fn f() { ..g(); }"),
+            ("#[cfg(any())] fn h() {} fn f() {}", "fn f() {}"),
+        ] {
+            let got = run(src, &[]);
+            assert_eq!(got.split_whitespace().collect::<Vec<_>>().join(" "), want, "{src}");
+        }
     }
 
     #[test]

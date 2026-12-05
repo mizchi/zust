@@ -82,7 +82,8 @@ pub struct Solver<'p> {
     /// クロージャの型を解くための文脈: (根の関数, closure_key → 前順の番号)
     pub clo_ctx: Option<(u32, crate::fxhash::FxMap<(usize, usize), u32>)>,
     /// Shape::Clo の st → (クロージャの関数 id, キャプチャの型変数, 注釈のない引数の位置)
-    pub clo_info: crate::fxhash::FxMap<u32, (u32, Vec<u32>, Vec<usize>)>,
+    /// (the last: the closure's expression, which lives as long as the inference does)
+    pub clo_info: crate::fxhash::FxMap<u32, (u32, Vec<u32>, Vec<usize>, *const crate::parse::Expr)>,
     /// 後でもう一度見る関連型の境界 (呼び先, 型パラメータの型変数)
     pub late: Vec<(u32, Vec<Option<u32>>)>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
@@ -1315,7 +1316,7 @@ impl Solver<'_> {
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値
-                let (fid, caps, free) = self.clo_info.get(&st)?.clone();
+                let (fid, caps, free, cexpr) = self.clo_info.get(&st)?.clone();
                 let cd = self.prog.closures.get(&fid)?;
                 let (n_parent, sid) = (cd.n_parent, cd.sid);
                 let moved = cd.moved.clone();
@@ -1325,7 +1326,11 @@ impl Solver<'_> {
                 }
                 for (i, cv) in caps.into_iter().enumerate() {
                     let t = self.resolve(cv)?;
-                    args.push(if moved.get(i).copied().unwrap_or(false) { t } else { Ty::Ptr(true, intern(t)) });
+                    // (one the body gives away by its name, moved for its type: held by value, as the lowering
+                    // decides it (Program::moved_by_name))
+                    // SAFETY: cexpr points into the body the inference runs over
+                    let by_value = moved.get(i).copied().unwrap_or(false) || self.prog.moved_by_name(t) && cd.captures.get(i).is_some_and(|n| crate::ast_closure::gives_away(unsafe { &*cexpr }, n, &|m| self.prog.method_takes_self(t, m)));
+                    args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {
                     let pv = self.adt_args[st as usize + i];
