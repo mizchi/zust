@@ -279,6 +279,7 @@ run-pass	associated-types/associated-types-in-impl-generics.rs
 run-pass	associated-types/associated-types-in-inherent-method.rs
 compile-fail	associated-types/associated-types-incomplete-object.rs
 compile-fail	associated-types/associated-types-invalid-trait-ref-issue-18865.rs
+compile-fail	associated-types/associated-types-issue-17359.rs
 run-pass	associated-types/associated-types-issue-20220.rs
 check-pass	associated-types/associated-types-issue-20371.rs
 run-pass	associated-types/associated-types-issue-21212.rs
@@ -1727,6 +1728,7 @@ run-pass	coercion/trait-object-arrays-11205.rs
 compile-fail	coercion/type-errors.rs
 run-pass	coercion/unsafe-coercion.rs
 check-pass	coercion/vec-macro-coercions.rs
+compile-fail	coherence/associated-type2.rs
 check-pass	coherence/clone-impl-unsized-slice.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-implemented.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-unimplemented.rs
@@ -1763,6 +1765,7 @@ run-pass	coherence/coherence-where-clause.rs
 check-pass	coherence/coherent-due-to-fulfill.rs
 compile-fail	coherence/conflicting-impl-with-err.rs
 compile-fail	coherence/const-errs-dont-conflict-103369.rs
+compile-fail	coherence/fuzzing/best-obligation-ICE.rs
 compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/normalize-for-errors.rs
@@ -3788,6 +3791,7 @@ compile-fail	impl-trait/in-trait/doesnt-satisfy.rs
 compile-fail	impl-trait/in-trait/dont-consider-unconstrained-rpitits.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-3.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-4.rs
+compile-fail	impl-trait/in-trait/dont-project-to-rpitit-with-no-value.rs
 compile-fail	impl-trait/in-trait/dyn-compatibility.rs
 check-pass	impl-trait/in-trait/early.rs
 compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
@@ -8328,6 +8332,7 @@ compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
 compile-fail	suggestions/missing-lt-for-hrtb.rs
 compile-fail	suggestions/missing-semicolon.rs
+compile-fail	suggestions/missing-trait-item.rs
 compile-fail	suggestions/move-generic-to-trait-in-method-with-params.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_continuous_arities.rs
 compile-fail	suggestions/multiple_tuples_implement_same_trait_discontinuous_arities.rs
@@ -8944,10 +8949,13 @@ run-pass	traits/trait-upcasting/multiple-supertraits-modulo-binder.rs
 compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs
+compile-fail	traits/trivial_impl.rs
+compile-fail	traits/trivial_impl2.rs
 run-pass	traits/tryfrominterror-result-comparison.rs
 run-pass	traits/typeclasses-eq-example-static.rs
 run-pass	traits/typeclasses-eq-example.rs
 run-pass	traits/ufcs-object.rs
+compile-fail	traits/unhandled-crate-mod-issue-144888.rs
 compile-fail	traits/unspecified-self-in-trait-ref.rs
 check-pass	traits/use-before-def.rs
 run-pass	traits/virtual-call-parameter-handling.rs

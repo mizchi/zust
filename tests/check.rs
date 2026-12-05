@@ -6262,3 +6262,43 @@ fn directly_recursive_async_impl_methods_need_boxing() {
     let shadowed = "struct Value;\ntrait Count { async fn count(&self); }\nimpl Count for Value { async fn count(&self) { self.count().await; } }\nimpl Value { async fn count(&self) {} }\nfn main() {}\n";
     assert!(check(shadowed).is_empty());
 }
+
+#[test]
+fn required_trait_members_belong_to_their_own_impl() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let requirements = r#"
+trait Values<T> {
+    type Output;
+    const NUMBER: usize;
+    const DEFAULT: usize = 2;
+    fn run(&self);
+    fn provided(&self) {}
+}
+"#;
+    let valid = r#"
+impl Values<u8> for &i32 {
+    type Output = u32;
+    const NUMBER: usize = 1;
+    fn run(&self) {}
+}
+impl Values<u16> for &i32 {
+    type Output = u64;
+    const NUMBER: usize = 3;
+    fn run(&self) {}
+}
+fn main() {}
+"#;
+    let complete = format!("{requirements}{valid}");
+    assert!(check(&complete).is_empty());
+    let incomplete = complete.replace(
+        "    const NUMBER: usize = 3;\n    fn run(&self) {}\n",
+        "",
+    );
+    let errors = check(&incomplete);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].line,
+        incomplete.lines().position(|line| line.starts_with("impl Values<u16>")).unwrap() + 1,
+    );
+    assert!(errors[0].msg.contains("missing: `NUMBER`, `run`"), "{errors:?}");
+}

@@ -2658,6 +2658,9 @@ impl Session {
             // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
+        if !prog.tdb.user.is_empty() {
+            check_required_trait_members(&src, &items[..user_src], &sums[..user_src])?;
+        }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
         if let Some(e) = fn_ref_cast_const(&prog, src0) {
             return Err(e);
@@ -11562,6 +11565,108 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
         return None;
     }
     Some(r.trim_start())
+}
+
+/// Check required members against each impl block, including impls for
+/// primitives, references, and different instantiations of a generic trait.
+#[cold]
+fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary]) -> R<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Member<'a> {
+        Method(&'a str),
+        Type(&'a str),
+        Const(&'a str),
+    }
+
+    impl<'a> Member<'a> {
+        fn name(self) -> &'a str {
+            match self { Self::Method(n) | Self::Type(n) | Self::Const(n) => n }
+        }
+    }
+
+    fn words<'a>(src: &'a str, item: &'a SrcItem) -> impl Iterator<Item = &'a str> {
+        let start = item.end - item_text(&src[item.start..item.end]).len();
+        item.idents.iter().filter(move |&&(a, _)| a as usize >= start)
+            .map(|&(a, b)| &src[a as usize..b as usize])
+    }
+
+    fn method_name<'a>(src: &'a str, item: &'a SrcItem) -> Option<&'a str> {
+        words(src, item).skip_while(|&word| word != "fn").nth(1)
+            .map(|name| name.trim_start_matches("r#"))
+    }
+
+    let mut traits = FxMap::default();
+    let mut requirements = FxMap::<u32, Vec<Member<'_>>>::default();
+    for (i, (item, summary)) in items.iter().zip(sums).enumerate() {
+        match item.kind {
+            ItemKind::TraitHeader => {
+                if let Some(name) = summary.trait_decl.as_deref() {
+                    traits.entry(name).and_modify(|header| *header = None).or_insert(Some(i as u32));
+                }
+            }
+            ItemKind::TraitMember(owner) => {
+                let required = if summary.fns.last().is_some_and(|(_, sig)| !sig.has_body) {
+                    method_name(src, item).map(Member::Method)
+                } else if let Some((_, name, _)) = summary.assoc_bounds.first() {
+                    Some(Member::Type(name.trim_start_matches("r#")))
+                } else if let Some((name, _)) = summary.assoc_const_decl.as_deref().filter(|_| summary.consts.is_empty()) {
+                    Some(Member::Const(name.trim_start_matches("r#")))
+                } else {
+                    None
+                };
+                if let Some(required) = required {
+                    requirements.entry(owner).or_default().push(required);
+                }
+            }
+            _ => {}
+        }
+    }
+    if requirements.is_empty() {
+        return Ok(());
+    }
+
+    let declaration = |summary: &Summary| {
+        let name = summary.impl_trait.as_deref()?.split('<').next()?.trim();
+        let (&name, owner) = traits.get_key_value(name)?;
+        requirements.get(&(*owner)?).map(|list| (name, list))
+    };
+    let mut supplied = FxMap::<u32, Vec<Member<'_>>>::default();
+    for (item, summary) in items.iter().zip(sums) {
+        let ItemKind::ImplMember(owner) = item.kind else { continue };
+        if declaration(&sums[owner as usize]).is_none() {
+            continue;
+        }
+        let member = if !summary.fns.is_empty() {
+            method_name(src, item).map(Member::Method)
+        } else if let Some(ty) = summary.assocs.first() {
+            Some(Member::Type(ty.name.trim_start_matches("r#")))
+        } else if let Some((name, _, _)) = summary.consts.first() {
+            Some(Member::Const(name.rsplit("::").next().unwrap_or(name).trim_start_matches("r#")))
+        } else {
+            None
+        };
+        if let Some(member) = member {
+            supplied.entry(owner).or_default().push(member);
+        }
+    }
+
+    for (i, (item, summary)) in items.iter().zip(sums).enumerate() {
+        if item.kind != ItemKind::ImplHeader {
+            continue;
+        }
+        let Some((name, required)) = declaration(summary) else { continue };
+        if words(src, item).take_while(|&word| word != "impl").any(|word| word == "default") {
+            continue;
+        }
+        let members = supplied.get(&(i as u32)).map(Vec::as_slice).unwrap_or(&[]);
+        let missing: Vec<_> = required.iter().filter(|entry| !members.contains(entry))
+            .map(|entry| format!("`{}`", entry.name())).collect();
+        if !missing.is_empty() {
+            let error = format!("1:1: not all trait items implemented, missing: {} in `impl {name}` (E0046)", missing.join(", "));
+            return Err(relocate(error, item, src));
+        }
+    }
+    Ok(())
 }
 
 /// E0200: an impl of an unsafe trait (`Send`, `Sync`, or an `unsafe trait` of the program) must be an `unsafe impl`.
