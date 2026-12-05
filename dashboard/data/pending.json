@@ -1,1 +1,1 @@
-[]
+[{"pr": 884, "title": "serde derive(Deserialize) runs with serde's value deserializers: where-only impl parameters, method-call hints, `Self::Value::try_from`", "head": "claude/focused-einstein-oeko82", "base": "main", "draft": false, "commit": "eb153e0b", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
