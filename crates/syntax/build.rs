@@ -269,6 +269,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "B", "RangeInclusive", "B"] => Some("__rangeincl_bounds"),
         // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
         ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
+        ["impl", "__FromIter", "for", "Box", ..] | ["impl", "T", "__FromIter", "for", "Box", ..] => Some("__boxed_from_iter"),
         // (a range's `len`, `bounds.len()`: with the trait, or for a program that seems to hold a range in a
         // variable (`__range_len`), without the other iterators' impls)
         ["impl", "ExactSizeIterator", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_len"),
