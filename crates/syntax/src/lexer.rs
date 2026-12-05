@@ -3670,26 +3670,18 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             names
         };
         let parameter_binding = |q| !item_pattern(q);
-        // The iterator expression can contain blocks of its own. Their locals
-        // are outside the scope of the pattern.
+        // The body starts at the first top-level brace preceded by a complete
+        // iterator expression. Parsing the prefix handles control-flow
+        // expressions and types in turbofish arguments using normal grammar.
         let loop_body = |from: usize, end: usize| {
             let mut q = from;
-            let mut pending = 0usize;
             while q < end {
-                if is_sym(q, b'{') {
-                    let after_op = toks[q - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[q - 1].1]);
-                    let labeled = q >= from + 2 && is_sym(q - 1, b':') && toks[q - 2].0 == 0
-                        && (s[..toks[q - 2].1].ends_with(b"'") || s[..toks[q - 2].1].ends_with(b"'r#"));
-                    if q != from && pending == 0 && !after_op && !labeled { break; }
-                    pending = pending.saturating_sub(1);
-                } else if is_sym(q, b';') || is_sym(q, b'}') {
-                    break;
-                } else if toks[q].0 == 0 && (matches!(tok(q), b"match" | b"if" | b"while" | b"for" | b"loop" | b"async")
-                    || is_id(q, b"else") && !is_id(q + 1, b"if")
-                    || matches!(tok(q), b"unsafe" | b"const") && is_sym(q + 1, b'{'))
+                if is_sym(q, b'{') && q != from
+                    && std::str::from_utf8(&s[toks[from].1..toks[q].1]).is_ok_and(crate::parse::valid_for_iterator)
                 {
-                    pending += 1;
+                    break;
                 }
+                if is_sym(q, b';') || is_sym(q, b'}') { break; }
                 if close[q] != usize::MAX { q = close[q]; }
                 q += 1;
             }
@@ -4118,7 +4110,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     if let Some(&(decl, ns)) = generic_names.iter().find(|&&(decl, _)| tok(decl) == tok(q)) {
                         local_tok[q] = generic_mask(q, decl, ns, typed || q < b);
                     } else if !typed && !(is_sym(q + 1, b':') && is_sym(q + 2, b':'))
-                        && !(is_sym(q + 1, b'{') && !in_cond_head(toks, s, q))
+                        && !(is_sym(q + 1, b'{') && !in_cond_head_from(toks, s, q, 0))
                     {
                         local_tok[q] = NS_ANY;
                     }
@@ -5877,6 +5869,40 @@ fn unaliased_future_type_imports_keep_their_module() {
     let source = "use std::future::{Ready as R, Future}; type Output = <R<u8> as Future>::Output;";
     let renamed = rename_module_collisions(source).unwrap();
     assert!(renamed.contains("<::std::future::Ready<u8> as Future>::Output"), "{renamed}");
+}
+
+#[cfg(test)]
+#[test]
+fn loop_binding_uses_the_body_after_the_iterator_expression() {
+    for (iter, use_binding) in [
+        ("match { true } { true => [7u8], false => [8u8] }", "let _ = 1 + Name;"),
+        ("match true { true => [7u8], false => [8u8] }", "let _ = 1 + Name;"),
+        ("std::iter::empty::<for<'a> fn(&'a u8)>()", "Name(&0);"),
+    ] {
+        let source = format!("mod m {{ struct Name {{ n: u8 }} fn f() {{ \
+            for Name in {iter} {{ {use_binding} }} {{}} }} }} mod n {{ struct Name {{ n: u8 }} }}");
+        let renamed = rename_module_collisions(&source).unwrap();
+        assert!(renamed.contains(&format!("for Name in {iter} {{ {use_binding} }}")), "{renamed}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn long_condition_keeps_its_local_binding() {
+    let condition = "true && ".repeat(140);
+    let source = format!("mod m {{ struct Name {{ n: u8 }} fn f(Name: bool) {{ \
+        if {condition}Name {{}} }} }} mod n {{ struct Name {{ n: u8 }} }}");
+    let renamed = rename_module_collisions(&source).unwrap();
+    assert!(renamed.contains(&format!("if {condition}Name {{}}")), "{renamed}");
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_parenthesized_impl_self_type_keeps_type_lookup() {
+    let source = "mod m { pub struct Name { n: u8 } } mod n { struct Name { n: u8 } } \
+        use m::Name; trait Tr {} impl Tr for (Name)";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.ends_with("impl Tr for (m__Name)"), "{renamed}");
 }
 
 #[cfg(test)]
@@ -8056,7 +8082,7 @@ fn rename_module_collisions_pass(
                             depth += i32::from(is_sym(i, b'(')) - i32::from(is_sym(i, b')'));
                             depth == 0
                         });
-                        end.is_none_or(|i| !is_id(i + 1, b"in") && !is_sym(i + 1, b'|'))
+                        end.is_none_or(|i| i + 1 == toks.len() || !is_id(i + 1, b"in") && !is_sym(i + 1, b'|'))
                     }
                     _ => false,
                 }
@@ -9267,15 +9293,18 @@ fn qualifiers_start(toks: &[(u8, usize, usize)], s: &[u8], mut kw: usize) -> usi
 /// literal is written in a head unparenthesized. A block an expression goes on after (an operator, `.`, `?`, `as`,
 /// `)` / `]` follows its `}`: `if unsafe { f() } == libc::X {`) is part of the head; another `}` ends a statement
 fn in_cond_head(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
+    in_cond_head_from(toks, s, q, q.saturating_sub(400))
+}
+
+fn in_cond_head_from(toks: &[(u8, usize, usize)], s: &[u8], q: usize, start: usize) -> bool {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let goes_on = |k: usize| {
         k < toks.len()
             && ((toks[k].0 == 1 && b"=!<>+-*/%&|^.?)]".contains(&s[toks[k].1])) || (toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"as"))
     };
-    let (mut p, mut d, mut n) = (q, 0i32, 0);
-    while p > 0 && n < 400 {
+    let (mut p, mut d) = (q, 0i32);
+    while p > start {
         p -= 1;
-        n += 1;
         if sym(p, b')') || sym(p, b']') || sym(p, b'}') {
             if d == 0 && sym(p, b'}') && !goes_on(p + 1) {
                 return false;
