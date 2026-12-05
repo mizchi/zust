@@ -453,7 +453,7 @@ impl Cx<'_> {
 impl Cx<'_> {
     /// `x.clone()` (a type without its own clone method): integers etc. are read as is, others use __exr_clone::<T>
     pub(crate) fn clone_call(&mut self, mc: &Expr) -> R<Option<V>> {
-        let Expr::MethodCall(receiver, method, _, margs, _) = mc else { return Ok(None) };
+        let Expr::MethodCall(receiver, method, _, margs, span) = mc else { return Ok(None) };
         if method != "clone" || !margs.is_empty() {
             return Ok(None);
         }
@@ -481,6 +481,25 @@ impl Cx<'_> {
             // the method called)
             // (a method: an associated `fn clone() -> S` is not called by `r.clone()`)
             let user_clone = |sid: u32| self.prog.trait_clone_fns && self.prog.default_method(sid, "clone").is_some_and(|d| self.prog.sigs[d as usize].has_self);
+            // A box can use Clone only when its payload supports it. Leave
+            // user-defined methods to ordinary trait and autoderef lookup.
+            if let Ty::Box(payload) = pt
+                && self.user_code
+                && self.explicit_trait.as_ref().is_none_or(|(_, t)| t.rsplit("::").next() == Some("Clone"))
+                && !self.prog.trait_clone_fns
+                && !self.prog.blanket.contains_key("clone")
+                && self.prog.prim_method(pt, "clone").is_none()
+                && match *payload {
+                    Ty::Dyn(..) => self.prog.ref_own_method(*payload, "clone").is_none(),
+                    Ty::Struct(sid) => !self.prog.has_deref(sid) && self.not_clone(*payload, 0),
+                    _ => false,
+                }
+            {
+                return err(span.at, format!(
+                    "the method `clone` exists for struct `{}`, but its trait bounds were not satisfied (E0599)",
+                    self.prog.tn(pt)
+                ));
+            }
             // (a closure's Clone is the compiler's, and asks it of each capture: E0277 for one that is not, also through
             // a reference, which rustc does not copy then)
             let closure_err = |sid: u32| -> Option<String> {
