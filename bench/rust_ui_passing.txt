@@ -1337,6 +1337,7 @@ check-pass	cast/cast-pointee-projection.rs
 run-pass	cast/cast-ptr-to-fat-ptr.rs
 run-pass	cast/cast-region-to-uint.rs
 run-pass	cast/cast-rfc0401-vtable-kinds.rs
+run-pass	cast/cast-rfc0401.rs
 compile-fail	cast/cast-to-bare-fn.rs
 run-pass	cast/cast-to-box-arr.rs
 check-pass	cast/cast-to-char-compare.rs

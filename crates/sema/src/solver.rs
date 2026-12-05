@@ -311,6 +311,15 @@ impl Solver<'_> {
     /// 要素の型: 片方がまだ決まっていなければ単一化する (整数・浮動小数のリテラルを相手の型にする)
     pub fn elem_hint(&mut self, x: u32, y: u32) {
         let (fx, fy) = (self.find(x), self.find(y));
+        // Sequence equality also constrains literals in nested arrays. Keep
+        // the array types independent, since their elements may implement
+        // cross-type equality.
+        if let (Some(Shape::Arr(a, m)), Some(Shape::Arr(b, n))) = (self.shape[fx as usize], self.shape[fy as usize]) {
+            if m == n {
+                self.elem_hint(a, b);
+            }
+            return;
+        }
         // (数のリテラルだけ: 要素の型がまだ決まっていない Vec と文字列の配列は単一化しない)
         let lit = |s: &Self, v: u32| s.shape[v as usize].is_none() && (s.int_lit[v as usize] || s.float_lit[v as usize]);
         if lit(self, fx) || lit(self, fy) {
