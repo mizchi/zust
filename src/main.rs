@@ -82,7 +82,7 @@ fn main() {
     let mut mode = "build";
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
     let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
-    let mut target = String::from("x86_64-unknown-linux-gnu");
+    let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
     match args.peek().map(String::as_str) {
         Some("check") => {
             mode = "check";
@@ -129,17 +129,14 @@ fn main() {
     if input.as_os_str().is_empty() {
         usage();
     }
-    match target.as_str() {
-        "x86_64-unknown-linux-gnu" => {}
-        // (a wasm module: its own backend and writer, no linker)
-        "wasm32-unknown-unknown" => {
-            backend = "wasm".to_string();
-            o.module_writer = Some(zustc::wasm_backend::write_module);
-        }
-        t => {
-            eprintln!("error: unknown target `{t}` (x86_64-unknown-linux-gnu / wasm32-unknown-unknown)");
-            std::process::exit(2);
-        }
+    o.target = zustc::target::Target::by_triple(&target).unwrap_or_else(|| {
+        eprintln!("error: unknown target `{target}` ({})", zustc::target::Target::known());
+        std::process::exit(2);
+    });
+    // (a wasm module: its own backend and writer, no linker)
+    if o.target.is_wasm() {
+        backend = "wasm".to_string();
+        o.module_writer = Some(zustc::wasm_backend::write_module);
     }
     match backend.as_str() {
         // (the wasm lowerer only with the wasm writer: `--target wasm32-unknown-unknown`, never alone)
@@ -167,7 +164,7 @@ fn main() {
         let src = if o.test {
             let cfg = o.cfg_with(&o.features);
             let expanded = if src.contains("macro_rules!") { zustc::macros::expand_cfg(&src, Some(&cfg)).ok().flatten() } else { None };
-            zustc::test_harness::apply_with(&src, expanded.as_deref(), cfg.wasm).0
+            zustc::test_harness::apply_with(&src, expanded.as_deref(), cfg.target.is_wasm()).0
         } else {
             src
         };
