@@ -4826,7 +4826,8 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                         };
                     }
                     // (at the discriminant, as rustc: `A = || {}` on the variant's line)
-                    discr_src = crate::ast_types::const_expr_text(x).ok_or_else(|| crate::parse::err_at_expr(x, &er))?;
+                    discr_src = repeated_ref_discriminant(x).or_else(|| crate::ast_types::const_expr_text(x))
+                        .ok_or_else(|| crate::parse::err_at_expr(x, &er))?;
                     Some(0)
                 }
             },
@@ -4840,6 +4841,33 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
     }
     sm.enums.push((sn.clone(), vs));
     Ok(())
+}
+
+// Keep the borrow in a dereferenced array repeat, so the evaluator can verify
+// the referent, length and index independently.
+fn repeated_ref_discriminant(e: &Expr) -> Option<String> {
+    fn unparen(mut e: &Expr) -> &Expr {
+        while let Expr::Paren(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    fn atom(e: &Expr) -> Option<String> {
+        let e = unparen(e);
+        match e {
+            Expr::Lit(..) => crate::ast_types::const_expr_text(e),
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => crate::ast_types::const_expr_text(e),
+            _ => None,
+        }
+    }
+    let Expr::Unary(op, operand, _) = e else { return None };
+    if op != "*" {
+        return None;
+    }
+    let Expr::Index(base, index, _) = unparen(operand) else { return None };
+    let Expr::Repeat(value, length) = unparen(base) else { return None };
+    let Expr::Ref(false, referent) = unparen(value) else { return None };
+    Some(format!("(*[&{}; {}][{}])", atom(referent)?, atom(length)?, atom(index)?))
 }
 
 /// [`summarize`] of a struct or a union: its fields, layout attributes, generics and derives
