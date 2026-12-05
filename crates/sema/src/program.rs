@@ -3089,7 +3089,7 @@ impl Program {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
                     Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
                     Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
-                    r => r.map_err(|e| format!("{}:1: {e}", it.line))?,
+                    r => r.map_err(|e| p.const_decl_type_error(t, it.line, e))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
@@ -3112,7 +3112,7 @@ impl Program {
                 if anon_const(n) {
                     continue;
                 }
-                p.consts[k].ty = p.resolve(t).map_err(|e| format!("{}:1: {e}", it.line))?;
+                p.consts[k].ty = p.resolve(t).map_err(|e| p.const_decl_type_error(t, it.line, e))?;
                 k += 1;
             }
         }
@@ -7555,6 +7555,23 @@ impl Program {
                 k.strip_suffix(suffix.as_str()).is_some_and(|base| !self.struct_index.contains_key(base) && Ty::prim(base).is_none() && !self.aliases.contains_key(base))
             })
             .cloned()
+    }
+
+    #[cold]
+    fn const_decl_type_error(&self, ty: &TySyn, line: usize, error: String) -> String {
+        if let TySyn::Array(_, ArrLen::Const(length)) = ty {
+            let local = if error.ends_with("(E0080)") {
+                self.const_error_origin(|| self.const_usize(length).err())
+                    .is_some_and(|(cause, origin)| cause == error && origin.is_none())
+            } else {
+                error.starts_with("mismatched types:")
+                    && self.const_usize(length).is_err_and(|cause| cause == error)
+            };
+            if local {
+                return format!("{line}:1: \u{6}array length\u{6}{error}");
+            }
+        }
+        format!("{line}:1: {error}")
     }
 
     pub fn const_usize(&self, name: &str) -> R<u64> {
