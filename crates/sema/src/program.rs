@@ -5599,7 +5599,10 @@ impl Program {
                     None => (p, ""),
                 };
                 let name = name.rsplit("::").next().unwrap_or(name);
-                name == tr && self.dyn_bindings_ok(name, args)
+                // (and the supertraits of a trait written in it: `&dyn Error` is Display, as tokio's
+                // `display_eq(inner, ..)` of an `io::Error`'s `get_ref()` needs)
+                (name == tr && self.dyn_bindings_ok(name, args))
+                    || (name != tr && !tr.contains('<') && !matches!(name, "Send" | "Sync" | "Unpin") && self.traits.contains_key(name) && self.bound_implies(name, &[tr], false, 0))
             }) || (!self.dyn_impls.is_empty() && {
                 // (the program's impl for objects of its trait, `impl WasmClosure for dyn Fn() -> R`)
                 let first = d.split('+').next().unwrap_or(d).trim();
