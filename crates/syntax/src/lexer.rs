@@ -5921,7 +5921,8 @@ fn rename_module_collisions_pass(
         {
             return false;
         }
-        src[i + 3..].split_once(';').is_some_and(|(stmt, _)| stmt.contains("::"))
+        // (also a name of the scope under another, `use Kind as E;` in a fn's body: below, `use self::Kind as E;`)
+        src[i + 3..].split_once(';').is_some_and(|(stmt, _)| stmt.contains("::") || stmt.contains(" as "))
     });
     // (only without modules: with them the pass runs anyway)
     let std_renames = !has_mod && renames_std(src);
@@ -7060,6 +7061,17 @@ fn rename_module_collisions_pass(
                 Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| n.as_slice() == r) => {
                     let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
                     [vec![b"std".to_vec(), m.to_vec()], path].concat()
+                }
+                _ => path,
+            };
+            // (a name of this scope under another one, `use TryCurrentErrorKind as E;` in a fn's body (tokio): as
+            // `use self::TryCurrentErrorKind as E;` where the scope defines it. Without `as` such a `use` brings nothing new.
+            // Not a type of the block itself, `struct atomic; .. use atomic as a;`, renamed below)
+            let path = match path.as_slice() {
+                [name] if !use_lead(k) && *name != local && !name.starts_with(b"atomic__h")
+                    && !matches!(name.as_slice(), b"self" | b"super" | b"crate" | b"std" | b"core" | b"alloc") =>
+                {
+                    if def_set.contains(&(sc, name.clone())) { vec![b"self".to_vec(), name.clone()] } else { path }
                 }
                 _ => path,
             };

@@ -5048,7 +5048,19 @@ impl Program {
         if matches!(t, Ty::Dyn(_)) {
             return Certainty::Yes;
         }
-        let Some(bs) = self.blanket_bounds.get(tr) else { return if matches!(t, Ty::Ref(..)) { Certainty::Yes } else { Certainty::No } };
+        // (for a reference, an impl for references of its mutability whose bounds hold of what it points to: `&mut Cell`
+        // is no `Rd` by `impl<R: Rd + ?Sized> Rd for &mut R` where Cell is none, so `c.take()` of a `c: &mut Cell` is
+        // not that impl's extension trait's `take(self, n)` but Cell's own `take(&self)` (tokio's AtomicCell))
+        let Some(bs) = self.blanket_bounds.get(tr) else {
+            let Ty::Ref(m, inner) = t else { return Certainty::No };
+            let Some(impls) = self.ref_impls_of.get(tr) else { return Certainty::Yes };
+            return Certainty::any(impls.iter().filter(|(im, _)| *im == m).map(|(_, bs)| {
+                Certainty::all(bs.iter().map(|b| {
+                    let name = b.split('<').next().unwrap_or(b).trim();
+                    if !self.user_traits.contains(name) { Certainty::Yes } else { self.goal(*inner, name) }
+                }))
+            }));
+        };
         // (some one impl's bounds all hold)
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {
