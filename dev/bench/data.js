@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796508842158,
+  "lastUpdate": 1796508846694,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -301012,6 +301012,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4187882faee931ed45a54e93bfd212daef60ff7e"
         },
         "date": 1796508205543,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0132ad520625245d830ba4a96845dc647951368e",
+          "message": "Merge pull request #923 from mizchi/codex/io-write-format\n\nSupport write formatting through std::io::Write",
+          "timestamp": "2026-12-06T07:05:27+09:00",
+          "tree_id": "e0d7b4b48bdc5adba3b9a73eaf59e2a6619db2bd",
+          "url": "https://github.com/mizchi/zust/commit/0132ad520625245d830ba4a96845dc647951368e"
+        },
+        "date": 1796508846134,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
