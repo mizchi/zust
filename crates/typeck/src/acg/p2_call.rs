@@ -589,6 +589,23 @@ impl Cx<'_> {
 
     /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
     /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
+    /// The type a struct's Deref impl reaches, of this instance (`W<Vec<u8>>` with `impl<T> Deref for W<T> { type
+    /// Target = T; }`: `Vec<u8>`), when it is known
+    pub(crate) fn deref_target(&self, sid: u32) -> Option<Ty> {
+        let did = self.prog.method(sid, "deref")?;
+        let sig = &self.prog.sigs[did as usize];
+        let Ty::Ref(_, t) = sig.ret else { return None };
+        if !self.prog.has_param(*t) {
+            return Some(*t);
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        if !self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol) {
+            return None;
+        }
+        let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+        Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
+    }
+
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
         // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
         self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
@@ -7706,8 +7723,19 @@ impl Cx<'_> {
             }
             // (`&Box<T>` も `&T` に)
             while let (Ty::Ref(_, _), Ty::Ref(m, inner @ (Ty::Ref(..) | Ty::Box(_))), Some(val)) = (want, t, v) {
-                if t == want || self.prog.has_param(want) {
+                if t == want {
                     break;
+                }
+                // (a parameter of type parameters not known yet, `&Vec<T>` for a `&Box<Vec<u8>>`: a step only where the
+                //  argument does not fit as it is and the type it reaches does)
+                if self.prog.has_param(want) {
+                    let next = match inner {
+                        Ty::Box(x) => Ty::Ref(m, x),
+                        i => *i,
+                    };
+                    if !matches!(inner, Ty::Box(_)) || self.prog.match_ty(pt, t, &mut sol.clone()) || !self.prog.match_ty(pt, next, &mut sol.clone()) {
+                        break;
+                    }
                 }
                 // fat な参照 (`&str` / `&[T]`) はメモリ上の 16 byte のアドレスが値なのでそのまま
                 v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
@@ -7733,6 +7761,28 @@ impl Cx<'_> {
                                 v = Some(r);
                                 t = Ty::Ref(false, intern(u));
                             }
+                        }
+                    }
+                } else if self.prog.has_param(want) && self.prog.has_deref(*sid) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
+                    // (the same through any type's Deref impl, a user's `W<Vec<u8>>` for `&Vec<T>`, tokio's
+                    //  `ManuallyDrop<Arc<T>>` for `&Arc<Self>`: the first target in the chain that P fits)
+                    let (mut s0, mut target) = (*sid, None);
+                    for _ in 0..4 {
+                        let Some(u) = self.deref_target(s0) else { break };
+                        if self.prog.match_ty(*pi, u, &mut sol.clone()) {
+                            target = Some(u);
+                            break;
+                        }
+                        let Ty::Struct(s2) = u else { break };
+                        if !self.prog.has_deref(s2) {
+                            break;
+                        }
+                        s0 = s2;
+                    }
+                    if let Some(u) = target {
+                        if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
+                            v = Some(r);
+                            t = Ty::Ref(false, intern(u));
                         }
                     }
                 }
