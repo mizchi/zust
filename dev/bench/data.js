@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796510993493,
+  "lastUpdate": 1796510998746,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -302496,6 +302496,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c2962dcec01ca1e4aeaf6e4a07aaf304c3a071ba"
         },
         "date": 1796510538873,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6a98ec4a38ce90f9f221ac0eb128892a0668b3a6",
+          "message": "Merge pull request #928 from mizchi/codex/recursive-associated-constants\n\nDistinguish generic associated constant instances during evaluation",
+          "timestamp": "2026-12-06T07:33:56+09:00",
+          "tree_id": "0ec2a0d582bb74ae99afd066f73e35f2ec04d2dc",
+          "url": "https://github.com/mizchi/zust/commit/6a98ec4a38ce90f9f221ac0eb128892a0668b3a6"
+        },
+        "date": 1796510997947,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
