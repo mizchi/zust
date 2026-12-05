@@ -31,8 +31,9 @@ check() {
     echo "FAIL $d/$name (zustc: $(head -1 "$exe.log"))"; return 1
   fi
   (cd tests/expected && timeout "$limit" qemu-aarch64 "../../$exe" </dev/null >"../../$exe.stdout" 2>"../../$exe.stderr.raw"); code=$?
-  # (qemu's own lines, `qemu: uncaught target signal 6 (Aborted) - core dumped`, whose wording varies by version)
-  grep -v '^qemu: ' "$exe.stderr.raw" >"$exe.stderr"
+  # (qemu's own lines, `qemu: uncaught target signal 6 (Aborted) - core dumped`, whose wording varies by version,
+  # and newer coreutils timeout's `timeout: the monitored command dumped core`)
+  grep -v -e '^qemu: ' -e '^timeout: the monitored command dumped core$' "$exe.stderr.raw" >"$exe.stderr"
   local want_out="$exp.stdout"
   [ -f "tests/expected/aarch64/$d.$name.stdout" ] && want_out="tests/expected/aarch64/$d.$name.stdout"
   if ! cmp -s "$exe.stdout" "$want_out"; then
