@@ -2064,6 +2064,7 @@ check-pass	consts/const-eval/const_prop_errors.rs
 check-pass	consts/const-eval/const_signed_pat.rs
 check-pass	consts/const-eval/double_check.rs
 check-pass	consts/const-eval/double_check2.rs
+run-pass	consts/const-eval/enum_discr.rs
 compile-fail	consts/const-eval/field-access-after-const-eval-fail-in-ty.rs
 compile-fail	consts/const-eval/generic-slice.rs
 check-pass	consts/const-eval/ice-packed.rs
