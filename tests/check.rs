@@ -6491,3 +6491,34 @@ fn main() {}
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn structured_operator_bounds_select_the_right_operand_type() {
+    let source = r#"
+use std::ops::Mul;
+
+#[derive(Copy, Clone)]
+struct Scalar<T>(T);
+struct Zero;
+struct Pair<L, R>(L, R);
+
+impl<T> Mul<Zero> for Scalar<T> {
+    type Output = Zero;
+    fn mul(self, _: Zero) -> Zero { Zero }
+}
+
+impl<T: Copy, L, R> Mul<Pair<L, R>> for Scalar<T>
+where
+    Scalar<T>: Mul<L> + Mul<R>,
+{
+    type Output = Pair<<Scalar<T> as Mul<L>>::Output, <Scalar<T> as Mul<R>>::Output>;
+    fn mul(self, rhs: Pair<L, R>) -> Self::Output {
+        Pair(self * rhs.0, self * rhs.1)
+    }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

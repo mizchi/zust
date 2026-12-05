@@ -371,40 +371,49 @@ impl Cx<'_> {
         }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
         if let Some(Ty::Struct(sid)) = left_ty {
-            let m = match (op, assign) {
-                ("+", false) => "add",
-                ("-", false) => "sub",
-                ("*", false) => "mul",
-                ("/", false) => "div",
-                ("%", false) => "rem",
-                ("&", false) => "bitand",
-                ("|", false) => "bitor",
-                ("^", false) => "bitxor",
-                ("<<", false) => "shl",
-                (">>", false) => "shr",
-                ("+", true) => "add_assign",
-                ("-", true) => "sub_assign",
-                ("*", true) => "mul_assign",
-                ("/", true) => "div_assign",
-                ("%", true) => "rem_assign",
-                ("&", true) => "bitand_assign",
-                ("|", true) => "bitor_assign",
-                ("^", true) => "bitxor_assign",
-                ("<<", true) => "shl_assign",
-                (">>", true) => "shr_assign",
-                _ => "",
+            let (m, trait_name) = match (op, assign) {
+                ("+", false) => ("add", Some("Add")),
+                ("-", false) => ("sub", Some("Sub")),
+                ("*", false) => ("mul", Some("Mul")),
+                ("/", false) => ("div", Some("Div")),
+                ("%", false) => ("rem", Some("Rem")),
+                ("&", false) => ("bitand", Some("BitAnd")),
+                ("|", false) => ("bitor", Some("BitOr")),
+                ("^", false) => ("bitxor", Some("BitXor")),
+                ("<<", false) => ("shl", Some("Shl")),
+                (">>", false) => ("shr", Some("Shr")),
+                ("+", true) => ("add_assign", None),
+                ("-", true) => ("sub_assign", None),
+                ("*", true) => ("mul_assign", None),
+                ("/", true) => ("div_assign", None),
+                ("%", true) => ("rem_assign", None),
+                ("&", true) => ("bitand_assign", None),
+                ("|", true) => ("bitor_assign", None),
+                ("^", true) => ("bitxor_assign", None),
+                ("<<", true) => ("shl_assign", None),
+                (">>", true) => ("shr_assign", None),
+                _ => ("", None),
             };
-            if !m.is_empty() && self.prog.method(sid, m).is_some() {
-                let ne = mcall(paren(left), m, vec![right.clone()]);
-                let ne = self.keep_expr(ne);
-                // (an operator: `&mut self` is not two-phase; a compound assignment's is, reserved as a shared
-                // borrow while the right side is evaluated: `a += a.0` reads a, `x += x` cannot move it)
-                if assign {
-                    self.bk.op_assign_call = ne as *const Expr as usize;
-                } else {
-                    self.bk.op_call = ne as *const Expr as usize;
+            let by_bound = trait_name.filter(|_| !self.env.params.is_empty() && self.prog.any_placeholder());
+            let has_method = !m.is_empty() && self.prog.method(sid, m).is_some();
+            if by_bound.is_some() || has_method {
+                let method = mcall(paren(left), m, vec![right.clone()]);
+                if let Some(trait_name) = by_bound
+                    && let Some(call) = self.method_from_where_bound(&method, Some(trait_name))
+                {
+                    let call = self.keep_expr(call);
+                    return self.expr(call, expected);
                 }
-                return self.expr(ne, expected);
+                if has_method {
+                    let method = self.keep_expr(method);
+                    // A compound assignment reserves its mutable borrow while evaluating the right operand.
+                    if assign {
+                        self.bk.op_assign_call = method as *const Expr as usize;
+                    } else {
+                        self.bk.op_call = method as *const Expr as usize;
+                    }
+                    return self.expr(method, expected);
+                }
             }
             // (E0369 / E0368: an arithmetic operator on a struct or enum of the program's that has no impl of its trait:
             // `W(1) + 1`, `a + b` of `a: Wrapper<T>`)

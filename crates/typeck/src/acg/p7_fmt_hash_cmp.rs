@@ -448,6 +448,9 @@ impl Cx<'_> {
             Some(d) => {
                 let (v, t) = self.read_no_move(d)?;
                 let v = v.ok_or("expected a destination")?;
+                if !is_place_expr(d) {
+                    self.own_temp(v, t);
+                }
                 let mut t = t;
                 let mut v = v;
                 while let Ty::Ref(_, i) = t {
