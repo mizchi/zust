@@ -2847,6 +2847,16 @@ impl Inf<'_> {
             }
         }
         let i = pre_i.unwrap_or_else(|| self.expr(ix));
+        if self.prog.index.contains_key("__exr_slice_bound_pair") {
+            let sequence = self.elem_of(b).map(|e| Shape::Slc(e)).or_else(|| match self.shape[r as usize] {
+                Some(Shape::Known(Ty::Str)) => Some(Shape::Known(Ty::Str)),
+                Some(Shape::Known(Ty::Struct(sid))) if self.prog.structs[sid as usize].name == "String" => Some(Shape::Known(Ty::Str)),
+                _ => None,
+            });
+            if let Some(sequence) = sequence && self.infer_slice_bound_pair(i) {
+                return self.with(sequence);
+            }
+        }
         // (an index of a struct of the program's into a Vec / slice / array, its own `impl<T> Index<StateID> for
         // Vec<T>` (aho-corasick, #259): the element, as the impl's `Output = T`; not a usize)
         if let Some(Ty::Struct(ks)) = self.resolve(i) {
@@ -2882,6 +2892,31 @@ impl Inf<'_> {
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
+    }
+
+    fn infer_slice_bound_pair(&mut self, index: u32) -> bool {
+        let root = self.find(index);
+        let Some(Shape::Adt(tuple, start, 2)) = self.shape[root as usize] else {
+            return self.resolve(index).is_some_and(|ty| self.prog.is_slice_bound_pair(ty));
+        };
+        if self.prog.structs[tuple as usize].name != "#tuple2" {
+            return false;
+        }
+        let mut payloads = [None; 2];
+        for (arg, payload) in [self.adt_args[start as usize], self.adt_args[start as usize + 1]].into_iter().zip(&mut payloads) {
+            let arg = self.find(arg);
+            match self.shape[arg as usize] {
+                Some(Shape::Adt(bound, arg_start, 1)) if self.prog.is_std_bound(bound) => *payload = Some(self.adt_args[arg_start as usize]),
+                Some(Shape::Known(Ty::Struct(bound))) if self.prog.is_std_bound(bound)
+                    && self.prog.structs[bound as usize].args.as_slice() == [Ty::Usize] => {}
+                _ => return false,
+            }
+        }
+        let usize_ty = self.known(Ty::Usize);
+        for payload in payloads.into_iter().flatten() {
+            self.unify(payload, usize_ty);
+        }
+        true
     }
 
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {

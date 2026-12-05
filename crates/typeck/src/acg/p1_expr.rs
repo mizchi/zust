@@ -943,6 +943,16 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(crate) fn builtin_bound_pair_index(&self, base: &Expr, index: &Expr) -> bool {
+        self.prog.index.contains_key("__exr_slice_bound_pair")
+            && self.peek(index).is_some_and(|ty| self.prog.is_slice_bound_pair(ty))
+            && match self.peek(base).map(|ty| self.strip_refs(ty)) {
+                Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str)) => true,
+                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[sid as usize].name == "String",
+                _ => false,
+            }
+    }
+
     /// `s[r]` / `&s[r.clone()]` with `r` a Range value (quick-xml's `slice[(*r).clone()]`, #304) of a sequence or a
     /// string: the index of the written range of its fields, as the type inference reads it
     pub(crate) fn range_value_index(&self, e: &Expr) -> Option<Expr> {
@@ -3518,7 +3528,7 @@ impl Cx<'_> {
                 self.keep_overload.set(previous);
                 return result;
             }
-            if let Expr::Range(..) = &**ix {
+            if matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(b, ix) {
                 let r = self.slice_range(b, ix, m)?;
                 // (a borrow of the elements: `&mut x[1..3]` with x: &[T] is E0596, and it conflicts as `&mut x[1]`)
                 self.bk_borrow(rexpr, m, err_pos(rexpr));
