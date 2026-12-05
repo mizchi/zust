@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796508200970,
+  "lastUpdate": 1796508206325,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -300641,6 +300641,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/200060775e70bc0db888255ac2f5cf0d9662c3a8"
         },
         "date": 1796501435475,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4187882faee931ed45a54e93bfd212daef60ff7e",
+          "message": "Merge pull request #920 from mizchi/codex/const-enum-crate-coverage\n\nEvaluate unit enum matches in static initializers",
+          "timestamp": "2026-12-06T06:53:43+09:00",
+          "tree_id": "af51fbfeefc40630bf115057c48cfcdf94742051",
+          "url": "https://github.com/mizchi/zust/commit/4187882faee931ed45a54e93bfd212daef60ff7e"
+        },
+        "date": 1796508205543,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
