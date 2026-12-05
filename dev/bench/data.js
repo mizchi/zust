@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796439350546,
+  "lastUpdate": 1796439356071,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -181420,6 +181420,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 214.453,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "507a1d4ab44d197e4a1a253a4d58b93becf08fc5",
+          "message": "Diagnose invalid integer parse radices in constant evaluation (#890)",
+          "timestamp": "2026-12-05T11:35:46+09:00",
+          "tree_id": "a5f57f88619f851db0a4fc972c07a63dcd059ce9",
+          "url": "https://github.com/mizchi/zust/commit/507a1d4ab44d197e4a1a253a4d58b93becf08fc5"
+        },
+        "date": 1796439355299,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.71,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.597,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 24.553,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.796,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.463,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.387,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 358.488,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 212.324,
             "unit": "MiB"
           }
         ]
