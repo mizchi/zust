@@ -25,7 +25,7 @@ Date: 2026-12-04
 
 checked の関数はすべて、テキストがオブジェクトのバイト列と一致した (`safe verify-text`)。
 
-`profile` の拒否は、`cd025e2` 時点の NoCompiler の AArch64 検査器の制約である。capability にフィールドがある間はストアを扱わない ("a store with a capability whose validity reads memory (fields, tokens) is not in the AArch64 profile yet")。スタックへのストアも含む。zustc は `&[T]` を (ポインタ, 長さ) の組のアドレスとして渡すので、スライスの契約にはフィールドが要る (`σ ↦ bytes[16] ro {0: int(p), 8: int(n)}`)。そして呼び出しをする関数 (ここでは範囲外の経路での zustc の panic の報告) は x29/x30 を `stp` で退避する。rustc はスライスを 2 つのレジスタで渡すので、その契約にフィールドは要らない。RV64 の検査器にはこの制約はない。
+NoCompiler の AArch64 検査器 (`cd025e2` 時点) は、フィールド付きの capability を扱わない。ロードはフィールドの値を使わず、フィールド付きの capability を持つ間はストア (スタックへのものも含む) も呼び出しもできない ("a store with a capability whose validity reads memory (fields, tokens) is not in the AArch64 profile yet")。zustc は `&[T]` を (ポインタ, 長さ) の組のアドレスとして渡すので、スライスの契約にはフィールドが要る (`σ ↦ bytes[16] ro {0: int(p), 8: int(n)}`)。したがって AArch64 ではスライスの関数を 1 つも検査できない。`sum` と `read_at` はプロローグの x29/x30 の `stp` で止まり (`profile`)、`get_nocheck` と `get_off_by_one` は読み出しで止まる (`mem-bounds`)。σ から読んだポインタが `p` だと分からないためである。正しい読み出しもそこで止まるので、AArch64 ではこの 4 つの判定は安全なコードと安全でないコードを区別していない。`struct { const unsigned char *p; unsigned long n; } *` を受け取り、`i < n` のあとで `p[i]` を読み、そうでなければ `noreturn` の関数を呼ぶ C の関数を clang 18 (`-O1`) でコンパイルすると、AArch64 では同じように (範囲内の `ldrb` で) 拒否され、RV64 では checked になる。rustc はスライスを 2 つのレジスタで渡すので、そのスライスの契約にフィールドは要らないが、`&Vec<T>` やポインタを持つ構造体には要る。RV64 の検査器はフィールドを扱う (ロード、ストア、呼び出し)。
 
 もう 1 つの違い: NoCompiler の AArch64 検査器は `int` の結果に既知の値を求めるが、メモリから読んだ値はそこでは既知の値を持たない。そのため AArch64 の契約では `out x0: int` を省いた。
 
@@ -48,7 +48,7 @@ AArch64 では、NoCompiler の結果を zustc が出力するコードそのも
 
 ## 残っていること (決めること)
 
-- スライスの ABI: `&[T]` / `&str` を rustc のように 2 つのレジスタで渡せば、契約からフィールドがなくなり、呼び出しをするスライスの関数も NoCompiler の AArch64 の profile に入る。acg、バックエンド、セルフホストにまたがる変更である。
-- AArch64 でフィールド付きの capability と並ぶストアを扱うよう、NoCompiler の作者に頼むかどうか (RV64 の検査器にはある)。
+- スライスの ABI: `&[T]` / `&str` を rustc のように 2 つのレジスタで渡せば、契約からフィールドがなくなり、スライスの関数も NoCompiler の AArch64 の profile に入る。acg、バックエンド、セルフホストにまたがる変更である。
+- AArch64 でフィールド付きの capability (フィールドの値を使うロード、それを持つ間のストアと呼び出し) を扱うよう、NoCompiler の作者に頼むかどうか (RV64 の検査器にはある)。
 - 上の macOS への移植を始めるかどうか、どの順に進めるか。
 - 前回のレポートにある、zustc の型からの契約の生成。

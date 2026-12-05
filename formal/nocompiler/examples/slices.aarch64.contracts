@@ -2,10 +2,12 @@
 # No `out x0: int`: NoCompiler's AArch64 checker requires a known value for an `int` result, and a value loaded from
 # memory has none there. No `frame` clause: AArch64 frames are read from the stp/ldp.
 #
-# `sum` and `read_at` are memory safe but rejected: NoCompiler's AArch64 profile has no stores while a capability
-# has fields (`profile`), and their prologue stores x29/x30 (they call zustc's panic report). zustc passes `&[T]` as
-# the address of its (pointer, length) pair, so the contract needs fields. Leaf functions such as get_nocheck have
-# no store, and are checked for their reads.
+# zustc passes `&[T]` as the address of its (pointer, length) pair, so the contracts need fields, and NoCompiler's
+# AArch64 checker (at the pinned commit) does not support them: a load does not take a field's value (the pointer
+# loaded from σ is unknown, so no read through it is inside `p ↦ bytes[n]`), and no store or call is allowed while a
+# capability has fields. `sum` and `read_at` (memory safe) stop at their prologue's stp (`profile`); get_nocheck and
+# get_off_by_one stop at their read (`mem-bounds`), where a correct read would stop too: on AArch64 these verdicts
+# do not tell the four apart. They are kept as expectations so a NoCompiler change shows.
 
 fn sum [σ, p, n]
   in     x0: int(σ)

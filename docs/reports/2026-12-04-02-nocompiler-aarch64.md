@@ -36,12 +36,17 @@ changed.
 
 Every checked function's text matched its object's bytes (`safe verify-text`).
 
-The `profile` rejection is a limit of NoCompiler's AArch64 checker as of `cd025e2`: no store while a capability has
-fields ("a store with a capability whose validity reads memory (fields, tokens) is not in the AArch64 profile
-yet"), the stack included. zustc passes `&[T]` as the address of its (pointer, length) pair, so a slice's contract
-needs fields (`σ ↦ bytes[16] ro {0: int(p), 8: int(n)}`), and a function that calls (here, zustc's panic report on
-the out-of-bounds path) saves x29/x30 with `stp`. rustc passes a slice in two registers, so its contracts need no
-fields. The RV64 checker has no such limit.
+NoCompiler's AArch64 checker (as of `cd025e2`) does not support capabilities with fields. A load does not take a
+field's value, and no store (the stack included) or call is allowed while one is held ("a store with a capability
+whose validity reads memory (fields, tokens) is not in the AArch64 profile yet"). zustc passes `&[T]` as the address
+of its (pointer, length) pair, so a slice's contract needs fields (`σ ↦ bytes[16] ro {0: int(p), 8: int(n)}`). So no
+slice function can be checked on AArch64: `sum` and `read_at` stop at the `stp` of x29/x30 in their prologue
+(`profile`), and `get_nocheck` and `get_off_by_one` stop at their read (`mem-bounds`) because the pointer loaded from
+σ is not known to be `p`. A correct read stops there too, so on AArch64 these four verdicts do not tell safe code from
+unsafe code. A C function over `struct { const unsigned char *p; unsigned long n; } *` that reads `p[i]` after
+`i < n` and calls a `noreturn` function otherwise, compiled by clang 18 (`-O1`), is rejected the same way on AArch64
+(at the in-bounds `ldrb`) and checked on RV64. rustc passes a slice in two registers, so its slice contracts need no
+fields; a `&Vec<T>` or a struct holding a pointer would. The RV64 checker supports fields (loads, stores, calls).
 
 A second difference: NoCompiler's AArch64 checker requires a known value for an `int` result, and a value loaded from
 memory has none there, so the AArch64 contracts leave out `out x0: int`.
@@ -69,8 +74,9 @@ wrapped in an ELF object for `safe skeleton`. On x86-64 it can only be about a s
 ## What is left (decisions)
 
 - The slice ABI: passing `&[T]` / `&str` in two registers, as rustc does, would take the fields out of the contracts
-  and so put slice functions that call inside NoCompiler's AArch64 profile. That is a change across acg, the
+  and so put slice functions inside NoCompiler's AArch64 profile. That is a change across acg, the
   backends and the self-host.
-- Whether to ask NoCompiler's authors for stores alongside field capabilities on AArch64 (the RV64 checker has them).
+- Whether to ask NoCompiler's authors for field capabilities on AArch64 (loads that take a field's value, stores and
+  calls while one is held), as the RV64 checker has them.
 - Whether, and in what order, to start the macOS port above.
 - Contract generation from zustc's types, as in the previous report.

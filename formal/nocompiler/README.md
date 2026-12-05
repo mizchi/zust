@@ -35,9 +35,12 @@ with its verdict. It fails unless every verdict is the expected one.
 | `sum_raw` | checked | checked |
 | `sum_raw_oob` | rejected (`mem-bounds`) | rejected (`mem-bounds`) |
 
-On AArch64, NoCompiler (as of the pinned commit) has no stores while a capability has fields. zustc passes `&[T]` as
-the address of its (pointer, length) pair, so a slice's contract has fields, and a function that saves x29/x30 (any
-that calls, here zustc's panic report) has a store. So memory-safe slice functions that call are rejected there.
+On AArch64, NoCompiler (as of the pinned commit) does not support capabilities with fields: a load does not take a
+field's value, and no store or call is allowed while one is held. zustc passes `&[T]` as the address of its
+(pointer, length) pair, so a slice's contract has fields, and no slice function can be checked there: the
+`mem-bounds` rejections of `get_nocheck` and `get_off_by_one` on AArch64 would happen for a correct read too
+(a C function over `struct { const u8 *p; size_t n; } *` compiled by clang is rejected the same way, and
+checked on RV64).
 
 ## What the spike changes in Cranelift's code
 
