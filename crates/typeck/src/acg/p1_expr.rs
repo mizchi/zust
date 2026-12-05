@@ -2634,9 +2634,9 @@ impl Cx<'_> {
                     (Ty::Ptr(..), t) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
                         return Ok((v, to));
                     }
-                    // A function pointer's address (`f as usize`)
-                    (Ty::Fn(_), t) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
-                        return Ok((v, to));
+                    // A cast of a function address to an integer converts the address as an unsigned word.
+                    (Ty::Fn(_), t) if t.is_int() => {
+                        return Ok((v.map(|x| self.convert(x, Ty::Usize, t)), to));
                     }
                     (t, Ty::Ptr(..)) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
                         return Ok((v, to));
