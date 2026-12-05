@@ -408,7 +408,7 @@ impl Session {
                 let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
                 let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
                 objs.extend(libs.iter().map(|l| l.as_path()));
-                crate::link::link_many(self.opts.linker.as_deref(), &objs, output)?
+                self.opts.link(&objs, output)?
             };
             rep.linked = true;
             tm.lap("link", used);
@@ -963,7 +963,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     }
     match writer {
         Some(w) => w(&funcs, &datas),
-        None => Ok(crate::minclif::write_object_full(&funcs, &datas)),
+        None => {
+            let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
+            Ok(crate::minclif::write_object_for(machine, &funcs, &datas))
+        }
     }
 }
 
@@ -2660,7 +2663,7 @@ impl Session {
                 }
                 None => {
                     let refs: Vec<&std::path::Path> = objs.iter().map(|p| p.as_path()).collect();
-                    crate::link::link_many(self.opts.linker.as_deref(), &refs, exe.as_path())?;
+                    self.opts.link(&refs, exe.as_path())?;
                 }
             }
             let _ = std::fs::write(stamp_path.as_path(), &stamp);
