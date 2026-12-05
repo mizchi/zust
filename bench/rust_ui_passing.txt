@@ -80,6 +80,7 @@ run-pass	array-slice-vec/estr-slice.rs
 run-pass	array-slice-vec/evec-slice.rs
 run-pass	array-slice-vec/fixed-length-vector-pattern-matching-7784.rs
 run-pass	array-slice-vec/fixed_length_copy.rs
+run-pass	array-slice-vec/huge-largest-array.rs
 run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
 run-pass	array-slice-vec/ivec-pass-by-value.rs
@@ -107,6 +108,7 @@ compile-fail	array-slice-vec/subslice-only-once-semantic-restriction.rs
 check-pass	array-slice-vec/subslice-range-return-ref.rs
 run-pass	array-slice-vec/variance-vec-covariant.rs
 run-pass	array-slice-vec/vec-dst.rs
+run-pass	array-slice-vec/vec-fixed-length.rs
 run-pass	array-slice-vec/vec-late-init.rs
 run-pass	array-slice-vec/vec-macro-no-std.rs
 run-pass	array-slice-vec/vec-macro-rvalue-scope.rs
