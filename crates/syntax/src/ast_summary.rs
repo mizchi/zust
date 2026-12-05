@@ -537,22 +537,39 @@ fn adt_params(g: &Generics) -> R<Vec<String>> {
 
 /// Replace the projections on the parameters (`T::Assoc`) in a type by `_`
 fn strip_projections(t: &mut PTy, params: &[&str]) {
-    match t {
-        PTy::Path(None, p) if p.segs.len() > 1 && params.contains(&p.segs[0].name.as_str()) => *t = PTy::Infer,
-        PTy::Path(q, p) => {
-            if let Some(q) = q {
-                strip_projections(q, params);
+    use crate::parse::GArg;
+    fn path(p: &mut Path, params: &[&str]) {
+        for segment in &mut p.segs {
+            for arg in &mut segment.args {
+                if let GArg::Ty(t) | GArg::Bind(_, t) = arg {
+                    strip_projections(t, params);
+                }
             }
-            for s in &mut p.segs {
-                for a in &mut s.args {
-                    if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a {
-                        strip_projections(t, params);
-                    }
+            if let Some((args, ret)) = &mut segment.fn_args {
+                args.iter_mut().for_each(|t| strip_projections(t, params));
+                if let Some(ret) = ret {
+                    strip_projections(ret, params);
                 }
             }
         }
+    }
+    match t {
+        PTy::Path(Some(_), _) => *t = PTy::Infer,
+        PTy::Path(None, p) if p.segs.len() > 1 && params.contains(&p.segs[0].name.as_str()) => *t = PTy::Infer,
+        PTy::Path(None, p) => path(p, params),
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => strip_projections(i, params),
         PTy::Tuple(ts) => ts.iter_mut().for_each(|t| strip_projections(t, params)),
+        PTy::Fn(args, ret) => {
+            args.iter_mut().for_each(|t| strip_projections(t, params));
+            strip_projections(ret, params);
+        }
+        PTy::Dyn(bounds) => {
+            for bound in bounds {
+                if let Bound::Trait(_, p) = bound {
+                    path(p, params);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -4250,6 +4267,101 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     Ok(())
 }
 
+/// Impl bounds constrain additional type parameters through equalities with
+/// a known projection, as in `I: Iterator<Item = T>` when I is constrained.
+fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_ty: &PTy) -> Option<&'a str> {
+    use crate::parse::GArg;
+    let params: Vec<_> = g.params.iter().filter_map(|p| match p {
+        GParam::Ty(name, ..) => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    if params.is_empty() {
+        return None;
+    }
+
+    let injective_names = |ty: &PTy, names: &mut Vec<String>| {
+        let mut ty = ty.clone();
+        strip_projections(&mut ty, &params);
+        ty_names(&ty, names);
+    };
+    let mut known = Vec::new();
+    injective_names(self_ty, &mut known);
+    if let Some(trait_path) = own {
+        injective_names(&PTy::Path(None, trait_path.clone()), &mut known);
+    }
+    let missing = |known: &[String]| params.iter().copied().find(|name| !known.iter().any(|k| k == name));
+    missing(&known)?;
+
+    let mut equalities = Vec::new();
+    let mut collect = |subject: &[String], bounds: &[Bound], on_self: bool| {
+        for bound in bounds {
+            let Bound::Trait(false, path) = bound else { continue };
+            let mut inputs = subject.to_vec();
+            let mut outputs = Vec::new();
+            for segment in &path.segs {
+                for argument in &segment.args {
+                    match argument {
+                        GArg::Ty(t) => ty_names(t, &mut inputs),
+                        GArg::Bind(_, t) if !matches!(t, PTy::Impl(_)) => injective_names(t, &mut outputs),
+                        _ => {}
+                    }
+                }
+                if let Some((args, ret)) = &segment.fn_args {
+                    args.iter().for_each(|t| ty_names(t, &mut inputs));
+                    if let Some(ret) = ret {
+                        injective_names(ret, &mut outputs);
+                    }
+                }
+            }
+            // An equality referring to the impl being selected cannot establish
+            // one of its own arguments.
+            let same_impl = on_self && own.is_some_and(|own| {
+                own.global == path.global && own.segs.len() == path.segs.len()
+                    && own.segs.iter().zip(&path.segs).all(|(a, b)| {
+                        a.name == b.name && a.args.is_empty() && a.fn_args.is_none()
+                            && b.args.iter().all(|arg| matches!(arg, GArg::Bind(..))) && b.fn_args.is_none()
+                    })
+            });
+            if !same_impl && !outputs.is_empty() {
+                if inputs.iter().any(|name| name == "Self") {
+                    ty_names(self_ty, &mut inputs);
+                }
+                inputs.retain(|name| params.contains(&name.as_str()));
+                outputs.retain(|name| params.contains(&name.as_str()));
+                equalities.push((inputs, outputs));
+            }
+        }
+    };
+    let self_name = ty_compact(self_ty);
+    for (subject, bounds) in &g.preds {
+        let mut inputs = Vec::new();
+        ty_names(subject, &mut inputs);
+        let subject_name = ty_compact(subject);
+        collect(&inputs, bounds, subject_name == "Self" || !self_name.is_empty() && subject_name == self_name);
+    }
+    for parameter in &g.params {
+        if let GParam::Ty(name, bounds, _) = parameter {
+            collect(std::slice::from_ref(name), bounds, name == &self_name);
+        }
+    }
+
+    loop {
+        let old_len = known.len();
+        for (inputs, outputs) in &equalities {
+            if inputs.iter().all(|name| known.contains(name)) {
+                for name in outputs {
+                    if !known.contains(name) {
+                        known.push(name.clone());
+                    }
+                }
+            }
+        }
+        if old_len == known.len() {
+            return missing(&known);
+        }
+    }
+}
+
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
 fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
     sm.hdr_regions = crate::regions::hdr_regions(g, Some(self_ty));
@@ -4357,41 +4469,8 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
-    // (E0207: a type parameter must appear in the self type or the trait; a where clause counts too)
-    {
-        let mut names = vec![];
-        // (a projection `T::Assoc` in the self type does not constrain T)
-        let params: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, _, _) = p { Some(n.as_str()) } else { None }).collect();
-        let mut st = self_ty.clone();
-        strip_projections(&mut st, &params);
-        ty_names(&st, &mut names);
-        if let Some((_, tp)) = tr {
-            ty_names(&PTy::Path(None, tp.clone()), &mut names);
-        }
-        for (t, bs) in &g.preds {
-            ty_names(t, &mut names);
-            for b in bs {
-                if let Bound::Trait(_, p) = b {
-                    ty_names(&PTy::Path(None, p.clone()), &mut names);
-                }
-            }
-        }
-        for p in &g.params {
-            if let GParam::Ty(_, bs, _) = p {
-                for b in bs {
-                    if let Bound::Trait(_, p) = b {
-                        ty_names(&PTy::Path(None, p.clone()), &mut names);
-                    }
-                }
-            }
-        }
-        for p in &g.params {
-            if let GParam::Ty(n, _, _) = p {
-                if !names.iter().any(|x| x == n) {
-                    return Err(format!("the type parameter `{n}` is not constrained by the impl trait, self type, or predicates"));
-                }
-            }
-        }
+    if let Some(name) = unconstrained_impl_type_param(g, tr.as_ref().map(|(_, path)| path), self_ty) {
+        return Err(format!("the type parameter `{name}` is not constrained by the impl trait, self type, or predicates (E0207)"));
     }
     // `impl Add for &M`: held as M's method `__ref_add` (self is &M)
     // (`impl Tr for &&str`: every reference off, the methods `str::__ref___ref_m`, one `__ref_` a level)
