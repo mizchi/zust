@@ -7905,6 +7905,29 @@ impl Program {
         }
     }
 
+    fn const_unsafe_hint<'a>(&self, path: &'a crate::parse::Path) -> Option<&'a str> {
+        let name = match path.segs.as_slice() {
+            [root, hint, function]
+                if matches!(root.name.as_str(), "core" | "std") && hint.name == "hint"
+                    && !self.has_mods
+                    && (!self.use_names.contains(&root.name) || self.std_fn_imports.iter().any(
+                        |(_, module, imported)| module == "hint" && imported == &function.name
+                    ))
+                    && self.const_fn_name(path).is_none() =>
+            {
+                function.name.as_str()
+            }
+            [function] if let Some(name @ ("assert_unchecked" | "unreachable_unchecked")) = function.name.strip_prefix("__core_")
+                && self.index.get(&function.name).and_then(|&id| self.item_of[id as usize])
+                    .is_some_and(|item| item >= self.prelude_from) =>
+            {
+                name
+            }
+            _ => return None,
+        };
+        matches!(name, "assert_unchecked" | "unreachable_unchecked").then_some(name)
+    }
+
     /// Evaluates an integer constant expression of our own syntax tree (the value only: eval_t gives the type too)
     pub fn eval_const(&self, e: &crate::parse::Expr, depth: u32) -> R<i128> {
         Ok(self.eval_t(e, depth, None).map_err(unplaced)?.0)
@@ -8111,6 +8134,18 @@ impl Program {
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
                 if c != 0 { self.eval_t(&x, depth, want) } else { self.eval_t(els, depth, want) }
             }
+            Expr::Match(scrutinee, arms) if arms.iter().all(|arm| {
+                arm.guard.is_none() && const_bool_pattern(&arm.pat, false).is_some()
+            }) => {
+                let (value, ty) = self.eval_t(scrutinee, depth + 1, None)?;
+                if ty != Some(It::BOOL) {
+                    return Err("unsupported match in constant".into());
+                }
+                let arm = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true))
+                    .ok_or("non-exhaustive match in constant")?;
+                let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
+                self.eval_t(&arm.body, depth + 1, want)
+            }
             // (an untyped local of a block: its expression at the wanted type, once per type)
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name.starts_with("__zust_lazy_") => {
                 let id: u64 = p.segs[0].name["__zust_lazy_".len()..].parse().map_err(|_| "bad local")?;
@@ -8193,6 +8228,24 @@ impl Program {
                 };
                 // (both return a usize: `size_of::<u64>().leading_zeros()` counts 64 bits)
                 Ok((v, It::of_name("usize")))
+            }
+            Expr::Call(function, args) if let Expr::Path(None, path) = &**function
+                && let Some(name) = self.const_unsafe_hint(path)
+            => {
+                match (name, args.as_slice()) {
+                    ("unreachable_unchecked", []) => Err(placed_at("entering unreachable code (E0080)".into(), path.pos)),
+                    ("assert_unchecked", [condition]) => {
+                        let (value, ty) = self.eval_t(condition, depth + 1, None)?;
+                        if ty != Some(It::BOOL) {
+                            return Err("assert_unchecked expects a boolean constant".into());
+                        }
+                        if value == 0 {
+                            return Err(placed_at("`assume` called with `false` (E0080)".into(), path.pos));
+                        }
+                        Ok((0, None))
+                    }
+                    _ => Err("wrong number of arguments in a constant call".into()),
+                }
             }
             // (a call of a `const fn` with integer arguments: its body with the parameters bound)
             Expr::Call(f, args) if let Expr::Path(None, p) = &**f
@@ -14875,6 +14928,19 @@ fn enum_discriminant_order(variants: &[VariantSyn], name: &str, line: usize) -> 
     Ok(Some(order))
 }
 
+fn const_bool_pattern(pattern: &crate::parse::Pat, value: bool) -> Option<bool> {
+    use crate::parse::{Expr, Pat};
+    match pattern {
+        Pat::Wild => Some(true),
+        Pat::Lit(expr) => match &**expr {
+            Expr::Lit(text, _) if text == "true" => Some(value),
+            Expr::Lit(text, _) if text == "false" => Some(!value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)]) -> crate::parse::Expr {
     use crate::parse::Expr;
     let r = |x: &Expr| Box::new(subst_consts(x, env));
@@ -14912,6 +14978,15 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
                 }
             }
             Expr::If(r(c), t, els.as_ref().map(|x| r(x)))
+        }
+        Expr::Match(scrutinee, arms) if arms.iter().all(|arm| {
+            arm.guard.is_none() && const_bool_pattern(&arm.pat, false).is_some()
+        }) => {
+            let mut arms = arms.clone();
+            for arm in &mut arms {
+                arm.body = subst_consts(&arm.body, env);
+            }
+            Expr::Match(r(scrutinee), arms)
         }
         // (a nested block's own `let x` shadows an outer x from there on: `{ let x = 1u8; { let x = 255u8; x } }`)
         Expr::Block(l, u, b) => {

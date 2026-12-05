@@ -16057,7 +16057,12 @@ fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<S
         (Expr::Macro(..), _) => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => const_value_error(prog, x, ty),
         (Expr::Call(..), Ty::Unit) => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
-        (Expr::Block(None, _, b), _) => tail(b),
+        (Expr::Block(None, _, b), _) => tail(b).or_else(|| {
+            if ty == Ty::Unit {
+                return prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)"));
+            }
+            None
+        }),
         (Expr::If(c, b, Some(other)), _) => match prog.eval_const_placed(c, Ty::Bool) {
             Ok(0) => const_value_error(prog, other, ty),
             Ok(_) => tail(b),

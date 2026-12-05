@@ -2014,6 +2014,7 @@ compile-fail	consts/const-array-oob-arith.rs
 build-pass	consts/const-array-oob-in-range-expr.rs
 compile-fail	consts/const-array-oob.rs
 compile-fail	consts/const-as-fn.rs
+compile-fail	consts/const-assert-unchecked-ub.rs
 run-pass	consts/const-autoderef.rs
 run-pass	consts/const-big-enum.rs
 run-pass	consts/const-bitshift-rhs-inference.rs
@@ -2197,6 +2198,7 @@ run-pass	consts/const_refs_to_static.rs
 compile-fail	consts/const_refs_to_static_fail_invalid.rs
 check-pass	consts/const_short_circuit.rs
 run-pass	consts/const_unsafe_unreachable.rs
+compile-fail	consts/const_unsafe_unreachable_ub.rs
 run-pass	consts/consts-in-patterns.rs
 compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
