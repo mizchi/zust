@@ -11,6 +11,19 @@ true
 true
 "more"
 true
+4
+true
+true
+true
+true unnamed
+InvalidInput paths must not contain interior null bytes
+InvalidInput path must be shorter than SUN_LEN
+true
+abstract None
+true true
+None
+InvalidInput abstract socket name must be shorter than SUN_LEN
+true
 pathname true
 true
 true
@@ -23,16 +36,8 @@ server conn 1 9
 ConnectionRefused
 AddrInUse
 NotFound
-InvalidInput paths must not contain interior null bytes
-InvalidInput path must be shorter than SUN_LEN
-true
-abstract None
-true true
-None
-InvalidInput abstract socket name must be shorter than SUN_LEN
 abstract true
 "abs"
-true
 pathname unnamed
 5
 5 "dgram" unnamed
@@ -40,10 +45,5 @@ pathname unnamed
 3
 5
 5
-4
-true
-true
-true
-true unnamed
 AddrInUse
 unnamed
