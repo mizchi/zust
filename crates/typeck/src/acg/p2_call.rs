@@ -1116,9 +1116,76 @@ impl Cx<'_> {
         found
     }
 
+    /// A trait method supplied by a where clause for a structured type during generic checking.
+    #[cold]
+    fn method_from_where_bound(&self, e: &Expr) -> Option<Expr> {
+        let Expr::MethodCall(receiver, method, generics, args, span) = e else { return None };
+        let predicates = self.prog.fn_preds.get(&self.root)?;
+        let receiver_ty = self.peek(receiver)?;
+        let self_ty = self.strip_refs(receiver_ty);
+        let Ty::Struct(sid) = self_ty else { return None };
+        if self.prog.is_placeholder(sid) || !self.prog.holds_placeholder(self_ty, 0) {
+            return None;
+        }
+        if self.prog.fns_named(method).is_some_and(|fns| fns.iter().any(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && self.self_fits(id, self_ty)
+        })) {
+            return None;
+        }
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
+        let mut selected = None;
+        for (subject, qualifier, bounds) in predicates {
+            if self.prog.pred_subject(subject, qualifier, sig, &names, &types) != Some(self_ty) {
+                continue;
+            }
+            for bound in bounds {
+                let Some((trait_name, _)) = crate::ast_summary::bound_args(bound) else { continue };
+                let Some(declarations) = self.prog.traits.get(&trait_name) else { continue };
+                let id = declarations.iter().copied().find(|&id| {
+                    let declaration = &self.prog.sigs[id as usize];
+                    declaration.has_self && declaration.params.len() == args.len() + 1
+                        && self.prog.names[id as usize].rsplit("::").next() == Some(method)
+                });
+                if let Some(id) = id {
+                    if selected.replace((bound, id)).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (bound, id) = selected?;
+        let self_source = self.prog.dyn_src(self_ty, "")?;
+        let Expr::Path(qualified, mut path) = crate::parse::parse_expr(&format!("<{self_source} as {bound}>::{method}")).ok()? else { return None };
+        let (method_segment, trait_segments) = path.segs.split_last_mut()?;
+        method_segment.args = generics.clone();
+        trait_segments.last_mut()?.args.retain(|arg| !matches!(arg, GArg::Bind(..)));
+        path.pos = span.at;
+        let mut receiver = (**receiver).clone();
+        let mut ty = receiver_ty;
+        while let Ty::Ref(_, inner) = ty {
+            receiver = Expr::Unary("*".into(), Box::new(receiver), *span);
+            ty = *inner;
+        }
+        match self.prog.recv_code(id) {
+            0 => {}
+            1 => receiver = Expr::Ref(false, Box::new(receiver)),
+            2 => receiver = Expr::Ref(true, Box::new(receiver)),
+            _ => return None,
+        }
+        let args = std::iter::once(receiver).chain(args.iter().cloned()).collect();
+        Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
+    }
+
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if !self.env.params.is_empty() && self.prog.any_placeholder() && let Some(call) = self.method_from_where_bound(e) {
+            let call = self.keep_expr(call);
+            return self.expr(call, expected);
+        }
         if let Some(r) = self.rhs_cmp_method(e)? {
             return Ok(r);
         }
@@ -9322,7 +9389,7 @@ impl Cx<'_> {
 
     /// `{ let __q: &Q = a; (*__q).m(b..) }` (a's form, `&Q` / `&mut Q` / `Q`, as it is passed); a comparison's other
     /// operand as `&Rhs` too, and `==` / `<` .. for `eq` / `lt` ..
-    fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
+    pub(crate) fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
         let ann = match self.peek(first) {
             Some(Ty::Ref(mt, _)) => crate::parse::Ty::Ref(None, mt, Box::new(q.clone())),
             _ => q.clone(),

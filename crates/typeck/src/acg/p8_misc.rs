@@ -818,7 +818,11 @@ impl Cx<'_> {
         }
         let path = &path;
         let t = if let Some(q) = qself {
-            self.parse_ty(q).ok()
+            if matches!(&**q, crate::parse::Ty::Infer) && path.segs.len() == 1 {
+                exp
+            } else {
+                self.parse_ty(q).ok()
+            }
         } else {
             let segs: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
             match segs.as_slice() {

@@ -6566,7 +6566,11 @@ impl Cx<'_> {
                     None => vec![],
                 };
                 let plain = self.prog.trait_supers.get(b).into_iter().flatten().filter(|s| !written.iter().any(|w| head(w) == head(s))).cloned();
-                for sup in written.iter().cloned().chain(plain).collect::<Vec<_>>() {
+                // Std's Eq, PartialOrd and Ord supply PartialEq::eq.
+                let marker = b.rsplit("::").next().unwrap_or(b);
+                let equality_super = (m.name == "eq" && matches!(marker, "Eq" | "PartialOrd" | "Ord")
+                    && !self.prog.tdb.user.contains(marker)).then(|| "PartialEq".to_owned());
+                for sup in written.iter().cloned().chain(plain).chain(equality_super).collect::<Vec<_>>() {
                     // Self in a supertrait's arguments refers to the type bounded by that trait.
                     let sup = if sup.contains("Self") {
                         crate::parse::rewrite_tokens(&sup, &mut |i, tokens| (tokens[i].text == "Self").then(|| qty.clone()))
@@ -6620,6 +6624,12 @@ impl Cx<'_> {
         let text = format!("<{qty} as {b}>::{}{turbofish}", m.name);
         let Ok(Expr::Path(nq, mut np)) = crate::parse::parse_expr(&text) else { return None };
         np.pos = p.pos;
+        if let (Some(subject), [trait_path, method], [first, rest @ ..]) = (&nq, np.segs.as_slice(), cargs)
+            && trait_path.name == "PartialEq" && trait_path.args.is_empty() && method.name == "eq"
+            && method.args.is_empty() && rest.len() == 1 && matches!(self.peek(first), Some(Ty::Ref(..)))
+        {
+            return Some(self.ufcs_block(subject, trait_path, method, p.pos, first, rest));
+        }
         Some(Expr::Call(Box::new(Expr::Path(nq, np)), cargs.to_vec()))
     }
 
@@ -6720,7 +6730,7 @@ impl Cx<'_> {
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);
                 }
-                return self.call(ne, expected);
+                return if matches!(ne, Expr::Call(..)) { self.call(ne, expected) } else { self.expr(ne, expected) };
             }
         }
         // (`(u64::pow)(x, n)`, a macro's `($method)(..)`: the call of the path, as rustc reads it (#259, num-traits'
