@@ -904,6 +904,8 @@ pub struct Program {
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
     /// self) }`): a local that calls one is kept in memory, and the method gets its address
     pub prim_mut_methods: HashSet<String>,
+    /// Concrete std operator implementations on a primitive left operand with a local right operand.
+    pub primitive_binary_operators: Vec<(Ty, Ty, &'static str, u32)>,
     /// -O (optimized build)
     pub opt: bool,
     /// The methods of blanket impls (name → fn id), and the type parameter name of their self type
@@ -2295,6 +2297,7 @@ impl Program {
             deny_deprecated_safe: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
+            primitive_binary_operators: Vec::new(),
             opt: false,
             blanket: FxMap::default(),
             blanket_all: FxMap::default(),
@@ -4452,6 +4455,39 @@ impl Program {
         // (the traits such impls are of: their default `&mut self` methods take the local's address too)
         let mut scalar_traits: Vec<&str> = vec![];
         for (i, sg) in p.sigs.iter().enumerate() {
+            if let [lhs, rhs] = sg.params.as_slice()
+                && (lhs.is_int() || lhs.is_float())
+                && sg.has_self && !sg.is_generic()
+                && p.item_of[i].is_some_and(|item| item < p.prelude_from)
+                && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
+            {
+                let trait_name = written_trait.strip_prefix("std::ops::")
+                    .or_else(|| written_trait.strip_prefix("core::ops::"))
+                    .unwrap_or(written_trait);
+                let mut nominal = *rhs;
+                while let Ty::Ref(_, inner) = nominal {
+                    nominal = *inner;
+                }
+                let method = Self::method_name(&p.names[i]);
+                let op = match (trait_name, method) {
+                    ("Add", "add") => "+",
+                    ("Sub", "sub") => "-",
+                    ("Mul", "mul") => "*",
+                    ("Div", "div") => "/",
+                    ("Rem", "rem") => "%",
+                    ("BitAnd", "bitand") => "&",
+                    ("BitOr", "bitor") => "|",
+                    ("BitXor", "bitxor") => "^",
+                    ("Shl", "shl") => "<<",
+                    ("Shr", "shr") => ">>",
+                    _ => "",
+                };
+                if !op.is_empty() && matches!(nominal, Ty::Struct(_))
+                    && !p.user_traits.contains(trait_name)
+                {
+                    p.primitive_binary_operators.push((*lhs, *rhs, op, i as u32));
+                }
+            }
             if let (true, Some(Ty::Ref(true, t))) = (sg.has_self, sg.params.first()) {
                 // (and of a reference or a pointer type, `impl Tr for &S { fn go(&mut self) }`: `r.go()` of a local
                 // `r: &S` takes `&mut r`, a scalar local then in memory (regex's `impl Replacer for &Cow<str>`))
@@ -6932,6 +6968,14 @@ impl Program {
             }
         }
         found
+    }
+
+    pub fn primitive_binary_operator(&self, lhs: Ty, rhs: Ty, op: &str) -> Option<u32> {
+        let mut matches = self.primitive_binary_operators.iter().filter(|&&(left, right, oper, _)| {
+            left == lhs && right == rhs && oper == op
+        });
+        let &(_, _, _, id) = matches.next()?;
+        matches.next().is_none().then_some(id)
     }
 
     pub fn prim_method(&self, t: Ty, name: &str) -> Option<u32> {

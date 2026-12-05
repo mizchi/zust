@@ -359,8 +359,18 @@ impl Cx<'_> {
                 }
             }
         }
+        let left_ty = self.peek(left);
+        if !assign && !self.prog.primitive_binary_operators.is_empty()
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float())
+            && let Some(rhs) = self.peek(right)
+            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
+        {
+            let (value, ty) = self.expr(left, Some(lhs))?;
+            let Some(value) = value else { return Ok((None, Ty::Never)) };
+            return self.call_fn(id, Some((value, ty)), &[right], None, expected, self.op_pos(e));
+        }
         // Operator overloading (`impl Add for V` / String + &str): `a.add(b)` / `a.add_assign(b)`
-        if let Some(Ty::Struct(sid)) = self.peek(left) {
+        if let Some(Ty::Struct(sid)) = left_ty {
             let m = match (op, assign) {
                 ("+", false) => "add",
                 ("-", false) => "sub",

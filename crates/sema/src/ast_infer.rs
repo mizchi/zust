@@ -1775,6 +1775,12 @@ impl Inf<'_> {
             matches!(t, Some(Ty::Struct(_)))
         };
         let adt = is_adt(self, l) || is_adt(self, r);
+        if adt && !self.prog.primitive_binary_operators.is_empty()
+            && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
+            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
+        {
+            return self.apply_recv(Some(id), vec![r], l);
+        }
         let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
             (l, r)
         } else {
