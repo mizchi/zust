@@ -752,8 +752,18 @@ impl Cx<'_> {
             }
             "as_ptr" | "as_mut_ptr" => {
                 let (base, _, elem) = self.indexable(&*mc_recv)?;
+                // An empty boxed slice can have no allocation. The pointer
+                // exposed by the slice is still non-null and aligned.
+                let data = if matches!(rt, Ty::Ref(_, Ty::Slice(_))) {
+                    let alignment = self.prog.size_align(elem).1;
+                    let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
+                    let null = self.b.ins().icmp_imm_u(IntCC::Equal, base, 0);
+                    self.b.ins().select(null, dangling, base)
+                } else {
+                    base
+                };
                 Ok(Some((
-                    Some(base),
+                    Some(data),
                     Ty::Ptr(name == "as_mut_ptr", intern(elem)),
                 )))
             }
