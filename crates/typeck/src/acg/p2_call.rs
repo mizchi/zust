@@ -5809,6 +5809,24 @@ impl Cx<'_> {
             }
         }
         let mut g = self.insts.lock().unwrap();
+        // The placeholder check can prove a mutable reference lacks Copy or
+        // Clone only when the caller has no where predicate that could supply it.
+        if g.lenient && self.env_rigid {
+            for ((name, bounds), &ty) in sig.generics.iter().zip(&args) {
+                if !matches!(ty, Ty::Ref(true, _)) || self.prog.names_placeholder(ty, 0) {
+                    continue;
+                }
+                if let Some(trait_name) = bounds.iter().find(|bound| {
+                    matches!(bound.as_str(), "Copy" | "Clone")
+                        && !self.prog.tdb.user.contains(bound.as_str())
+                }) {
+                    return err(span, format!(
+                        "the trait bound `{}: {trait_name}` is not satisfied (for `{name}`) {}",
+                        crate::traits::display_ty(self.prog, ty), crate::traits::SOLVED_NO,
+                    ));
+                }
+            }
+        }
         let iid = g.request(self.prog, id, args).or_else(|e| err(span, e))?;
         self.requested.push(iid);
         Ok((iid, g.sig(self.prog, iid).clone()))
