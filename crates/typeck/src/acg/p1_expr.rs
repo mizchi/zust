@@ -6746,13 +6746,36 @@ impl Cx<'_> {
             && tr.name == "From" && method.name == "from" && method.args.is_empty()
             && !self.prog.tdb.user.contains("From")
             && let [GArg::Ty(source)] = tr.args.as_slice()
-            && let (crate::parse::Ty::Path(None, target), crate::parse::Ty::Path(None, source)) = (&**q, source)
-            && let ([to], [from]) = (target.segs.as_slice(), source.segs.as_slice())
-            && !target.global && !source.global && to.name == from.name
-            && to.args.is_empty() && to.fn_args.is_none() && from.args.is_empty() && from.fn_args.is_none()
+            && let (crate::parse::Ty::Path(None, target), crate::parse::Ty::Path(None, written_source)) = (&**q, source)
+            && let ([target_seg], [source_seg]) = (target.segs.as_slice(), written_source.segs.as_slice())
+            && !target.global && !written_source.global
+            && target_seg.args.is_empty() && target_seg.fn_args.is_none()
+            && source_seg.args.is_empty() && source_seg.fn_args.is_none()
             && let Ok(ty) = self.parse_ty(q)
+            && self.parse_ty(source).ok() == Some(ty)
         {
             return self.expr_with_fixed_type(x, ty);
+        }
+        // A type's other From implementations leave the reflexive std impl
+        // available when the argument has the destination type.
+        if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice())
+            && let [owner, method] = p.segs.as_slice()
+            && method.name == "from" && method.args.is_empty()
+            && owner.fn_args.is_none()
+            && !self.prog.user_traits.contains("From")
+            && let Some((id, sig)) = self.callee(func)
+            && (sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
+                || (sig.impl_trait.is_none()
+                    && owner.name == "String"
+                    && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)))
+            && let Some(ty) = self.peek(x)
+        {
+            let owner = crate::parse::Ty::Path(None, crate::parse::Path {
+                segs: vec![owner.clone()], call_origin: None, global: p.global, pos: p.pos,
+            });
+            if self.parse_ty(&owner).ok() == Some(ty) {
+                return self.expr_with_fixed_type(x, ty);
+            }
         }
         // (`T::A::m(..)` / `<T as Tr>::A::m(..)` / `<u16 as From<u8>>::from(..)` that no fn of the program answers: the
         // call on the type the path names, `<u16>::m(..)`, which reaches the builtins too)
