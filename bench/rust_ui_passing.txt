@@ -2162,6 +2162,7 @@ run-pass	consts/const-negative.rs
 run-pass	consts/const-nullary-enum.rs
 run-pass	consts/const-nullary-univariant-enum.rs
 compile-fail	consts/const-pattern-rewrite-error-32086.rs
+run-pass	consts/const-pattern-variant.rs
 compile-fail	consts/const-ptr-nonnull.rs
 compile-fail	consts/const-range-matching-76191.rs
 run-pass	consts/const-rec-and-tup.rs
@@ -5936,6 +5937,7 @@ check-pass	or-patterns/issue-69875-should-have-been-expanded-earlier.rs
 run-pass	or-patterns/issue-70413-no-unreachable-pat-and-guard.rs
 run-pass	or-patterns/lazy-and-or.rs
 run-pass	or-patterns/let-pattern.rs
+run-pass	or-patterns/macro-pat.rs
 compile-fail	or-patterns/mismatched-bindings-async-fn.rs
 compile-fail	or-patterns/missing-bindings.rs
 run-pass	or-patterns/mix-with-wild.rs
