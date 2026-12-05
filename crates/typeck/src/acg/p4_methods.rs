@@ -323,22 +323,24 @@ impl Cx<'_> {
             }
         }
         // `v[..n].sort()`: a range index is borrowed automatically
-        if let (Some((f, m)), Expr::Index(_, ix_index, _)) = (slice_fn, strip_paren(&*mc_recv)) {
-            if matches!(&**ix_index, Expr::Range(..)) {
-                let r = &*mc_recv;
-                if m {
-                    self.bk_mut_use(r);
-                }
-                let e: Expr = if m { Expr::Ref(true, Box::new(r.clone())) } else { Expr::Ref(false, Box::new(r.clone())) };
-                let (v, t) = self.expr(&e, None)?;
-                let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
-                let id = self.prog.index[f];
-                if self.prog.sigs[id as usize].is_unsafe {
-                    self.check_unsafe_op(&name, expr_start(mc))?;
-                }
-                let args: Vec<&Expr> = mc_args.iter().collect();
-                return self.call_fn(id, Some((v, t)), &args, None, None, SP).map(Some);
+        // A place of slice type is borrowed with the mutability of the method's receiver.
+        if let Some((f, m)) = slice_fn
+            && (matches!(strip_paren(mc_recv), Expr::Index(_, index, _) if matches!(&**index, Expr::Range(..)))
+                || matches!(self.peek(mc_recv), Some(Ty::Slice(_))))
+        {
+            if m {
+                self.bk_mut_use(mc_recv);
             }
+            let receiver = self.keep_expr(Expr::Ref(m, Box::new(mc_recv.clone())));
+            let (v, t) = self.expr(receiver, None)?;
+            let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+            let id = self.prog.index[f];
+            if self.prog.sigs[id as usize].is_unsafe {
+                self.check_unsafe_op(&name, expr_start(mc))?;
+            }
+            let args: Vec<&Expr> = mc_args.iter().collect();
+            let tf = (!mc_tf.is_empty()).then_some(mc_tf.as_slice());
+            return self.call_fn(id, Some((v, t)), &args, tf, None, SP).map(Some);
         }
         let Some(mut rt) = self.peek(&*mc_recv) else {
             return Ok(None);
