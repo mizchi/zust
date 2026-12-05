@@ -1,0 +1,3 @@
+Ok("x")
+Ok(true)
+Err(ValueError("no items"))

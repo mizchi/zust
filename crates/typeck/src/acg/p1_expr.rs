@@ -6906,12 +6906,16 @@ impl Cx<'_> {
         // `i32::try_from(x)` (an integer type): `x.try_into()` to that type; not of a value of another type with the
         // program's `impl TryFrom<J> for u32`, which is called as written
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
-            if p.segs.len() == 2 && p.segs[1].name == "try_from" {
-                let own = || {
-                    self.trait_candidate(&format!("{}::try_from", p.segs[0].name), "TryFrom").is_some()
+            let n = p.segs.len();
+            if (n == 2 || n == 3) && p.segs[n - 1].name == "try_from" {
+                // (`Self::Value::try_from(x)` / `T::A::try_from(x)`: the integer type the associated type is here,
+                // serde's `int_to_int!` visitors)
+                let t = if n == 2 { Ty::from_suffix(&p.segs[0].name) } else { self.assoc_prefix_int(p) };
+                let own = |t: Ty| {
+                    self.trait_candidate(&format!("{}::try_from", self.prog.tn(t)), "TryFrom").is_some()
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
-                if let Some(t) = Ty::from_suffix(&p.segs[0].name).filter(|t| t.is_int() && !own()) {
+                if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
                     if let Some(rt) = self.result_of(t, "TryFromIntError") {
                         let e = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
                         self.try_into_hint = Some(t);

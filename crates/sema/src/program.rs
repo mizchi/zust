@@ -10332,7 +10332,18 @@ impl Program {
     /// pred_subject's projection `<base as qtr>::name` (`base::name` when qtr is empty), normalized
     fn projection_subject(&self, a: &crate::types::AssocTy, qtr: &str, sig: &FnSig, args: &[Ty]) -> Option<Ty> {
         {
-            let base = self.subst(a.base, args);
+            let base = match a.base {
+                // (a projection of a projection through its trait, `<I::Item as Pair>::First`: the inner one first)
+                Ty::Assoc(inner) if !qtr.is_empty() => {
+                    let (n, mtr) = crate::ast_types::split_trait_assoc(&inner.name);
+                    if n.starts_with(crate::ast_types::GAT_PREFIX) {
+                        return None;
+                    }
+                    let n = n.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(n);
+                    self.projection_subject(&crate::types::AssocTy { base: inner.base, name: n.to_string() }, mtr.unwrap_or(""), sig, args)?
+                }
+                _ => self.subst(a.base, args),
+            };
             if self.has_param(base) || self.mentions_assoc(base) {
                 return None;
             }
@@ -10785,6 +10796,12 @@ impl Program {
                     self.solve_param_fn_bounds(a, &mut sol);
                 }
                 let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
+                    // (a parameter only a where clause says, `impl<I, T, E> De for Seq<I, E> where I: Iterator<Item =
+                    // T>` (serde's SeqDeserializer): the value is known where neither it nor the trait's arguments
+                    // name that parameter)
+                    if let Some(v) = self.assoc_open_value(a, &sol) {
+                        return Some(v);
+                    }
                     continue;
                 };
                 args.extend(std::iter::repeat_n(Ty::Unit, if a.ngat > 0 { a.ngat + 1 } else { 0 }));
@@ -10830,6 +10847,20 @@ impl Program {
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
             _ => None,
         }
+    }
+
+    /// assoc_of0's value of a matched impl whose self type leaves parameters open: known when the value names none
+    /// of them, and the trait's arguments (which could tell two impls apart) do not either
+    #[cold]
+    #[inline(never)]
+    fn assoc_open_value(&self, a: &AssocDef, sol: &[Option<Ty>]) -> Option<Ty> {
+        let targs = a.trait_args.as_ref()?;
+        let open = |t: Ty| sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(t, i as u8));
+        if a.ngat != 0 || a.trait_name.is_empty() || open(a.value) || targs.iter().any(|&t| open(t)) || self.mentions_assoc(a.value) {
+            return None;
+        }
+        let v = self.partial_subst(a.value, sol);
+        (!self.has_param(v)).then_some(v)
     }
 
     /// assoc_of0's step for assoc_param_fn_bounds: the parameters a matched impl's self type left open, from what

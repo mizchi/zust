@@ -4700,6 +4700,17 @@ impl Inf<'_> {
                 if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     return self.apply_recv(Some(id), avs, rv);
                 }
+                // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the
+                // reference, as the lowering calls `str::__ref_m`)
+                if !prim_own && !self.prog.ref_impls.is_empty() {
+                    if let Some(rt @ Ty::Ref(false, inner)) = self.resolve(r) {
+                        if *inner == t && self.prog.ref_impls.iter().any(|(x, _)| *x == rt) {
+                            if let Some(id) = self.prog.prim_method(t, &format!("__ref_{n}")).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some()) {
+                                return self.apply_recv(Some(id), avs, r);
+                            }
+                        }
+                    }
+                }
             }
             if self.resolve(rv).is_none() && !is_builtin_scalar_method(n) && !matches!(n, "min" | "max" | "len" | "is_empty") {
                 return self.var();

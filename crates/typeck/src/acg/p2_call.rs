@@ -127,13 +127,53 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        if !self.distinguish_bound_receivers {
-            return self.method_call_in(e, expected);
+        // (peek_m: the method call the next call with a receiver is of, where nothing expects its result)
+        // (a method call the lowering wrote in place of another has no type of the inference's: the one it stands for stays)
+        let pm = self.peek_m;
+        if expected.is_some() {
+            self.peek_m = 0;
+        } else if pm == 0 || self.peek(e).is_some() {
+            self.peek_m = e as *const Expr as usize;
         }
-        let saved = std::mem::replace(&mut self.bound_call, e as *const Expr as usize);
-        let r = self.method_call_in(e, expected);
-        self.bound_call = saved;
+        let r = if !self.distinguish_bound_receivers {
+            self.method_call_in(e, expected)
+        } else {
+            let saved = std::mem::replace(&mut self.bound_call, e as *const Expr as usize);
+            let r = self.method_call_in(e, expected);
+            self.bound_call = saved;
+            r
+        };
+        self.peek_m = pm;
         r
+    }
+
+    /// peek_ret for the call of `id`, when it is the method call peek_m names: the callee has the method's name, and
+    /// the receiver has the type of the method call's (recv_ty); or the callee is the method of an impl for references
+    /// (`str::__ref_m`), which the lowering calls with the receiver as its first argument. The hint is what the type
+    /// inference gave the call, for the callee's parameters only its result names (`7u32.into_deserializer()` or
+    /// `"x".into_deserializer()` as an argument: the impl's `E` is in the result alone). The paths that lower a
+    /// method call are many; the struct's sets peek_ret itself
+    #[cold]
+    #[inline(never)]
+    fn method_peek_hint(&mut self, id: u32, recv_ty: Option<Ty>, first: Option<&Expr>) -> bool {
+        let e = unsafe { &*(std::mem::take(&mut self.peek_m) as *const Expr) };
+        let Expr::MethodCall(recv, m, ..) = e else { return false };
+        let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("");
+        let n = n.split('#').next().unwrap_or(n);
+        let by_ref = n.starts_with("__ref_");
+        if n.trim_start_matches("__ref_") != m.as_str() {
+            return false;
+        }
+        let same = match recv_ty {
+            Some(rt) => self.peek(recv).map(|t| self.strip_refs(t)) == Some(self.strip_refs(rt)),
+            None => by_ref && first.is_some(),
+        };
+        if !same {
+            return false;
+        }
+        let Some(t) = self.peek(e).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { return false };
+        self.peek_ret = Some((id, t));
+        true
     }
 
     fn method_call_in(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
@@ -5077,6 +5117,7 @@ impl Cx<'_> {
         self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some)
     }
 
+
     /// 型引数を解いて、呼ぶべき関数 (インスタンス / trait 実装) とそのシグネチャを決める
     /// turbofish (`f::<A, B>`) で決まる型パラメータ
     /// the kind of a const argument as written (`true` / `{ false }`: bool, `'c'`: char, `3`: an integer, `N`: a named
@@ -5358,11 +5399,39 @@ impl Cx<'_> {
                 }
             }
         }
+        // (and the caller's where clauses on what is not a parameter, `<I::Item as Pair>::First: IntoDeserializer<'de, E>`
+        // of the impl the caller is in: the type each names in this instance (serde's `key.into_deserializer()`))
+        if cands.is_empty() {
+            self.caller_pred_targs(tr, st, want.len(), &cn, &cargs, &mut cands);
+        }
         cands.dedup();
         if let [a] = cands.as_slice() {
             let mut s2 = sol.to_vec();
             if want.iter().zip(a).all(|(&w, &x)| self.prog.match_ty(w, x, &mut s2)) {
                 sol.copy_from_slice(&s2);
+            }
+        }
+    }
+
+    /// impl_args_from_caller_bound's candidates from the caller's where clauses on other than a parameter: the
+    /// arguments of the trait `tr` in each clause whose subject is `st` in this instance
+    #[cold]
+    #[inline(never)]
+    fn caller_pred_targs(&self, tr: &str, st: Ty, n: usize, cn: &[&str], cargs: &[Ty], cands: &mut Vec<Vec<Ty>>) {
+        let Some(preds) = self.prog.fn_preds.get(&self.root) else { return };
+        let csig = &self.prog.sigs[self.root as usize];
+        for (syn, q, bs) in preds {
+            if self.prog.pred_subject(syn, q, csig, cn, cargs) != Some(st) {
+                continue;
+            }
+            for b in bs {
+                let Some((bn, ys)) = crate::ast_summary::bound_args(b) else { continue };
+                if bn != tr || ys.len() != n {
+                    continue;
+                }
+                if let Some(a) = ys.iter().map(|y| self.prog.resolve_g(y, cn).ok().map(|t| self.prog.subst(t, cargs))).collect::<Option<Vec<Ty>>>() {
+                    cands.push(a);
+                }
             }
         }
     }
@@ -6411,7 +6480,12 @@ impl Cx<'_> {
         let tp = recv.is_none() && !fixed_trait_args
             && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| matches!(t, "From" | "TryFrom") || self.prog.trait_ngen.get(t).is_some_and(|&n| n > 1));
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
+        // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
+        let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
+        if hinted {
+            self.peek_ret = None;
+        }
         self.trait_pick = tp0;
         if r.is_ok() && self.bk_on() && self.user_code {
             self.bk_closure_stores(id, args, has_recv);

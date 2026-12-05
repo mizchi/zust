@@ -5101,8 +5101,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
             }
             PTy::Path(Some(q), p) => {
                 let PTy::Path(None, qp) = &**q else { continue };
-                let ([a], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
-                if qp.global || !a.args.is_empty() || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
+                // (`<A as Tr>::X`, or of a parameter's associated type, `<A::Item as Tr>::X`)
+                let ([a] | [a, _], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
+                if qp.global || qp.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
                     continue;
                 }
                 tr.name.clone()
