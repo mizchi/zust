@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-05 03:20 UTC on `90460f6`: 134 of 273 crates build (54.0% of their downloads); 1084 errors in 107 packages.
+Survey of 2026-12-05 03:51 UTC on `afa545e`: 134 of 273 crates build (54.0% of their downloads); 1066 errors in 107 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -27,8 +27,8 @@ Survey of 2026-12-05 03:20 UTC on `90460f6`: 134 of 273 crates build (54.0% of t
 | 4 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
 | 5 | build: unsupported expression in constant | none yet | 1.8% | 4 |
 | 6 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 1.6% | 3 |
-| 7 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 3 |
-| 8 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
+| 7 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
+| 8 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 3 |
 | 9 | prelude: type `DefaultFormatter` | [#250](https://github.com/mizchi/zust/issues/250) | 1.2% | 3 |
 | 10 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 1.0% | 2 |
 | 11 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 |
