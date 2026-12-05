@@ -1379,6 +1379,19 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
     }
 
     #[test]
+    fn lifted_impls_with_an_empty_local_trait() {
+        // (pin-project-lite's `trait MustNotImplDrop {}` brings no method into scope: the block is hoisted, and
+        //  the inherent `project` with it)
+        let src = "struct Rd; const _: () = { struct Projection(u8); impl Rd { fn project(&self) -> Projection { Projection(1) } } trait MustNotImplDrop {} impl MustNotImplDrop for Rd {} };";
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert!(!out.contains("const _: () = { struct Projection"), "{out}");
+        // (a trait with an item stays in its block, as before)
+        let src = "struct Rd; const _: () = { struct Projection(u8); impl Rd { fn project(&self) -> Projection { Projection(1) } } trait Tr { fn f(&self) {} } impl Tr for Rd {} };";
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert!(out.contains("const _: () = { struct Projection"), "{out}");
+    }
+
+    #[test]
     fn anon_const_items_with_observable_names_keep_their_scope() {
         let src = r##"struct A; struct B; struct C;
 const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };

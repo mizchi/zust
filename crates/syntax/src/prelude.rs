@@ -4105,3 +4105,21 @@ fn the_stdin_buffer_is_selected_only_for_stdin() {
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("struct __ExrStdinBuffer"));
 }
+
+#[cfg(test)]
+mod borrow_gate_tests {
+    use super::*;
+
+    #[test]
+    fn borrow_impl_skips_nested_block_comments() {
+        // (the gate reads past a whole nested comment, not to its first `*/`)
+        for (src, want) in [
+            ("struct K; impl Borrow /* a /* b */ c */ <u8> for K {}", true),
+            ("struct K; impl Borrow /* a /* b */ <c */ for K {}", false),
+        ] {
+            let mut memo = Default::default();
+            let mut sc = PreludeScan::new(src, &[], &mut memo);
+            assert_eq!(borrow_impl(&mut sc, src), want, "{src}");
+        }
+    }
+}
