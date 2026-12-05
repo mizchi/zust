@@ -8399,52 +8399,6 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         is_id(k) && tk(k) == b"use" && !is_sym(k + 1, b'<')
             && !(k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':')))
     };
-    // (the tokens in the braces after a `use` tree's prefix, `use crate::{hir::x, m::Y};`: a path there goes on from
-    //  the prefix, so its `m` is the prefix's child, not the module imported as `m` (regex-syntax's hir has
-    //  `use crate::unicode;` and `pub use crate::{.., unicode::CaseFoldError};`, #254). Found once a name is imported)
-    let mut in_tree: Vec<bool> = vec![];
-    let use_trees = || {
-        let mut v = vec![false; toks.len()];
-        let mut k = 0;
-        while k < toks.len() {
-            if is_import(k) {
-                // (the open groups, each whether it goes on from a prefix: `a::{..}` does, and a group in it; a group
-                //  right after `use`, `use {a::q as b};`, names from the scope as the `use` itself does)
-                let mut groups: Vec<bool> = vec![];
-                let mut j = k + 1;
-                while j < toks.len() && !is_sym(j, b';') {
-                    if is_sym(j, b'{') {
-                        let prefixed = groups.last().copied().unwrap_or(false) || is_sym(j - 1, b':');
-                        groups.push(prefixed);
-                    } else if is_sym(j, b'}') {
-                        groups.pop();
-                    } else if groups.last().copied().unwrap_or(false) {
-                        v[j] = true;
-                    }
-                    j += 1;
-                }
-                k = j;
-            }
-            k += 1;
-        }
-        v
-    };
-    // (the tokens of the `use` items, from `use` to the `;`: asked once a std module is imported under a name)
-    let mut in_use: Vec<bool> = vec![];
-    let use_stmts = || {
-        let mut v = vec![false; toks.len()];
-        let mut k = 0;
-        while k < toks.len() {
-            if is_import(k) {
-                while k < toks.len() && !is_sym(k, b';') {
-                    v[k] = true;
-                    k += 1;
-                }
-            }
-            k += 1;
-        }
-        v
-    };
     let mut uses = vec![];
     let mut k = 0;
     while k < toks.len() {
@@ -8453,12 +8407,46 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             k += 1;
             continue;
         }
-        let Some(e) = (k + 1..toks.len()).find(|&j| is_sym(j, b';')) else { break };
+        let e = (k + 1..toks.len()).find(|&j| is_sym(j, b';')).unwrap_or(toks.len());
         let mut binds = vec![];
-        use_walk(&toks, s, k + 1, e, vec![], &mut binds);
+        if e < toks.len() {
+            use_walk(&toks, s, k + 1, e, vec![], &mut binds);
+        }
         uses.push((k, e, scope(k), binds));
         k = e + 1;
     }
+    // (the tokens in the braces after a `use` tree's prefix, `use crate::{hir::x, m::Y};`: a path there goes on from
+    //  the prefix, so its `m` is the prefix's child, not the module imported as `m` (regex-syntax's hir has
+    //  `use crate::unicode;` and `pub use crate::{.., unicode::CaseFoldError};`, #254). Found once a name is imported)
+    let mut in_tree: Vec<bool> = vec![];
+    let use_trees = || {
+        let mut v = vec![false; toks.len()];
+        for &(k, e, _, _) in &uses {
+            // (the open groups, each whether it goes on from a prefix: `a::{..}` does, and a group in it; a group
+            //  right after `use`, `use {a::q as b};`, names from the scope as the `use` itself does)
+            let mut groups: Vec<bool> = vec![];
+            for j in k + 1..e {
+                if is_sym(j, b'{') {
+                    let prefixed = groups.last().copied().unwrap_or(false) || is_sym(j - 1, b':');
+                    groups.push(prefixed);
+                } else if is_sym(j, b'}') {
+                    groups.pop();
+                } else if groups.last().copied().unwrap_or(false) {
+                    v[j] = true;
+                }
+            }
+        }
+        v
+    };
+    // (the tokens of the `use` items, from `use` to the `;`: asked once a std module is imported under a name)
+    let mut in_use: Vec<bool> = vec![];
+    let use_stmts = || {
+        let mut v = vec![false; toks.len()];
+        for &(k, e, _, _) in &uses {
+            v[k..e].fill(true);
+        }
+        v
+    };
     let mut bindings = None;
     for &(k, e, sc, ref binds) in &uses {
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
