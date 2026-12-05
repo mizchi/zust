@@ -2236,9 +2236,8 @@ impl Cx<'_> {
         }
     }
 
-    /// `&a[lo..hi]` / `&a[..]` / `&a[lo..=hi]` (rg is an Expr::Range)
+    /// Borrow a subslice through a range expression or a pair of bounds.
     pub(crate) fn slice_range(&mut self, base: &Expr, rg: &Expr, m: bool) -> R<V> {
-        let Expr::Range(start, end, inclusive) = rg else { unreachable!() };
         // `&s[a..b]` (String / &str): cuts at byte positions, panics if not on a char boundary
         let base_ty = self.peek(base);
         let bt = base_ty.map(|t| self.strip_refs(t));
@@ -2274,31 +2273,25 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
-        // the range of `&*b`, a `&str`)
-        // (`&b[a..b]` of a `Box<str>`, through references too (chrono's `&prefix[..]` with `ref prefix` of a Box<str>):
-        // the range of `&*b`, a `&str`)
-        let boxed_str = (!m && matches!(bt, Some(Ty::Box(Ty::Str)))).then(|| {
-            let mut x = base.clone();
-            let mut t = base_ty;
-            while let Some(Ty::Ref(_, i)) = t {
-                x = Expr::Unary("*".into(), Box::new(paren(&x)), Default::default());
-                t = Some(*i);
-            }
-            &*self.keep_expr(Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(paren(&x)), Default::default()))))
-        });
+        let sref = Ty::Ref(m, intern(Ty::Str));
         let str_fat = if is_string {
-            let ne = mcall(paren(base), "as_str", vec![]);
-            let ne = self.keep_expr(ne);
-            Some(self.expr(ne, None)?)
-        } else if let Some(d) = boxed_str {
-            Some(self.expr(d, Some(Ty::Ref(false, intern(Ty::Str))))?)
+            let method = if m { "as_mut_str" } else { "as_str" };
+            let ne = self.keep_expr(mcall(paren(base), method, vec![]));
+            Some(self.expr(ne, Some(sref))?)
+        } else if matches!(bt, Some(Ty::Box(Ty::Str))) {
+            // Dereference any outer references, then the box, before borrowing its str.
+            let mut boxed = base.clone();
+            let mut ty = base_ty;
+            while let Some(Ty::Ref(_, inner)) = ty {
+                boxed = Expr::Unary("*".into(), Box::new(paren(&boxed)), Default::default());
+                ty = Some(*inner);
+            }
+            let str_place = Expr::Unary("*".into(), Box::new(paren(&boxed)), Default::default());
+            let borrow = self.keep_expr(Expr::Ref(m, Box::new(str_place)));
+            Some(self.expr(borrow, Some(sref))?)
         } else if bt == Some(Ty::Str) {
-            // A range can index through several references. Coerce the receiver to the
-            // fat &str pair before reading its data pointer and length.
-            let sref = Ty::Ref(false, intern(Ty::Str));
             if base_ty == Some(Ty::Str) {
-                let borrow = self.keep_expr(Expr::Ref(false, Box::new(base.clone())));
+                let borrow = self.keep_expr(Expr::Ref(m, Box::new(base.clone())));
                 Some(self.expr(borrow, Some(sref))?)
             } else {
                 let (value, ty) = self.expr(base, None)?;
@@ -2311,7 +2304,7 @@ impl Cx<'_> {
             let Some(fat) = fv else { return Ok((None, Ty::Never)) };
             let ptr = self.b.ins().load(PTR, mf(), fat, 0);
             let len = self.b.ins().load(types::I64, mf(), fat, 8);
-            let (lo, hi) = self.range_bounds(rg, len)?;
+            let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
             let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
             self.panic_unless(c1);
             let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
@@ -2323,26 +2316,10 @@ impl Cx<'_> {
             let start = self.b.ins().iadd(ptr, lo);
             let n = self.b.ins().isub(hi, lo);
             let fat = self.make_fat_v(start, n);
-            return Ok((Some(fat), Ty::Ref(false, intern(Ty::Str))));
+            return Ok((Some(fat), sref));
         }
         let (ptr, len, elem) = self.indexable(base)?;
-        let lo = match start {
-            Some(e) => {
-                let (v, t) = self.expr(e, Some(Ty::Usize))?;
-                self.same(SP, t, Ty::Usize)?;
-                v.unwrap()
-            }
-            None => self.b.ins().iconst(types::I64, 0),
-        };
-        let hi = match end {
-            Some(e) => {
-                let (v, t) = self.expr(e, Some(Ty::Usize))?;
-                self.same(SP, t, Ty::Usize)?;
-                let v = v.unwrap();
-                if *inclusive { self.b.ins().iadd_imm_s(v, 1) } else { v }
-            }
-            None => len,
-        };
+        let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
         self.panic_unless(c1);
         let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
@@ -2351,6 +2328,19 @@ impl Cx<'_> {
         let n = self.b.ins().isub(hi, lo);
         let fat = self.make_fat_v(start, n);
         Ok((Some(fat), Ty::Ref(m, intern(Ty::Slice(intern(elem))))))
+    }
+
+    fn slice_index_bounds(&mut self, index: &Expr, len: Value) -> R<Option<(Value, Value)>> {
+        if matches!(index, Expr::Range(..)) {
+            return self.range_bounds(index, len).map(Some);
+        }
+        let helper = self.prog.index["__exr_slice_bound_pair"];
+        let result = self.call_fn(helper, Some((len, Ty::Usize)), &[index], None, None, expr_start(index))?;
+        let (Some(pair), Ty::Struct(sid)) = result else { return Ok(None) };
+        let fields = &self.prog.structs[sid as usize].fields;
+        let start = self.b.ins().load(types::I64, mf(), pair, fields[0].2 as i32);
+        let end = self.b.ins().load(types::I64, mf(), pair, fields[1].2 as i32);
+        Ok(Some((start, end)))
     }
 
     pub(crate) fn tuple_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
