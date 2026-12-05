@@ -8618,6 +8618,7 @@ check-pass	traits/augmented-assignments-trait.rs
 compile-fail	traits/bad-error-message-impl-trait-double-ref-issue-85681.rs
 compile-fail	traits/bad-method-typaram-kind.rs
 compile-fail	traits/bad-sized.rs
+compile-fail	traits/basic-copyable-types.rs
 check-pass	traits/blanket-impl-trait-object-10456.rs
 compile-fail	traits/block-scoped-trait-import-issue-134146.rs
 compile-fail	traits/bound/assoc-fn-bound-root-obligation.rs
@@ -8809,6 +8810,7 @@ compile-fail	traits/issue-75627.rs
 compile-fail	traits/issue-77982.rs
 compile-fail	traits/issue-78372.rs
 check-pass	traits/issue-78632.rs
+compile-fail	traits/issue-79458.rs
 compile-fail	traits/issue-8153.rs
 check-pass	traits/issue-82830.rs
 compile-fail	traits/issue-87558.rs

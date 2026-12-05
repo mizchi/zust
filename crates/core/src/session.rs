@@ -21618,9 +21618,22 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<St
         let Some(it) = items.get(ii as usize) else { continue };
         let sd = &prog.structs[sid as usize];
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
+        let clone_without_where = derives.iter().any(|name| name == "Clone")
+            && !it.idents.iter().any(|&(start, end)| &src[start as usize..end as usize] == "where");
         let mut bad: Option<(usize, usize, String)> = None;
         'fields: for (vi, fs) in fields.iter().enumerate() {
             for (fi, (_, ft, _)) in fs.iter().enumerate() {
+                if let Ty::Ref(true, referent) = *ft && clone_without_where {
+                    let name = match referent {
+                        Ty::Param(index) => sd.generics.get(*index as usize)
+                            .map(|name| format!("&mut {name}"))
+                            .unwrap_or_else(|| prog.tn(*ft)),
+                        _ => crate::traits::display_ty(prog, *ft),
+                    };
+                    let message = format!("the trait bound `{name}: Clone` is not satisfied (E0277)");
+                    bad = Some((vi, fi, message));
+                    break 'fields;
+                }
                 if prog.has_param(*ft) {
                     continue;
                 }

@@ -6302,3 +6302,53 @@ fn main() {}
     );
     assert!(errors[0].msg.contains("missing: `NUMBER`, `run`"), "{errors:?}");
 }
+
+#[test]
+fn mutable_reference_copy_and_clone_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let bad_call = r#"
+fn requires_copy<T: Copy>(_: T) {}
+fn unused<X>(value: &mut i32) {
+    requires_copy(value);
+}
+fn main() {}
+"#;
+    let errors = check(bad_call);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 4);
+    assert!(errors[0].msg.contains("&mut i32: Copy"), "{errors:?}");
+
+    let bad_derive = r#"
+#[derive(Clone)]
+struct Holder<'a, T> {
+    value: &'a mut T,
+}
+fn main() {}
+"#;
+    let errors = check(bad_derive);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 4);
+    assert!(errors[0].msg.contains("&mut T: Clone"), "{errors:?}");
+
+    let assumed_bounds = r#"
+fn requires_copy<T: Copy>(_: T) {}
+fn unused<'a, X>(value: &'a mut i32)
+where
+    &'a mut i32: Copy,
+{
+    requires_copy(value);
+}
+
+#[derive(Clone)]
+struct Holder<'a, T>
+where
+    &'a mut T: Clone,
+{
+    value: &'a mut T,
+}
+
+fn main() {}
+"#;
+    let errors = check(assumed_bounds);
+    assert!(errors.is_empty(), "{errors:?}");
+}
