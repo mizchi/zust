@@ -7945,23 +7945,7 @@ fn rename_module_collisions_pass(
                         d -= 1;
                     }
                 }
-                if !(q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")) {
-                    return false;
-                }
-                // (an impl's `for (Name)`, not a loop's pattern `for (Name) in ..`, whose binding the rename must keep
-                //  together with its uses)
-                tok(q - 1) != b"for" || {
-                    let (mut e, mut d) = (q + 1, 0i32);
-                    while e < toks.len() && !(d == 0 && is_sym(e, b')')) {
-                        if is_sym(e, b'(') || is_sym(e, b'[') || is_sym(e, b'{') {
-                            d += 1;
-                        } else if is_sym(e, b')') || is_sym(e, b']') || is_sym(e, b'}') {
-                            d -= 1;
-                        }
-                        e += 1;
-                    }
-                    !(e + 1 < toks.len() && is_id(e + 1, b"in"))
-                }
+                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
             };
             //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
             //  are `T: ..`)
