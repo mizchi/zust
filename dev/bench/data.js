@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796487734737,
+  "lastUpdate": 1796487739779,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -299157,6 +299157,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/57927ab3d94a6a43517a16069cac843017629d58"
         },
         "date": 1796487239957,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.39,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2148,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "994b60775e45fbecf5d4b508e9a9a6b8e400508c",
+          "message": "Merge pull request #914 from mizchi/codex/parking-lot-pointer-apis\n\nSupport raw pointer APIs used by parking_lot",
+          "timestamp": "2026-12-06T01:08:21+09:00",
+          "tree_id": "81018ea82e5927b08de90ad8aea0d58afe9ae05d",
+          "url": "https://github.com/mizchi/zust/commit/994b60775e45fbecf5d4b508e9a9a6b8e400508c"
+        },
+        "date": 1796487738895,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
