@@ -6428,3 +6428,15 @@ where
         assert!(errors[0].msg.contains("cannot find associated type `Value`"), "{errors:?}");
     }
 }
+
+#[test]
+fn const_and_static_array_length_errors_point_to_the_length() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for declaration in ["const NUMBERS:", "static NUMBERS:"] {
+        let source = format!("{declaration}\n    [u32; (i8::MAX + 1i8) as usize]\n    = [0; 1];\nfn main() {{}}");
+        let errors = check(&source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, 2);
+        assert!(errors[0].msg.contains("would overflow (E0080)"), "{errors:?}");
+    }
+}

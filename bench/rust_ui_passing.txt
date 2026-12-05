@@ -2059,6 +2059,8 @@ compile-fail	consts/const-eval/assign-to-static-within-other-static.rs
 compile-fail	consts/const-eval/const-eval-overflow-2.rs
 compile-fail	consts/const-eval/const-eval-overflow-3.rs
 compile-fail	consts/const-eval/const-eval-overflow-3b.rs
+compile-fail	consts/const-eval/const-eval-overflow-4.rs
+compile-fail	consts/const-eval/const-eval-overflow-4b.rs
 compile-fail	consts/const-eval/const-eval-overflow2.rs
 compile-fail	consts/const-eval/const-eval-overflow2b.rs
 compile-fail	consts/const-eval/const-eval-overflow2c.rs

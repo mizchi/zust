@@ -12393,12 +12393,20 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
-    if let Some(variant) = part.strip_prefix("discriminant ") {
+    if part == "array length" || part.starts_with("discriminant ") {
+        use crate::parse::{ItemKind, Ty};
         let file = crate::parse::parse_file(text).ok()?;
         let [item] = file.items.as_slice() else { return None };
-        let crate::parse::ItemKind::Enum(_, _, variants) = &item.kind else { return None };
-        let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
-        let pos = crate::parse::expr_pos(discriminant.as_ref()?);
+        let expression = match (&item.kind, part) {
+            (ItemKind::Const(_, Some(Ty::Array(_, len)), _) | ItemKind::Static(_, _, Ty::Array(_, len), _), "array length") => len.as_ref(),
+            (ItemKind::Enum(_, _, variants), part) => {
+                let variant = part.strip_prefix("discriminant ")?;
+                let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
+                discriminant.as_ref()?
+            }
+            _ => return None,
+        };
+        let pos = crate::parse::expr_pos(expression);
         let line = pos.line.checked_sub(1)? as usize;
         let start = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).nth(line)?;
         return text[start..].char_indices().nth(pos.col as usize).map(|(i, _)| start + i);
