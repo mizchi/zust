@@ -2268,6 +2268,7 @@ impl Emitter {
 // --- ELF64 relocatable objects ------------------------------------------
 
 /// Data (name, contents, relocations (offset, name pointed to, addend), visible from outside). Pointers in it are R_X86_64_64
+/// (R_AARCH64_ABS64 in an AArch64 object)
 pub type DataDef = (String, Vec<u8>, Vec<(u32, String, i64)>, bool);
 
 /// An ELF .o with fns (name, machine code, relocations, visible from outside) laid out in .text
@@ -2277,6 +2278,44 @@ pub fn write_object(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)]) -> Vec<u8> {
 
 /// An ELF .o with fns in .text and data in .data
 pub fn write_object_full(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Vec<u8> {
+    write_object_for(Machine::X86_64, funcs, datas)
+}
+
+/// The machine of an ELF object: its e_machine, the relocation type of a pointer in data, and the bytes between
+/// functions
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Machine {
+    X86_64,
+    Aarch64,
+}
+
+impl Machine {
+    fn e_machine(self) -> u16 {
+        match self {
+            Machine::X86_64 => 62,
+            Machine::Aarch64 => 183,
+        }
+    }
+
+    /// R_X86_64_64 / R_AARCH64_ABS64
+    fn abs64(self) -> u64 {
+        match self {
+            Machine::X86_64 => 1,
+            Machine::Aarch64 => 257,
+        }
+    }
+
+    /// int3 / zeros (`udf #0`)
+    fn text_fill(self) -> u8 {
+        match self {
+            Machine::X86_64 => 0xCC,
+            Machine::Aarch64 => 0,
+        }
+    }
+}
+
+/// An ELF .o for machine with fns in .text and data in .data (the fns' relocation types are that machine's)
+pub fn write_object_for(machine: Machine, funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Vec<u8> {
     let pad = |v: &mut Vec<u8>, a: usize, fill: u8| {
         while v.len() % a != 0 {
             v.push(fill);
@@ -2285,7 +2324,7 @@ pub fn write_object_full(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &
     let mut text: Vec<u8> = vec![];
     let mut offs = vec![];
     for (_, code, _, _) in funcs {
-        pad(&mut text, 16, 0xCC);
+        pad(&mut text, 16, machine.text_fill());
         offs.push(text.len());
         text.extend_from_slice(code);
     }
@@ -2367,7 +2406,7 @@ pub fn write_object_full(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &
     let mut rela_data: Vec<u8> = vec![];
     for (i, (_, _, rs, _)) in datas.iter().enumerate() {
         for (o, name, addend) in rs {
-            rela_entry(&mut rela_data, doffs[i] as u64 + *o as u64, sym_of(name), 1, *addend);
+            rela_entry(&mut rela_data, doffs[i] as u64 + *o as u64, sym_of(name), machine.abs64(), *addend);
         }
     }
     // (Name positions: .text 1, .data 7, .symtab 13, .strtab 21, .rela.text 29, .rela.data 40, .shstrtab 51, .note.GNU-stack 61)
@@ -2419,7 +2458,7 @@ pub fn write_object_full(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &
     sh(&mut out, 61, 1, 0, shstr_off, 0, 0, 0, 1, 0);
     let mut h: Vec<u8> = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     h.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
-    h.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    h.extend_from_slice(&machine.e_machine().to_le_bytes()); // EM_X86_64 / EM_AARCH64
     h.extend_from_slice(&1u32.to_le_bytes());
     h.extend_from_slice(&0u64.to_le_bytes());
     h.extend_from_slice(&0u64.to_le_bytes());

@@ -22,6 +22,8 @@
 >
 > - zustc targets Linux x86-64 and does not support all of Rust ([supported language](docs/language.md)).
 >   `--target wasm32-unknown-unknown` writes a wasm module (experimental: [tests/wasm/README.md](tests/wasm/README.md)).
+>   `--target aarch64-unknown-linux-gnu` writes AArch64 Linux executables with the Cranelift backend, linked by
+>   `aarch64-linux-gnu-gcc` (experimental: `tests/compare_aarch64.sh` runs the example programs under qemu).
 > - Security regression tests from past Rust CVEs and soundness bugs: [tests/security/README.md](tests/security/README.md).
 >   What zustc does not catch yet, and what else is left: [TODO.md](TODO.md).
 > - zustc's checks (types, borrow checking, region errors against signatures) are partial, so it is not a replacement for rustc for checking correctness.

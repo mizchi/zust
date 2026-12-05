@@ -22,8 +22,21 @@ use minclif::{FloatCC, FunctionBuilder, IntCC, Op, Reloc, StackSlot, Type};
 mod simd;
 use simd::{PART, nparts};
 
+/// The architecture a recording is compiled for: the host's (x86-64) or AArch64 (`--target aarch64-unknown-linux-gnu`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
 /// Cranelift ISA (opt: speed if -O, fast_ra: single_pass register allocation)
 pub fn make_isa(opt: bool, fast_ra: bool) -> OwnedTargetIsa {
+    make_isa_for(Arch::X86_64, opt, fast_ra)
+}
+
+/// Cranelift ISA for arch: x86-64 is the host's (cranelift_native), AArch64 Cranelift's defaults for
+/// aarch64-unknown-linux-gnu (ARMv8.0: what any AArch64 Linux runs)
+pub fn make_isa_for(arch: Arch, opt: bool, fast_ra: bool) -> OwnedTargetIsa {
     let mut f = settings::builder();
     f.set("opt_level", if opt { "speed" } else { "none" }).unwrap();
     f.set("regalloc_algorithm", if fast_ra { "single_pass" } else { "backtracking" }).unwrap();
@@ -32,6 +45,10 @@ pub fn make_isa(opt: bool, fast_ra: bool) -> OwnedTargetIsa {
     f.set("enable_llvm_abi_extensions", "true").unwrap();
     // (IR verification took 18% of compilation: off by default. ZUSTC_CLIF_VERIFY=1 turns it on)
     f.set("enable_verifier", if std::env::var_os("ZUSTC_CLIF_VERIFY").is_some() { "true" } else { "false" }).unwrap();
+    if arch == Arch::Aarch64 {
+        let ib = cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu").unwrap();
+        return ib.finish(settings::Flags::new(f)).unwrap();
+    }
     let mut ib = cranelift_native::builder().unwrap();
     // (no AVX-512: no 512-bit registers are used, and with it Cranelift picks EVEX forms for some 128-bit
     // instructions (vpsraq for an i64x2 shift), which CPUs without AVX-512 and valgrind do not run.
@@ -46,7 +63,7 @@ pub fn make_isa(opt: bool, fast_ra: bool) -> OwnedTargetIsa {
 
 thread_local! {
     static CTXS: std::cell::RefCell<Option<(Context, FunctionBuilderContext)>> = const { std::cell::RefCell::new(None) };
-    static ISA: std::cell::RefCell<Option<(bool, bool, OwnedTargetIsa)>> = const { std::cell::RefCell::new(None) };
+    static ISA: std::cell::RefCell<Option<(Arch, bool, bool, OwnedTargetIsa)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn ty(t: Type) -> ir::Type {
@@ -97,18 +114,27 @@ fn fcc(c: FloatCC) -> CFloatCC {
 
 /// Makes machine code from a minclif recording. zero: slots zeroed at the entry
 pub fn compile(fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
+    compile_for(Arch::X86_64, fb, zero, opt)
+}
+
+/// compile for AArch64 Linux: the same lowering, AArch64 machine code and ELF relocation types
+pub fn compile_aarch64(fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
+    compile_for(Arch::Aarch64, fb, zero, opt)
+}
+
+fn compile_for(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
     let fast_ra = std::env::var_os("ZUSTC_CLIF_FAST_RA").is_some();
     ISA.with(|cell| {
         let mut c = cell.borrow_mut();
-        if !matches!(&*c, Some((o, f, _)) if *o == opt && *f == fast_ra) {
-            *c = Some((opt, fast_ra, make_isa(opt, fast_ra)));
+        if !matches!(&*c, Some((a, o, f, _)) if *a == arch && *o == opt && *f == fast_ra) {
+            *c = Some((arch, opt, fast_ra, make_isa_for(arch, opt, fast_ra)));
         }
-        let isa = &c.as_ref().unwrap().2;
-        build(fb, zero, &**isa)
+        let isa = &c.as_ref().unwrap().3;
+        build(arch, fb, zero, &**isa)
     })
 }
 
-fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
+fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
     let mut sig = Signature::new(CallConv::SystemV);
     for &p in &fb.params {
         for t in ctys(p) {
@@ -120,8 +146,8 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
             sig.returns.push(AbiParam::new(t));
         }
     }
-    // (FMA instructions: the target's (cranelift_native's) flag)
-    let has_fma = isa.isa_flags().iter().any(|f| f.name == "has_fma" && f.as_bool() == Some(true));
+    // (FMA instructions: the target's (cranelift_native's) flag; every AArch64 core has them)
+    let has_fma = arch == Arch::Aarch64 || isa.isa_flags().iter().any(|f| f.name == "has_fma" && f.as_bool() == Some(true));
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
     // (Context and FunctionBuilderContext are reused across fns: the Vecs inside are not rebuilt each time)
     let (mut ctx, mut fctx) = CTXS.with(|c| c.borrow_mut().take()).unwrap_or_else(|| (Context::new(), FunctionBuilderContext::new()));
@@ -1097,8 +1123,21 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
             CReloc::X86CallPLTRel4 | CReloc::X86CallPCRel4 => 4,
             CReloc::X86GOTPCRel4 => 9,
             CReloc::X86PCRel4 => 2,
-            CReloc::Abs8 => 1,
+            CReloc::Abs8 if arch == Arch::X86_64 => 1,
+            // (AArch64's ELF types: CALL26, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC, ADR_GOT_PAGE, LD64_GOT_LO12_NC, ABS64)
+            CReloc::Arm64Call => 283,
+            CReloc::Aarch64AdrPrelPgHi21 => 275,
+            CReloc::Aarch64AddAbsLo12Nc => 277,
+            CReloc::Aarch64AdrGotPage21 => 311,
+            CReloc::Aarch64Ld64GotLo12Nc => 312,
+            CReloc::Abs8 => 257,
             k => return Err(format!("cranelift: unsupported reloc kind {k:?}")),
+        };
+        // (a variadic C callee (\u{2}): x86-64's SysV wants al set, through a trampoline; AAPCS64 (Linux) passes
+        // variadic arguments as named ones, so the call is a plain one)
+        let name = match name.strip_prefix('\u{2}') {
+            Some(callee) if arch == Arch::Aarch64 => callee.to_string(),
+            _ => name,
         };
         if let Some(callee) = name.strip_prefix('\u{2}') {
             let o = r.offset as usize;

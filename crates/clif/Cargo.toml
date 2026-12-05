@@ -7,6 +7,6 @@ description = "session の Cranelift バックエンド: minclif が記録した
 
 [dependencies]
 minclif = { path = "../minclif" }
-cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch"] }
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch", "arm64"] }
 cranelift-frontend = "0.137"
 cranelift-native = "0.137"
