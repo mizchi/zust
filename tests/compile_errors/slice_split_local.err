@@ -1,0 +1,1 @@
+3:5: cannot return a reference to a local variable: `local` is dropped when the function returns (E0515)
