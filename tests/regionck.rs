@@ -109,6 +109,53 @@ fn main() { call(independent); }
     assert!(errors[0].1.contains("not general enough"), "{errors:?}");
 }
 
+/// A fn pointer given for a type parameter whose callable bound binds its inputs' regions, captured by a closure of
+/// the function that passes its own parameter on (`try_with(p, |inner| f(inner))`). The closure's region record is
+/// one for every instance of the function: a fn item, a fn pointer and a closure given for `F` in one program.
+/// A pointer of a specific region is still refused: one that shadows the parameter, a local's, and a fn item that
+/// takes `&'static`; so is a store of the closure's parameter outside it.
+#[test]
+fn captured_callable_parameter_binds_its_inputs_in_every_instance() {
+    let head = r#"
+struct P(u32);
+struct U(u32);
+fn free(p: &P) -> U { U(p.0 + 1) }
+fn stat(p: &'static P) -> U { U(p.0) }
+fn try_with<T, R>(v: &T, f: impl FnOnce(&T) -> R) -> R { f(v) }
+static S: P = P(1);
+"#;
+    let ok = format!(
+        "{head}{}",
+        r#"
+fn outer<F, R>(p: &P, f: F) -> R where F: FnOnce(&P) -> R { try_with(p, |inner| f(inner)) }
+fn shared<F: Fn(&P) -> U>(p: &P, f: F) -> u32 { try_with(p, |inner| f(inner).0 + f(inner).0) }
+fn main() {
+    let fp: fn(&P) -> U = free;
+    let _ = (outer(&S, free).0, outer(&S, |p| p.0), outer(&S, fp).0, shared(&S, free), shared(&S, |p| U(p.0)));
+}
+"#
+    );
+    let errors = check(&ok);
+    assert!(errors.is_empty(), "{errors:?}");
+    let refused = [
+        // (a `let` over the parameter: the pointer called is of `'static`)
+        ("fn outer<F: FnOnce(&P) -> U>(p: &P, f: F, g: fn(&'static P) -> U) -> U { let _ = f; let f = g; try_with(p, |inner| f(inner)) }\nfn main() { let _ = outer(&S, free, stat); }", "escapes outside of closure"),
+        // (a local of a pointer type with `'static`)
+        ("fn outer<F: FnOnce(&P) -> U>(p: &P, f: F) -> U { let g: fn(&'static P) -> U = stat; let _ = f; try_with(p, |inner| g(inner)) }\nfn main() { let _ = outer(&S, free); }", "lifetime may not live long enough"),
+        // (a fn item that takes `&'static`)
+        ("fn outer<F: FnOnce(&P) -> U>(p: &P, f: F) -> U { try_with(p, |inner| f(inner)) }\nfn main() { let _ = outer(&S, stat); }", "not general enough"),
+        // (the closure's parameter stored outside it)
+        ("fn outer<'x, F: FnOnce(&P) -> U>(p: &P, f: F, slot: &mut &'x P) -> U { try_with(p, |inner| { *slot = inner; f(inner) }) }\nfn main() { let mut s = &S; let _ = outer(&S, free, &mut s); }", "lifetime may not live long enough"),
+        // (an input the bound writes as a type parameter, given a reference type)
+        ("fn outer<T: Copy, F: FnOnce(T) -> U>(p: &P, f: F) -> U { try_with(p, |inner| f(inner)) }\nfn main() { let _ = outer(&S, free); }", "escapes outside of closure"),
+    ];
+    for (body, want) in refused {
+        let errors = check(&format!("{head}{body}"));
+        assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        assert!(errors[0].1.contains(want), "{body}: {errors:?}");
+    }
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });

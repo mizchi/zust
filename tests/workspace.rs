@@ -1352,3 +1352,100 @@ pub fn quoted() -> String {
     );
     assert_eq!(got, want);
 }
+
+/// A pattern's identifier that names another crate's unit struct or constant (its name here is
+/// `dep__de__IgnoredAny`, in lower case at its start): the scrutinee takes the item's type, so the call it is
+/// (`map.next_entry()?` with `Some((IgnoredAny, IgnoredAny))`, serde's `IgnoredAny::visit_map`) has its type
+/// parameters. In the item's own crate and in a dependent.
+#[test]
+fn pattern_names_of_another_crates_unit_struct_and_const() {
+    let (got, want) = zustc_and_rustc(
+        "pattern_item_names",
+        &[
+            ("dep.rs", r##"
+pub mod de {
+    pub mod ignored {
+        #[derive(Debug, Default, Clone, Copy, PartialEq)]
+        pub struct IgnoredAny;
+        impl super::Make for IgnoredAny {
+            fn make(_: usize) -> Self {
+                IgnoredAny
+            }
+        }
+        pub fn gobble(mut map: super::Map) -> Result<usize, String> {
+            let mut n = 0;
+            while let Some((IgnoredAny, IgnoredAny)) = map.next_entry()? {
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+    pub const MASK: u64 = !0 as u16 as u64;
+    pub trait Make: Sized {
+        fn make(i: usize) -> Self;
+    }
+    impl Make for u64 {
+        fn make(i: usize) -> Self {
+            if i == 1 { MASK } else { i as u64 }
+        }
+    }
+    impl Make for u8 {
+        fn make(i: usize) -> Self {
+            i as u8
+        }
+    }
+    pub struct Map(pub usize);
+    impl Map {
+        pub fn next_entry<K: Make, V: Make>(&mut self) -> Result<Option<(K, V)>, String> {
+            if self.0 == 0 {
+                return Ok(None);
+            }
+            self.0 -= 1;
+            Ok(Some((K::make(self.0), V::make(self.0))))
+        }
+        pub fn one<K: Make>(&mut self) -> K {
+            self.0 -= 1;
+            K::make(self.0)
+        }
+    }
+    pub fn masks(mut map: Map) -> usize {
+        let mut n = 0;
+        while map.0 > 0 {
+            match map.one() {
+                MASK => n += 100,
+                _ => n += 1,
+            }
+        }
+        n
+    }
+}
+"##),
+            ("app.rs", r##"
+use dep::de::ignored::IgnoredAny;
+use dep::de::{Map, MASK};
+fn main() {
+    println!("{:?} {}", dep::de::ignored::gobble(Map(3)), dep::de::masks(Map(4)));
+    let mut m = Map(2);
+    while let Ok(Some((IgnoredAny, IgnoredAny))) = m.next_entry() {
+        println!("entry");
+    }
+    let mut m = Map(3);
+    while m.0 > 0 {
+        match m.one() {
+            MASK => println!("mask"),
+            n => println!("{n}"),
+        }
+    }
+    let mut m = Map(1);
+    if let Ok(Some((IgnoredAny, n))) = m.next_entry() {
+        let n: u8 = n;
+        println!("{n}");
+    }
+}
+"##),
+            ("ws.txt", "lib dep dep.rs\nbin app app.rs dep\n"),
+        ],
+    );
+    assert_eq!(want, "Ok(3) 103\nentry\nentry\n2\nmask\n0\n0\n");
+    assert_eq!(got, want);
+}

@@ -294,6 +294,34 @@ fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str) -> bool {
         })
 }
 
+/// A capture's codes that begin with what its type parameter's callable bound says of a fn pointer given for it
+/// (rg_callable_param_caps): R_FN, the number of the bound's inputs, a byte for each (1: written as a reference),
+/// whether a tree follows, and the tree's codes. Without the mark the codes are the tree's.
+fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    match cs {
+        Some(cs) if cs.first() == Some(&R_FN) => {
+            let n = cs.get(1).copied().unwrap_or(0) as usize;
+            let Some(mask) = cs.get(2..2 + n) else { return (None, None) };
+            let tree = (cs.get(2 + n) == Some(&1)).then(|| cs[3 + n..].to_vec());
+            (Some(mask.to_vec()), tree)
+        }
+        cs => (None, cs),
+    }
+}
+
+/// Whether the fn pointer type t is one the bound of cap_split's mask binds the inputs' regions of: an input the bound
+/// writes as a reference is one here, of a type with no region; the other inputs and the result have none
+/// (elided_callable_inputs, for any instance)
+fn fn_binds_inputs(prog: &Program, t: Ty, mask: &[u8]) -> bool {
+    let Ty::Fn(ft) = t else { return false };
+    ft.params.len() == mask.len()
+        && count(prog, ft.ret, 0) == Some(0)
+        && mask.iter().zip(&ft.params).all(|(&m, &t)| match (m, t) {
+            (1, Ty::Ref(_, referent)) => count(prog, *referent, 0) == Some(0),
+            _ => count(prog, t, 0) == Some(0),
+        })
+}
+
 /// How a closure's signature names its regions, while its codes are made
 struct CloCodes<'a> {
     /// The lifetimes and type parameters of the callee (from outside the closure)
@@ -6096,7 +6124,7 @@ impl Cx<'_> {
         let prog = self.prog;
         // (its captures' regions that are universal here: the function's own, related as it knows)
         let (caps, known, lts, self_tree) = self.rg_capture_codes(cid);
-        let any_cap = caps.iter().flatten().flatten().any(|&c| c >= CLO_U || c < CAP_BOUND_END);
+        let any_cap = caps.iter().any(|cs| cap_split(cs.clone()).1.is_some_and(|tr| tr.iter().any(|&c| c >= CLO_U || c < CAP_BOUND_END)));
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
         // (or one that writes a lifetime the function names, or `'static`, with nothing else that asks: writes_lifetime)
@@ -6299,14 +6327,52 @@ impl Cx<'_> {
         }
     }
 
+    /// The marks (cap_split) of the captures that are this function's parameters of a type parameter's type, whose
+    /// callable bound binds its inputs' regions (`f: F` with `F: FnOnce(&P) -> R`): where the function is given a fn
+    /// pointer for it, each region of the pointer's type is one it binds, so `|inner| f(inner)` may pass the closure's
+    /// own parameter to it. Told from the generic signature alone: the closure's record is one for every instance
+    /// of the function, and its body's check reads the mark against the type its own instance has (rg_capture).
+    #[cold]
+    #[inline(never)]
+    fn rg_callable_param_caps(&self, captures: &[String]) -> Vec<Option<Vec<u8>>> {
+        let prog = self.prog;
+        let none = || vec![None; captures.len()];
+        let Some(gsig) = prog.sigs.get(self.rg.base as usize) else { return none() };
+        if gsig.generics.is_empty() || self.bk.params.len() != gsig.params.len() {
+            return none();
+        }
+        captures
+            .iter()
+            .map(|n| {
+                // (the parameter itself: the outermost binding of its name, with no `let` over it)
+                let k = self.bk.params.iter().position(|&l| self.bk.locals[l as usize].name == *n)?;
+                let outer = self.scopes.iter().find_map(|s| s.iter().find(|b| b.0 == *n)).map(|b| b.1)?;
+                if self.lookup(n).map(|b| b.0) != Some(outer) {
+                    return None;
+                }
+                let Ty::Param(i) = gsig.params[k] else { return None };
+                let (_, bounds) = gsig.generics.get(i as usize)?;
+                let inputs = bounds.iter().filter(|b| b.contains('&') && !b.contains('\'')).find_map(|b| crate::ast_summary::parse_fn_bound(b))?.1;
+                if inputs.len() > 0x3F {
+                    return None;
+                }
+                let mut m = vec![R_FN, inputs.len() as u8];
+                m.extend(inputs.iter().map(|t| matches!(t, crate::types::TySyn::Ref(..)) as u8));
+                m.push(0);
+                Some(m)
+            })
+            .collect()
+    }
+
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
     fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>) {
         let prog = self.prog;
         let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None) };
+        let marks = self.rg_callable_param_caps(&cd.captures);
         if !self.rg_on() {
-            return (vec![None; cd.captures.len()], vec![], vec![], None);
+            return (marks, vec![], vec![], None);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -6334,6 +6400,16 @@ impl Cx<'_> {
                     })
                     .collect()
             }));
+        }
+        // (a marked capture: the mark, then the tree where there is one)
+        for (c, m) in caps.iter_mut().zip(marks) {
+            if let Some(mut m) = m {
+                if let Some(tr) = c.take() {
+                    *m.last_mut().unwrap() = 1;
+                    m.extend(tr);
+                }
+                *c = Some(m);
+            }
         }
         let mut lts = vec![];
         for (name, &v) in self.rg.lt_names.clone().iter().zip(self.rg.lts.clone().iter()) {
@@ -6532,7 +6608,7 @@ impl Cx<'_> {
         }
         let prog = self.prog;
         // (its regions that are of the function the closure is in: those)
-        let codes = self.rg.closure.as_ref().and_then(|c| c.caps.get(i).cloned().flatten());
+        let (mark, codes) = cap_split(self.rg.closure.as_ref().and_then(|c| c.caps.get(i).cloned().flatten()));
         // (a region of a local of the function the closure is in: from outside, related to the others from outside as
         // the function relates them, not known here; a placeholder of the closure's signature must not flow into it
         // ("borrowed data escapes outside of closure": `ay = z` with `ay = &y` captured and z of a `&isize` the bound
@@ -6556,6 +6632,9 @@ impl Cx<'_> {
         };
         let tr = match codes {
             _ if static_ph && count(prog, t, 0) == Some(1) => Some(vec![STATIC]),
+            // (a fn pointer given for a type parameter whose callable bound binds its inputs' regions: they are the
+            // pointer's own in this instance, whichever instance of the function the record's trees were coded for)
+            _ if mark.as_ref().is_some_and(|m| fn_binds_inputs(prog, t, m)) => self.rg.fresh(prog, t).inspect(|tr| self.rg.late_bound.extend(tr)),
             // (one of the function's universal regions: that; one of its locals' (not universal there): as above)
             Some(cs) if count(prog, t, 0) == Some(cs.len()) => {
                 let mut binders = vec![];
