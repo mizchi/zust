@@ -1296,6 +1296,11 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
+        if src0.contains("await") {
+            if let Some(e) = recursive_async_call(&src, &items[..user_src]) {
+                return Err(e);
+            }
+        }
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
@@ -14306,6 +14311,75 @@ fn elided_impl_lt(text: &str, it: &SrcItem, rest: &str, lts: &crate::fxhash::FxS
         if lts.contains(name) && !p[end..].trim_start().starts_with('<') {
             let line = it.line + text[..text.len() - rest.len()].matches('\n').count();
             return Some(format!("{line}:1: implicit elided lifetime not allowed here (E0726)"));
+        }
+    }
+    None
+}
+
+/// A cycle of direct, argument-free awaits needs boxing (E0733). Limiting the
+/// edge to a function's only statement keeps unreachable awaits and futures
+/// stored behind indirection out of the graph.
+#[cold]
+fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
+    struct AsyncFn<'a> {
+        item: &'a SrcItem,
+        keyword: usize,
+        name: String,
+        callee: String,
+    }
+
+    let mut functions = Vec::new();
+    let mut by_name = FxMap::default();
+    for item in items.iter().filter(|item| item.kind == ItemKind::Normal) {
+        let text = &src[item.start..item.end];
+        if !item_text(text).starts_with("async") {
+            continue;
+        }
+        let mut async_tokens = item.idents.iter().filter(|&&(a, b)| src.get(a as usize..b as usize) == Some("async"));
+        let Some(&(keyword, _)) = async_tokens.next() else { continue };
+        // Async blocks are represented as ordinary blocks by the parser.
+        if async_tokens.next().is_some() {
+            continue;
+        }
+        let Ok(Some(item_fn)) = parse_fn(src, item) else { continue };
+        let [Stmt::Expr(expr, _)] = item_fn.block.stmts.as_slice() else { continue };
+        let Expr::Unary(op, value, _) = acg::strip_paren(expr) else { continue };
+        let Expr::Call(function, args) = acg::strip_paren(value) else { continue };
+        let Expr::Path(None, path) = acg::strip_paren(function) else { continue };
+        if op != "await" || !args.is_empty() || path.global {
+            continue;
+        }
+        let callee = match path.segs.as_slice() {
+            [name] if !item_fn.sig.params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, &name.name)) => &name.name,
+            [root, name] if root.name == "crate" => &name.name,
+            _ => continue,
+        };
+        let name = item_fn.sig.name;
+        by_name.entry(name.clone()).and_modify(|index| *index = None).or_insert(Some(functions.len()));
+        functions.push(AsyncFn { item, keyword: keyword as usize, name, callee: callee.clone() });
+    }
+
+    // Each node has at most one edge. Seeing a node twice during the same
+    // traversal identifies the first function within the cycle.
+    let mut visited_by = vec![usize::MAX; functions.len()];
+    for root in 0..functions.len() {
+        if by_name.get(&functions[root].name) != Some(&Some(root)) {
+            continue;
+        }
+        let mut next = Some(root);
+        while let Some(id) = next {
+            let function = &functions[id];
+            if visited_by[id] == root {
+                let prefix = &src[function.item.start..function.keyword];
+                let line = prefix.bytes().filter(|&c| c == b'\n').count() + 1;
+                let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                return Some(relocate(format!("{line}:{col}: recursion in an async fn requires boxing (E0733)"), function.item, src));
+            }
+            if visited_by[id] != usize::MAX {
+                break;
+            }
+            visited_by[id] = root;
+            next = by_name.get(&function.callee).copied().flatten();
         }
     }
     None

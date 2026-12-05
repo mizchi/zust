@@ -596,6 +596,7 @@ run-pass	async-await/multiple-lifetimes/partial-relation.rs
 run-pass	async-await/multiple-lifetimes/ret-impl-trait-fg.rs
 compile-fail	async-await/multiple-lifetimes/ret-ref.rs
 run-pass	async-await/multiple-lifetimes/variance.rs
+compile-fail	async-await/mutually-recursive-async-impl-trait-type.rs
 check-pass	async-await/nested-in-impl.rs
 check-pass	async-await/no-params-non-move-async-closure.rs
 check-pass	async-await/no-std.rs
@@ -605,6 +606,7 @@ compile-fail	async-await/pin-needed-to-poll.rs
 compile-fail	async-await/proper-span-for-type-error.rs
 check-pass	async-await/recursive-async-auto-trait-overflow-only-parent-args.rs
 check-pass	async-await/recursive-async-auto-trait-overflow.rs
+compile-fail	async-await/recursive-async-impl-trait-type.rs
 check-pass	async-await/return-ty-raw-ptr-coercion.rs
 check-pass	async-await/return-ty-unsize-coercion.rs
 compile-fail	async-await/spurious-static-bound-issue-115376.rs
