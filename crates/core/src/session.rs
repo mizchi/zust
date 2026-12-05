@@ -86,6 +86,8 @@ pub struct Analysis {
     pub inl: acg::Inline,
     /// 機械語にするバックエンド (None なら minclif)
     pub cl: Option<Backend>,
+    /// The backend and target salt shared by all function cache keys in this analysis.
+    backend_id: u8,
     /// prelude の先頭の行 (結合したソースの行)
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
@@ -3722,7 +3724,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11892,7 +11894,7 @@ impl Session {
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
             if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
-            h.add(&(self.opts.backend_id()));
+            h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
             let uk = {
@@ -11970,7 +11972,7 @@ impl Session {
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
             h.add(&lint);
-            h.add(&(self.opts.backend_id()));
+            h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
             if let Some(m) = fmt_mask() {
@@ -11991,7 +11993,7 @@ impl Session {
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
         if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
-        h.add(&(self.opts.backend_id()));
+        h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
         // item: a `use` changed elsewhere changes it, with the body the same)
