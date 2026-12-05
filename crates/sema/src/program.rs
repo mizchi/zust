@@ -7403,15 +7403,6 @@ impl Program {
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
                 }
             }
-            // `Box<dyn Error>`: the prelude's __DynError (holds the Display and Debug strings). Also `+ Send + Sync`: it
-            // holds two Strings, Send and Sync whatever the error was
-            TySyn::App(n, args)
-                if n == "Box"
-                    && matches!(args.as_slice(), [TySyn::Dyn(d)] if crate::types::dyn_autos(d).0 == "Error")
-                    && self.struct_index.contains_key("__DynError") =>
-            {
-                Ty::Struct(self.struct_index["__DynError"])
-            }
             // `Cow<'a, [T]>` is the prelude's `Cow<T>` (a borrowed slice or a Vec), `Cow<'a, str>` is `__CowStr`
             TySyn::App(n, args) if n == "Cow" && args.len() == 1 && matches!(args[0], TySyn::Slice(_) | TySyn::Str) => {
                 match &args[0] {

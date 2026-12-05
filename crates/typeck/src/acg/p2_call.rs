@@ -1628,6 +1628,15 @@ impl Cx<'_> {
             let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr).to_string());
             let std_into = named.as_deref().is_none_or(|tr| matches!(tr, "Into" | "From"));
             let own = |sid: u32| named.is_none() && self.prog.method(sid, "into").is_some();
+            // (into a `Box<dyn Error>`: std's `From<&str>` / `From<String>` / `From<E: Error>` of it)
+            if std_into && matches!(target, Ty::Box(Ty::Dyn(tr)) if crate::types::dyn_autos(tr).0 == "Error") && !rt.is_some_and(|t| matches!(t, Ty::Struct(sid) if own(sid))) {
+                let (v, t) = self.expr(recv, None)?;
+                let Some(v) = v else { return Ok((None, Ty::Never)) };
+                if let Some(d) = self.into_dyn_error(v, t, target, SP)? {
+                    return Ok((Some(d), target));
+                }
+                return Ok((Some(v), t));
+            }
             if std_into && matches!((target, rt), (Ty::Box(Ty::Str), Some(Ty::Ref(_, Ty::Str)))) {
                 // A borrowed str and a boxed str have the same data/length pair. Clone
                 // the bytes with the existing Box<str> glue before the borrow ends.
@@ -2304,11 +2313,14 @@ impl Cx<'_> {
             }
             if !recv_own {
                 match target {
-                    // `"msg".into()` / `e.into()` → Box<dyn Error>
-                    Some(Ty::Struct(sid)) if self.prog.structs[sid as usize].name == "__DynError" => {
+                    // `"msg".into()` / `e.into()` → Box<dyn Error> (std's `From<&str>` / `From<E: Error>` of it)
+                    Some(want @ Ty::Box(Ty::Dyn(tr))) if crate::types::dyn_autos(tr).0 == "Error" => {
                         let (v, t) = self.expr(recv, None)?;
                         let Some(v) = v else { return Ok((None, Ty::Never)) };
-                        return self.call_named("__exr_dyn_error", vec![t], &[(v, t)], SP);
+                        if let Some(d) = self.into_dyn_error(v, t, want, SP)? {
+                            return Ok((Some(d), want));
+                        }
+                        return Ok((Some(v), t));
                     }
                     Some(Ty::Struct(sid)) => {
                         if let Some(id) = self.prog.method(sid, "from") {

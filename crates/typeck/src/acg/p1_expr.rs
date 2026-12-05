@@ -4600,6 +4600,42 @@ impl Cx<'_> {
         Some(self.make_fat_v(data, upcast))
     }
 
+    /// A value converted into a `Box<dyn Error>` (`?`, `.into()`, `From::from`, `Box::new(e)`), as std's
+    /// `From<E: Error>` and `From<&str>` / `From<String>` of it: a `&str` or `String` becomes std's text error (Display is
+    /// the text, Debug the string's), another `Box<dyn Error ..>` is itself (an upcast that drops auto traits), a box is
+    /// made the trait object, and anything else is boxed first. None where `want` is not a `Box<dyn Error ..>`
+    pub(crate) fn into_dyn_error(&mut self, v: Value, t: Ty, want: Ty, span: Sp) -> R<Option<Value>> {
+        let Ty::Box(Ty::Dyn(tr)) = want else { return Ok(None) };
+        if crate::types::dyn_autos(tr).0 != "Error" {
+            return Ok(None);
+        }
+        let string = self.prog.struct_index.get("String").map(|&id| Ty::Struct(id));
+        match t {
+            Ty::Box(Ty::Dyn(g)) if g == tr => Ok(Some(v)),
+            // (another object, `Box<dyn Error + Send + Sync>` into a `Box<dyn Error>`: std has no `From` for it, the
+            // object being no sized error of its own)
+            Ty::Box(d @ Ty::Dyn(_)) => err(span, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(*d))),
+            Ty::Box(inner) => self.to_dyn(v, *inner, tr.as_str(), span).map(Some),
+            _ if matches!(t, Ty::Ref(_, Ty::Str)) || Some(t) == string => {
+                let (b, bt) = self.call_named("__exr_str_error", vec![t], &[(v, t)], span)?;
+                let (Some(b), Ty::Box(inner)) = (b, bt) else { return Ok(None) };
+                self.to_dyn(b, *inner, tr.as_str(), span).map(Some)
+            }
+            _ => {
+                let (b, _) = self.call_named("__exr_box", vec![t], &[(v, t)], span)?;
+                let Some(b) = b else { return Ok(None) };
+                self.to_dyn(b, t, tr.as_str(), span).map(Some)
+            }
+        }
+    }
+
+    /// (an expression converted into a `Box<dyn Error>`: `From::from(x)`, `Box::<dyn Error>::from(x)`)
+    pub(crate) fn expr_into_dyn_error(&mut self, arg: &Expr, want: Ty) -> R<Option<V>> {
+        let (v, t) = self.expr(arg, None)?;
+        let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+        Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
+    }
+
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -5182,13 +5218,28 @@ impl Cx<'_> {
                 Some(cs) => cs.clone(),
                 None => self.prog.index.get(&key).copied().into_iter().collect(),
             };
+            // (of `impl dyn Error`, `impl dyn Error + Send` ..: the one for this object, its auto traits too)
+            let own_obj = |c: u32| match self.prog.sigs[c as usize].params.first() {
+                Some(Ty::Ref(_, Ty::Dyn(d)) | Ty::Box(Ty::Dyn(d))) => **d == *tr_full,
+                _ => false,
+            };
             let pick = if named.is_some() {
                 cands.iter().copied().find(|&c| mine(c))
             } else {
-                cands.iter().copied().find(|&c| self.prog.sigs[c as usize].impl_trait.is_none()).or(cands.first().copied())
+                let inherent = |c: &u32| self.prog.sigs[*c as usize].impl_trait.is_none();
+                cands.iter().copied().filter(inherent).find(|&c| own_obj(c)).or_else(|| cands.iter().copied().find(inherent)).or(cands.first().copied())
             };
             if let Some(id) = pick {
                 let s = &self.prog.sigs[id as usize];
+                // (`self: Box<Self>` of a boxed object, std's `<dyn Error>::downcast`: the box moves into the call)
+                if let (true, Some(Ty::Box(Ty::Dyn(_))), Some(bt @ Ty::Box(Ty::Dyn(_))), Expr::MethodCall(recv_e, _, gargs, ..)) = (s.has_self, s.params.first(), recv_ty, mc) {
+                    self.mark_moved(recv_e);
+                    let tmp = self.temp_fresh(bt);
+                    self.copy(tmp, fat, bt);
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+                    return self.call_fn(id, Some((tmp, bt)), &args, tf, expected, SP);
+                }
                 if let (true, Some(&Ty::Ref(m, _))) = (s.has_self, s.params.first()) {
                     // (the receiver as the object it is, so the impl's parameters are solved from its arguments:
                     // `dyn ObjectTrait<u8>` for `impl<T> MyTrait<T> for dyn ObjectTrait<T>`)
@@ -6637,6 +6688,14 @@ impl Cx<'_> {
                 let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
+            }
+        }
+        // (`From::from(x)` where a `Box<dyn Error>` is expected: std's `From<E: Error>` / `From<&str>` of it)
+        if let (Expr::Path(None, p), [arg], Some(want @ Ty::Box(Ty::Dyn(tr)))) = (strip_paren(func), cargs.as_slice(), expected) {
+            if p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && crate::types::dyn_autos(tr).0 == "Error" {
+                if let Some(r) = self.expr_into_dyn_error(arg, want)? {
+                    return Ok(r);
+                }
             }
         }
         // (`From::from(x)` where a struct with `from`s of its own is expected (allocator-api2's `From::from(s.as_bytes())`

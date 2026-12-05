@@ -3050,7 +3050,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // `Box<dyn Error>` and `impl Error for E {}`, `fn main() -> Result<..>`
     if sc.has("dyn Error") || sc.has("error::Error") || sc.has("Error for") {
-        need.extend(["__DynError", "__exr_dyn_error", "__err_mark", "String", "format", "Display", "Debug"]);
+        need.extend(["__StrError", "__exr_box", "__exr_str_error", "__err_mark", "String", "format", "Display", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
     if sc.has("fn main() -> Result") {

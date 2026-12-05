@@ -4509,10 +4509,12 @@ impl Inf<'_> {
             }
         }
         let mut dt = self.resolve(rv);
-        while let Some(Ty::Ref(_, i)) = dt {
+        // (through references, and a box of an object: `e.to_string()` of a `Box<dyn Error>`)
+        while let Some(Ty::Ref(_, i) | Ty::Box(i @ Ty::Dyn(_))) = dt {
             dt = Some(*i);
         }
         if let Some(Ty::Dyn(tr)) = dt {
+            let no_args = avs.is_empty();
             // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`. A generic
             // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
             let obj = crate::types::dyn_autos(tr).0;
@@ -4633,6 +4635,12 @@ impl Inf<'_> {
                 }
                 if !self.prog.has_param(ret) {
                     return self.known(ret);
+                }
+            }
+            // (`to_string` of an object that is Display (`dyn Error`): std's blanket ToString, a String)
+            if n == "to_string" && no_args {
+                if let Some(&ss) = self.prog.struct_index.get("String") {
+                    return self.known(Ty::Struct(ss));
                 }
             }
             return self.var();
