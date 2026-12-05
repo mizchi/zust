@@ -1884,8 +1884,10 @@ compile-fail	const-generics/foreign-item-const-parameter.rs
 compile-fail	const-generics/gca/suggest-const-item-for-generic-expr.rs
 compile-fail	const-generics/generic-parameter-in-const-expression-39211.rs
 check-pass	const-generics/generic_arg_infer/array-repeat-expr-lib.rs
+run-pass	const-generics/generic_arg_infer/array-repeat-expr.rs
 compile-fail	const-generics/generic_arg_infer/in-signature.rs
 compile-fail	const-generics/generic_arg_infer/infer-arg-test.rs
+check-pass	const-generics/generic_arg_infer/paren_infer.rs
 check-pass	const-generics/generic_const_exprs/associated-const.rs
 compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
 compile-fail	const-generics/generic_const_exprs/const-generics-closure.rs
