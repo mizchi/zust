@@ -3455,10 +3455,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);
             need.extend(["add", "sub", "mul", "div", "add_assign", "sub_assign"]);
         }
-        for (i, (it, name, core_only)) in all.iter().enumerate() {
-            if chosen[i] || matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
+        for &i in PRELUDE_NON_HEADER_INDICES {
+            if chosen[i] {
                 continue;
             }
+            let (it, name, core_only) = &all[i];
             // The implicitly selected ExactSizeIterator impls all define `len`. Its default uses
             // Iterator's declaration of `size_hint`, even if the program needs no iterator's override.
             let hint_declaration = btree_len_only && matches!(it.kind, ItemKind::TraitMember(_))

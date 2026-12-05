@@ -99,6 +99,13 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
+    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[usize] = &[\n");
+    for (index, item) in items.iter().enumerate() {
+        if !matches!(item.kind, lexer::ItemKind::ImplHeader | lexer::ItemKind::TraitHeader) {
+            write!(out, "{index},").unwrap();
+        }
+    }
+    out.push_str("];\n");
     write_lookup_names(&mut out, lookup_names);
     // (the names the prelude gives a struct / enum / trait / union: prelude::rename_user_collisions)
     out.push_str("pub static PRELUDE_TYPE_NAMES: &[&str] = &[\n");
