@@ -299,6 +299,7 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
   - `-> impl Future<Output = T>` も `__AsyncFut<T>` になる（trait の `async fn` と impl の `fn .. -> impl Future` が一致する）。そこで返す手書きの future は最初の poll で poll される
   - future は捕捉したものを借用するが、その型はライフタイムを持たない。`async fn` の future は参照引数の借用を保つ（それらの借用を返す fn と同じ）が、借用元より長生きする async ブロックの future は借用チェックで検出しない。また同じ出力の future はすべて同じ型なので、別々の async ブロックを一つの `F` として渡しても通る
   - future は捕捉するものによらずすべて `Send` / `Sync` になる（`__AsyncFut` は捕捉を消去する）。そのため `Rc` を持つ async ブロックを `F: Send` に渡しても通る
+  - `async fn` の引数は、使われなくても future に move され、本体の後に rustc と同じく後ろから順に drop される。一度も poll されずに drop される future でも後ろから順に drop される（rustc は前から順）
   - `async fn` の本体はクロージャになるため、シグネチャを見る本体内の検査は行わない: 返す値のライフタイム省略や `'a` の不一致、fn より長く `self` を借用するクロージャ、`unreachable_code`
   - 手書きの `impl Future` とその `poll` 関数はただのコードとして動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>` / `Pin<Box<..>>`）への `.await` は、その場で ready になるまで poll し、値は impl の `Output` になる
 - `Box<[T]>`、`Box::into_raw` などの Box の関数（`new` 以外）

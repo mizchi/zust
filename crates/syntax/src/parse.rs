@@ -4493,7 +4493,7 @@ impl Parser<'_> {
         match kw {
             "fn" => {
                 self.i += 1;
-                let (sig, bodyless_pattern) = self.fn_sig(quals, trait_member)?;
+                let (mut sig, bodyless_pattern) = self.fn_sig(quals, trait_member)?;
                 if self.eat_punct(";") {
                     if let Some((at, simple_pattern)) = bodyless_pattern {
                         let kind = if simple_pattern { "functions" } else { "methods" };
@@ -4519,13 +4519,37 @@ impl Parser<'_> {
                 self.in_const = saved_c;
                 let b = b?;
                 let b = if is_async {
-                    // (the parameters the future keeps, even those the body does not use: they drop with it)
-                    let mut keep: Vec<String> = sig.recv.iter().map(|_| "self".to_string()).collect();
-                    keep.extend(sig.params.iter().filter_map(|(p, _)| match p {
-                        Pat::Ident(_, _, n, None) => Some(n.clone()),
-                        _ => None,
-                    }));
-                    async_body(b, body_pos, &keep)
+                    // (the parameters move into the future, even those the body does not use, and drop with it in
+                    //  rustc's order, the last first and `self` last: the closure captures them in the order of
+                    //  `let _ = (&b, &a, &self);` and drops them so. A `_` / pattern one is kept whole under a name of
+                    //  its own and bound by the body, `let (x, _) = __exr_p1;`, so `async fn f(_: Guard)` keeps the
+                    //  guard. At no position, see async_fn_inner)
+                    let path = |n: &str| Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.into(), args: vec![], fn_args: None, text: String::new() }], pos: Pos::default() });
+                    let mut keep = Vec::new();
+                    let mut lets = Vec::new();
+                    for (i, (p, _)) in sig.params.iter_mut().enumerate() {
+                        match p {
+                            Pat::Ident(false, _, n, None) => keep.push(n.clone()),
+                            _ => {
+                                let n = format!("__exr_p{i}");
+                                let pat = std::mem::replace(p, Pat::Ident(false, binds_ref_mut(p), n.clone(), None));
+                                if !matches!(pat, Pat::Wild) {
+                                    lets.push(Stmt::Let(pat, None, Some(path(&n)), None, Pos::default()));
+                                }
+                                keep.push(n);
+                            }
+                        }
+                    }
+                    keep.reverse();
+                    if sig.recv.is_some() {
+                        keep.push("self".into());
+                    }
+                    let mut pre = Vec::new();
+                    if !keep.is_empty() {
+                        pre.push(Stmt::Let(Pat::Wild, None, Some(Expr::Tuple(keep.iter().map(|n| Expr::Ref(false, Box::new(path(n)))).collect())), None, Pos::default()));
+                    }
+                    pre.extend(lets);
+                    async_body(b, body_pos, pre)
                 } else {
                     b
                 };
@@ -5532,35 +5556,46 @@ pub(crate) fn async_expr(mv: bool, b: Block, start: Pos) -> Expr {
     Expr::Call(Box::new(f), vec![c])
 }
 
-/// An `async fn`'s body as its result: `{ __exr_async(move || { body }) }` (the parameters move into the future; the
-/// closure at the body's `{`, a position no other closure has). The parameters `keep` names move in even where the
-/// body does not use them (`async fn hold(_g: Guard) {}` keeps the guard until the future runs or drops): `{ let _ =
-/// (&a, &b); { body } }`, see async_fn_inner
-pub(crate) fn async_body(b: Block, at: Pos, keep: &[String]) -> Block {
-    let b = if keep.is_empty() {
-        b
-    } else {
-        let path = |n: &str| Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.into(), args: vec![], fn_args: None, text: String::new() }], pos: at });
-        let refs = Expr::Tuple(keep.iter().map(|n| Expr::Ref(false, Box::new(path(n)))).collect());
-        // (the body's own statements after it, not a block of them: a mismatch of its tail is the tail's)
-        let mut stmts = vec![Stmt::Let(Pat::Wild, None, Some(refs), None, at)];
-        stmts.extend(b.stmts);
-        Block { stmts, spos: b.spos }
-    };
+/// An `async fn`'s body as its result: `{ __exr_async(move || { pre; body }) }` (the parameters move into the future;
+/// the closure at the body's `{`, a position no other closure has). `pre` keeps the parameters (`let _ = (&b, &a);`),
+/// so they drop with the future in rustc's order even where the body does not use them; the body's own statements
+/// follow, not a block of them (a mismatch of its tail is the tail's). See async_fn_inner
+pub(crate) fn async_body(mut b: Block, at: Pos, pre: Vec<Stmt>) -> Block {
+    if !pre.is_empty() {
+        let mut stmts = pre;
+        stmts.append(&mut b.stmts);
+        b.stmts = stmts;
+    }
     Block { stmts: vec![Stmt::Expr(async_expr(true, b, at), false)], spos: Spos::default() }
 }
 
-/// The statements as written of an `async fn`'s `__exr_async(|| ..)` closure body (async_body): without the
-/// `let _ = (&a, ..);` that keeps its parameters
-pub fn async_fn_inner(b: &Block) -> &[Stmt] {
-    match b.stmts.as_slice() {
-        [Stmt::Let(Pat::Wild, None, Some(Expr::Tuple(refs)), None, _), rest @ ..]
-            if !refs.is_empty() && refs.iter().all(|r| matches!(r, Expr::Ref(false, p) if matches!(&**p, Expr::Path(None, _)))) =>
-        {
-            rest
-        }
-        ss => ss,
+/// Whether a pattern binds by `ref mut` (its value must be in a `mut` place)
+fn binds_ref_mut(p: &Pat) -> bool {
+    match p {
+        Pat::Ident(true, true, _, _) => true,
+        Pat::Ident(_, _, _, Some(i)) | Pat::Ref(_, i) => binds_ref_mut(i),
+        Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Or(ps, _) | Pat::Slice(ps) => ps.iter().any(binds_ref_mut),
+        Pat::Struct(_, fs, _) => fs.iter().any(|(_, p)| binds_ref_mut(p)),
+        _ => false,
     }
+}
+
+/// The statements as written of an `async fn`'s `__exr_async(|| ..)` closure body (async_body): without the leading
+/// `let _ = (&b, &a, &self);` / `let (x, _) = __exr_p1;` that keep and bind its parameters
+pub fn async_fn_inner(b: &Block) -> &[Stmt] {
+    let hidden = |e: &Expr, name: &dyn Fn(&str) -> bool| matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.pos.line == 0 && name(&p.segs[0].name));
+    let pre = b
+        .stmts
+        .iter()
+        .take_while(|s| match s {
+            Stmt::Let(Pat::Wild, None, Some(Expr::Tuple(refs)), None, at) => {
+                at.line == 0 && !refs.is_empty() && refs.iter().all(|r| matches!(r, Expr::Ref(false, e) if hidden(e, &|_| true)))
+            }
+            Stmt::Let(_, None, Some(e), None, at) => at.line == 0 && hidden(e, &|n| n.starts_with("__exr_p")),
+            _ => false,
+        })
+        .count();
+    &b.stmts[pre..]
 }
 
 /// The `Output = T` of a `Future` / `IntoFuture` bound among an `impl` type's bounds

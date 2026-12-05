@@ -1341,6 +1341,7 @@ compile-fail	c-variadic/issue-32201.rs
 compile-fail	c-variadic/issue-86053-1.rs
 compile-fail	c-variadic/issue-86053-2.rs
 compile-fail	c-variadic/no-closure.rs
+compile-fail	c-variadic/not-async.rs
 compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs
 check-pass	c-variadic/variadic-unreachable-arg-error.rs
@@ -4322,6 +4323,7 @@ compile-fail	inference/need_type_info/type-alias.rs
 compile-fail	inference/need_type_info/underscore-placeholder-wording.rs
 run-pass	inference/newlambdas-ret-infer.rs
 run-pass	inference/newlambdas-ret-infer2.rs
+compile-fail	inference/note-and-explain-ReVar-124973.rs
 compile-fail	inference/order-dependent-cast-inference.rs
 run-pass	inference/projection-cache-registers-obligations.rs
 compile-fail	inference/question-mark-type-infer.rs

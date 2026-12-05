@@ -377,7 +377,9 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
   futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
   `F: 'static` and two async blocks given as one `F` are not caught; and every future is `Send` / `Sync` whatever it
-  captures (`__AsyncFut` erases its captures: an async block holding an `Rc` given to `F: Send` is not caught).
+  captures (`__AsyncFut` erases its captures: an async block holding an `Rc` given to `F: Send` is not caught). An
+  `async fn`'s future dropped before its first poll drops its parameters last first (rustc: first first; after the
+  body they drop last first in both).
   rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
   self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
   spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
