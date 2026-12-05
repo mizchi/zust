@@ -15939,6 +15939,24 @@ impl<'a, T> Pin<&'a mut T> {
         *self.pointer = value;
     }
 }
+// (std's `Option::as_pin_mut` / `as_pin_ref`, whose receiver is `self: Pin<&mut Self>`: here a pinned Option's
+//  own, which is how they are called, `self.project().timer.as_pin_mut()`)
+impl<'a, T> Pin<&'a mut Option<T>> {
+    pub fn as_pin_mut(self) -> Option<Pin<&'a mut T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
+    }
+}
+impl<'a, T> Pin<&'a Option<T>> {
+    pub fn as_pin_ref(self) -> Option<Pin<&'a T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
+    }
+}
 impl<'a, T: ?Sized> Pin<&'a T> {
     pub fn as_ref(&self) -> Pin<&T> {
         Pin { pointer: self.pointer }
