@@ -644,8 +644,17 @@ fn infer_block(
 /// written or after its modules (`serde_core__de__ignored_any__IgnoredAny`, the name a path through modules or
 /// another crate's item has)
 fn item_like_name(n: &str) -> bool {
-    let up = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
-    up(n) || (n.contains("__") && n.rsplit("__").next().is_some_and(up))
+    let b = n.as_bytes();
+    if b.first().is_some_and(u8::is_ascii_uppercase) {
+        return true;
+    }
+    // (what follows the last `__`; a loop over the bytes: this is asked of every binding)
+    for i in (2..b.len()).rev() {
+        if b[i - 1] == b'_' && b[i - 2] == b'_' {
+            return b[i].is_ascii_uppercase();
+        }
+    }
+    false
 }
 
 impl Inf<'_> {
@@ -1553,6 +1562,13 @@ impl Inf<'_> {
     #[cold]
     #[inline(never)]
     fn struct_ref_impl_method(&self, sid: u32, n: &str) -> Option<(u32, bool)> {
+        // (asked of every method call on a struct that finds no method of its own: first whether any such impl is
+        // for a reference to this struct)
+        let base = self.prog.base_of(sid);
+        let of_struct = |t: Ty| matches!(t, Ty::Ref(_, &Ty::Struct(s)) if self.prog.base_of(s) == base);
+        if !self.prog.ref_impls.iter().any(|(t, _)| of_struct(*t)) && !self.prog.ref_impl_pats.iter().any(|p| of_struct(p.0)) {
+            return None;
+        }
         let id = self.prog.method(sid, &format!("__ref_{n}"))?;
         let sig = &self.prog.sigs[id as usize];
         match (sig.impl_trait.is_some(), sig.self_ty) {
@@ -4334,7 +4350,7 @@ impl Inf<'_> {
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
         // (a method of an impl for a reference to the struct, `impl Deserializer for &mut De`'s `d.m()`: Self is the
         // reference the receiver is, or the one the call takes of it (`De::__ref_m`, as the lowering calls it))
-        if callee.is_none() && !self.prog.ref_impls.is_empty() {
+        if callee.is_none() && !(self.prog.ref_impls.is_empty() && self.prog.ref_impl_pats.is_empty()) {
             if let Some((id, m)) = sid.and_then(|sid| self.struct_ref_impl_method(sid, n)) {
                 let recv = if wrap == Some(m) { wrap_var } else { self.with(Shape::Ref(m, rv)) };
                 let avs = self.argument_vars(args, Some(id), Some(recv), tf, None, expected);
