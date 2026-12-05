@@ -2273,8 +2273,9 @@ pub fn recursion_limit(src: &str) -> usize {
     128
 }
 
+/// Expand the declarative macros as source text, retaining source-location builtins.
 pub fn expand(src: &str) -> Result<Option<String>, String> {
-    expand_cfg(src, None)
+    expand_with_alias_hint(src, None, &[], None, false, false, None).map(|(expanded, _)| expanded)
 }
 
 /// ソースの中の macro_rules! の定義のテキスト (`macro_rules! m { .. }` を改行で並べたもの)。
@@ -3112,7 +3113,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, cfg, pms, crate_module, false, None).map(|(expanded, _)| expanded)
+    expand_with_alias_hint(src, cfg, pms, crate_module, false, true, None).map(|(expanded, _)| expanded)
 }
 
 /// Expand a workspace crate and retain the origins of its emitted tokens.
@@ -3120,7 +3121,7 @@ pub fn expand_with_spans(
     src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<(Option<String>, MacroSpans), String> {
     let mut spans = MacroSpans::new(if cfg.edition == 0 { 2021 } else { cfg.edition });
-    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, Some(&mut spans))?;
+    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, Some(&mut spans))?;
     Ok((expanded, spans))
 }
 
@@ -3128,21 +3129,21 @@ pub fn expand_with_spans(
 pub(crate) fn expand_for_prep_with_spans(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
-    expand_with_alias_hint(src, cfg, &[], None, true, spans)
+    expand_with_alias_hint(src, cfg, &[], None, true, true, spans)
 }
 
 fn expand_with_alias_hint(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    spans: Option<&mut MacroSpans>,
+    resolve_columns: bool, spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") {
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
-        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, spans)
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans)
             .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
-        None => expand_joined(src, cfg, pms, crate_module, track_aliases, spans),
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans),
     };
     expanded.map_err(|error| macro_expansion_error(src, error))
 }
@@ -3198,7 +3199,7 @@ fn concat_argument_expansion(body: &str) -> bool {
 
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    out_spans: Option<&mut MacroSpans>,
+    resolve_columns: bool, out_spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
     if !src.contains("macro_rules!") && pms.is_empty() {
         return Ok((None, true));
@@ -3221,6 +3222,10 @@ fn expand_joined(
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
+    let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
+    if resolve_columns && origins.spans.is_none() {
+        origins.spans = Some(MacroSpans::new(edition));
+    }
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     let mut first: HashMap<String, usize> = HashMap::default();
@@ -3389,6 +3394,19 @@ fn expand_joined(
                 _ => None,
             };
             if rules.is_none() && pm_bang.is_none() {
+                // A built-in column emitted by the macro template uses the
+                // original invocation site, before expansion made it wider.
+                if resolve_columns && name == "column" && !colons(i) && close[i + 2] == i + 3
+                    && origins.spans.as_ref().is_some_and(|spans| spans.at(ident_start).context.expansion != 0)
+                {
+                    let original = origins.source_offset(ident_start);
+                    if let Some(prefix) = src.get(..original) {
+                        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                        reps.push((ident_start, toks[i + 3].2, format!("{column}u32"), Vec::new(), None));
+                        i += 4;
+                        continue;
+                    }
+                }
                 if name == "concat" && (!colons(i) || std_path(b, &toks, i)) {
                     eager_concat.push((close[i + 2], depth[i] + 1));
                 }
@@ -3607,6 +3625,7 @@ fn expand_joined(
         let again = pm_done || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(*name))
+                || resolve_columns && r.2.contains("column")
         });
         if (again || track_aliases) && !may_have_std_aliases {
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));

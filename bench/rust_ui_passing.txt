@@ -5003,6 +5003,7 @@ compile-fail	macros/issue-21356.rs
 check-pass	macros/issue-22463.rs
 run-pass	macros/issue-25274.rs
 compile-fail	macros/issue-26094.rs
+run-pass	macros/issue-26322.rs
 check-pass	macros/issue-2804.rs
 compile-fail	macros/issue-30007.rs
 compile-fail	macros/issue-30143.rs
