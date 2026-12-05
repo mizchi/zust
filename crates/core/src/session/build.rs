@@ -144,6 +144,10 @@ impl Session {
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
+        // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
+        if a.target.is_aarch64() && a.cl.is_none() {
+            return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
+        }
         let mut live = a.prog.reachable(&a.refs);
         if a.archive {
             for (id, seen) in live.iter_mut().enumerate() {
@@ -408,7 +412,7 @@ impl Session {
                 let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
                 let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
                 objs.extend(libs.iter().map(|l| l.as_path()));
-                crate::link::link_many(self.opts.linker.as_deref(), &objs, output)?
+                self.opts.link(&objs, output)?
             };
             rep.linked = true;
             tm.lap("link", used);
@@ -963,7 +967,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     }
     match writer {
         Some(w) => w(&funcs, &datas),
-        None => Ok(crate::minclif::write_object_full(&funcs, &datas)),
+        None => {
+            let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
+            Ok(crate::minclif::write_object_for(machine, &funcs, &datas))
+        }
     }
 }
 
@@ -2660,7 +2667,7 @@ impl Session {
                 }
                 None => {
                     let refs: Vec<&std::path::Path> = objs.iter().map(|p| p.as_path()).collect();
-                    crate::link::link_many(self.opts.linker.as_deref(), &refs, exe.as_path())?;
+                    self.opts.link(&refs, exe.as_path())?;
                 }
             }
             let _ = std::fs::write(stamp_path.as_path(), &stamp);

@@ -289,10 +289,12 @@ pub struct Blob {
     pub clo_facts: Vec<crate::program::CloFact>,
 }
 
-/// The relocation kinds a Blob keeps: (its number in a Blob, the ELF type the backends give, x86-64's: PLT32,
-/// GOTPCREL, PC32, 64). A kind not here is an error where the Blob is made, never another kind. (blob_reloc_kind
+/// The relocation kinds a Blob keeps: (its number in a Blob, the ELF type the backends give). x86-64's: PLT32,
+/// GOTPCREL, PC32, 64; AArch64's: CALL26, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC, ADR_GOT_PAGE, LD64_GOT_LO12_NC,
+/// ABS64. (The two architectures' ELF types do not overlap (x86-64's are below 256, AArch64's from 257), so one
+/// table maps both ways.) A kind not here is an error where the Blob is made, never another kind. (blob_reloc_kind
 /// and elf_reloc_kind are this table as matches: they run for every relocation a build or a cache read touches)
-pub const RELOC_KINDS: [(u8, u32); 4] = [(4, 4), (5, 9), (6, 2), (7, 1)];
+pub const RELOC_KINDS: [(u8, u32); 10] = [(4, 4), (5, 9), (6, 2), (7, 1), (8, 283), (9, 275), (10, 277), (11, 311), (12, 312), (13, 257)];
 
 /// A backend's relocation type → its number in a Blob (RELOC_KINDS)
 #[inline]
@@ -302,6 +304,12 @@ pub fn blob_reloc_kind(elf: u32) -> Option<u8> {
         9 => Some(5),
         2 => Some(6),
         1 => Some(7),
+        283 => Some(8),
+        275 => Some(9),
+        277 => Some(10),
+        311 => Some(11),
+        312 => Some(12),
+        257 => Some(13),
         _ => None,
     }
 }
@@ -314,6 +322,12 @@ pub fn elf_reloc_kind(kind: u8) -> Option<u32> {
         5 => Some(9),
         6 => Some(2),
         7 => Some(1),
+        8 => Some(283),
+        9 => Some(275),
+        10 => Some(277),
+        11 => Some(311),
+        12 => Some(312),
+        13 => Some(257),
         _ => None,
     }
 }
@@ -321,7 +335,7 @@ pub fn elf_reloc_kind(kind: u8) -> Option<u32> {
 #[derive(Clone, Debug)]
 pub struct BlobReloc {
     pub offset: u32,
-    /// RELOC_KINDS の番号 (4 = PLT32, 5 = GOTPCREL, 6 = PC32, 7 = 64)
+    /// RELOC_KINDS の番号 (x86-64: 4 = PLT32, 5 = GOTPCREL, 6 = PC32, 7 = 64; AArch64: 8..=13)
     pub kind: u8,
     pub addend: i64,
     pub target: Target,
@@ -6120,7 +6134,7 @@ mod tests {
             assert_eq!(elf_reloc_kind(blob), Some(elf));
         }
         // (AArch64's CALL26, a type no Blob keeps yet: an error, not PLT32)
-        assert_eq!(blob_reloc_kind(283), None);
+        assert_eq!(blob_reloc_kind(282), None);
         assert_eq!(elf_reloc_kind(0), None);
     }
 

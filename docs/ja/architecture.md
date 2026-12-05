@@ -8,7 +8,7 @@
 | crate | 中身 | 依存 |
 |---|---|---|
 | `crates/base` (`zust-base`) | fxhash (FxMap / FxSet)・key (キャッシュのキー)・prof (段ごとの時間) | なし |
-| `crates/syntax` (`zust-syntax`) | front (前処理 → アイテムへの分割 (差分) → prelude を付ける、の流れと編集をまたぐ記憶 FrontMemo) / lexer / parse (自前の構文木) / cfg / macros / ctors / prep (前処理の差分) / srcmap / stub / target (ターゲット: cfg の値とキャッシュのキーに入る番号) / types (要約の型)・types_enc / enc (直列化) / ast_types / ast_closure / ast_summary (アイテムの要約) / prelude (選択と prelude_lib.rs.in、build.rs) | base、proc-macro2 |
+| `crates/syntax` (`zust-syntax`) | front (前処理 → アイテムへの分割 (差分) → prelude を付ける、の流れと編集をまたぐ記憶 FrontMemo) / lexer / parse (自前の構文木) / cfg / macros / ctors / prep (前処理の差分) / srcmap / stub / target (ターゲット: x86-64 Linux・AArch64 Linux・wasm32。cfg の値とキャッシュのキーに入る番号) / types (要約の型)・types_enc / enc (直列化) / ast_types / ast_closure / ast_summary (アイテムの要約) / prelude (選択と prelude_lib.rs.in、build.rs) | base、proc-macro2 |
 | `crates/sema` (`zust-sema`) | program (名前・型・トレイト・impl の表、インスタンス) / solver / ast_infer (型推論) / ast_consteval | syntax |
 | `crates/ir` (`zust-ir`) | 命令の列の型 (Type / Value / Block / Op …) と、命令を記録するだけの Recorder (値の型を覚える) | なし |
 | `crates/typeck` (`zust-typeck`) | acg (構文木 → 命令の列の記録。型の検査はここで出る) / build_cache (Blob の直列化) | sema、ir、proc-macro2 |
@@ -113,7 +113,7 @@ src.rs ──srcmap (mod x; のファイル)──▶ macros (macro_rules!) ─�
   - let・代入・引数・return の時点でコピーする（サイズは静的に分かるので、load/store に展開する）。
   - 引数：呼び出し側が一時領域にコピーし、そのアドレスを渡す。
   - 戻り値：呼び出し側が確保した領域のアドレスを、隠れ第 1 引数（sret）で渡す。
-  - extern "C" 関数との間で struct を値で受け渡すことはできない（エラーになる）。
+  - extern "C" 関数との間では、ターゲットの C の ABI がレジスタに載せる struct を値で受け渡す（`crates/typeck/src/acg/p2_call.rs` の `Cx::c_call`）。x86-64 では、16 バイト以下の struct を SysV の分類で渡す。AArch64 では AAPCS64 に従う（float か double だけの 4 個までの同種の集まりは、1 個ずつ浮動小数点レジスタに。それ以外の 16 バイト以下の struct は汎用レジスタに）。これより大きい引数はエラーになる。大きい戻り値は、x86-64 では隠れたポインタで受け取り、AArch64 ではエラーになる（AAPCS64 はそのアドレスを x8 で渡す）。
 - **fat pointer**（`&[T]`・`&str`・`&dyn Trait`・`Box<[T]>`・`Box<dyn Trait>`・それらへの生ポインタ・末尾がサイズ不定の struct への `&`）：（データのポインタ、長さまたは vtable のアドレス）の 2 ワード。
   - codegen の中では struct と同じように扱う。メモリ上に置き、16 バイトの組のアドレスで持つ。
   - 機械語のレベルでは、rustc と同じく 2 ワードのまま受け渡す。引数はレジスタ 2 つを使い、fat pointer の戻り値は sret ではなくレジスタ 2 つで返す。
