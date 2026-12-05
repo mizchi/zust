@@ -100,12 +100,19 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
-    /// The key type K of `r`, a prelude `HashMap<K, _>` (through references) whose K is a program's type with an
-    /// `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q (#304)
-    fn borrow_key_fns(&self, r: &Expr) -> Option<(Ty, Vec<(u32, Ty)>)> {
+    /// The key type K of `r`, a prelude `HashMap<K, _>` / `BTreeMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
+    /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
+    /// (#304). Only where m is a lookup of that collection: a map's `get` / `get_mut` / `contains_key` / `remove`, a
+    /// set's `contains` / `remove`
+    fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
         let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
         let base = self.prog.base_of(ms);
-        if self.prog.structs[base as usize].name != "HashMap" || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
+        let lookup = match self.prog.structs[base as usize].name.as_str() {
+            "HashMap" | "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
+            _ => false,
+        };
+        if !lookup || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
             return None;
         }
         let kt @ Ty::Struct(ks) = *self.prog.structs[ms as usize].args.first()? else { return None };
@@ -192,14 +199,15 @@ impl Cx<'_> {
                 }
             }
         }
-        // (`m.get(q)` with `q: &Q` of a prelude HashMap keyed by a program's K with `impl Borrow<Q> for K` (#304): the
+        // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
+        // BTreeMap, HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
         // first, as inference typed it by the map's `get(&K)`: by its own type, a `&K` still takes `get`. Only of a map
         // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
         // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
-                if let Some((kt, fs)) = self.borrow_key_fns(r) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+                if let Some((kt, fs)) = self.borrow_key_fns(r, m) {
                     // (a place through an index is taken before the argument, as the receiver is: a reference the
                     // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
                     // into the slot does not change the map searched); a map in the place is borrowed (`&maps[0]`: an
@@ -207,7 +215,7 @@ impl Cx<'_> {
                     // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
                     // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let mutable = m == "get_mut";
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {

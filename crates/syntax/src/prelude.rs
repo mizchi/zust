@@ -2330,11 +2330,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // (a key looked up through a program's `impl Borrow<Q> for K` (#304): acg's `__get_by_borrow` and the rest)
         if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
-            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "is_some"]);
+            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
         }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
+        // (and a BTreeMap's, as HashMap's above)
+        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
+            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
+        }
         // (a `Cow<str>` key orders by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_cmp");
