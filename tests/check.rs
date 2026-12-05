@@ -6547,5 +6547,5 @@ fn main() {}
     let errors = Session::new(Options::default()).check(src);
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0373")), "{errors:?}");
-    assert!(errors.iter().any(|d| d.line == 16 && d.msg.contains("E0515")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.line == 15 && d.msg.contains("E0515")), "{errors:?}");
 }
