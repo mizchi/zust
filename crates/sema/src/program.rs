@@ -832,6 +832,10 @@ pub struct Program {
     /// method names that two traits of the program's declare (`trait A { fn foo(self); } trait B { fn foo(self); }`):
     /// only a call of one of these can be ambiguous (E0034)
     pub multi_trait_methods: FxSet<String>,
+    /// of those, the names one of whose traits has a blanket impl or an impl for references (`impl<T: A> B for T`,
+    /// `impl<T: A> A for &T`): a method of one on a value of a type parameter is its bound's trait's
+    /// (Cx::bound_method_call), and only programs with one follow a body's generic types for it (gen_params_of)
+    pub multi_blanket_methods: FxSet<String>,
     /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for
     pub ambiguous_methods: FxMap<String, Vec<Ty>>,
     /// the program's traits with a blanket impl without bounds (`impl<T> A for T {}`): every type implements them
@@ -2346,6 +2350,7 @@ impl Program {
             field_priv: None,
             trait_clone_fns: false,
             multi_trait_methods: FxSet::default(),
+            multi_blanket_methods: FxSet::default(),
             ambiguous_methods: FxMap::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
@@ -4523,6 +4528,9 @@ impl Program {
                     }
                 }
             }
+            // (and those one of whose traits has an impl for a type parameter or for a reference: a value of a type
+            // parameter may meet the bound by one, where the lookup by the instance's type finds another's)
+            p.multi_blanket_methods = declaring.iter().filter(|(_, trs)| trs.iter().any(|tr| p.blanket_traits.contains(*tr) || p.ref_impls_trait(tr))).map(|(n, _)| n.to_string()).collect();
             let mut amb: FxMap<String, Vec<Ty>> = FxMap::default();
             for (n, trs) in &declaring {
                 let mut seen: FxMap<Ty, u32> = FxMap::default();
