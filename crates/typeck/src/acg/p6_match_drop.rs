@@ -21,6 +21,7 @@ impl Cx<'_> {
         if !matches!(strip_paren(e), Expr::Path(..)) && is_place_expr(e) && pats.iter().any(|p| binds_ref_mut(p)) {
             self.scrut_mut = true;
         }
+        let expected = expected.or_else(|| self.qualified_pattern_literal_ty(e, pats));
         let r = self.bk_scrutinee(e, expected, pats);
         self.scrut_mut = false;
         r
@@ -137,9 +138,42 @@ impl Cx<'_> {
         }
     }
 
+    /// Use a qualified constant's type for an otherwise unsuffixed scrutinee.
+    pub(crate) fn qualified_pattern_literal_ty(&mut self, scrutinee: &Expr, patterns: &[&Pat]) -> Option<Ty> {
+        if !lit_scrutinee(scrutinee) {
+            return None;
+        }
+        patterns.iter().find_map(|pattern| {
+            let ty = match pattern {
+                Pat::Lit(e) => self.qualified_pattern_const_ty(e),
+                Pat::Range(start, end, _) => start.iter().chain(end).find_map(|bound| self.qualified_pattern_const_ty(bound)),
+                _ => None,
+            }?;
+            (!self.prog.has_param(ty)).then_some(ty)
+        })
+    }
+
+    fn qualified_pattern_const_ty(&mut self, e: &Expr) -> Option<Ty> {
+        let Expr::Path(Some(qualifier), path) = e else { return None };
+        let self_ty = self.parse_ty(qualifier).ok()?;
+        let name = &path.segs.last()?.name;
+        let base = self.ty_key(self_ty);
+        let exact = if let [.., tr, _] = path.segs.as_slice() {
+            let tr = &tr.name;
+            self.prog.const_index.get(&format!("{base} as {tr}::{name}"))
+                .or_else(|| self.prog.const_index.get(&format!("{tr}::{name}")))
+        } else {
+            self.prog.const_index.get(&format!("{base}::{name}"))
+        };
+        let ci = exact.copied().or_else(|| self.const_of(e))?;
+        let ci = self.pick_const_qualified(ci, self_ty, path, None);
+        Some(self.prog.consts[ci as usize].ty)
+    }
+
     /// the type a pattern of number literals / constants pins down (a tuple of them: each element's)
     fn pat_ty(&mut self, p: &Pat) -> Option<Ty> {
         match p {
+            Pat::Lit(e) if matches!(&**e, Expr::Path(Some(_), _)) => self.qualified_pattern_const_ty(e),
             Pat::Lit(e) if lit_suffix(e) == Some(true) => self.peek(e),
             Pat::Path(pa) if pa.segs.len() == 2 => match Ty::from_suffix(&pa.segs[0].name) {
                 Some(t) if crate::program::prim_assoc_const(t, &pa.segs[1].name).is_some() => Some(t),
@@ -149,7 +183,9 @@ impl Cx<'_> {
                 let n = pa.segs[0].name.as_str();
                 self.prog.const_index.get(n).map(|&ci| self.prog.consts[ci as usize].ty)
             }
-            Pat::Range(Some(a), _, _) => self.pat_ty(&range_end_pat(a)?),
+            Pat::Range(start, end, _) => start.iter().chain(end.iter()).find_map(|bound| {
+                self.pat_ty(&range_end_pat(bound)?)
+            }),
             Pat::Tuple(ps) if !ps.is_empty() => {
                 let ts = ps.iter().map(|p| self.pat_ty(p)).collect::<Option<Vec<Ty>>>()?;
                 let base = self.prog.tuple_base(ts.len());
@@ -278,10 +314,10 @@ impl Cx<'_> {
                 };
                 self.prog.const_index.get(n).map(|&ci| self.prog.consts[ci as usize].ty).filter(|t| matches!(t, Ty::Array(..)))
             }),
+            // Unsuffixed numeric literals take their type from a pattern.
+            e if lit_scrutinee(e) => pats.iter().find_map(|p| self.pat_ty(p).filter(|t| !self.prog.has_param(*t))),
             // (`match None { Some(3u8) => .. }`: the payload type comes from a `Some(..)` pattern; with none, `()`
             // (rustc's `!` fallback for `Some(v) => v` in a diverging context))
-            // (`match (0, 0) { (usize::MIN, usize::MAX) => .. }`: unsuffixed literals take their type from a pattern)
-            e if lit_scrutinee(e) => pats.iter().find_map(|p| self.pat_ty(p).filter(|t| !self.prog.has_param(*t))),
             // (`match get() { x if x.method() => .., &S => .. }` with `fn get<T>() -> T`: the type inference read the
             // arms' patterns and guards, which the call's own arguments do not give; a method's too, `match
             // js.try_decode() { Ok(d) => d, .. }` with `fn try_decode<T>(self) -> Result<Box<[T]>, &str>`)
@@ -4378,7 +4414,7 @@ fn lit_scrutinee(e: &Expr) -> bool {
 fn range_end_pat(e: &Expr) -> Option<Pat> {
     match strip_paren(e) {
         Expr::Path(None, p) => Some(Pat::Path(p.clone())),
-        e @ Expr::Lit(..) => Some(Pat::Lit(Box::new(e.clone()))),
+        e @ (Expr::Lit(..) | Expr::Path(Some(_), _)) => Some(Pat::Lit(Box::new(e.clone()))),
         _ => None,
     }
 }

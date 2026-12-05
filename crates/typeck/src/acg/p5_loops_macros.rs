@@ -1960,7 +1960,8 @@ impl Cx<'_> {
                 let guard: Option<&Expr> = guard.map(|g| self.keep_expr(g));
                 // (a reparsed expression: type inference records are looked up by position)
                 self.in_fmt_args += 1;
-                let sc = self.scrutinee(e);
+                let expected = self.qualified_pattern_literal_ty(e, &[&pat]);
+                let sc = self.scrutinee_as(e, expected);
                 self.in_fmt_args -= 1;
                 let Some(place) = sc? else {
                     return Ok((None, Ty::Never));
