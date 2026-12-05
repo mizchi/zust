@@ -14529,7 +14529,17 @@ impl Program {
                     let sd = &self.structs[id as usize];
                     !sd.fields.is_empty() && sd.fields[0].0 != "0"
                 };
-                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !(unit && named(id))) {
+                // (only a variant a `use` may bring in, `use E::*;` (any for a std enum, whose name in the prelude is
+                // its own), and no fn or constant of the program's of the name, which the glob does not shadow:
+                // `fn Acquire()` is the fn, and with no `use` of the enum, `let Acquire = 7;` binds)
+                let imported = v.is_some_and(|(sid, _)| {
+                    let user = self.struct_item.get(sid as usize).is_some_and(|&ii| ii < self.prelude_from);
+                    let en = &self.structs[sid as usize].name;
+                    self.use_prefixes.iter().any(|p| p == en) || !user && !self.use_prefixes.is_empty()
+                });
+                let value_free = !self.index.contains_key(n) && !self.const_index.contains_key(n);
+                let variant_wins = |id: u32| unit && named(id) && imported && value_free;
+                if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !variant_wins(id)) {
                     return None;
                 }
                 return v;

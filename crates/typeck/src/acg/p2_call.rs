@@ -249,6 +249,23 @@ impl Cx<'_> {
                             // (`get_mut` through a `&` the place holds: rejected by the call, as written)
                             Some(_) => r.clone(),
                         }
+                    } else if let Some(Ty::Ref(rm, _)) = self.peek(r).filter(|_| {
+                        // (a reference the place holds, with an argument that may assign it, `r.remove({ r = &mut
+                        // b; &k })`: reborrowed first, as Rust takes the receiver before the argument)
+                        let x = if let Expr::Ref(_, i) = &a[0] { &**i } else { &a[0] };
+                        !(matches!(x, Expr::Lit(..)) || self.pure_place(x))
+                    }) {
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        if mutable && !rm {
+                            r.clone()
+                        } else {
+                            let re: &Expr = self.keep_expr(Expr::Ref(mutable, Box::new(Expr::Unary("*".into(), r.clone(), *sp))));
+                            let (rv, rt) = self.expr(re, None)?;
+                            let Some(rv) = rv else { return Ok((None, Ty::Never)) };
+                            let rn = format!("__bk_recv{}", self.keep.len());
+                            self.bind(rn.clone(), rt, Some(rv));
+                            Box::new(Expr::Unary("*".into(), Box::new(Expr::Path(None, path_of(&rn))), *sp))
+                        }
                     } else {
                         r.clone()
                     };

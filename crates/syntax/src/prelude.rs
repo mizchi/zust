@@ -1668,6 +1668,29 @@ impl<'a> PreludeScan<'a> {
     }
 }
 
+/// Whether the program may implement `Borrow<Q>`: `Borrow` before a `<`, past any spaces, line breaks and comments
+/// between them (`impl Borrow\n<u8> for K`), where the source has an `impl` at all
+fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
+    if sc.has("Borrow<") || sc.has("Borrow <") {
+        return sc.has("impl");
+    }
+    if !sc.has("Borrow") || !sc.has("impl") {
+        return false;
+    }
+    src.match_indices("Borrow").any(|(i, m)| {
+        let mut r = src[i + m.len()..].trim_start();
+        loop {
+            if let Some(t) = r.strip_prefix("//") {
+                r = t.split_once('\n').map_or("", |x| x.1).trim_start();
+            } else if let Some(t) = r.strip_prefix("/*") {
+                r = t.split_once("*/").map_or("", |x| x.1).trim_start();
+            } else {
+                return r.starts_with('<');
+            }
+        }
+    })
+}
+
 /// Whether the text reads a field `start` or `end`, as a range's are read: `r.start`, not a method `r.start()` or a
 /// longer name, `s.starts_with(..)`
 fn range_field(src: &str) -> bool {
@@ -2329,14 +2352,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__cow_str_hash");
         }
         // (a key looked up through a program's `impl Borrow<Q> for K` (#304): acg's `__get_by_borrow` and the rest)
-        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
+        if borrow_impl(&mut sc, user_src) {
             need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
         }
     }
     if need.contains("BTreeMap") || need.contains("BTreeSet") {
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
         // (and a BTreeMap's, as HashMap's above)
-        if (sc.has("Borrow<") || sc.has("Borrow <")) && sc.has("impl") {
+        if borrow_impl(&mut sc, user_src) {
             need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
         }
         // (a `Cow<str>` key orders by its text)

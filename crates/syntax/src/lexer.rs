@@ -7923,12 +7923,37 @@ fn rename_module_collisions_pass(
                         d -= 1;
                     }
                 }
-                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe")
+                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
+            };
+            //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
+            //  are `T: ..`)
+            let generic_default = || {
+                if !is_sym(k - 1, b'=') {
+                    return false;
+                }
+                let (mut q, mut d) = (k - 1, 0i32);
+                while q > 0 {
+                    q -= 1;
+                    if is_sym(q, b'>') || is_sym(q, b')') || is_sym(q, b']') {
+                        d += 1;
+                    } else if is_sym(q, b'(') || is_sym(q, b'[') || (is_sym(q, b'<') && d > 0) {
+                        if d == 0 {
+                            return false;
+                        }
+                        d -= 1;
+                    } else if d == 0 && (is_sym(q, b'<') || is_sym(q, b',')) {
+                        return q + 2 < k && toks[q + 1].0 == 0 && is_sym(q + 2, b':');
+                    } else if is_sym(q, b';') || is_sym(q, b'{') || is_sym(q, b'}') {
+                        return false;
+                    }
+                }
+                false
             };
             let nn = nn.filter(|_| {
                 leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
-                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg()) || alias_rhs() || type_paren()
-                    || in_block().is_some() || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg())
+                    || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
+                    || alias_rhs() || type_paren() || generic_default()
             });
             // These future types always need a type argument and have no publicly accessible value constructor.
             let nn = nn.filter(|name| {
