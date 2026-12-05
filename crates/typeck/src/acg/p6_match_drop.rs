@@ -47,7 +47,20 @@ impl Cx<'_> {
             }
         }
         let bare_none = expected.is_some() && matches!(strip_paren(e), Expr::Path(None, pa) if pa.segs.len() == 1 && pa.segs[0].name == "None");
-        if is_place_expr(e) && !bare_none {
+        // In a single module an imported unit variant is a value, even
+        // though its identifier would otherwise be treated as a place.
+        let unit_variant = !self.prog.has_mods && !self.prog.imported_variants.is_empty()
+            && matches!(strip_paren(e), Expr::Path(None, path) if ident_of(path).is_some_and(|name| {
+                self.lookup(name).is_none() && !self.prog.const_index.contains_key(name)
+                    && self.prog.variant_by_name(name).is_some_and(|(sid, vi)| {
+                        let def = &self.prog.structs[sid as usize];
+                        def.variants[vi].kind == crate::types::VariantKind::Unit
+                            && self.prog.imported_variants.iter().any(|(owner, imported)| {
+                                owner == &def.name && (imported == "*" || imported == name)
+                            })
+                    })
+            }));
+        if is_place_expr(e) && !bare_none && !unit_variant {
             let m = self.bk.place_mut || std::mem::take(&mut self.scrut_mut);
             let pm = std::mem::replace(&mut self.bk.place_mut, m);
             let p = self.place(e);
