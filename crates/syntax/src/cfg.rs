@@ -3,8 +3,8 @@
 //! It also removes `extern crate x;` (std / core / alloc, and workspace dependencies).
 //! Byte positions and lines are not changed (painted over with whitespace), so error and panic locations stay as they are.
 //!
-//! Predicates: `feature = ".."` (a set per crate), `debug_assertions` (true unless -O), `unix` / `target_os = "linux"` and other
-//! x86-64 Linux values, `test` / `doc` / `miri` are false, `not` / `all` / `any`. Unknown names are false
+//! Predicates: `feature = ".."` (a set per crate), `debug_assertions` (true unless -O), `unix` / `target_os = ".."` and the
+//! other values of the target (crate::target), `test` / `doc` / `miri` are false, `not` / `all` / `any`. Unknown names are false
 
 /// Settings for evaluating cfg predicates
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -13,9 +13,8 @@ pub struct CfgSet {
     pub debug_assertions: bool,
     /// Whether Rust's test harness is enabled. Merely passing `--cfg test` does not retain `#[test]` functions.
     pub test_harness: bool,
-    /// the target is wasm32-unknown-unknown (`target_arch = "wasm32"`, `target_family = "wasm"`, no `unix`).
-    /// `target_pointer_width` stays "64": zustc's wasm32 output keeps 64-bit pointers and usize
-    pub wasm: bool,
+    /// the target, for `unix`, `target_os = ".."` and the other values it sets (crate::target)
+    pub target: crate::target::Target,
     /// more cfgs of this crate, as a build script's `rustc-cfg` gives them: `name`, or `name = "value"`
     pub cfgs: Vec<(String, Option<String>)>,
     /// the crate's compile-time environment for `env!` / `option_env!` (cargo's `CARGO_PKG_*`, `OUT_DIR`, a build
@@ -42,10 +41,9 @@ impl CfgSet {
             return true;
         }
         match name {
-            "unix" => !self.wasm,
             "debug_assertions" => self.debug_assertions,
             "overflow_checks" => self.debug_assertions,
-            _ => false,
+            _ => self.target.flag(name),
         }
     }
 
@@ -55,23 +53,7 @@ impl CfgSet {
         }
         match key {
             "feature" => self.features.iter().any(|f| f == val),
-            "target_os" if self.wasm => val == "unknown",
-            "target_family" if self.wasm => val == "wasm",
-            "target_arch" if self.wasm => val == "wasm32",
-            "target_env" if self.wasm => val.is_empty(),
-            "panic" if self.wasm => val == "abort",
-            "target_feature" if self.wasm => val == "bulk-memory" || val == "sign-ext" || val == "nontrapping-fptoint" || val == "multivalue" || val == "simd128" || val == "relaxed-simd",
-            "target_os" => val == "linux",
-            "target_family" => val == "unix",
-            "target_arch" => val == "x86_64",
-            "target_pointer_width" => val == "64",
-            "target_endian" => val == "little",
-            "target_env" => val == "gnu",
-            "target_vendor" => val == "unknown",
-            "panic" => val == "unwind",
-            "target_has_atomic" => val == "8" || val == "16" || val == "32" || val == "64" || val == "ptr",
-            "target_feature" => val == "sse" || val == "sse2" || val == "fxsr",
-            _ => false,
+            _ => self.target.kv(key, val),
         }
     }
 }

@@ -191,7 +191,7 @@ pub fn with_prelude_with_spans(
     let extra = crate::prelude::select_with(src, &items, &mut cache.sel);
     // The wasm host's fflush does not take a native FILE pointer.
     let stdout_flush = "__exr_fflush(__EXR_C_STDOUT)";
-    let wasm_stdout = cfg.is_some_and(|cfg| cfg.wasm) && extra.contains(stdout_flush);
+    let wasm_stdout = cfg.is_some_and(|cfg| cfg.target.is_wasm()) && extra.contains(stdout_flush);
     let extra = if wasm_stdout {
         extra.replace(stdout_flush, "__exr_fflush(core::ptr::null_mut())")
     } else {

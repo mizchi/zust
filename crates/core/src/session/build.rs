@@ -21,7 +21,7 @@ fn blob_fns(b: &Blob) -> Vec<u32> {
 /// Turns the record into machine code and makes a Blob
 pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
     let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
-    Ok((c.into_blob(code, relocs, traps), req))
+    Ok((c.into_blob(code, relocs, traps)?, req))
 }
 
 /// Makes an ELF .o from source (no cache and no parallelism)
@@ -838,12 +838,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     Target::Vtable(k) => vt_names[k as usize].clone(),
                     Target::Sym(ref n) => n.clone(),
                 },
-                kind: match r.kind {
-                    5 => 9,
-                    6 => 2,
-                    7 => 1,
-                    _ => 4,
-                },
+                // (every Blob's kinds are checked where it is made: Compiled::into_blob, the cache's reader)
+                kind: acg::elf_reloc_kind(r.kind).expect("a Blob's relocation kind is one of RELOC_KINDS"),
                 addend: match r.target {
                     Target::SelfOffset(o) => r.addend + o as i64,
                     _ => r.addend,
@@ -1563,7 +1559,7 @@ fn with_harness(src: &str, display: &str, cfg: &crate::cfg::CfgSet) -> String {
     // (the tests are collected from the source with its `macro_rules!` expanded, as the build expands them: a test a
     //  macro makes runs too. When the expansion fails here, the build reports it; the harness counts what it saw)
     let expanded = if src.contains("macro_rules!") { crate::macros::expand_cfg(src, Some(cfg)).ok().flatten() } else { None };
-    let (out, unlisted) = crate::test_harness::apply_with(src, expanded.as_deref(), cfg.wasm);
+    let (out, unlisted) = crate::test_harness::apply_with(src, expanded.as_deref(), cfg.target.is_wasm());
     if unlisted > 0 {
         eprintln!("warning: {display}: {unlisted} `#[test]` function(s) made by a macro (counting each `#[$attr]` in a macro's body, which may be one) are not run yet (mizchi/zust#96)");
     }

@@ -830,6 +830,8 @@ pub struct Options {
     pub backend: Option<Backend>,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
+    /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
+    pub target: crate::target::Target,
     /// wasm32-unknown-unknown: writes the module instead of an ELF object, and does not link (zust_wasm::write_module;
     /// `backend` is then zust_wasm::compile)
     pub module_writer: Option<ModuleWriter>,
@@ -847,19 +849,20 @@ pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, time: false, backend: None, features: vec![], module_writer: None, edition: 2021, cfgs: vec![], test: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
     }
 }
 
 impl Options {
-    /// キャッシュのキーに入れるバックエンドの印 (Cranelift なら 1)
+    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
+    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
         }
-        self.backend.is_some() as u8
+        self.backend.is_some() as u8 | self.target.id() << 2
     }
 
     /// cfg の述語の設定 (features は与えたもの)
@@ -873,7 +876,7 @@ impl Options {
             features: features.to_vec(),
             debug_assertions: !self.opt,
             test_harness: self.test,
-            wasm: self.module_writer.is_some(),
+            target: self.target,
             cfgs: self.cfgs.iter().chain(cfgs).cloned().chain(self.test.then(|| ("test".to_string(), None))).collect(),
             env: env.to_vec(),
             edition: self.edition,
@@ -2055,7 +2058,7 @@ impl Session {
         let mut feats: Option<Vec<String>> = None;
         let loop_hints = src.contains("rustc_unroll");
         let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
-        if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
+        if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
         for (i, it) in items[..user_src].iter().enumerate() {
@@ -2065,18 +2068,18 @@ impl Session {
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
-                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.wasm, &mut feats, None)) {
+                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.target.is_wasm(), &mut feats, None)) {
                     return Err(e);
                 }
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
-                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_unroll")))
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_unroll")))
             {
                 return Err(e);
             }
             if !ext && splat && head.contains("rustc_splat") && sums[i].fns.iter().any(|(_, sig)| sig.has_body)
                 && let Some(end) = fn_parameters_end(head)
-                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_splat")))
             {
                 return Err(message);
             }
