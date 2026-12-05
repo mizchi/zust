@@ -18,6 +18,14 @@ mod macro_spans;
 #[allow(dead_code)]
 mod key;
 
+// The lexer is shared with the library. The build script only splits items.
+#[allow(dead_code)]
+mod parse {
+    pub(crate) fn valid_for_iterator(_: &str) -> bool {
+        unreachable!("the prelude build does not rename bindings")
+    }
+}
+
 /// A bool parsed by name: `parse::<bool>()`, `bool::from_str(..)`, or ParseBoolError named. A mark: `impl FromStr for
 /// bool` comes with it, not with every program that names bool and parses something
 const BOOL_PARSE: &str = "#bool::parse";
