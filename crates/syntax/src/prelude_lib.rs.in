@@ -8108,16 +8108,23 @@ impl Display for Infallible {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (std's: `NotUnicode` holds the value as an OsString, a String here. `env::var` never gives it, a value being
+// taken as its bytes are; it is there for the programs that match on it)
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VarError {
     NotPresent,
-    NotUnicode,
+    NotUnicode(String),
 }
 
 impl Display for VarError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_fmt_str::<()>(f, if *self == VarError::NotPresent { "environment variable not found" } else { "environment variable was not valid unicode" });
-        Ok(())
+        match self {
+            VarError::NotPresent => {
+                __exr_fmt_str::<()>(f, "environment variable not found");
+                Ok(())
+            }
+            VarError::NotUnicode(s) => write!(f, "environment variable was not valid unicode: {:?}", s),
+        }
     }
 }
 

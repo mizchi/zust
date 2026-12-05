@@ -2230,8 +2230,31 @@ impl Solver<'_> {
         let root = self.find(r);
         match self.shape[root as usize] {
             Some(Shape::Bx(inner)) => {
-                let Some(element) = self.slice_element_var(inner) else { return false };
-                self.unify(item, element);
+                if let Some(element) = self.slice_element_var(inner) {
+                    self.unify(item, element);
+                    return true;
+                }
+                // (`collect::<Box<_>>()`: std's FromIterator impls for a Box are `Box<[I]>`'s and `Box<str>`'s (of
+                // char, &str, String), so the item decides: tokio's `(0..N).map(Level::new).collect::<Box<_>>()`)
+                let ir = self.find(inner);
+                if self.shape[ir as usize].is_some() {
+                    return false;
+                }
+                let it = self.find(item);
+                let text = match self.shape[it as usize] {
+                    None => return false,
+                    Some(Shape::Known(Ty::Char | Ty::Ref(_, Ty::Str))) => true,
+                    Some(Shape::Ref(_, i)) => {
+                        let ri = self.find(i);
+                        matches!(self.shape[ri as usize], Some(Shape::Known(Ty::Str)))
+                    }
+                    Some(Shape::Known(Ty::Struct(sid))) => self.prog.structs[self.prog.base_of(sid) as usize].name == "String",
+                    Some(Shape::Adt(b, _, _)) => self.prog.structs[b as usize].name == "String",
+                    _ => false,
+                };
+                let sh = if text { Shape::Known(Ty::Str) } else { Shape::Slc(item) };
+                let v = self.with(sh);
+                self.unify(inner, v);
                 return true;
             }
             Some(Shape::Known(Ty::Box(Ty::Slice(el)))) => {
