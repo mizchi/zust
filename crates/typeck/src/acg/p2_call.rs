@@ -2023,7 +2023,7 @@ impl Cx<'_> {
                     { source = strip_paren(owner); }
                     self.bk_builtin_recv(e, source, false, true);
                     if let Some(ty @ Ty::Struct(id)) = self.peek(source) && self.prog.structs[id as usize].name == "String" {
-                        self.bk_char_indices_temp(e, source, ty);
+                        self.bk_builtin_temp_borrow(e, source, ty);
                     }
                 }
                 let nr = paren(Expr::Ref(mutating, Box::new(recv.clone())));

@@ -1,0 +1,6 @@
+(1, Some(7))
+Some([]) Some([])
+Some([2]) Some([1])
+Some([]) None None
+Some([]) None
+Some("keep")

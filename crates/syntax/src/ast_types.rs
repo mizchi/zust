@@ -636,6 +636,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),
             ("future", "Ready") => Some("__FutReady"),
             ("future", "Pending") => Some("__FutPending"),
+            ("slice", "Split") => Some("__SliceSplit"),
             _ => None,
         };
         if let Some(nm) = named {
