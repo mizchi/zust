@@ -6318,7 +6318,7 @@ fn rename_module_collisions_pass(
     }
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
-    let mut repeated_module_imports = Vec::new();
+    let mut deferred_module_imports = Vec::new();
     // A single-byte search skips most of the source before comparing either name.
     let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
         at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
@@ -6378,8 +6378,10 @@ fn rename_module_collisions_pass(
                             mod_alias.insert((sc, local), m);
                         }
                     }
-                } else if path.len() > 1 && path.first() == path.last() {
-                    repeated_module_imports.push((k, path, local));
+                } else if path.len() > 1 && (path.first() == path.last()
+                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate"))
+                {
+                    deferred_module_imports.push((k, path, local));
                 }
             }
         }
@@ -6670,8 +6672,9 @@ fn rename_module_collisions_pass(
         let mut aliases = vec![];
         {
             let names = names_with!(&globs, &no_imports);
-            // `use dep::dep as d` can reach the reexport through an explicit alias or a glob.
-            repeated_module_imports.retain(|(at, path, local)| {
+            // `use dep::dep as d` can reach a re-export through a glob. `use crate::imp`
+            // can refer to a module imported under an alias at the crate root.
+            deferred_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
                 let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| m != usize::MAX) else {
                     return true;
@@ -7086,14 +7089,18 @@ fn rename_module_collisions_pass(
                 }
                 _ => path,
             };
-            // (a name of this scope under another one, `use TryCurrentErrorKind as E;` in a fn's body (tokio): as
-            // `use self::TryCurrentErrorKind as E;` where the scope defines it. Without `as` such a `use` brings nothing new.
-            // Not a type of the block itself, `struct atomic; .. use atomic as a;`, renamed below)
+            // Resolve a bare alias against the module's definitions and imports. The pending pass can
+            // follow an imported source, including a forward reference. Block-local `atomic__h` is handled below.
             let path = match path.as_slice() {
                 [name] if !use_lead(k) && *name != local && !name.starts_with(b"atomic__h")
                     && !matches!(name.as_slice(), b"self" | b"super" | b"crate" | b"std" | b"core" | b"alloc") =>
                 {
-                    if def_set.contains(&(sc, name.clone())) { vec![b"self".to_vec(), name.clone()] } else { path }
+                    let key = (sc, name.clone());
+                    if def_set.contains(&key) || use_names_of.contains(&key) {
+                        vec![b"self".to_vec(), name.clone()]
+                    } else {
+                        path
+                    }
                 }
                 _ => path,
             };
