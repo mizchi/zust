@@ -502,7 +502,8 @@ def base(r, **kw):
 def cmd_run(a):
     if not os.path.exists(ZAGO):
         sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
-    work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
+    # Probe commands run from their own directories and receive generated target paths.
+    work = os.path.abspath(a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey"))
     rows = read_list()
     if a.names:
         rows = [r for r in rows if r["name"] in a.names or r["id"] in a.names]
