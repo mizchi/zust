@@ -757,9 +757,18 @@ impl Inf<'_> {
             Some(id) => self.gen_fn_value(id, p),
             // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
             // compiler's, as acg takes it (path_value))
-            None if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
-                match self.prog.index.get("__exr_box_new") {
+            None if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "new" | "into_raw") && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
+                match self.prog.index.get(if p.segs[1].name == "new" { "__exr_box_new" } else { "__exr_box_into_raw" }) {
                     Some(&id) => self.gen_fn_value(id, p),
+                    None => self.var(),
+                }
+            }
+            // (`Info::default` as a value of a type with no fn of the name (a derive's Default, std's): a `fn() -> Info`,
+            // as acg takes it (path_value))
+            None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
+                let syn = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
+                match self.parse_ty(&syn).filter(|&t| !self.prog.has_param(t) && self.prog.implements(t, "Default")) {
+                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { params: vec![], ret: t }))),
                     None => self.var(),
                 }
             }
@@ -2276,7 +2285,8 @@ impl Inf<'_> {
                                 let u = self.known(Ty::U8);
                                 self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
                             }
-                            Some(t) if segs.len() == 2 => self.known(t),
+                            // (not `u32::default` as a value, a fn: below)
+                            Some(t) if segs.len() == 2 && !(segs[1] == "default" && p.segs[1].args.is_empty()) => self.known(t),
                             // (`f32::consts::PI`: the float)
                             None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
                                 self.known(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 })
@@ -3545,7 +3555,7 @@ impl Inf<'_> {
                     let caps: Option<Vec<u32>> = cd.captures.iter().map(|n| self.lookup(n)).collect();
                     let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.is_none()).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
-                        self.clo_info.insert(st, (fid, caps, free));
+                        self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
                     }
                 }
             }

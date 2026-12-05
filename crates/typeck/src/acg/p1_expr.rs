@@ -3984,9 +3984,12 @@ impl Cx<'_> {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
-            let by_move = cd.moved.get(i).copied().unwrap_or(false) || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| {
-                !names.is_empty() && self.call_moves_capture(e, n)
-            });
+            // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
+            // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
+            // type of the closure says too)
+            let by_move = cd.moved.get(i).copied().unwrap_or(false)
+                || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| !names.is_empty() && self.call_moves_capture(e, n))
+                || prog.moved_by_name(t) && crate::ast_closure::gives_away(c, n, &|m| prog.method_takes_self(t, m));
             capture_modes.push(by_move);
             let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
             sol[cd.n_parent + i] = Some(ct);
@@ -4759,6 +4762,15 @@ impl Cx<'_> {
                     if let Some(&sid) = self.prog.index.get(shim) {
                         let (fid, _) = self.resolve_call(sid, &recv, vec![Some(t)], None, span)?;
                         fns.push(fid);
+                        continue;
+                    }
+                    // (the shim comes with a program that writes `dyn`. Where only the prelude makes the object, of a
+                    // type of its own with both impls (`io::Error::get_ref`'s payload): the impl's `S::<Display>::fmt`)
+                    if let Ty::Struct(s) = t
+                        && let Some(&own) = self.prog.index.get(&format!("{}::<{owner}>::fmt", self.prog.structs[s as usize].name))
+                        && !self.prog.sigs[own as usize].is_generic()
+                    {
+                        fns.push(own);
                         continue;
                     }
                 }

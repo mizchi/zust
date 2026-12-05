@@ -2733,6 +2733,9 @@ pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
 pub fn __exr_box_as_mut<T: ?Sized>(b: &mut Box<T>) -> &mut T {
     &mut **b
 }
+pub fn __exr_box_into_raw<T: ?Sized>(b: Box<T>) -> *mut T {
+    Box::into_raw(b)
+}
 
 pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
     let (ptr, len) = unsafe { __core_transmute::<Box<[T]>, (*mut T, usize)>(boxed) };
@@ -7976,6 +7979,16 @@ pub fn __exr_fs_read<P>(path: P) -> Result<Vec<u8>, IoError> {
 unsafe extern "C" {
     #[link_name = "fchmod"]
     fn __exr_fchmod(fd: i32, mode: u32) -> i32;
+}
+
+// `File::set_permissions(perm)`: fchmod(2), the open file's own mode (no path looked up again)
+impl File {
+    pub fn set_permissions(&self, perm: Permissions) -> Result<(), IoError> {
+        if unsafe { __exr_fchmod(self.__f_fd, perm.__pm_mode) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 // Copy a regular file's contents and permissions to the destination.
@@ -14443,6 +14456,42 @@ pub fn __core_yield_now() {
 // (`thread::panicking()`: a panic does not unwind, so no drop ever runs while panicking)
 pub fn __core_panicking() -> bool { false }
 
+/// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
+/// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
+/// (std's runs no panic hook either)
+pub fn __core_resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+    core::mem::forget(payload);
+    __core_process_exit(101)
+}
+
+unsafe extern "C" {
+    #[link_name = "sched_getaffinity"]
+    fn __exr_sched_getaffinity(pid: i32, size: usize, mask: *mut u8) -> i32;
+    #[link_name = "sysconf"]
+    fn __exr_sysconf(name: i32) -> i64;
+}
+
+/// `std::thread::available_parallelism()`: the processors this thread may run on (sched_getaffinity(2)), else the
+/// processors online (sysconf(_SC_NPROCESSORS_ONLN)). std also lowers it by a cgroup's CPU quota; not read here
+pub fn __core_available_parallelism() -> Result<NonZeroUsize, IoError> {
+    let mut mask = [0u8; 128];
+    if unsafe { __exr_sched_getaffinity(0, 128, mask.as_mut_ptr()) } == 0 {
+        let mut n = 0usize;
+        for b in mask {
+            n += b.count_ones() as usize;
+        }
+        if n > 0 {
+            return Ok(NonZeroUsize(n));
+        }
+    }
+    let n = unsafe { __exr_sysconf(84) };
+    if n < 1 {
+        // (ENOSYS: std's "the number of hardware threads is not known" is an Unsupported error)
+        return Err(IoError { code: 38, os: true, cx: 0 });
+    }
+    Ok(NonZeroUsize(n as usize))
+}
+
 // `std::thread::Thread`: a handle to a thread, a pointer to its shared part. `park` waits on the thread's futex for
 // a token that `unpark` leaves (std's parker). (`\x54` in the Debug name, as `\x4c` in Layout's: a program's own
 // `Thread` renames this one, word by word)
@@ -16959,6 +17008,31 @@ impl dyn Error + 'static {
 // (std's error types are errors: `Some(err)` as `&dyn Error`, `E: Error` bounds)
 impl Error for IoError {
     fn __err_mark(&self) {}
+}
+// `io::Error::get_ref()`: the error `io::Error::new(kind, e)` holds. It is kept as its text (__IoCustom), so what
+// comes back shows e's Display and Debug; e's own type is not kept (`source()` is none, and `is::<E>()` /
+// `downcast_ref::<E>()` on it do not type: no such methods of `dyn Error + Send + Sync` here, where std's would find e)
+impl Display for __IoCustom {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(self.msg.as_str())
+    }
+}
+impl Debug for __IoCustom {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(self.dbg.as_str())
+    }
+}
+impl Error for __IoCustom {
+    fn __err_mark(&self) {}
+}
+impl IoError {
+    pub fn get_ref(&self) -> Option<&(dyn Error + Send + Sync + 'static)> {
+        if self.cx != 0 && !self.__custom().simple {
+            let inner: &'static __IoCustom = unsafe { &*(self.cx as *const __IoCustom) };
+            return Some(inner);
+        }
+        None
+    }
 }
 impl Error for Utf8Error {
     fn __err_mark(&self) {}
@@ -25490,6 +25564,7 @@ pub struct DirEntry {
     __de_root: String,
     __de_name: String,
     __de_type: u8,
+    __de_ino: u64,
 }
 
 // (a file name's bytes as text: a byte of no UTF-8 as U+FFFD)
@@ -25520,7 +25595,7 @@ pub fn __core_read_dir<P>(path: P) -> Result<ReadDir, IoError> {
 
 impl Iterator for ReadDir {
     type Item = Result<DirEntry, IoError>;
-    // (struct dirent of x86-64 Linux: d_type at 18, d_name at 19)
+    // (struct dirent of x86-64 Linux: d_ino at 0, d_type at 18, d_name at 19)
     fn next(&mut self) -> Option<Result<DirEntry, IoError>> {
         if self.__rd_done {
             return None;
@@ -25537,14 +25612,14 @@ impl Iterator for ReadDir {
                 self.__rd_done = true;
                 return None;
             }
-            let (t, name) = unsafe {
+            let (t, name, ino) = unsafe {
                 let p = e.add(19);
-                (*e.add(18), core::slice::from_raw_parts(p, __exr_strlen(p)))
+                (*e.add(18), core::slice::from_raw_parts(p, __exr_strlen(p)), (e as *const u64).read_unaligned())
             };
             if name == b"." || name == b".." {
                 continue;
             }
-            return Some(Ok(DirEntry { __de_root: self.__rd_root.clone(), __de_name: __exr_name_string::<()>(name), __de_type: t }));
+            return Some(Ok(DirEntry { __de_root: self.__rd_root.clone(), __de_name: __exr_name_string::<()>(name), __de_type: t, __de_ino: ino }));
         }
     }
 }
@@ -25586,6 +25661,10 @@ impl DirEntry {
             _ => return Ok(self.metadata()?.file_type()),
         };
         Ok(FileType { __ft_mode: m })
+    }
+    // (std::os::unix::fs::DirEntryExt's: the entry's d_ino, with no stat)
+    pub fn ino(&self) -> u64 {
+        self.__de_ino
     }
 }
 
