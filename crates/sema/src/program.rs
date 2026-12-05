@@ -8193,6 +8193,23 @@ impl Program {
         Some(error(format!("evaluation panicked: {message} (E0080)")))
     }
 
+    fn const_unit_variant(&self, path: &crate::parse::Path) -> Option<(u32, usize)> {
+        let (id, variant) = self.variant_by_p(&PPath::of(path), None)?;
+        matches!(self.structs[id as usize].variants[variant].kind, VariantKind::Unit).then_some((id, variant))
+    }
+
+    fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
+        use crate::parse::Pat;
+        match pattern {
+            Pat::Wild => Some(true),
+            Pat::Path(path) => self.const_unit_variant(path).filter(|variant| variant.0 == value.0).map(|variant| variant == value),
+            Pat::Or(alternatives, _) => alternatives.iter().try_fold(false, |matched, pat| {
+                self.const_enum_pattern(pat, value).map(|hit| matched || hit)
+            }),
+            _ => None,
+        }
+    }
+
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
@@ -8251,15 +8268,27 @@ impl Program {
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
                 if c != 0 { self.eval_t(&x, depth, want) } else { self.eval_t(els, depth, want) }
             }
-            Expr::Match(scrutinee, arms) if arms.iter().all(|arm| {
-                arm.guard.is_none() && const_bool_pattern(&arm.pat, false).is_some()
-            }) => {
-                let (value, ty) = self.eval_t(scrutinee, depth + 1, None)?;
-                if ty != Some(It::BOOL) {
+            Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
+                let variant = match strip_parens(scrutinee) {
+                    Expr::Path(None, path) => self.const_unit_variant(path),
+                    _ => None,
+                };
+                let mut selected = None;
+                if let Some(variant) = variant {
+                    for arm in arms {
+                        let hit = self.const_enum_pattern(&arm.pat, variant).ok_or("unsupported match in constant")?;
+                        if hit && selected.is_none() { selected = Some(arm); }
+                    }
+                } else if arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
+                    let (value, ty) = self.eval_t(scrutinee, depth + 1, None)?;
+                    if ty != Some(It::BOOL) {
+                        return Err("unsupported match in constant".into());
+                    }
+                    selected = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true));
+                } else {
                     return Err("unsupported match in constant".into());
                 }
-                let arm = arms.iter().find(|arm| const_bool_pattern(&arm.pat, value != 0) == Some(true))
-                    .ok_or("non-exhaustive match in constant")?;
+                let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
                 self.eval_t(&arm.body, depth + 1, want)
             }
@@ -8394,7 +8423,17 @@ impl Program {
                 let int_of = |n: &str| It::of_name(&self.prim_of_name(n));
                 let mut env: Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)> = vec![];
                 for (k, (n, a)) in ps.iter().zip(args).enumerate() {
-                    let pt = pts.get(k).and_then(|t| int_of(t));
+                    let param = pts.get(k);
+                    let pt = param.and_then(|t| int_of(t));
+                    // Keep unit variants as paths so a match compares the variant's enum and identity.
+                    if pt.is_none() && let Some(param) = param
+                        && let Expr::Path(None, path) = strip_parens(a)
+                        && let Some((id, _)) = self.const_unit_variant(path)
+                        && (self.struct_index.get(param) == Some(&id) || self.alias_adt(param) == Some(id))
+                    {
+                        env.push((n.clone(), 0, None, Some(a.clone())));
+                        continue;
+                    }
                     let (v, t) = self.eval_t(a, depth + 1, pt)?;
                     let t = pt.or(t);
                     env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
@@ -15187,6 +15226,15 @@ fn const_bool_pattern(pattern: &crate::parse::Pat, value: bool) -> Option<bool> 
     }
 }
 
+fn const_scalar_pattern(pattern: &crate::parse::Pat) -> bool {
+    use crate::parse::Pat;
+    match pattern {
+        Pat::Path(_) => true,
+        Pat::Or(alternatives, _) => alternatives.iter().all(const_scalar_pattern),
+        _ => const_bool_pattern(pattern, false).is_some(),
+    }
+}
+
 fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)]) -> crate::parse::Expr {
     use crate::parse::Expr;
     let r = |x: &Expr| Box::new(subst_consts(x, env));
@@ -15225,9 +15273,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
             }
             Expr::If(r(c), t, els.as_ref().map(|x| r(x)))
         }
-        Expr::Match(scrutinee, arms) if arms.iter().all(|arm| {
-            arm.guard.is_none() && const_bool_pattern(&arm.pat, false).is_some()
-        }) => {
+        Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
             let mut arms = arms.clone();
             for arm in &mut arms {
                 arm.body = subst_consts(&arm.body, env);
