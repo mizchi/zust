@@ -137,7 +137,8 @@ pub fn macro_exprs_in(g: &MacroArguments, base: Pos) -> Vec<Expr> {
 
 fn macro_exprs_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Vec<Expr> {
     let Ok(toks) = tokenize(g) else { return Vec::new() };
-    if !toks.iter().any(|t| t.kind == TokKind::Punct && t.text == "|") {
+    // (an `async { .. }` block is a closure too, `__exr_async(|| ..)`: see parse's async_expr)
+    if !toks.iter().any(|t| (t.kind == TokKind::Punct && t.text == "|") || (t.kind == TokKind::Ident && t.text == "async")) {
         return Vec::new();
     }
     if let Some(es) = macro_args_with_spans(g, base, spans) {

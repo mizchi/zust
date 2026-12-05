@@ -69,9 +69,9 @@ No issue yet, the next to file: build: unsupported expression in constant (1.8%)
 
 ### The named crates: serde, tokio, anyhow, syn, regex
 
-Where each stands on main at `bb2ec16` (2026-12-04). "check" is `zago check` of a package that depends on the crate;
-"build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean can still fail to
-build: the build compiles every body for the instances the program uses.
+Where each stands on main at `bb2ec16` (2026-12-04; tokio on 2026-12-05). "check" is `zago check` of a package that
+depends on the crate; "build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean
+can still fail to build: the build compiles every body for the instances the program uses.
 
 | crate | check | build | what is left |
 |---|---|---|---|
@@ -80,20 +80,17 @@ build: the build compiles every body for the instances the program uses.
 | serde_json | clean | fails | its dependency zmij: "in static `zmij__STATIC_DATA`: unsupported expression in constant" (no issue yet, the survey's row) |
 | regex (regex-syntax, regex-automata, aho-corasick) | clean | fails | memchr: "`__m256` cannot be formatted" in a derived `Debug` (no issue yet, the survey's row) |
 | anyhow | clean | builds | a program that uses `context`, `chain`, `downcast`, `bail!` and `anyhow!` runs with the same output as rustc's |
-| tokio (default features) | 2 errors | | "borrowed data escapes outside of closure" in a macro's expansion (rustc gives none); a `poll_fn(..)` where its `.await`'s value is expected (the async question below) |
-| tokio (`full`) | 134 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
+| tokio (default features) | clean | | |
+| tokio (`full`) | 54 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
 
-What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842)):
+What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842), 66 before the
+deferred async model):
 
-- About 60 are one question: `.await` on a hand-written future. zustc compiles `async` as plain code, so `.await` is
-  the value itself ([#8](https://github.com/mizchi/zust/issues/8), [docs/language.md](docs/language.md)); tokio awaits
-  its own `Future` types (`Acquire`, `Sleep`, `JoinHandle`, `poll_fn(..)`) and gives async blocks to `F: Future`.
-  This needs a decision on the async model before more code.
-- About 25 borrow-check false positives (E0515 / E0506 / E0373 / E0507 through guards and `Arc` derefs).
-- 9 "moving a captured value out of a closure is not supported" ([#823](https://github.com/mizchi/zust/issues/823)),
-  3 closure result inferences.
-- std gaps: `File::set_permissions`, `DirEntryExt::ino`, `io::Error::get_ref`, `Vec::as_mut`, `panic::resume_unwind`,
-  `thread::available_parallelism`, `array::from_fn`, `Box::into_raw` / `Path::to_owned` as path values.
+- About 30 borrow-check false positives (E0515 / E0505 / E0506 / E0373 / E0507 / E0597 through guards, `Arc` derefs and
+  closures), and 4 "lifetime may not live long enough".
+- About 12 type mismatches and inferences (closure results, `cannot find associated type`, a turbofish).
+- `ReusableBoxFuture` (tokio::signal) keeps a `NonNull<dyn Future>` and reuses its allocation by layout, which the
+  erased `dyn Future` (`__AsyncFut<T>`, docs/language.md) cannot give.
 
 ## Security: holes zustc does not catch yet (`tests/security/`)
 
@@ -374,7 +371,17 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   `fn f<A: AsRef<str>, B: AsRef<[u8]>>(a: A, b: B)` with a text `B`, `b.as_ref()` is inferred as `&str`.
 - `include!("x.rs")` as an item shifts the line numbers after it (`line!()`, panic locations) by the lines of the
   included file: its code goes in as it is, not on one line.
-- async is erased (an `async fn` runs when called): [#8](https://github.com/mizchi/zust/issues/8).
+- async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): an `async fn` / block / closure is a future
+  whose body runs whole at its first poll, so `select!` / `join!` run their arms one after another. The checks inside
+  an `async fn`'s body that look at the fn's signature (lifetime elision and `'a` mismatches of what it returns, a
+  closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
+  futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
+  `F: 'static`, two async blocks given as one `F`, and a non-`move` async closure's `clone()` are not caught.
+  rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
+  self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
+  spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
+  issue-74497-lifetime-in-opaque, async-closures/not-clone-closure}, async-await/issues/{issue-62097, issue-63388-1,
+  issue-63388-2, issue-78938-async-block}, suggestions/lifetimes/type-param-missing-lifetime.
 - wasm-bindgen's ABI (32-bit pointers, imports and exports for JS, its custom section): W2 / W3 of
   [#38](https://github.com/mizchi/zust/issues/38).
 - Macros: larger tt-munchers (`pin_project!`, `bitflags!`), `#[macro_use] extern crate`, `#[macro_use] mod` in a file

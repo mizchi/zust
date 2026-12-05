@@ -2590,11 +2590,6 @@ impl Cx<'_> {
                 return self.expr(e, expected).map(Some);
             }
         }
-        // `Box::pin(fut)`: futures run at once (`async` is its value, `.await` takes it as is), so the value itself
-        // (`Pin<Box<dyn Future<Output = T>>>` is T, see the parser)
-        if name == "pin" && n >= 2 && p.segs[n - 2].name == "Box" && cargs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
-            return self.expr(&cargs[0], expected).map(Some);
-        }
         // `Box::into_raw(b)` / `Box::from_raw(p)`: the same pointer as a raw pointer / as the Box (the Box is not dropped)
         if matches!(name.as_str(), "into_raw" | "from_raw") && n >= 2 && p.segs[n - 2].name == "Box" && cargs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
             // (`Box::from_raw` is unsafe: it takes ownership of any pointer; into_raw is safe)

@@ -979,7 +979,9 @@ impl Solver<'_> {
                     }
                     continue;
                 }
-                if !b.contains("Item") || !b.contains('=') {
+                // (and `F: Future<Output = R>`, an `async` block's `__AsyncFut<?T>` given: R is its T)
+                let future = b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Future"));
+                if !(b.contains("Item") || future) || !b.contains('=') {
                     continue;
                 }
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {

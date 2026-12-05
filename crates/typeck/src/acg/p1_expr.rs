@@ -1382,6 +1382,34 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // `Pin<Box<F>>` → `Pin<Box<dyn Future<Output = T>>>` (the prelude's `__AsyncFut<T>`, see the parser): F polled
+        // where it stands at the first poll
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+            && self.prog.structs[self.prog.base_of(ws) as usize].name == "__AsyncFut"
+            && self.prog.structs[self.prog.base_of(gs) as usize].name == "Pin"
+            && matches!(self.prog.structs[gs as usize].args.first(), Some(Ty::Box(_)))
+            && let Some(m) = self.prog.method(gs, "__into_async")
+        {
+            let (r, rt) = self.call_fn_vals(m, &[(v, t)], SP)?;
+            if rt == want {
+                return Ok((r, want));
+            }
+        }
+        // A future F → `impl Future<Output = T>` in a result (`__AsyncFut<T>`, see the parser): F polled where it
+        // stands at the first poll (`__exr_async_from`)
+        if let (Some(want @ Ty::Struct(ws)), Some(v)) = (expected, v)
+            && t != want
+            && self.prog.structs[self.prog.base_of(ws) as usize].name == "__AsyncFut"
+            && self.prog.index.contains_key("__exr_async_from")
+            && !self.prog.has_param(t)
+            && self.prog.future_output(t).is_some_and(|o| self.prog.structs[ws as usize].args.first() == Some(&o))
+        {
+            let (r, rt) = self.call_named("__exr_async_from", vec![t], &[(v, t)], SP)?;
+            if rt == want {
+                return Ok((r, want));
+            }
+        }
         // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
         // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
         // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair

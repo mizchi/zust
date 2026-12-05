@@ -2963,9 +2963,10 @@ pub fn assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
 
 fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     let mut out = Vec::new();
-    let Ok(f) = parse_file(&format!("type __B = dyn {s};")) else { return out };
+    // (read as an `impl` type's bounds: a `dyn Future<Output = T>` is a marker type of the parser's)
+    let Ok(f) = parse_file(&format!("type __B = impl {s};")) else { return out };
     let Some(it) = f.items.first() else { return out };
-    let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &it.kind else { return out };
+    let ItemKind::Type(_, _, _, Some(PTy::Impl(bs))) = &it.kind else { return out };
     let Some(Bound::Trait(_, p)) = bs.first() else { return out };
     let Some(last) = p.segs.last() else { return out };
     for a in &last.args {

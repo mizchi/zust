@@ -2380,7 +2380,8 @@ impl Inf<'_> {
                 } else if op == "await" {
                     let r = self.find(v);
                     match self.shape[r as usize] {
-                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) => {
+                        // (std's Ready, and an `async` block's `__AsyncFut<T>` (its T maybe still to be inferred): T)
+                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) || self.prog.is_async_fut(sid) => {
                             self.adt_vars_of(start, len).first().copied().unwrap_or(v)
                         }
                         Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
@@ -3429,10 +3430,6 @@ impl Inf<'_> {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 return self.with(Shape::Bx(avs[0]));
-            }
-            // (`Box::pin(fut)`: the value itself, as the code generator takes it)
-            if callee.is_none() && n == 2 && p.segs[1].name == "pin" && p.segs[0].name == "Box" && avs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
-                return avs[0];
             }
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {

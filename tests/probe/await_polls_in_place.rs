@@ -1,9 +1,18 @@
-// zustc runs an async fn as it is called, so `.await` of a program's own Future polls it in place until it is
-// ready (a pending poll yields the thread); its value is the impl's `Output`. (Not valid Rust as written: rustc
-// would want an executor to drive `add(1)` etc.; this is zustc's model, see docs/language.md)
+// An async fn's future runs its body at its first poll, and `.await` of a program's own Future in it polls that
+// future in place until it is ready (a pending poll yields the thread); its value is the impl's `Output`. The
+// program's own executor drives the async fns (see docs/language.md)
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = Box::pin(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
 struct CountDown { left: u32, value: u64, polls: u32 }
 impl Future for CountDown {
     type Output = u64;
@@ -40,7 +49,7 @@ async fn by_ref() -> u64 {
     y + z
 }
 fn main() {
-    println!("{}", add(1));
-    println!("{:?} {:?}", try_it(true), try_it(false));
-    println!("{}", by_ref());
+    println!("{}", block_on(add(1)));
+    println!("{:?} {:?}", block_on(try_it(true)), block_on(try_it(false)));
+    println!("{}", block_on(by_ref()));
 }
