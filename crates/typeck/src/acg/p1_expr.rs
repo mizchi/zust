@@ -1856,6 +1856,12 @@ impl Cx<'_> {
                 }
                 Ok(self.read(p))
             }
+            // (of a future the program implements or gets: polled where it stands, `__exr_await(fut)`)
+            Expr::Unary(op, future, _) if op == "await" && self.peek(future).is_some_and(|t| self.prog.future_output(t).is_some()) => {
+                let f = if matches!(self.peek(future), Some(Ty::Ref(..))) { "__exr_await_mut" } else { "__exr_await" };
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**future).clone()]));
+                self.expr(call, expected)
+            }
             Expr::Unary(op, future, span) if op == "await" => {
                 let want = match (self.peek(future), expected) {
                     (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {

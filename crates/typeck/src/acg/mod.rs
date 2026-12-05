@@ -4909,6 +4909,13 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 self.prog.struct_by_p(&PPath::of(p), self.self_sid).map(Ty::Struct)
             }
+            // (`Box::pin(fut)`: the value itself, as the code generator takes it (call_path))
+            Expr::Call(f, a)
+                if a.len() == 1 && !self.prog.struct_index.contains_key("Box")
+                    && matches!(&**f, Expr::Path(None, p) if matches!(&p.segs[..], [b, n] if b.name == "Box" && n.name == "pin")) =>
+            {
+                self.peek(&a[0])
+            }
             Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2) => {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
@@ -5063,7 +5070,7 @@ impl Cx<'_> {
             },
             Expr::Unary(op, x, _) if op == "await" => match self.peek(x)? {
                 Ty::Struct(sid) if self.prog.is_std_ready(sid) => self.prog.structs[sid as usize].args.first().copied(),
-                t => Some(t),
+                t => self.prog.future_output(t).or(Some(t)),
             },
             Expr::Unary(_, x, _) => match self.peek(x)? {
                 Ty::Ref(_, i) if i.is_int() || i.is_float() || *i == Ty::Bool => Some(*i),

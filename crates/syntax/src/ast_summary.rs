@@ -696,7 +696,8 @@ fn elided_in_self_recv(rt: &PTy, o: &Owner) -> Option<crate::parse::Pos> {
     loop {
         match t {
             PTy::Ref(_, _, i) => t = i,
-            PTy::Path(None, p) if p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "Box" | "Rc" | "Arc" | "Pin") => match p.segs[0].args.first() {
+            // (also the prelude's, renamed `__p_Pin` beside a program's own `Pin`)
+            PTy::Path(None, p) if p.segs.len() == 1 && matches!(p.segs[0].name.strip_prefix("__p_").unwrap_or(&p.segs[0].name), "Box" | "Rc" | "Arc" | "Pin") => match p.segs[0].args.first() {
                 Some(crate::parse::GArg::Ty(i)) => t = i,
                 _ => return None,
             },

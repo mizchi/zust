@@ -1379,6 +1379,19 @@ const _: () = { const N: u8 = 2; impl B { fn f() -> u8 { Writer.value() + N } } 
     }
 
     #[test]
+    fn lifted_impls_with_an_empty_local_trait() {
+        // (pin-project-lite's `trait MustNotImplDrop {}` brings no method into scope: the block is hoisted, and
+        //  the inherent `project` with it)
+        let src = "struct Rd; const _: () = { struct Projection(u8); impl Rd { fn project(&self) -> Projection { Projection(1) } } trait MustNotImplDrop {} impl MustNotImplDrop for Rd {} };";
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert!(!out.contains("const _: () = { struct Projection"), "{out}");
+        // (a trait with an item stays in its block, as before)
+        let src = "struct Rd; const _: () = { struct Projection(u8); impl Rd { fn project(&self) -> Projection { Projection(1) } } trait Tr { fn f(&self) {} } impl Tr for Rd {} };";
+        let out = hoist_nested_items(src).unwrap_or_else(|| src.to_string());
+        assert!(out.contains("const _: () = { struct Projection"), "{out}");
+    }
+
+    #[test]
     fn anon_const_items_with_observable_names_keep_their_scope() {
         let src = r##"struct A; struct B; struct C;
 const _: () = { const N: usize = 7; impl A { fn get() -> String { let _ = N; format!(r#"{:0N$}"#, 7) } } };
@@ -3220,8 +3233,17 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         } else if d == 0 && ident(j) && tok(j) == b"extern" && j + 1 < toks.len() && tok(j + 1) == b"crate" {
             // A block-local crate binding must stay visible to paths in its impls.
             return Some(AnonBody::Keep);
-        } else if d == 0 && ident(j) && matches!(tok(j), b"use" | b"trait") {
+        } else if d == 0 && ident(j) && tok(j) == b"use" {
             scoped_traits = true;
+        } else if d == 0 && ident(j) && tok(j) == b"trait" {
+            // (a trait with no items, pin-project-lite's `trait MustNotImplDrop {}`, brings no method into scope)
+            let mut b = j + 1;
+            while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
+                b += 1;
+            }
+            if !(b + 1 < toks.len() && is_sym(b, b'{') && is_sym(b + 1, b'}')) {
+                scoped_traits = true;
+            }
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
             names.push(tok(j + 1));
         } else if d == 0 && ident(j) && matches!(tok(j), b"const" | b"static") && j + 2 < toks.len() && item_start(j) {
@@ -7923,7 +7945,21 @@ fn rename_module_collisions_pass(
                         d -= 1;
                     }
                 }
-                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
+                if q == 0 || !is_sym(q, b'(') { return false; }
+                match tok(q - 1) {
+                    b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" => true,
+                    // The self type of an impl can be parenthesized. In a loop, the same
+                    // spelling starts a binding pattern and must follow value lookup.
+                    b"for" => {
+                        let mut depth = 1;
+                        let end = (q + 1..toks.len()).find(|&i| {
+                            depth += i32::from(is_sym(i, b'(')) - i32::from(is_sym(i, b')'));
+                            depth == 0
+                        });
+                        end.is_none_or(|i| i + 1 == toks.len() || !is_id(i + 1, b"in") && !is_sym(i + 1, b'|'))
+                    }
+                    _ => false,
+                }
             };
             //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
             //  are `T: ..`)

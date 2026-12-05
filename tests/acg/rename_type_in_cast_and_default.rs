@@ -4,14 +4,34 @@ mod m {
     pub type Word = u32;
     pub struct Token { pub n: u8 }
     pub struct Wrap<T: Sized = Token>(pub T);
+    pub struct Name { pub n: u8 }
+    pub trait Get {
+        fn get(&self) -> u8;
+    }
+    #[allow(unused_parens)]
+    impl Get for (Name) {
+        fn get(&self) -> u8 { self.n }
+    }
     #[allow(unused_parens)]
     pub fn f(x: u32) -> u32 { x as (Word) }
+
+    #[allow(unused_parens, non_snake_case)]
+    pub fn loop_binding() -> u8 {
+        for (Name) in [7u8] {
+            return Name;
+        }
+        0
+    }
 }
 mod n {
     pub struct Word { pub a: u8 }
     pub struct Token { pub n: u8 }
+    pub struct Name { pub n: u8 }
 }
 fn main() {
+    use m::Get;
     let w: m::Wrap = m::Wrap(m::Token { n: 3 });
     println!("{} {} {} {}", m::f(5), w.0.n, n::Word { a: 1 }.a, n::Token { n: 2 }.n);
+    assert_eq!(m::Name { n: 8 }.get(), 8);
+    println!("{}", m::loop_binding());
 }
