@@ -835,7 +835,7 @@ pub struct Options {
     /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
     pub target: crate::target::Target,
     /// wasm32-unknown-unknown: writes the module instead of an ELF object, and does not link (zust_wasm::write_module;
-    /// `backend` is then zust_wasm::compile)
+    /// `backend` is then zust_wasm::compile). Session::new makes `target` wasm32 when this is set
     pub module_writer: Option<ModuleWriter>,
     /// The edition (`--edition`, 2021 by default). Only what differs between 2015 and later reads it: the crate root's
     /// own `extern crate std` holds the name `std` in 2015 alone
@@ -1075,7 +1075,12 @@ struct ProgKeep {
 }
 
 impl Session {
-    pub fn new(opts: Options) -> Session {
+    pub fn new(mut opts: Options) -> Session {
+        // (a module writer writes a wasm module, the only one there is: its target is wasm32 whatever `target` says, so
+        // that cfg and the cache keys are wasm's for a caller that sets the writer alone)
+        if opts.module_writer.is_some() {
+            opts.target = crate::target::Target::Wasm32;
+        }
         Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
