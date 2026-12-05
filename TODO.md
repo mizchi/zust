@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-05 20:10 UTC on `2000607`: 138 of 273 crates build (55.7% of their downloads); 1065 errors in 106 packages.
+Survey of 2026-12-05 22:01 UTC on `4187882`: 140 of 273 crates build (56.3% of their downloads); 1065 errors in 106 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -26,10 +26,10 @@ Survey of 2026-12-05 20:10 UTC on `2000607`: 138 of 273 crates build (55.7% of t
 | 3 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.2% | 5 |
 | 4 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
 | 5 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 3 |
-| 6 | build: unsupported expression in constant | none yet | 1.8% | 4 |
-| 7 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
-| 8 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 3 |
-| 9 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 1.4% | 2 |
+| 6 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
+| 7 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) | [#266](https://github.com/mizchi/zust/issues/266) | 1.4% | 3 |
+| 8 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 1.4% | 2 |
+| 9 | build: unsupported expression in constant | none yet | 1.1% | 2 |
 | 10 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.0% | 1 |
 | 11 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 0 |
 | 12 | a const generic parameter in an associated const / repeat length | [#662](https://github.com/mizchi/zust/issues/662) | 0.9% | 0 |
@@ -63,7 +63,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: build: unsupported expression in constant (1.8%); lifetime may not live long enough (`…` must outlive `…`) (1.4%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.8%); closure may outlive the current function, but it borrows `…`… (0.8%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.4%); build: unsupported expression in constant (1.1%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.8%); closure may outlive the current function, but it borrows `…`… (0.8%).
 
 <!-- /crate-priorities -->
 

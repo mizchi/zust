@@ -777,11 +777,11 @@ impl Inf<'_> {
     }
 
     /// A generic fn named as a value with no type arguments written (`map(Path::new)`): a variable that a call through
-    /// it gives the instance's types (Solver::gen_fns). Not a trait's method: its impl is the receiver's
+    /// it gives the instance's types (Solver::gen_fns). A trait method's receiver also constrains its `Self`.
     fn gen_fn_value(&mut self, id: u32, p: &Path) -> u32 {
         let v = self.var();
         let sig = &self.prog.sigs[id as usize];
-        if sig.is_generic() && sig.trait_of.is_none() && p.segs.iter().all(|s| s.args.is_empty()) {
+        if sig.is_generic() && (sig.trait_of.is_none() || sig.has_self) && p.segs.iter().all(|s| s.args.is_empty()) {
             self.gen_fns.push((v, id, None));
         }
         v
@@ -4981,7 +4981,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

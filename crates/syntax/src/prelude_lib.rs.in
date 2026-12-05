@@ -1784,6 +1784,62 @@ fn __exr_slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     unsafe { Some((&*s.as_ptr().add(n - 1), core::slice::from_raw_parts(s.as_ptr(), n - 1))) }
 }
 
+pub struct __SliceSplit<'a, T, F> {
+    rest: &'a [T],
+    pred: F,
+    done: bool,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceSplit<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        let mut index = 0;
+        while index < rest.len() {
+            if (self.pred)(&rest[index]) {
+                self.rest = &rest[index + 1..];
+                return Some(&rest[..index]);
+            }
+            index += 1;
+        }
+        self.done = true;
+        Some(rest)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done { (0, Some(0)) } else { (1, self.rest.len().checked_add(1)) }
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceSplit<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        let mut index = rest.len();
+        while index != 0 {
+            index -= 1;
+            if (self.pred)(&rest[index]) {
+                self.rest = &rest[..index];
+                return Some(&rest[index + 1..]);
+            }
+        }
+        self.done = true;
+        Some(rest)
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplit<'a, T, F> {}
+
+fn __exr_slice_split<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceSplit<'a, T, F> {
+    __SliceSplit { rest: s, pred, done: false }
+}
+
 // `s.splitn(n, |x| ..)`: at most n pieces between the elements pred takes, the last one the rest
 pub struct SliceSplitN<T, F> {
     ptr: *const T,
@@ -7073,6 +7129,9 @@ pub trait Read {
 // std::io::Write (bytes; Stdout and the others have methods of their own)
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
+    fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), IoError> {
+        self.write_all(args.__args_s.as_bytes())
+    }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
         let mut i = 0;
         while i < bufs.len() {
@@ -7097,6 +7156,24 @@ pub trait Write {
             at += n;
         }
         Ok(())
+    }
+}
+
+impl<W: Write + ?Sized> Write for &mut W {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        (**self).write_vectored(bufs)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        (**self).flush()
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all(buf)
+    }
+    fn write_fmt(&mut self, args: Arguments<'_>) -> Result<(), IoError> {
+        (**self).write_fmt(args)
     }
 }
 
@@ -17129,6 +17206,9 @@ pub trait Rem {
 // std::error::Error (`Box<dyn Error>` is a trait object of it, as std's)
 pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
+    fn description(&self) -> &str {
+        "description() is deprecated; use Display"
+    }
     /// (the lower-level error, none unless the impl says: std's default)
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         None

@@ -206,7 +206,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-            | "SplitNStr" | "SliceSplitN" | "PoisonError"
+            | "SplitNStr" | "SliceSplitN" | "__SliceSplit" | "PoisonError"
             | "File" | "OpenOptions" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
@@ -238,7 +238,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
     match words.as_slice() {
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
-            if param == target && tr == bound && matches!(*tr, "Read" | "BufRead") => Some(*tr),
+            if param == target && tr == bound && matches!(*tr, "Read" | "BufRead" | "Write") => Some(*tr),
         // (the descriptor traits of a raw descriptor and of a reference, and an address's conversions: impls of no
         // prelude type, so with the trait's name only)
         ["impl", t, "for", "i32"] if matches!(*t, "AsRawFd" | "FromRawFd" | "IntoRawFd") => Some(*t),

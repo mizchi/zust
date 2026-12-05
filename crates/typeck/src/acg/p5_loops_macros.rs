@@ -2386,31 +2386,42 @@ impl Cx<'_> {
                 let of_from = |sg: &crate::program::FnSig| {
                     sg.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some("From"))
                 };
-                let takes = |id: &u32, exact: bool| {
-                    let sg = &self.prog.sigs[*id as usize];
-                    of_from(sg) && !sg.has_self && sg.params.len() == 1 && (sg.params[0] == ety || (!exact && self.prog.has_param(sg.params[0])))
+                let conversion = |id: u32| {
+                    let sg = &self.prog.sigs[id as usize];
+                    let [param] = sg.params.as_slice() else { return None };
+                    if !of_from(sg) || sg.has_self {
+                        return None;
+                    }
+                    let mut types = vec![None; sg.generics.len()];
+                    if !self.prog.match_ty_exact(*param, ety, &mut types)
+                        || !self.prog.match_ty_exact(sg.ret, rety, &mut types)
+                    {
+                        return None;
+                    }
+                    let types = types.into_iter().collect::<Option<Vec<Ty>>>()?;
+                    Some((self.prog.names[id as usize].clone(), types))
                 };
-                // (of the error type's `from`s, the impl of the type converted: `impl From<Utf8Error> for E` beside
-                // `impl From<LenError> for E`, not the group's first; then one generic in it)
+                // The source and destination together determine the From implementation and its type arguments.
                 let conv = match rety {
                     Ty::Struct(rs) => self.prog.method(rs, "from").and_then(|id| {
                         let gname = &self.prog.names[id as usize];
                         let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
-                        // (the group's of this error type: its result is it)
-                        let all = || [id].into_iter().chain(group.into_iter().flatten().copied().filter(|&c| self.prog.sigs[c as usize].ret == rety));
-                        all().find(|c| takes(c, true)).or_else(|| all().find(|c| takes(c, false)))
+                        std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
                     }),
                     _ => None,
                 };
                 // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
-                let dyn_err = match (conv, ev) {
-                    (None, Some(v)) if ety != rety => self.into_dyn_error(v, ety, rety, SP)?,
+                let dyn_err = match (conv.is_none(), ev) {
+                    (true, Some(v)) => self.into_dyn_error(v, ety, rety, SP)?,
                     _ => None,
                 };
-                match (conv, ev) {
-                    (Some(id), Some(v)) => self.call_fn_vals(id, &[(v, ety)], SP)?.0,
-                    _ if dyn_err.is_some() => dyn_err,
-                    _ => {
+                match conv {
+                    Some((name, targs)) => {
+                        let v = ev.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
+                        self.call_named(&name, targs, &[(v, ety)], SP)?.0
+                    }
+                    None if dyn_err.is_some() => dyn_err,
+                    None => {
                         self.same(SP, ety, rety)?;
                         ev
                     }

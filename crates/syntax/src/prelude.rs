@@ -2211,6 +2211,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("format_args") {
         need.insert("__exr_fmt_arguments");
     }
+    if need.contains("Write") && (need.contains("write") || need.contains("writeln") || need.contains("write_fmt")) {
+        need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
+    }
     if need.contains("into_vec") {
         need.extend(["__exr_box_slice_into_vec", "Vec"]);
     }
@@ -2670,6 +2673,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("clone_from_slice", "__exr_slice_clone_from"),
         ("split_at", "__exr_slice_split_at"),
         ("split_at_mut", "__exr_slice_split_at_mut"),
+        ("split", "__exr_slice_split"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
@@ -2679,6 +2683,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
         }
+    }
+    if need.contains("Split") && sc.has("slice::Split") {
+        need.extend(["__SliceSplit", "Iterator", "next"]);
+    }
+    if (need.contains("split") || need.contains("__SliceSplit"))
+        && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator"))
+    {
+        need.extend(["DoubleEndedIterator", "next_back"]);
     }
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
     for (m, f) in [
@@ -3501,8 +3513,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     && !(name.as_deref() == Some("deref") && need.contains("Deref"))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
-                    // (and its `source`, std's default of None, where the program calls or defines one)
-                    && !(name.as_deref() == Some("source") && need.contains("Error") && need.contains("source"))
+                    // (Error methods where the program calls or defines them)
+                    && !name.as_deref().is_some_and(|n| matches!(n, "source" | "description") && need.contains("Error") && need.contains(n))
                 {
                     continue;
                 }

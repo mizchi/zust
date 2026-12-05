@@ -157,6 +157,7 @@ impl Cx<'_> {
             "split_at_mut_unchecked" => Some(("__exr_slice_split_at_mut_unchecked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_last" => Some(("__exr_slice_split_last", false)),
+            "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
             "splitn" if self.slice_splitn(mc_recv, mc_args) => Some(("__exr_slice_splitn", false)),
@@ -378,7 +379,7 @@ impl Cx<'_> {
                         Expr::Ref(_, source) => &**source,
                         _ => r,
                     };
-                    self.bk_char_indices_temp(mc, source, rt);
+                    self.bk_builtin_temp_borrow(mc, source, rt);
                 }
                 let mutable = matches!(name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase");
                 if mutable && self.std_struct_name(sid) != "String" {
@@ -450,6 +451,13 @@ impl Cx<'_> {
                 if matches!(rt, Ty::Array(..)) {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
+                }
+                // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
+                if vec_slice && f == "__exr_slice_split" {
+                    self.bk_builtin_recv(mc, mc_recv, false, true);
+                    if self.bk_on() {
+                        self.bk_builtin_temp_borrow(mc, mc_recv, rt);
+                    }
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
@@ -2228,7 +2236,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
-    pub(crate) fn bk_char_indices_temp(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
+    pub(crate) fn bk_builtin_temp_borrow(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
         if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
         let key = source as *const Expr as usize;
         self.bk.direct.push(key);
