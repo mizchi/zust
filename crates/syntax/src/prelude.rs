@@ -2668,6 +2668,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("clone_from_slice", "__exr_slice_clone_from"),
         ("split_at", "__exr_slice_split_at"),
         ("split_at_mut", "__exr_slice_split_at_mut"),
+        ("split", "__exr_slice_split"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
@@ -2677,6 +2678,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
         }
+    }
+    if need.contains("Split") && sc.has("slice::Split") {
+        need.extend(["__SliceSplit", "Iterator", "next"]);
+    }
+    if (need.contains("split") || need.contains("__SliceSplit"))
+        && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator"))
+    {
+        need.extend(["DoubleEndedIterator", "next_back"]);
     }
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
     for (m, f) in [

@@ -892,7 +892,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
-    "HmIterMut", "BtIter", "BtIterMut", "DqIter", "Split", "SplitTerminator", "SplitStr", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn", "EscapeDebug",
+    "HmIterMut", "BtIter", "BtIterMut", "DqIter", "Split", "SplitTerminator", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn", "EscapeDebug",
 ];
 
 /// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each
