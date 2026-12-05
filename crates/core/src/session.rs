@@ -16011,6 +16011,10 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     for c in named.chain(&a.prog.anonymous_consts) {
         if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
+        if let Some(error) = static_initializer_error(a, src, c) {
+            errors.push(error);
+            continue;
+        }
         let has_op = c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
@@ -16033,6 +16037,142 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let diagnostic = place_const_error(a, src, root, msg);
         if !errors.contains(&diagnostic) { errors.push(diagnostic); }
     }
+}
+
+/// Detect a direct write during static initialization when both its execution
+/// and the static allocation it targets are known from the initializer.
+fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    use crate::parse::{Block, Expr, Pos, Stmt, expr_pos};
+    use crate::program::ConstDef;
+
+    type Access<'a> = (&'a ConstDef, Ty);
+    type Walk = Result<(), Option<(Pos, bool)>>;
+
+    fn storage<'a>(prog: &'a Program, expr: &Expr) -> Option<Access<'a>> {
+        match expr {
+            Expr::Paren(x) => storage(prog, x),
+            Expr::Path(None, path) => {
+                let def = match path.segs.as_slice() {
+                    [seg] if !path.global && seg.args.is_empty() => prog.const_index.get(&seg.name),
+                    [root, seg] if !path.global && root.name == "crate" && seg.args.is_empty() => prog.const_index.get(&seg.name),
+                    _ => prog.module_const(path).and_then(|name| prog.const_index.get(&name)),
+                }.and_then(|&id| prog.consts.get(id as usize))?;
+                def.stat.is_some().then_some((def, def.ty))
+            }
+            Expr::Field(base, name, _) => {
+                let (def, Ty::Struct(id)) = storage(prog, base)? else { return None };
+                prog.structs[id as usize].fields.iter().find(|field| field.0 == *name)
+                    .map(|field| (def, field.1))
+            }
+            Expr::Unary(op, ptr, _) if op == "*" => {
+                match crate::acg::strip_paren(ptr) {
+                    Expr::Ref(true, place) => storage(prog, place),
+                    _ => pointer(prog, ptr),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn pointer<'a>(prog: &'a Program, expr: &Expr) -> Option<Access<'a>> {
+        match expr {
+            Expr::Paren(x) => pointer(prog, x),
+            Expr::RawRef(_, x) => storage(prog, x),
+            Expr::MethodCall(x, name, types, args, _) if types.is_empty() && args.is_empty() => {
+                match name.as_str() {
+                    "cast_mut" => pointer(prog, x),
+                    "get" => {
+                        let (def, Ty::Struct(id)) = storage(prog, x)? else { return None };
+                        let base = prog.base_of(id);
+                        let adt = &prog.structs[id as usize];
+                        let std = prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from);
+                        if std && crate::prelude::unrenamed(&prog.structs[base as usize].name) == "UnsafeCell" {
+                            return adt.args.first().copied().map(|ty| (def, ty));
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn block(prog: &Program, owner: &ConstDef, b: &Block) -> Walk {
+        for stmt in &b.stmts {
+            // A binding changes the local scope. This walk only resolves
+            // direct references to static storage.
+            let Stmt::Expr(expr, _) = stmt else { return Err(None) };
+            walk(prog, owner, expr)?;
+        }
+        Ok(())
+    }
+
+    fn write(prog: &Program, owner: &ConstDef, expr: &Expr, access: Option<Access<'_>>) -> Walk {
+        let (target, ty) = access.ok_or(None)?;
+        if prog.size_align(ty).0 == 0 {
+            return Ok(());
+        }
+        Err(Some((expr_pos(expr), target.item == owner.item)))
+    }
+
+    fn walk(prog: &Program, owner: &ConstDef, expr: &Expr) -> Walk {
+        match expr {
+            Expr::Assign(place, value) => {
+                walk(prog, owner, value)?;
+                write(prog, owner, place, storage(prog, place))
+            }
+            Expr::MethodCall(ptr, name, types, args, _)
+                if name == "write" && types.is_empty() && let [value] = args.as_slice() => {
+                walk(prog, owner, value)?;
+                write(prog, owner, expr, pointer(prog, ptr))
+            }
+            Expr::Block(None, _, b) | Expr::Const(b) => block(prog, owner, b),
+            Expr::Struct(_, fields, base) => {
+                fields.iter().try_for_each(|(_, value)| walk(prog, owner, value))?;
+                base.as_deref().map_or(Ok(()), |value| walk(prog, owner, value))
+            }
+            Expr::Array(values) | Expr::Tuple(values) => values.iter().try_for_each(|value| walk(prog, owner, value)),
+            Expr::Paren(expr) => walk(prog, owner, expr),
+            Expr::If(cond, then, other) => {
+                match crate::acg::strip_paren(cond) {
+                    Expr::Lit(value, _) if value == "true" => block(prog, owner, then),
+                    Expr::Lit(value, _) if value == "false" => other.as_deref().map_or(Ok(()), |expr| walk(prog, owner, expr)),
+                    _ => Err(None),
+                }
+            }
+            Expr::Path(..) if storage(prog, expr).is_some_and(|(target, _)| target.item == owner.item) => {
+                Err(Some((expr_pos(expr), true)))
+            }
+            Expr::Lit(..) => Ok(()),
+            _ => Err(None),
+        }
+    }
+
+    if c.stat.is_none() || !(c.expr.contains('=') || c.expr.contains("write") || c.expr.contains(&c.name)) {
+        return None;
+    }
+    let expr = crate::parse::parse_expr(&c.expr).ok()?;
+    let Err(Some((relative, is_self))) = walk(&a.prog, c, &expr) else { return None };
+    let item_line = a.items[c.item as usize].line;
+    let pos = const_init_eq(src, &c.name, Some(item_line), Some(&c.expr))
+        .and_then(|eq| {
+            let start = eq + 1;
+            let end = const_expression_end(src, start, b';');
+            let base = crate::parse::pos_at(src, start, Pos { line: 1, col: 0 });
+            let expr = crate::parse::parse_expr_at(src.get(start..end)?, base).ok()?;
+            match walk(&a.prog, c, &expr) {
+                Err(Some((pos, same))) if same == is_self => Some(pos),
+                _ => None,
+            }
+        })
+        .unwrap_or(Pos { line: item_line as u32 + relative.line.saturating_sub(1), col: relative.col });
+    let text = if is_self {
+        "encountered static that tried to access itself during initialization"
+    } else {
+        "modifying a static's initial value from another static's initializer"
+    };
+    Some(format!("{}:{}: {text} (E0080)", pos.line, pos.col + 1))
 }
 
 /// Evaluate a scalar in its declared type, descending into explicitly constructed aggregate
@@ -16314,6 +16454,26 @@ fn fn_ref_cast_const(prog: &Program, src: &str) -> Option<String> {
 
 /// Re-evaluate an initializer at its source coordinates to locate the operation that failed.
 #[cold]
+fn const_expression_end(src: &str, from: usize, stop: u8) -> usize {
+    let b = src.as_bytes();
+    let (mut end, mut depth) = (from, 0i32);
+    while end < b.len() {
+        if let Some(e) = literal_or_comment_end(b, end) {
+            end = e;
+            continue;
+        }
+        match b[end] {
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' if depth == 0 => break,
+            b']' | b')' | b'}' => depth -= 1,
+            c if c == stop && depth == 0 => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    end
+}
+
 fn const_op_err(prog: &Program, ty: Ty, src: &str, eq: usize) -> Option<String> {
     use crate::parse::{parse_expr_at, pos_at, Pos};
     let b = src.as_bytes();
@@ -16321,26 +16481,8 @@ fn const_op_err(prog: &Program, ty: Ty, src: &str, eq: usize) -> Option<String> 
         return None;
     }
     // (to the `;` past brackets, literals (`b';'`) and comments; the text's own place)
-    let close = |from: usize, stop: u8| {
-        let (mut end, mut depth) = (from, 0i32);
-        while end < b.len() {
-            if let Some(e) = literal_or_comment_end(b, end) {
-                end = e;
-                continue;
-            }
-            match b[end] {
-                b'[' | b'(' | b'{' => depth += 1,
-                b']' | b')' | b'}' if depth == 0 => break,
-                b']' | b')' | b'}' => depth -= 1,
-                c if c == stop && depth == 0 => break,
-                _ => {}
-            }
-            end += 1;
-        }
-        end
-    };
     let parse_at = |from: usize, end: usize| parse_expr_at(src.get(from..end)?, pos_at(src, from, Pos { line: 1, col: 0 })).ok();
-    let m = const_value_error(prog, &parse_at(eq + 1, close(eq + 1, b';'))?, ty)?;
+    let m = const_value_error(prog, &parse_at(eq + 1, const_expression_end(src, eq + 1, b';'))?, ty)?;
     let place = m.split_once(": ").and_then(|(pos, msg)| Some((pos.split(':').map(|x| x.parse().ok()).collect::<Option<Vec<usize>>>()?, msg)));
     let Some((p, msg)) = place else { return None };
     let [line, col, al, ac] = p[..] else { return None };
@@ -16356,7 +16498,7 @@ fn const_op_err(prog: &Program, ty: Ty, src: &str, eq: usize) -> Option<String> 
         if src[..o].trim_end().ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '>' | '!')) {
             break;
         }
-        let Some(mut x) = parse_at(o + 1, close(o + 1, 0)) else { break };
+        let Some(mut x) = parse_at(o + 1, const_expression_end(src, o + 1, 0)) else { break };
         while let Expr::Paren(y) = x {
             x = *y;
         }
