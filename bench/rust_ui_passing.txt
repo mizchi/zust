@@ -504,6 +504,8 @@ check-pass	async-await/in-trait/async-example-desugared.rs
 check-pass	async-await/in-trait/async-example.rs
 check-pass	async-await/in-trait/async-lifetimes-and-bounds.rs
 check-pass	async-await/in-trait/async-lifetimes.rs
+compile-fail	async-await/in-trait/async-recursive-generic.rs
+compile-fail	async-await/in-trait/async-recursive.rs
 compile-fail	async-await/in-trait/bad-signatures.rs
 compile-fail	async-await/in-trait/coherence-constrained.rs
 compile-fail	async-await/in-trait/dyn-compatibility.rs

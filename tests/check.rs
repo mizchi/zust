@@ -6248,3 +6248,17 @@ fn impl_types_use_associated_equalities_to_constrain_parameters() {
     let chain = checked("trait Assoc { type Output; }\ntrait Marker {}\nimpl<I, T, U> Marker for I where U: Assoc<Output = T>, I: Assoc<Output = U> {}\nfn main() {}\n");
     assert!(chain.is_empty(), "{chain:?}");
 }
+
+#[test]
+fn directly_recursive_async_impl_methods_need_boxing() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = "struct Value;\nimpl Value {\n    async fn count(&self, n: usize) {\n        if n > 0 { self.count(n - 1).await; }\n    }\n}\nfn main() {}\n";
+    let errors = check(src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 3);
+    assert!(errors[0].msg.contains("recursion in an async fn requires boxing"), "{errors:?}");
+    assert!(check(&src.replace("self.count(n - 1).await", "Box::pin(self.count(n - 1)).await")).is_empty());
+
+    let shadowed = "struct Value;\ntrait Count { async fn count(&self); }\nimpl Count for Value { async fn count(&self) { self.count().await; } }\nimpl Value { async fn count(&self) {} }\nfn main() {}\n";
+    assert!(check(shadowed).is_empty());
+}

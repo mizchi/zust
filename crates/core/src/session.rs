@@ -1297,7 +1297,8 @@ impl Session {
             return Err(e);
         }
         if src0.contains("await") {
-            if let Some(e) = recursive_async_call(&src, &items[..user_src]) {
+            let user_items = &items[..user_src];
+            if let Some(e) = recursive_async_call(&src, user_items).or_else(|| recursive_async_method(&src, user_items)) {
                 return Err(e);
             }
         }
@@ -14380,6 +14381,92 @@ fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
             }
             visited_by[id] = root;
             next = by_name.get(&function.callee).copied().flatten();
+        }
+    }
+    None
+}
+
+/// A directly awaited call to the same impl method also stores its future inline.
+#[cold]
+fn recursive_async_method(src: &str, items: &[SrcItem]) -> Option<String> {
+    fn simple_value(expr: &Expr) -> bool {
+        match acg::strip_paren(expr) {
+            Expr::Lit(..) | Expr::Path(None, _) => true,
+            Expr::Binary(op, lhs, rhs, _) if matches!(op.as_str(), "+" | "-" | "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                simple_value(lhs) && simple_value(rhs)
+            }
+            _ => false,
+        }
+    }
+
+    fn sole_expr(block: &Block) -> Option<&Expr> {
+        match block.stmts.as_slice() {
+            [Stmt::Expr(expr, _)] => Some(acg::strip_paren(expr)),
+            _ => None,
+        }
+    }
+
+    fn awaits_self(expr: &Expr, name: &str) -> bool {
+        match acg::strip_paren(expr) {
+            Expr::If(condition, then, alternative) if simple_value(condition) => {
+                sole_expr(then).is_some_and(|e| awaits_self(e, name))
+                    || alternative.as_deref().is_some_and(|e| awaits_self(e, name))
+            }
+            Expr::Block(None, false, block) => sole_expr(block).is_some_and(|e| awaits_self(e, name)),
+            Expr::Unary(op, value, _) if op == "await" => {
+                matches!(
+                    acg::strip_paren(value),
+                    Expr::MethodCall(receiver, method, generic_args, args, _)
+                        if method == name && generic_args.is_empty() && args.iter().all(simple_value)
+                            && matches!(acg::strip_paren(receiver), Expr::Path(None, path)
+                                if !path.global && matches!(path.segs.as_slice(), [part] if part.name == "self"))
+                )
+            }
+            _ => false,
+        }
+    }
+
+    for item in items.iter().filter(|item| matches!(item.kind, ItemKind::ImplMember(_))) {
+        let body = &src[item.start..item.end];
+        let text = item_text(body);
+        if !text.split_whitespace().next().is_some_and(|word| word == "async") {
+            continue;
+        }
+        let mut async_tokens = item.idents.iter().filter(|&&(a, b)| src.get(a as usize..b as usize) == Some("async"));
+        let Some(&(keyword, _)) = async_tokens.next() else { continue };
+        // The parser represents async blocks as ordinary blocks.
+        if async_tokens.next().is_some() {
+            continue;
+        }
+        let Ok(Some(method)) = parse_fn(src, item) else { continue };
+        if !matches!(method.sig.recv.as_deref(), Some("self" | "&self" | "&mut self" | "mut self"))
+            || !sole_expr(&method.block).is_some_and(|e| awaits_self(e, &method.sig.name))
+        {
+            continue;
+        }
+
+        // A same-named inherent method or another trait's implementation can
+        // take precedence during method lookup.
+        let shadowed = items.iter().any(|other| {
+            if other.start == item.start || !matches!(other.kind, ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+                return false;
+            }
+            let raw = &src[other.start..other.end];
+            if raw.trim_end().ends_with(';') {
+                return false;
+            }
+            let text = item_text(raw);
+            let offset = other.end - text.len();
+            other.idents.iter().filter(|&&(a, _)| a as usize >= offset)
+                .map(|&(a, b)| &src[a as usize..b as usize])
+                .skip_while(|&word| matches!(word, "default" | "async" | "const" | "unsafe" | "extern"))
+                .take(2).eq(["fn", method.sig.name.as_str()])
+        });
+        if !shadowed {
+            let prefix = &src[item.start..keyword as usize];
+            let line = prefix.bytes().filter(|&c| c == b'\n').count() + 1;
+            let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            return Some(relocate(format!("{line}:{col}: recursion in an async fn requires boxing (E0733)"), item, src));
         }
     }
     None
