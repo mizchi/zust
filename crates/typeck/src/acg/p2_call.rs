@@ -156,7 +156,9 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn method_peek_hint(&mut self, id: u32, recv_ty: Option<Ty>, first: Option<&Expr>) -> bool {
-        let e = unsafe { &*(std::mem::take(&mut self.peek_m) as *const Expr) };
+        // (the expression method_call is lowering now: it outlives this call. A call that is not that method's, its
+        // receiver's `make(1).m()`, leaves the mark for the method's own)
+        let e = unsafe { &*(self.peek_m as *const Expr) };
         let Expr::MethodCall(recv, m, ..) = e else { return false };
         let n = self.prog.names[id as usize].rsplit("::").next().unwrap_or("");
         let n = n.split('#').next().unwrap_or(n);
@@ -171,6 +173,7 @@ impl Cx<'_> {
         if !same {
             return false;
         }
+        self.peek_m = 0;
         let Some(t) = self.peek(e).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) else { return false };
         self.peek_ret = Some((id, t));
         true
@@ -5116,7 +5119,6 @@ impl Cx<'_> {
         let args: Vec<&Expr> = margs.iter().collect();
         self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some)
     }
-
 
     /// 型引数を解いて、呼ぶべき関数 (インスタンス / trait 実装) とそのシグネチャを決める
     /// turbofish (`f::<A, B>`) で決まる型パラメータ
