@@ -14018,6 +14018,136 @@ impl<'a> TraitMembers<'a> {
     }
 }
 
+/// A projection from this impl in its own applicability conditions would
+/// require selecting the impl before those conditions can be checked (E0275).
+#[cold]
+fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str) -> Option<String> {
+    use crate::lexer::ItemKind as K;
+    use crate::parse::{Bound, GArg, GParam, ItemKind, Path, Ty};
+    use crate::parse::{path_text, ty_text};
+
+    fn has_path(ty: &Ty, n: &str) -> bool {
+        matches!(ty, Ty::Path(None, p) if !p.global && p.segs.len() == 1
+            && p.segs[0].name == n && p.segs[0].args.is_empty())
+    }
+
+    fn projection<'a>(
+        ty: &'a Ty, own: &Path, names: &FxSet<&str>, shorthand: bool,
+    ) -> Option<&'a str> {
+        match ty {
+            Ty::Path(q, path) => {
+                let (last, prefix) = path.segs.split_last()?;
+                if names.contains(last.name.as_str()) && last.args.is_empty() {
+                    let implicit = shorthand && q.is_none() && !path.global
+                        && matches!(prefix, [s] if s.name == "Self" && s.args.is_empty());
+                    if implicit {
+                        return Some(&last.name);
+                    }
+                    if q.as_deref().is_some_and(|ty| has_path(ty, "Self"))
+                        && path.global == own.global
+                        && prefix.len() == own.segs.len()
+                        && prefix.iter().zip(&own.segs).all(|(a, b)| a.text == b.text)
+                    {
+                        return Some(&last.name);
+                    }
+                }
+                path.segs.iter().flat_map(|seg| &seg.args).find_map(|arg| match arg {
+                    GArg::Ty(t) | GArg::Bind(_, t) => projection(t, own, names, shorthand),
+                    _ => None,
+                })
+            }
+            Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Array(t, _) | Ty::Slice(t) => projection(t, own, names, shorthand),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| projection(t, own, names, shorthand)),
+            _ => None,
+        }
+    }
+
+    let file = crate::parse::parse_file(&format!("{}}}", text.trim_end())).ok()?;
+    let ItemKind::Impl(g, Some((false, own)), self_ty, _) = &file.items.first()?.kind else { return None };
+    // An assumed implementation of this trait can provide the projection
+    // independently. Its subject can spell Self as the implementing type.
+    let self_text = ty_text(self_ty);
+    let trait_name = &own.segs.last()?.name;
+    let assumes_trait = |bounds: &[Bound]| bounds.iter().any(|bound| {
+        matches!(bound, Bound::Trait(false, p) if p.segs.last().is_some_and(|last| &last.name == trait_name))
+    });
+    if g.preds.iter().any(|(ty, bounds)| {
+        (has_path(ty, "Self") || ty_text(ty) == self_text) && assumes_trait(bounds)
+    }) || g.params.iter().any(|p| matches!(p, GParam::Ty(n, bounds, _) if has_path(self_ty, n) && assumes_trait(bounds))) {
+        return None;
+    }
+    let declarations = TraitMembers::new(src, items);
+    let header = (*declarations.traits.get(trait_name.as_str())?)?;
+    let trait_text = &src[items[header as usize].start..items[header as usize].end];
+    let trait_file = crate::parse::parse_file(&format!("{}}}", trait_text.trim_end())).ok()?;
+    let ItemKind::Trait(_, trait_generics, supers, _) = &trait_file.items.first()?.kind else { return None };
+    let shorthand = supers.is_empty() && !trait_generics.preds.iter().any(|(ty, _)| has_path(ty, "Self"));
+    let associated_type = |item: &SrcItem| {
+        let text = item_text(&src[item.start..item.end]);
+        if !text.starts_with("type") {
+            return None;
+        }
+        let mut idents = item.idents.iter().filter_map(|&(a, b)| src.get(a as usize..b as usize));
+        idents.find(|&word| word == "type")?;
+        Some((idents.next()?, text))
+    };
+    let declaration = items.iter().skip(header as usize + 1)
+        .take_while(|item| item.kind == K::TraitMember(header));
+    let names: FxSet<_> = declaration.clone().filter_map(associated_type).map(|(name, _)| name).collect();
+    for (predicate, (subject, bounds)) in g.preds.iter().enumerate() {
+        // An unconstrained parameter is rejected by impl well-formedness.
+        // Leave it to that check rather than diagnosing a secondary cycle.
+        let unconstrained = g.params.iter().any(|param| {
+            let GParam::Ty(name, _, _) = param else { return false };
+            if !has_path(subject, name) {
+                return false;
+            }
+            let mentions = |text: &str| text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == name);
+            !mentions(&self_text) && !mentions(&path_text(own))
+                && !g.preds.iter().enumerate().any(|(other, (ty, bounds))| {
+                    other != predicate && (mentions(&ty_text(ty)) || bounds.iter().any(|bound| {
+                        matches!(bound, Bound::Trait(_, path) if mentions(&path_text(path)))
+                    }))
+                })
+        });
+        if unconstrained {
+            continue;
+        }
+        let direct = projection(subject, own, &names, shorthand);
+        let nested = bounds.iter().find_map(|bound| match bound {
+            Bound::Trait(false, path) => path.segs.iter().find_map(|seg| {
+                seg.args.iter().find_map(|arg| match arg {
+                    GArg::Ty(ty) | GArg::Bind(_, ty) => projection(ty, own, &names, shorthand),
+                    _ => None,
+                }).or_else(|| {
+                    let (params, ret) = seg.fn_args.as_ref()?;
+                    params.iter().chain(ret.as_deref()).find_map(|ty| projection(ty, own, &names, shorthand))
+                })
+            }),
+            _ => None,
+        });
+        if let Some(name) = direct.or(nested) {
+            let line = items[index].line;
+            let defines = items.iter().skip(index + 1)
+                .take_while(|item| item.kind == K::ImplMember(index as u32))
+                .filter_map(associated_type).any(|(item, _)| item == name);
+            let has_default = declaration.clone().filter_map(associated_type)
+                .any(|(item, text)| item == name && text.contains('='));
+            if !defines && !has_default {
+                return Some(format!("{line}:1: cycle detected when computing whether this impl has a guaranteed unsized self type (E0391)"));
+            }
+            let shown = match self_ty {
+                Ty::Tuple(types) if types.len() == 1 => format!("({},)", ty_text(&types[0])),
+                _ => self_text,
+            };
+            let lhs = format!("<{shown} as {}>::{name}", path_text(own));
+            let rhs = if direct.is_some() { "_" } else { lhs.as_str() };
+            return Some(format!("{line}:1: overflow evaluating the requirement `{lhs} == {rhs}` (E0275)"));
+        }
+    }
+    None
+}
+
 /// Errors of an item's declaration, read from its text: an inherent impl of a type of std (E0116: `impl Vec<u8> {}`,
 /// named or through a type alias of the crate, which only std can have; `foreign`: when the crate has no
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
@@ -14029,7 +14159,15 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
     // (the program's types and traits with lifetime parameters, read once when an impl is met)
     let mut lts: Option<crate::fxhash::FxSet<&str>> = None;
     let sb = src.as_bytes();
-    for it in items {
+    for (index, it) in items.iter().enumerate() {
+        if it.kind == K::ImplHeader {
+            let text = &src[it.start..it.end];
+            if text.contains("Self") && text.contains("where") {
+                if let Some(error) = impl_projection_cycle(src, items, index, text) {
+                    return Some(error);
+                }
+            }
+        }
         if !matches!(it.kind, K::ImplHeader | K::Normal | K::ImplMember(_)) {
             continue;
         }

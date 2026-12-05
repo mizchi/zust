@@ -336,6 +336,12 @@ compile-fail	associated-types/hr-associated-type-bound-param-4.rs
 compile-fail	associated-types/hr-associated-type-bound-param-5.rs
 compile-fail	associated-types/hr-associated-type-bound-param-6.rs
 check-pass	associated-types/impl-trait-member-type-resolution-57399.rs
+compile-fail	associated-types/impl-wf-cycle-1.rs
+compile-fail	associated-types/impl-wf-cycle-2.rs
+compile-fail	associated-types/impl-wf-cycle-3.rs
+compile-fail	associated-types/impl-wf-cycle-4.rs
+compile-fail	associated-types/impl-wf-cycle-5.rs
+compile-fail	associated-types/impl-wf-cycle-6.rs
 check-pass	associated-types/imply-relevant-nested-item-bounds-for-gat.rs
 compile-fail	associated-types/invalid-ctor.rs
 run-pass	associated-types/issue-18655.rs
@@ -8647,6 +8653,7 @@ run-pass	traits/copy-trait-implicit-copy.rs
 run-pass	traits/core-marker-name-shadowing-issue-2284.rs
 compile-fail	traits/cross-fn-cache-hole.rs
 check-pass	traits/cycle-generic-bound.rs
+compile-fail	traits/cycle-guaranteed-unsized-self-type-116914.rs
 run-pass	traits/cycle-type-trait.rs
 run-pass	traits/default-method-lifetime-params-13204.rs
 run-pass	traits/default-method/bound-subst.rs
