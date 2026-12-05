@@ -6229,3 +6229,22 @@ fn map_entries_keep_the_map_borrowed() {
         }
     }
 }
+
+#[test]
+fn impl_types_use_associated_equalities_to_constrain_parameters() {
+    let checked = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let input = checked("trait Marker {}\nimpl<F, T> Marker for F where F: Fn(T) {}\nfn main() {}\n");
+    assert_eq!(input.len(), 1, "{input:?}");
+    assert_eq!(input[0].line, 2);
+    assert!(input[0].msg.contains("the type parameter `T` is not constrained"), "{input:?}");
+
+    let projection = checked("trait Assoc { type Output; }\ntrait Marker {}\nimpl<T: Assoc> Marker for (<T as Assoc>::Output,) {}\nfn main() {}\n");
+    assert_eq!(projection.len(), 1, "{projection:?}");
+    assert_eq!(projection[0].line, 3);
+    assert!(projection[0].msg.contains("the type parameter `T` is not constrained"), "{projection:?}");
+
+    let output = checked("trait Marker {}\nimpl<F, T> Marker for F where F: Fn() -> T {}\nfn main() {}\n");
+    assert!(output.is_empty(), "{output:?}");
+    let chain = checked("trait Assoc { type Output; }\ntrait Marker {}\nimpl<I, T, U> Marker for I where U: Assoc<Output = T>, I: Assoc<Output = U> {}\nfn main() {}\n");
+    assert!(chain.is_empty(), "{chain:?}");
+}
