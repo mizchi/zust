@@ -1006,8 +1006,12 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
             if m == 0 { None } else { Some((m, false)) }
         }
         _ => {
-            if matches!(kind, "expr" | "expr_2021") && !expr_may_begin(toks) {
-                return None;
+            if matches!(kind, "expr" | "expr_2021") {
+                // Leading inline consts are expression fragments in edition 2024.
+                let legacy_expr = kind == "expr_2021" || edition < 2024;
+                if !expr_may_begin(toks) || (legacy_expr && word_at(toks, 0, "const")) {
+                    return None;
+                }
             }
             // expr / pat / stmt / meta: 次の区切りまで (グループの中は見ない)
             let mut n = 0;
