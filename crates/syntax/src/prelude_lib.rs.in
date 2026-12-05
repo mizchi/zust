@@ -1020,11 +1020,31 @@ impl<T> Vec<T> {
         self.cap = cap;
     }
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), TryReserveError> {
-        self.reserve(extra);
-        Ok(())
+        self.__try_reserve_impl(extra, false)
     }
     pub fn try_reserve_exact(&mut self, extra: usize) -> Result<(), TryReserveError> {
-        self.reserve(extra);
+        self.__try_reserve_impl(extra, true)
+    }
+    fn __try_reserve_impl(&mut self, extra: usize, exact: bool) -> Result<(), TryReserveError> {
+        if extra <= self.cap - self.len {
+            return Ok(());
+        }
+        let size = core::mem::size_of::<T>();
+        let limit = if size == 0 { usize::MAX } else { isize::MAX as usize / size };
+        if extra > limit - self.len {
+            return Err(TryReserveError { kind: __TryReserveErrorKind::CapacityOverflow });
+        }
+        if size == 0 {
+            self.cap = usize::MAX;
+            return Ok(());
+        }
+        let capacity = if exact { self.len + extra } else { __exr_vec_new_cap(self.len, self.cap, extra, size) };
+        let ptr = unsafe { __exr_realloc(self.ptr as *mut u8, capacity * size) } as *mut T;
+        if ptr.is_null() {
+            return Err(TryReserveError { kind: __TryReserveErrorKind::AllocError });
+        }
+        self.ptr = ptr;
+        self.cap = capacity;
         Ok(())
     }
     pub fn push(&mut self, x: T) {
@@ -21861,9 +21881,32 @@ pub enum c_void {
     __variant2,
 }
 
-// `v.try_reserve(n)` の失敗 (malloc が失敗すると abort するので作られない)
+// The failure reported by a fallible collection reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TryReserveError(());
+pub struct TryReserveError {
+    kind: __TryReserveErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum __TryReserveErrorKind {
+    CapacityOverflow,
+    AllocError,
+}
+
+impl Display for TryReserveError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let message = match &self.kind {
+            __TryReserveErrorKind::CapacityOverflow => "memory allocation failed because the computed capacity exceeded the collection's maximum",
+            __TryReserveErrorKind::AllocError => "memory allocation failed because the memory allocator returned an error",
+        };
+        __exr_fmt_str::<()>(f, message);
+        Ok(())
+    }
+}
+
+impl Error for TryReserveError {
+    fn __err_mark(&self) {}
+}
 
 // `s[..4].try_into()` (スライス → 配列) の失敗
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
