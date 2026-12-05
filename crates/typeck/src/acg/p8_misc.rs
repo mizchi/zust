@@ -985,20 +985,9 @@ impl Cx<'_> {
 impl Cx<'_> {
     /// A const embeds the expression itself
     pub(crate) fn const_value(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
-        // (E0391: a constant whose value needs its own (`const A: i32 = B; const B: i32 = A;`))
-        thread_local! {
-            static EVALUATING: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        if EVALUATING.with(|v| v.borrow().contains(&ci)) {
-            return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", self.prog.consts[ci as usize].name));
-        }
-        EVALUATING.with(|v| v.borrow_mut().push(ci));
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
-        EVALUATING.with(|v| {
-            v.borrow_mut().pop();
-        });
         r
     }
 
@@ -1088,6 +1077,22 @@ impl Cx<'_> {
             let bound = decl.params.iter().zip(sol).filter_map(|(name, ty)| Some((name.clone(), ty?))).collect::<Vec<_>>();
             Some((self_ty, value_ty, bound))
         });
+        // Different instances of a generic associated constant can refer to each other without forming a cycle.
+        thread_local! {
+            static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty));
+        EVALUATING.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.contains(&key) {
+                return err(SP, format!("cycle detected when const-evaluating `{}` (E0391)", c.name));
+            }
+            if stack.len() >= 128 {
+                return err(SP, format!("reached the recursion limit while evaluating constant `{}`", c.name));
+            }
+            stack.push(key);
+            Ok(())
+        })?;
         let mut saved_params = None;
         let st = match inst {
             Some((ut, value_ty, mut bound)) => {
@@ -1138,6 +1143,9 @@ impl Cx<'_> {
         if let Some(ps) = saved_params {
             self.env.params = ps;
         }
+        EVALUATING.with(|stack| {
+            stack.borrow_mut().pop();
+        });
         if has_hole(prog, t) {
             return r;
         }

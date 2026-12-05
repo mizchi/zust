@@ -1,0 +1,1 @@
+0:1: in constant `Cycle::VALUE`: 5:1: cycle detected when const-evaluating `Cycle::VALUE` (E0391)
