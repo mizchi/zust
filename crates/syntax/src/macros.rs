@@ -3221,6 +3221,9 @@ fn expand_joined(
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
+    if origins.spans.is_none() && src.contains("column") {
+        origins.spans = Some(MacroSpans::new(edition));
+    }
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
     let mut first: HashMap<String, usize> = HashMap::default();
@@ -3389,6 +3392,19 @@ fn expand_joined(
                 _ => None,
             };
             if rules.is_none() && pm_bang.is_none() {
+                // A built-in column emitted by the macro template uses the
+                // original invocation site, before expansion made it wider.
+                if name == "column" && !colons(i) && close[i + 2] == i + 3
+                    && origins.spans.as_ref().is_some_and(|spans| spans.at(ident_start).context.expansion != 0)
+                {
+                    let original = origins.source_offset(ident_start);
+                    if let Some(prefix) = src.get(..original) {
+                        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                        reps.push((ident_start, toks[i + 3].2, format!("{column}u32"), Vec::new(), None));
+                        i += 4;
+                        continue;
+                    }
+                }
                 if name == "concat" && (!colons(i) || std_path(b, &toks, i)) {
                     eager_concat.push((close[i + 2], depth[i] + 1));
                 }
@@ -3607,6 +3623,7 @@ fn expand_joined(
         let again = pm_done || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(*name))
+                || origins.spans.is_some() && r.2.contains("column")
         });
         if (again || track_aliases) && !may_have_std_aliases {
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));
