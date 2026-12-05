@@ -2821,6 +2821,21 @@ impl Inf<'_> {
         let d = self.deref_expr(b);
         let r = self.find(d);
         let mut pre_i = None;
+        // A tuple of Bound values is also an index of collections such as IndexMap that implement Index themselves.
+        if let Some(&helper) = self.prog.index.get("__exr_slice_bound_pair")
+            && let Some(base @ Ty::Struct(_)) = self.resolve(d)
+        {
+            let key = self.prog.sigs[helper as usize].params[1];
+            if let Some((_, _, output)) = self.prog.index_method(base, key, "index")
+                && !self.prog.has_param(output) && self.only_bound_pair_index(base, key)
+            {
+                let i = self.expr(ix);
+                if self.infer_slice_bound_pair(i) {
+                    return self.known(output);
+                }
+                pre_i = Some(i);
+            }
+        }
         if let Some(Shape::Known(Ty::Struct(sid))) = self.shape[r as usize] {
             // (the program's impl for a prelude type that indexes by usize itself, `impl Index<K> for Vec<u32>`: only
             // for an index of the impl's key type, `self[1]` in it is the Vec's own; an `&Key` key's too)
@@ -2831,7 +2846,7 @@ impl Inf<'_> {
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
                     if !self.prog.has_param(*out) {
                         let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
-                        let i = self.expr(ix);
+                        let i = pre_i.unwrap_or_else(|| self.expr(ix));
                         // (a usize index of the prelude type's own: not unified with the impl's key)
                         let own_index = base_prelude && own_impl(id) && self.resolve(i).is_none_or(|it| Some(it) != pt);
                         if !own_index {
@@ -2892,6 +2907,30 @@ impl Inf<'_> {
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
+    }
+
+    fn only_bound_pair_index(&self, base: Ty, key: Ty) -> bool {
+        let prog = self.prog;
+        prog.fns_named("index").into_iter().flatten().all(|&id| {
+            let sig = &prog.sigs[id as usize];
+            if sig.impl_trait.as_deref() != Some("Index") {
+                return true;
+            }
+            let [Ty::Ref(_, receiver), other_key] = sig.params.as_slice() else { return true };
+            let mut substitutions = vec![None; sig.generics.len()];
+            if !prog.match_ty_exact(**receiver, base, &mut substitutions) {
+                return true;
+            }
+            let other_key = prog.partial_subst(*other_key, &substitutions);
+            if other_key == key {
+                return true;
+            }
+            let Ty::Struct(tuple) = other_key else { return !matches!(other_key, Ty::Param(_) | Ty::Assoc(_)) };
+            let def = &prog.structs[tuple as usize];
+            !(prog.structs[prog.base_of(tuple) as usize].name == "#tuple2"
+                && def.args.len() == 2
+                && def.args.iter().all(|&ty| matches!(ty, Ty::Param(_) | Ty::Assoc(_)) || matches!(ty, Ty::Struct(bound) if prog.is_std_bound(bound))))
+        })
     }
 
     fn infer_slice_bound_pair(&mut self, index: u32) -> bool {
