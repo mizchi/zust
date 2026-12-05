@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796501421004,
+  "lastUpdate": 1796501426211,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -184840,6 +184840,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 234.949,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "200060775e70bc0db888255ac2f5cf0d9662c3a8",
+          "message": "Keep imported variant lookup consistent across builds and patterns (#910)\n\n* Invalidate cached variant resolution when imports change\n\nKeep parenthesized loop bindings in value lookup while preserving parenthesized impl self types.\n\n* Parse iterator expressions when preserving for bindings\n\nLocate the loop body with the expression parser, preserve local operands in long conditions, and guard an incomplete parenthesized impl header.",
+          "timestamp": "2026-12-06T05:01:31+09:00",
+          "tree_id": "337e3bbe72f29df0f6d6a182c034585db02740e2",
+          "url": "https://github.com/mizchi/zust/commit/200060775e70bc0db888255ac2f5cf0d9662c3a8"
+        },
+        "date": 1796501425381,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.627,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.272,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.579,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.842,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.105,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.645,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 21.224,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 361.631,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 235.145,
             "unit": "MiB"
           }
         ]
