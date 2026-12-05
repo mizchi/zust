@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796509999947,
+  "lastUpdate": 1796510005319,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -301754,6 +301754,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0a46a4e6d39ad7ad2637580c4aa94d4a3f188f1e"
         },
         "date": 1796509500084,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa1e610f48eccb425ec06bfed63fa0113d9deacb",
+          "message": "Merge pull request #926 from mizchi/codex/generic-error-conversion\n\nInstantiate generic From conversions for the question-mark operator",
+          "timestamp": "2026-12-06T07:22:22+09:00",
+          "tree_id": "84490a7a89258394a207f624df9f33872f4f46e6",
+          "url": "https://github.com/mizchi/zust/commit/fa1e610f48eccb425ec06bfed63fa0113d9deacb"
+        },
+        "date": 1796510004572,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
