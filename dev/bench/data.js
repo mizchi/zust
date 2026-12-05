@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796433242108,
+  "lastUpdate": 1796433246818,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -290624,6 +290624,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9a7e763da5c6fa305f41d31d6c505e66a556df7e"
         },
         "date": 1796432715993,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 88.97,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2138,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.4,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1639,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.65,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5957,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a14d59d64f9a2a8b2b9091572a379ead9d9b49e7",
+          "message": "Collect iterators into boxed slices and strings (#870)\n\n* Collect iterators into boxed slices and strings\n\n* Select boxed collection impls only for boxed slice or string targets",
+          "timestamp": "2026-12-05T10:01:50+09:00",
+          "tree_id": "401ccc1fe8041a9700a2e7018a558356344e0cfb",
+          "url": "https://github.com/mizchi/zust/commit/a14d59d64f9a2a8b2b9091572a379ead9d9b49e7"
+        },
+        "date": 1796433246303,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
