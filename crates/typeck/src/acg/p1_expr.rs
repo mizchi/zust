@@ -1165,6 +1165,27 @@ impl Cx<'_> {
                 // (a copy out of an overloaded deref of a local (`let c = *sc;` with `sc: StepCursor<'c>`, `Target =
                 // Cursor<'c>`): what the target holds is what the local holds, not the borrow `deref(&sc)` takes of it
                 // (syn's `input.step(|cursor| { let mut cursor = *cursor; .. })`))
+                // (and a field copied out through an overloaded deref the field access makes (`unerased._object.error.inner`
+                // with `error: ManuallyDrop<Error>`, anyhow's context_chain_drop_rest): what the place's local holds)
+                if let Expr::Field(x, f, _) = strip_paren(e) {
+                    // (through the Boxes the place owns first: `b.p` with `b: Box<ManuallyDrop<E>>`)
+                    let mut xt = self.peek(x);
+                    while let Some(Ty::Box(i)) = xt {
+                        xt = Some(*i);
+                    }
+                    let via_deref = matches!(xt, Some(Ty::Struct(sid)) if self.prog.field(sid, f).is_none() && self.prog.method(sid, "deref").is_some());
+                    if via_deref && self.bk_ty(*t).0 {
+                        if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.owned_len_pub() == bp.proj.len()) {
+                            let refs = self.bk.locals[bp.local as usize].refs;
+                            if let Some(f) = self.bk.frames.last_mut() {
+                                f.truncate(k);
+                                if refs {
+                                    f.push(borrowck::Src::Local(bp.local));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Expr::Unary(op, x, _) = strip_paren(e) {
                     if op == "*" && matches!(self.peek(x), Some(Ty::Struct(_))) {
                         if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.proj.iter().all(|p| matches!(p, borrowck::Proj::Field(_)))) {
@@ -1370,7 +1391,10 @@ impl Cx<'_> {
             && matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
         {
             let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
-            if wb == gb && self.prog.is_prelude_rc(wb) {
+            // (and `NonNull<T>` → `NonNull<dyn Trait>`, one pointer the pair replaces: anyhow's `Ref::from_raw(NonNull::
+            // new_unchecked(addr_of!((*p)._object).cast_mut()))` for a `Ref<dyn StdError>`)
+            let nonnull = self.prog.structs[wb as usize].name == "NonNull" && self.prog.struct_item.get(wb as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+            if wb == gb && (self.prog.is_prelude_rc(wb) || nonnull) {
                 let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
                 match (wa, ga) {
                     (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
@@ -3148,6 +3172,40 @@ impl Cx<'_> {
 
     /// promote's value and its type, nothing emitted yet: None when it is not promoted (a part blocks it, the
     /// evaluator does not read it, or it has no bytes)
+    /// The generic fns a constant names with a turbofish (`object_drop::<E>` in a field of a struct literal, an
+    /// element of a tuple or an array): their instances here, by the path expression's address (promote_val)
+    fn promoted_fn_instances(&mut self, e: &Expr) -> Vec<(usize, u32)> {
+        let mut out = vec![];
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(x) = stack.pop() {
+            match strip_paren(x) {
+                Expr::Struct(_, fs, None) => stack.extend(fs.iter().map(|f| &f.1)),
+                Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter()),
+                Expr::Ref(false, y) | Expr::Cast(y, _) => stack.push(y),
+                p @ Expr::Path(None, path) if path.segs.last().is_some_and(|s| !s.args.is_empty()) => {
+                    let Some(id) = self.prog.fn_by_p(&crate::program::PPath::of(path), self.self_sid) else { continue };
+                    let sig0 = self.prog.sigs[id as usize].clone();
+                    if !sig0.is_generic() || !(sig0.has_body || sig0.is_extern) {
+                        continue;
+                    }
+                    let tf = &path.segs.last().unwrap().args[..];
+                    let Ok(sol) = self.turbofish_sol(&sig0, Some(tf)) else { continue };
+                    if sol.iter().any(|s| s.is_none_or(|t| self.prog.has_param(t))) {
+                        continue;
+                    }
+                    let ats: Vec<Ty> = sig0.params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
+                    if let Ok((target, sig)) = self.resolve_call(id, &ats, sol, None, SP) {
+                        if !sig.is_extern || !(sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
+                            out.push((p as *const Expr as usize, target));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -3167,7 +3225,11 @@ impl Cx<'_> {
             _ => None,
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
-        let dv = crate::ast_consteval::eval(self.prog, rexpr, t).ok()?;
+        let dv = if self.promote_fns.is_empty() {
+            crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
+        } else {
+            crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone()).ok()?
+        };
         // (what it points to is static data too: a string's bytes, the elements of a `&[..]` in it, the fns, statics
         // and vtables it names (Cx::data_addr_val))
         if dv.bytes.is_empty() {
@@ -3607,6 +3669,9 @@ impl Cx<'_> {
             }
         }
         let mark = (!m && is_promotable(self, rexpr)).then(|| self.lower_mark());
+        // (the instances of the generic fns it names by a turbofish, for the promoted data: `&Vtable { drop:
+        // object_drop::<E> }` in a generic fn, anyhow's ErrorVTable)
+        let promote_fns = if mark.is_some() { self.promoted_fn_instances(rexpr) } else { vec![] };
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
@@ -3616,7 +3681,10 @@ impl Cx<'_> {
         // than the one expected, a missing field, `&` where `&mut` is expected ..), and its value is written at the
         // type the lowering gave it. What was lowered is then forgotten (lower_rollback)
         if let Some(mark) = mark {
-            if let Some((dv, pt)) = self.promote_val(rexpr, Some(t)) {
+            self.promote_fns = promote_fns;
+            let promoted = self.promote_val(rexpr, Some(t));
+            self.promote_fns.clear();
+            if let Some((dv, pt)) = promoted {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
                 return Ok((Some(a), Ty::Ref(false, intern(pt))));

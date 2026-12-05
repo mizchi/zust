@@ -2730,6 +2730,8 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (where the receiver's sources start in the frame: recv_apart takes them out)
+        let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |f| f.len()));
         let mut p = if recv_is_place {
             self.place(recv)?
         } else {
@@ -3637,7 +3639,23 @@ impl Cx<'_> {
             self.peek_ret = self.peek(e).filter(|&t| !self.prog.has_param(t)).map(|t| (id, t));
         }
         let call_pos = if defer_unsafe { msp.start } else { SP };
+        // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
+        // the call, not in the result)
+        let apart_t0 = self.bk.call_temps.len();
+        let apart = self.bk_on()
+            && !via_deref
+            && !matches!(recv_ty, Ty::Ref(..))
+            && self.bk.frames.len() == recv_mark.0
+            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+            && self.recv_apart(id, recv_ty);
+        if apart {
+            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+            self.bk_call_temp_all(&srcs);
+        }
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
+        if apart {
+            self.bk_call_temps_end(apart_t0);
+        }
         self.peek_ret = peek0;
         // (the prelude's AsRef / AsMut / Borrow / BorrowMut are declared by name only, `fn as_ref(&self) -> &Self`: of a
         // placeholder whose bound writes the target, `L: AsRef<Target>`, the result is a `&Target`, as std's (either's
@@ -9882,6 +9900,55 @@ impl Cx<'_> {
             && plain(*bret)
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+}
+
+impl Cx<'_> {
+    /// A `self` taken by value whose regions the signature keeps apart from the result's: none of the lifetimes
+    /// its type names is one of the result's (or outlives one of them), and every type parameter both name is
+    /// given a type here (recv_ty) that holds no reference. What the receiver holds then cannot reach the result
+    /// (anyhow's `Mut::extend<'b>(self) -> Mut<'b, T>`, whose result is of a lifetime of its own)
+    pub(crate) fn recv_apart(&mut self, id: u32, recv_ty: Ty) -> bool {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if !sig.has_self || matches!(sig.params.first(), Some(Ty::Ref(..)) | None) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+            return false;
+        }
+        let Some(rs) = sig.regions.as_deref() else { return false };
+        let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
+        if rs.slots.len() != sig.params.len() + 1 {
+            return false;
+        }
+        // (only regions written by name or 'static: an elided or unknown one follows other rules)
+        let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
+        if !named(p0) || !named(ret) {
+            return false;
+        }
+        let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(a, b) in &rs.outlives {
+                if a < crate::types::R_STATIC && reach.contains(&b) && !reach.contains(&a) {
+                    reach.push(a);
+                    changed = true;
+                }
+            }
+        }
+        if p0.iter().any(|c| reach.contains(c)) {
+            return false;
+        }
+        let (pt, rt) = (sig.params[0], sig.ret);
+        let n = sig.generics.len().min(64);
+        let shared: Vec<u8> = (0..n as u8).filter(|&k| names_param(prog, pt, k, 0) && names_param(prog, rt, k, 0)).collect();
+        if shared.is_empty() {
+            return true;
+        }
+        let mut sol = vec![None; n];
+        if !prog.match_ty(pt, recv_ty, &mut sol) {
+            return false;
+        }
+        shared.iter().all(|&k| sol.get(k as usize).copied().flatten().is_some_and(|t| !prog.has_param(t) && !self.bk_ty(t).1))
     }
 }
 
