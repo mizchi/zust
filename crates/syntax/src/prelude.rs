@@ -1682,8 +1682,24 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
         loop {
             if let Some(t) = r.strip_prefix("//") {
                 r = t.split_once('\n').map_or("", |x| x.1).trim_start();
-            } else if let Some(t) = r.strip_prefix("/*") {
-                r = t.split_once("*/").map_or("", |x| x.1).trim_start();
+            } else if r.starts_with("/*") {
+                // (block comments nest: `/* a /* b */ c */`)
+                let (b, mut depth, mut k) = (r.as_bytes(), 0usize, 0);
+                while k + 1 < b.len() {
+                    if b[k] == b'/' && b[k + 1] == b'*' {
+                        depth += 1;
+                        k += 2;
+                    } else if b[k] == b'*' && b[k + 1] == b'/' {
+                        depth -= 1;
+                        k += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                r = if depth == 0 { r[k..].trim_start() } else { "" };
             } else {
                 return r.starts_with('<');
             }
