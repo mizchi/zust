@@ -12,7 +12,8 @@ Only deterministic numbers are logged (wall-clock times move by 10-30% between r
 - gen5000 (bench/gen.py, 5000 fns): instructions (of the zustc process; forked workers count the parent's work again) of
   a no-op build and `check` (each the least of 3 runs: one run moves by ~0.1%), a build after editing one function,
   counted by cachegrind; and the build cache size. The work directory is always ~/.cache/zust-kpi-track (whatever
-  checkout runs it), so paths do not change the counts.
+  checkout runs it), so paths do not change the counts; glibc's memcpy runs without `rep movsb` (ci_bench.VG_ENV), so
+  where memory lies does not either.
 - traits: bench/gen_traits.py 50 (generic traits with associated types, where-clauses, iterator chains, closures,
   dyn with bindings, operators): `check` (the least of 3) and a build after editing one function. gen5000 reaches
   little of trait solving and inference; this does.
@@ -34,7 +35,7 @@ import argparse, datetime, json, os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bench"))
-from ci_bench import ZUSTC, gen, instructions, run_measured  # noqa: E402
+from ci_bench import VG_ENV, ZUSTC, gen, instructions, run_measured  # noqa: E402
 
 LOG = os.path.join(ROOT, "bench/kpi_log.tsv")
 MD = os.path.join(ROOT, "bench/kpi_log.md")
@@ -154,7 +155,9 @@ def lsp_kpi():
     shutil.copy(za, real)
     try:
         with open(za + ".wrap", "w") as f:
-            f.write(f'#!/bin/sh\nexec valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file={out} {real} "$@"\n')
+            # (VG_ENV: as every other count, ci_bench.instructions)
+            tun = " ".join(f"{k}={v}" for k, v in VG_ENV.items())
+            f.write(f'#!/bin/sh\nexec env {tun} valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file={out} {real} "$@"\n')
         os.chmod(za + ".wrap", 0o755)
         os.replace(za + ".wrap", za)
         env = dict(os.environ, ZUST_LSP_ROOT=lsp_tree())

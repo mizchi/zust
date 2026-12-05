@@ -28,13 +28,20 @@ def run_measured(cmd, cwd=ROOT):
     return float(ms), int(kib) / 1024
 
 
+# (glibc's memcpy copies a large block with `rep movsb` or with a vector loop, by the block's size and where it lies;
+# cachegrind counts each byte `rep movsb` moves as an instruction. So where the heap and the stack happen to lie (the
+# environment's size, the binary's own layout) moved one zustc's count by up to ±0.3%, more than most changes cost.
+# Without `rep movsb` the same zustc counts within ±0.01% whatever the environment)
+VG_ENV = {"GLIBC_TUNABLES": "glibc.cpu.x86_rep_movsb_threshold=1000000000"}
+
+
 def instructions(cmd, cwd=ROOT, env=None):
     """The instruction count (millions) counted with valgrind (cachegrind, no cache simulation) of the command's own
     process. Child processes are not counted: the linker (exec'd, so not traced), and the workers a parallel build
     forks, which valgrind does trace and reports each before the command's own count"""
     p = subprocess.Popen(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", *cmd],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
-                         env=None if env is None else {**os.environ, **env})
+                         env={**os.environ, **VG_ENV, **(env or {})})
     _, err = p.communicate()
     # (valgrind exits with the program's status: a count of a failed build or check is not a measurement)
     if p.returncode != 0:
