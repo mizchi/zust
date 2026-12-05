@@ -5262,6 +5262,30 @@ impl Inf<'_> {
             let referent = self.known(Ty::Ref(name == "as_mut", e));
             return self.option_of(referent);
         }
+        if matches!(name, "as_ref_unchecked" | "as_mut_unchecked" | "with_addr" | "map_addr")
+            && let Some(ty @ Ty::Ptr(m, e)) = self.resolve(rv)
+        {
+            match (name, avs.as_slice()) {
+                ("as_ref_unchecked", []) => return self.known(Ty::Ref(false, e)),
+                ("as_mut_unchecked", []) if m => return self.known(Ty::Ref(true, e)),
+                ("with_addr", [arg]) => {
+                    let word = self.known(Ty::Usize);
+                    self.unify(*arg, word);
+                    return self.known(ty);
+                }
+                ("map_addr", [arg]) => {
+                    if let Some((params, ret)) = self.callable(*arg, 1) {
+                        let word = self.known(Ty::Usize);
+                        if let [param] = params.as_slice() {
+                            self.unify(*param, word);
+                            self.unify(ret, word);
+                        }
+                    }
+                    return self.known(ty);
+                }
+                _ => {}
+            }
+        }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {
                 // (the count is a usize (an isize for the offsets): `p.add(2 * V::BYTES)`'s literal is one)
