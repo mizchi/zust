@@ -7923,7 +7923,21 @@ fn rename_module_collisions_pass(
                         d -= 1;
                     }
                 }
-                q >= 1 && is_sym(q, b'(') && matches!(tok(q - 1), b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" | b"for")
+                if q == 0 || !is_sym(q, b'(') { return false; }
+                match tok(q - 1) {
+                    b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" => true,
+                    // The self type of an impl can be parenthesized. In a loop, the same
+                    // spelling starts a binding pattern and must follow value lookup.
+                    b"for" => {
+                        let mut depth = 1;
+                        let end = (q + 1..toks.len()).find(|&i| {
+                            depth += i32::from(is_sym(i, b'(')) - i32::from(is_sym(i, b')'));
+                            depth == 0
+                        });
+                        end.is_none_or(|i| i + 1 == toks.len() || !is_id(i + 1, b"in") && !is_sym(i + 1, b'|'))
+                    }
+                    _ => false,
+                }
             };
             //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
             //  are `T: ..`)
