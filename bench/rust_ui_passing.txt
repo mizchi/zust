@@ -4246,6 +4246,7 @@ check-pass	inline-const/expr-with-block.rs
 compile-fail	inline-const/in-pat-recovery.rs
 check-pass	inline-const/instance-doesnt-depend-on-type.rs
 check-pass	inline-const/interpolated.rs
+check-pass	inline-const/macro-with-const.rs
 compile-fail	inline-const/promotion.rs
 compile-fail	inline-const/referencing-local-variables.rs
 compile-fail	inline-const/reject-const-block-pat-pre-expansion.rs
