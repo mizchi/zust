@@ -41,6 +41,10 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+
+sys.path.insert(0, os.path.dirname(HERE))
+from test import zago_outcomes
+
 LIST = os.path.join(HERE, "crates.tsv")
 LOCK = os.path.join(HERE, "Cargo.lock")
 RESULTS = os.path.join(HERE, "results.json")
@@ -331,14 +335,16 @@ def parse_zago(err, by_lib, dirs):
     return errs, unchecked, fatal
 
 
-def compare_tests(cargo_out, zago_out):
-    """cargo's and zago's `test x ... ok` lines, as multisets of (name, result): two targets may each have a
-    `tests::smoke`, and neither may hide the other. (cargo's counts, same, differ: cargo's results zago does not
-    give, and zago's that cargo does not)"""
-    pat = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
-    c, z = collections.Counter(pat.findall(cargo_out)), collections.Counter(pat.findall(zago_out))
+def compare_tests(cargo_out, zago_out, zago_err="", listed=""):
+    """Compare test names and outcomes as multisets, including names repeated in separate targets."""
+    pattern = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", re.M)
+    c = collections.Counter(pattern.findall(cargo_out))
+    if "Summary [" in zago_err:
+        z = collections.Counter((name, status) for (_, name), status in zago_outcomes(zago_err, listed).items())
+    else:
+        z = collections.Counter(pattern.findall(zago_out))
     same = sum((c & z).values())
-    counts = {s: sum(n for (_, v), n in c.items() if v == s) for s in ("ok", "FAILED", "ignored")}
+    counts = {status: sum(n for (_, outcome), n in c.items() if outcome == status) for status in ("ok", "FAILED", "ignored")}
     return counts, same, sum((c - z).values()) + sum((z - c).values())
 
 
@@ -361,15 +367,23 @@ def run_tests(r, src_dir, work, jobs):
         if "[workspace]" not in toml:
             open(os.path.join(d, "Cargo.toml"), "a").write("\n[workspace]\n")
         args = ["test", "--no-fail-fast", "-j", str(jobs), "--lib", "--bins", "--tests", *feature_flags(r["features"])]
-        code, cout, cerr, _ = sh(["cargo", *args], cwd=d, env={"CARGO_TARGET_DIR": os.path.join(d, "target-cargo")})
+        cargo_env = {"CARGO_TERM_COLOR": "never", "CARGO_TARGET_DIR": os.path.join(d, "target-cargo")}
+        code, cout, cerr, _ = sh(["cargo", *args], cwd=d, env=cargo_env)
         if code is None or "test result" not in cout:
             return {"tests": "cargo-fails", "tests_note": (cerr.strip().splitlines() or [""])[-1][:200]}
-        code, zout, zerr, _ = sh([ZAGO, *args], cwd=d, env={"CARGO_TARGET_DIR": os.path.join(d, "target-zago")})
-        counts, same, differ = compare_tests(cout, zout)
+        zago_env = {"CARGO_TERM_COLOR": "never", "CARGO_TARGET_DIR": os.path.join(d, "target-zago")}
+        code, zout, zerr, _ = sh([ZAGO, *args], cwd=d, env=zago_env)
+        has_summary = "Summary [" in zerr
+        listed = ""
+        if has_summary and re.search(r"^\s*Summary \[[^\n]*\] [^\n]*, [1-9]\d* skipped\b", zerr, re.M):
+            list_code, listed, list_err, _ = sh([ZAGO, *args, "--", "--list"], cwd=d, env=zago_env)
+            if list_code != 0:
+                code, zerr = None, list_err
+        counts, same, differ = compare_tests(cout, zout, zerr, listed)
         total = sum(counts.values())
         if total == 0:
             return {"tests": "none"}
-        if code is None or "test result" not in zout:
+        if code is None or not (has_summary or "test result" in zout):
             first = next((l for l in zerr.splitlines() if l.startswith("error")), (zerr.strip().splitlines() or [""])[-1])
             return {"tests": "zago-fails", "tests_total": total, "tests_note": short(first, [src_dir])[:300]}
         return {"tests": "match" if differ == 0 else "differ", "tests_total": total, "tests_same": same}
