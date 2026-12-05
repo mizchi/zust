@@ -835,6 +835,7 @@ compile-fail	binop/binop-mul-i32-f32.rs
 run-pass	binop/binop-mutate-lhs-in-rhs.rs
 run-pass	binop/binop-subtyping-lifetimes.rs
 compile-fail	binop/binop-typeck.rs
+run-pass	binop/binops-issue-22743.rs
 run-pass	binop/binops.rs
 compile-fail	binop/borrow-suggestion-109352-2.rs
 compile-fail	binop/box-arithmetic-14915.rs
