@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796509988953,
+  "lastUpdate": 1796509994789,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -185752,6 +185752,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 235.297,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa1e610f48eccb425ec06bfed63fa0113d9deacb",
+          "message": "Merge pull request #926 from mizchi/codex/generic-error-conversion\n\nInstantiate generic From conversions for the question-mark operator",
+          "timestamp": "2026-12-06T07:22:22+09:00",
+          "tree_id": "84490a7a89258394a207f624df9f33872f4f46e6",
+          "url": "https://github.com/mizchi/zust/commit/fa1e610f48eccb425ec06bfed63fa0113d9deacb"
+        },
+        "date": 1796509994035,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.828,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.3,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.479,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 28.464,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.228,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.573,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 19.642,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 350.857,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 235.641,
             "unit": "MiB"
           }
         ]
