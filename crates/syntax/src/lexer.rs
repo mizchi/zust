@@ -7427,16 +7427,20 @@ fn rename_module_collisions_pass(
     let local_tok;
     {
         // (and the names of std items under another name: `let release = 1;` beside `use std::mem::drop as release;`
-        // is the local)
+        // is the local; and of a block's value of the scope under another name, `use value as imported;` beside
+        // `let imported = 3;`)
         let std_path = |nn: &[u8]| {
             let nn = nn.strip_prefix(b"::").unwrap_or(nn);
             [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p))
         };
+        // (an item's own name, not a variant's path: the names here are read file-wide, and `selected` of one fn's
+        // `use E::A as selected;` is a record variant's pattern in another's)
+        let renamed_import = |local: &[u8], nn: &[u8]| !nn.windows(2).any(|w| w == b"::") && bare_name(local) != nn;
         let renamed_names: Vec<&[u8]> = renamed
             .iter()
             .map(|r| r.1.as_slice())
             .chain(imports.iter().filter(|i| std_path(&i.2)).map(|i| bare_name(&i.1)))
-            .chain(block_imports.iter().filter(|i| std_path(&i.3)).map(|i| bare_name(&i.2)))
+            .chain(block_imports.iter().filter(|i| std_path(&i.3) || i.5 & NS_TYPE == 0 && renamed_import(&i.2, &i.3)).map(|i| bare_name(&i.2)))
             .collect();
         local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false);
     }

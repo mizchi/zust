@@ -34,7 +34,19 @@ mod m {
         }
     }
 }
+// (a local of the alias's name or of the item's shadows them: `let imported` is that local, not `value`)
+fn value() -> u8 {
+    1
+}
+fn shadowed() -> u8 {
+    use value as imported;
+    let before = imported();
+    let value = 2u8;
+    let imported = 3u8;
+    before * 100 + value + imported
+}
 fn main() {
+    println!("{}", shadowed());
     println!("{} {}", show(Kind::A), show(Kind::B));
     println!("{} {}", m::show(m::Kind::A), m::show(m::Kind::B));
     println!("{} {}", m::S(m::Kind::A).show(), m::S(m::Kind::B).show());

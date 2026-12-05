@@ -18,7 +18,12 @@ impl<V: VecU8> W<V> {
         std::mem::take(self.vec.as_mut())
     }
 }
+// (the receiver's own type parameter's bound: at A = B = Vec<u8>, `b.as_ref()` is B's slice)
+fn measure<A: VecU8, B: AsRef<[u8]>>(a: A, b: B) -> (usize, usize) {
+    (a.as_ref().len(), std::mem::size_of_val(b.as_ref()))
+}
 fn main() {
+    println!("{:?}", measure(vec![0u8], vec![1u8, 2, 3]));
     let mut w = W::new(vec![1u8, 2]);
     w.push(3);
     println!("{} {:?}", w.n, w.vec);
