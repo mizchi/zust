@@ -3499,8 +3499,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     && !(name.as_deref() == Some("deref") && need.contains("Deref"))
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
-                    // (and its `source`, std's default of None, where the program calls or defines one)
-                    && !(name.as_deref() == Some("source") && need.contains("Error") && need.contains("source"))
+                    // (Error methods where the program calls or defines them)
+                    && !name.as_deref().is_some_and(|n| matches!(n, "source" | "description") && need.contains("Error") && need.contains(n))
                 {
                     continue;
                 }

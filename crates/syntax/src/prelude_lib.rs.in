@@ -17168,6 +17168,9 @@ pub trait Rem {
 // std::error::Error (`Box<dyn Error>` is a trait object of it, as std's)
 pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
+    fn description(&self) -> &str {
+        "description() is deprecated; use Display"
+    }
     /// (the lower-level error, none unless the impl says: std's default)
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         None
