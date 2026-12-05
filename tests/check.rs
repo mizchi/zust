@@ -6395,3 +6395,36 @@ fn main() {}
     let errors = check(valid);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn associated_type_needs_bounds_of_where_only_parameter() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Marker {}
+impl Marker for u8 {}
+
+trait Driver { type Value; }
+struct Adapter<I>(I);
+
+impl<I, T> Driver for Adapter<I>
+where
+    I: Iterator<Item = T>,
+    T: Marker,
+{
+    type Value = u32;
+}
+
+"#;
+    let valid = format!("{src}\nfn read<D: Driver>(_: D, x: D::Value) -> D::Value {{ x }}\n\
+        fn main() {{ assert_eq!(read(Adapter(vec![1u8].into_iter()), 7), 7); }}");
+    let errors = check(&valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for ty in ["()", "std::vec::IntoIter<u16>"] {
+        let invalid = format!("{src}\nfn read(x: <Adapter<{ty}> as Driver>::Value) -> u32 {{ x }}\n\
+            fn main() {{ let _ = read(7); }}");
+        let errors = check(&invalid);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].msg.contains("cannot find associated type `Value`"), "{errors:?}");
+    }
+}

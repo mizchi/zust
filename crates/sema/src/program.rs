@@ -10957,7 +10957,10 @@ impl Program {
             return None;
         }
         let v = self.partial_subst(a.value, sol);
-        (!self.has_param(v)).then_some(v)
+        if self.has_param(v) || !self.tdb.open_assoc_bounds_hold(self, a, sol) {
+            return None;
+        }
+        Some(v)
     }
 
     /// assoc_of0's step for assoc_param_fn_bounds: the parameters a matched impl's self type left open, from what
