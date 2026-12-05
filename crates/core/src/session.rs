@@ -69,8 +69,8 @@ pub struct Analysis {
     /// First-line character offsets of the user items in the original source.
     item_cols: Vec<u32>,
     pub prog: Program,
-    /// Bare variant names whose resolution depends on an import, and their resolved owner.
-    imported_variant_owners: FxMap<String, String>,
+    /// Bare variants whose resolution depends on an import, keyed by their resolved enum and layout.
+    imported_variant_keys: FxMap<String, Key>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
     /// Each group's part of a cache key (Session::group_key), once per analysis: of the keys that keep every fn and of
@@ -88,6 +88,8 @@ pub struct Analysis {
     pub inl: acg::Inline,
     /// 機械語にするバックエンド (None なら minclif)
     pub cl: Option<Backend>,
+    /// The backend and target salt shared by all function cache keys in this analysis.
+    backend_id: u8,
     /// prelude の先頭の行 (結合したソースの行)
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
@@ -832,8 +834,10 @@ pub struct Options {
     pub backend: Option<Backend>,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
+    /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
+    pub target: crate::target::Target,
     /// wasm32-unknown-unknown: writes the module instead of an ELF object, and does not link (zust_wasm::write_module;
-    /// `backend` is then zust_wasm::compile)
+    /// `backend` is then zust_wasm::compile). Session::new makes `target` wasm32 when this is set
     pub module_writer: Option<ModuleWriter>,
     /// The edition (`--edition`, 2021 by default). Only what differs between 2015 and later reads it: the crate root's
     /// own `extern crate std` holds the name `std` in 2015 alone
@@ -849,19 +853,20 @@ pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, time: false, backend: None, features: vec![], module_writer: None, edition: 2021, cfgs: vec![], test: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
     }
 }
 
 impl Options {
-    /// キャッシュのキーに入れるバックエンドの印 (Cranelift なら 1)
+    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
+    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
         }
-        self.backend.is_some() as u8
+        self.backend.is_some() as u8 | self.target.id() << 2
     }
 
     /// cfg の述語の設定 (features は与えたもの)
@@ -875,7 +880,7 @@ impl Options {
             features: features.to_vec(),
             debug_assertions: !self.opt,
             test_harness: self.test,
-            wasm: self.module_writer.is_some(),
+            target: self.target,
             cfgs: self.cfgs.iter().chain(cfgs).cloned().chain(self.test.then(|| ("test".to_string(), None))).collect(),
             env: env.to_vec(),
             edition: self.edition,
@@ -1072,7 +1077,12 @@ struct ProgKeep {
 }
 
 impl Session {
-    pub fn new(opts: Options) -> Session {
+    pub fn new(mut opts: Options) -> Session {
+        // (a module writer writes a wasm module, the only one there is: its target is wasm32 whatever `target` says, so
+        // that cfg and the cache keys are wasm's for a caller that sets the writer alone)
+        if opts.module_writer.is_some() {
+            opts.target = crate::target::Target::Wasm32;
+        }
         Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
@@ -2057,7 +2067,7 @@ impl Session {
         let mut feats: Option<Vec<String>> = None;
         let loop_hints = src.contains("rustc_unroll");
         let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
-        if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.wasm) {
+        if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
         for (i, it) in items[..user_src].iter().enumerate() {
@@ -2067,18 +2077,18 @@ impl Session {
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
-                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.wasm, &mut feats, None)) {
+                if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.target.is_wasm(), &mut feats, None)) {
                     return Err(e);
                 }
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
-                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_unroll")))
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_unroll")))
             {
                 return Err(e);
             }
             if !ext && splat && head.contains("rustc_splat") && sums[i].fns.iter().any(|(_, sig)| sig.has_body)
                 && let Some(end) = fn_parameters_end(head)
-                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.wasm, &mut feats, Some((src0, it, "rustc_splat")))
+                && let Some(message) = gated_attr(&src, it.start, it.start + end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_splat")))
             {
                 return Err(message);
             }
@@ -3714,7 +3724,7 @@ impl Session {
             self.refs_memo = Some((fp, used));
         }
         tm.lap("refs", String::new());
-        let mut imported_variant_owners = FxMap::default();
+        let mut imported_variant_keys = FxMap::default();
         if !prog.use_leaves.is_empty() {
             for name in prog.variant_names.keys() {
                 if matches!(name.as_str(), "Some" | "None" | "Ok" | "Err") { continue; }
@@ -3723,12 +3733,16 @@ impl Session {
                 {
                     continue;
                 }
-                if let Some((id, _)) = prog.variant_by_name(name) {
-                    imported_variant_owners.insert(name.clone(), prog.structs[id as usize].name.clone());
+                if let Some((id, vi)) = prog.variant_by_name(name) {
+                    let en = &prog.structs[id as usize];
+                    let mut h = KeyHasher::new();
+                    h.add(&en.deep);
+                    h.add(&en.variants[vi].discr);
+                    imported_variant_keys.insert(name.clone(), h.finish());
                 }
             }
         }
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_owners, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -11885,13 +11899,30 @@ impl Session {
         let op_assign_mask = || (a.prog.op_assign_imports != 0
             && a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("_assign")))
             .then_some(a.prog.op_assign_imports);
-        let hash_variant_imports = |ii: usize, h: &mut KeyHasher| {
-            if ii >= pf || a.imported_variant_owners.is_empty() { return; }
-            for &(start, end) in &a.items[ii].idents {
-                let name = &a.src[start as usize..end as usize];
-                if let Some(owner) = a.imported_variant_owners.get(name) {
+        let hash_variant_imports = |id: usize, h: &mut KeyHasher| {
+            let item = a.prog.item_of[id].unwrap() as usize;
+            if item >= pf || a.imported_variant_keys.is_empty() { return; }
+            let idents = |item: usize| a.items[item].idents.iter()
+                .map(|&(start, end)| &a.src[start as usize..end as usize]);
+            let mut add_variant = |name: &str| {
+                if let Some(key) = a.imported_variant_keys.get(name) {
                     h.add(&name);
-                    h.add(owner);
+                    h.add(key);
+                }
+            };
+            idents(item).for_each(&mut add_variant);
+            // Fold in variants used by constant initializers, including chains of constants.
+            let mut pending = a.crefs[id].clone();
+            let mut seen = FxSet::default();
+            while let Some(c) = pending.pop() {
+                let item = a.prog.consts[c as usize].item as usize;
+                if item >= pf || !seen.insert(c) { continue; }
+                for name in idents(item) {
+                    add_variant(name);
+                    pending.extend(a.prog.const_index.get(name).copied());
+                    if let Some(cs) = a.prog.const_by_last.get(name) {
+                        pending.extend_from_slice(cs);
+                    }
                 }
             }
         };
@@ -11908,9 +11939,9 @@ impl Session {
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
             if ii < pf && a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
-            h.add(&(self.opts.backend_id()));
+            h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
-            hash_variant_imports(ii, &mut h);
+            hash_variant_imports(id, &mut h);
             h.add(&a.sig_key(id as u32));
             let uk = {
                 let mut uh = KeyHasher::new();
@@ -11987,7 +12018,7 @@ impl Session {
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
             h.add(&lint);
-            h.add(&(self.opts.backend_id()));
+            h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
             if let Some(m) = fmt_mask() {
@@ -12008,9 +12039,9 @@ impl Session {
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
         if a.macro_spans_key != 0 { h.add(&a.macro_spans_key); }
-        h.add(&(self.opts.backend_id()));
+        h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
-        hash_variant_imports(ii, &mut h);
+        hash_variant_imports(id, &mut h);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
         // item: a `use` changed elsewhere changes it, with the body the same)
         if let Some(vis) = a.prog.traits_at_item(ii as u32) {
@@ -12038,16 +12069,16 @@ impl Session {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
-                    hash_variant_imports(ri as usize, h);
+                    hash_variant_imports(r as usize, h);
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_owners.is_empty() {
+                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                hash_variant_imports(ri2 as usize, h);
+                                hash_variant_imports(r2 as usize, h);
                                 if let Some(vis) = a.prog.traits_at_item(ri2) {
                                     h.add(&vis.join(","));
                                 }

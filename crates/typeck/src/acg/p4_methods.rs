@@ -752,8 +752,18 @@ impl Cx<'_> {
             }
             "as_ptr" | "as_mut_ptr" => {
                 let (base, _, elem) = self.indexable(&*mc_recv)?;
+                // An empty boxed slice can have no allocation. The pointer
+                // exposed by the slice is still non-null and aligned.
+                let data = if matches!(rt, Ty::Ref(_, Ty::Slice(_))) {
+                    let alignment = self.prog.size_align(elem).1;
+                    let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
+                    let null = self.b.ins().icmp_imm_u(IntCC::Equal, base, 0);
+                    self.b.ins().select(null, dangling, base)
+                } else {
+                    base
+                };
                 Ok(Some((
-                    Some(base),
+                    Some(data),
                     Ty::Ptr(name == "as_mut_ptr", intern(elem)),
                 )))
             }
@@ -1073,8 +1083,9 @@ impl Cx<'_> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
-        let mutable = mc_name == "as_mut";
-        if mc_name == "as_ref" || mutable && matches!(pt, Ty::Ptr(true, _)) {
+        let mutable = matches!(mc_name.as_str(), "as_mut" | "as_mut_unchecked");
+        let unchecked = matches!(mc_name.as_str(), "as_ref_unchecked" | "as_mut_unchecked");
+        if matches!(mc_name.as_str(), "as_ref" | "as_ref_unchecked") || mutable && matches!(pt, Ty::Ptr(true, _)) {
             let lifetimes = mc_tf.iter().filter(|arg| matches!(arg, GArg::Lifetime(_))).count();
             let extra = mc_tf.len() - lifetimes;
             if extra > 0 {
@@ -1089,10 +1100,13 @@ impl Cx<'_> {
             }
             self.check_unsafe_op(mc_name, span.at)?;
             let Some(value) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
+            let referent = Ty::Ref(mutable, intern(elem));
+            if unchecked {
+                return Ok(Some((Some(value), referent)));
+            }
             // Only the data pointer determines nullness of a pointer to a DST.
             let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
-            let referent = Ty::Ref(mutable, intern(elem));
             return self.option_if(value, referent, null).map(Some);
         }
         // (E0133: the pointer methods that are `unsafe fn` in std; the wrapping_* ones, is_null and cast are safe)
@@ -1246,7 +1260,37 @@ impl Cx<'_> {
                 }
             }
             // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
-            "addr" if args.is_empty() => (Some(p), Ty::Usize),
+            "addr" if args.is_empty() => {
+                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                (Some(address), Ty::Usize)
+            }
+            "with_addr" | "map_addr" => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [arg] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                // A wide pointer keeps its original metadata when its data address changes.
+                let metadata = pt.is_fat().then(|| self.b.ins().load(PTR, mf(), p, 8));
+                let (address, ty) = if name == "with_addr" {
+                    self.expr(arg, Some(Ty::Usize))?
+                } else {
+                    let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                    let Some(&id) = self.prog.index.get("__exr_ptr_map_addr") else {
+                        return err(span.at, "pointer address mapping helper is missing");
+                    };
+                    self.call_fn(id, Some((address, Ty::Usize)), &[*arg], None, Some(Ty::Usize), span.at)?
+                };
+                let Some(address) = address else { return Ok(Some((None, Ty::Never))) };
+                self.same(span.at, ty, Ty::Usize)?;
+                let result = if let Some(metadata) = metadata {
+                    self.make_fat_v(address, metadata)
+                } else {
+                    address
+                };
+                (Some(result), pt)
+            }
             "is_aligned" if args.is_empty() => {
                 let (_, al) = self.prog.size_align(elem);
                 let mask = self.b.ins().iconst(PTR, al.max(1) as i64 - 1);

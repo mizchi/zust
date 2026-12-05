@@ -5599,7 +5599,10 @@ impl Program {
                     None => (p, ""),
                 };
                 let name = name.rsplit("::").next().unwrap_or(name);
-                name == tr && self.dyn_bindings_ok(name, args)
+                // (and the supertraits of a trait written in it: `&dyn Error` is Display, as tokio's
+                // `display_eq(inner, ..)` of an `io::Error`'s `get_ref()` needs)
+                (name == tr && self.dyn_bindings_ok(name, args))
+                    || (name != tr && !tr.contains('<') && !matches!(name, "Send" | "Sync" | "Unpin") && self.traits.contains_key(name) && self.bound_implies(name, &[tr], false, 0))
             }) || (!self.dyn_impls.is_empty() && {
                 // (the program's impl for objects of its trait, `impl WasmClosure for dyn Fn() -> R`)
                 let first = d.split('+').next().unwrap_or(d).trim();
@@ -7399,15 +7402,6 @@ impl Program {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
                 }
-            }
-            // `Box<dyn Error>`: the prelude's __DynError (holds the Display and Debug strings). Also `+ Send + Sync`: it
-            // holds two Strings, Send and Sync whatever the error was
-            TySyn::App(n, args)
-                if n == "Box"
-                    && matches!(args.as_slice(), [TySyn::Dyn(d)] if crate::types::dyn_autos(d).0 == "Error")
-                    && self.struct_index.contains_key("__DynError") =>
-            {
-                Ty::Struct(self.struct_index["__DynError"])
             }
             // `Cow<'a, [T]>` is the prelude's `Cow<T>` (a borrowed slice or a Vec), `Cow<'a, str>` is `__CowStr`
             TySyn::App(n, args) if n == "Cow" && args.len() == 1 && matches!(args[0], TySyn::Slice(_) | TySyn::Str) => {
@@ -11151,6 +11145,24 @@ impl Program {
         let base = self.base_of(sid);
         self.structs[base as usize].name == "__FutReady"
             && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
+    /// `<t as Future>::Output`, when `t.await` polls t (`__exr_await`): t is a type with a Future impl, other than
+    /// std's Ready (which `.await` takes apart itself). An async fn's or block's result is its value, not a future
+    /// (see `async` in docs/language.md), so this is a future the program implements or gets (`poll_fn`, a
+    /// hand-written `impl Future`)
+    pub fn future_output(&self, t: Ty) -> Option<Ty> {
+        // (`(&mut fut).await`: std's `impl Future for &mut F` polls F (`__exr_await_mut`))
+        if let Ty::Ref(true, inner) = t {
+            return self.future_output(*inner).filter(|_| self.index.contains_key("__exr_await_mut"));
+        }
+        if !matches!(t, Ty::Struct(_)) || !self.index.contains_key("__exr_await") || !self.traits.contains_key("Future") {
+            return None;
+        }
+        if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
+            return None;
+        }
+        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
     }
 
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its

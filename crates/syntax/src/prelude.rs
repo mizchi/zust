@@ -1682,8 +1682,24 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
         loop {
             if let Some(t) = r.strip_prefix("//") {
                 r = t.split_once('\n').map_or("", |x| x.1).trim_start();
-            } else if let Some(t) = r.strip_prefix("/*") {
-                r = t.split_once("*/").map_or("", |x| x.1).trim_start();
+            } else if r.starts_with("/*") {
+                // (block comments nest: `/* a /* b */ c */`)
+                let (b, mut depth, mut k) = (r.as_bytes(), 0usize, 0);
+                while k + 1 < b.len() {
+                    if b[k] == b'/' && b[k + 1] == b'*' {
+                        depth += 1;
+                        k += 2;
+                    } else if b[k] == b'*' && b[k + 1] == b'/' {
+                        depth -= 1;
+                        k += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                r = if depth == 0 { r[k..].trim_start() } else { "" };
             } else {
                 return r.starts_with('<');
             }
@@ -2123,7 +2139,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_ptr_eq");
     }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
-    for (name, helper) in [("cast_mut", "__exr_ptr_cast_mut"), ("cast_const", "__exr_ptr_cast_const")] {
+    for (name, helper) in [
+        ("cast_mut", "__exr_ptr_cast_mut"),
+        ("cast_const", "__exr_ptr_cast_const"),
+        ("map_addr", "__exr_ptr_map_addr"),
+    ] {
         if need.contains(name) {
             need.insert(helper);
         }
@@ -2833,6 +2853,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
     }
+    // (`fut.await` of a future the program implements or gets: `__exr_await` polls it (Program::future_output))
+    if need.contains("Future") && sc.has("await") {
+        need.extend(["__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin"]);
+    }
     // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
     let mut range_len = false;
     if need.contains("len") && sc.has(".len()") {
@@ -3030,7 +3054,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // `Box<dyn Error>` and `impl Error for E {}`, `fn main() -> Result<..>`
     if sc.has("dyn Error") || sc.has("error::Error") || sc.has("Error for") {
-        need.extend(["__DynError", "__exr_dyn_error", "__err_mark", "String", "format", "Display", "Debug"]);
+        need.extend(["__StrError", "__exr_box", "__exr_str_error", "__err_mark", "String", "format", "Display", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
     if sc.has("fn main() -> Result") {
@@ -4084,4 +4108,22 @@ fn the_stdin_buffer_is_selected_only_for_stdin() {
     let source = "use std::io::{self, Read}; fn main() { let _ = io::stdin().read(&mut [0u8; 8]); }";
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("struct __ExrStdinBuffer"));
+}
+
+#[cfg(test)]
+mod borrow_gate_tests {
+    use super::*;
+
+    #[test]
+    fn borrow_impl_skips_nested_block_comments() {
+        // (the gate reads past a whole nested comment, not to its first `*/`)
+        for (src, want) in [
+            ("struct K; impl Borrow /* a /* b */ c */ <u8> for K {}", true),
+            ("struct K; impl Borrow /* a /* b */ <c */ for K {}", false),
+        ] {
+            let mut memo = Default::default();
+            let mut sc = PreludeScan::new(src, &[], &mut memo);
+            assert_eq!(borrow_impl(&mut sc, src), want, "{src}");
+        }
+    }
 }

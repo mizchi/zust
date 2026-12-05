@@ -102,6 +102,17 @@ fn ready() -> bool {
     true
 }
 
+/// A caller that sets the wasm writer and backend alone (not `target`) still evaluates cfg as wasm32, as before
+/// targets were explicit: Session::new takes the target from the writer
+#[test]
+fn wasm_writer_alone_selects_the_wasm_target() {
+    let o = zustc::Options { backend: Some(zustc::wasm_backend::compile), module_writer: Some(zustc::wasm_backend::write_module), ..zustc::Options::default() };
+    assert_eq!(o.target, zustc::target::Target::X86_64Linux);
+    let s = zustc::Session::new(o);
+    assert!(s.opts.target.is_wasm());
+    assert!(s.opts.cfg_with(&[]).target.is_wasm());
+}
+
 #[test]
 fn wasm_process_abort_terminates_without_running_drops() {
     if !ready() {

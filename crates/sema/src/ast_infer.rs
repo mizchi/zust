@@ -2386,6 +2386,8 @@ impl Inf<'_> {
                         Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
                             self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
                         }
+                        // (a future the program implements or gets, polled where it stands: its Output)
+                        Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
                         _ => v,
                     }
                 } else {
@@ -3427,6 +3429,10 @@ impl Inf<'_> {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 return self.with(Shape::Bx(avs[0]));
+            }
+            // (`Box::pin(fut)`: the value itself, as the code generator takes it)
+            if callee.is_none() && n == 2 && p.segs[1].name == "pin" && p.segs[0].name == "Box" && avs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
+                return avs[0];
             }
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
@@ -4503,10 +4509,12 @@ impl Inf<'_> {
             }
         }
         let mut dt = self.resolve(rv);
-        while let Some(Ty::Ref(_, i)) = dt {
+        // (through references, and a box of an object: `e.to_string()` of a `Box<dyn Error>`)
+        while let Some(Ty::Ref(_, i) | Ty::Box(i @ Ty::Dyn(_))) = dt {
             dt = Some(*i);
         }
         if let Some(Ty::Dyn(tr)) = dt {
+            let no_args = avs.is_empty();
             // (the trait's method, else one of `impl dyn Tr { .. }` / `impl X for dyn Tr`: `__dyn_Tr::m`. A generic
             // trait's by its name, its arguments written after it: `dyn FnLike<isize, isize>`)
             let obj = crate::types::dyn_autos(tr).0;
@@ -4627,6 +4635,12 @@ impl Inf<'_> {
                 }
                 if !self.prog.has_param(ret) {
                     return self.known(ret);
+                }
+            }
+            // (`to_string` of an object that is Display (`dyn Error`): std's blanket ToString, a String)
+            if n == "to_string" && no_args {
+                if let Some(&ss) = self.prog.struct_index.get("String") {
+                    return self.known(Ty::Struct(ss));
                 }
             }
             return self.var();
@@ -5255,6 +5269,30 @@ impl Inf<'_> {
         {
             let referent = self.known(Ty::Ref(name == "as_mut", e));
             return self.option_of(referent);
+        }
+        if matches!(name, "as_ref_unchecked" | "as_mut_unchecked" | "with_addr" | "map_addr")
+            && let Some(ty @ Ty::Ptr(m, e)) = self.resolve(rv)
+        {
+            match (name, avs.as_slice()) {
+                ("as_ref_unchecked", []) => return self.known(Ty::Ref(false, e)),
+                ("as_mut_unchecked", []) if m => return self.known(Ty::Ref(true, e)),
+                ("with_addr", [arg]) => {
+                    let word = self.known(Ty::Usize);
+                    self.unify(*arg, word);
+                    return self.known(ty);
+                }
+                ("map_addr", [arg]) => {
+                    if let Some((params, ret)) = self.callable(*arg, 1) {
+                        let word = self.known(Ty::Usize);
+                        if let [param] = params.as_slice() {
+                            self.unify(*param, word);
+                            self.unify(ret, word);
+                        }
+                    }
+                    return self.known(ty);
+                }
+                _ => {}
+            }
         }
         if let Some(Ty::Ptr(m, e)) = self.resolve(r) {
             return match name {

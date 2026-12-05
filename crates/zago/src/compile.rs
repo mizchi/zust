@@ -571,7 +571,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     //  is read as zustc reads it: its module tree, with its features and cfgs. Only the proc-macro crates it reaches
     //  count, directly or through the libraries that re-export them)
     if !pm_macros.is_empty() {
-        let wasm = target.triple.starts_with("wasm32");
+        // (zustc's target for the crate's cfg: zago's Target is cargo's view of the same triple)
+        let zt = zust_core::target::Target::by_triple(&target.triple).unwrap_or_default();
         let mut reach: BTreeMap<Node, Vec<usize>> = BTreeMap::new();
         // (the test crates, with or without a harness: they link the dev-dependencies)
         let test_crates: Vec<usize> = labels.iter().map(|l| l.0).collect();
@@ -601,7 +602,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             if c.test && !cfgs.iter().any(|x| x.0 == "test" && x.1.is_none()) {
                 cfgs.push(("test".to_string(), None));
             }
-            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, wasm, cfgs, env: c.env.clone(), test_harness: c.test, ..Default::default() };
+            let cfg = zust_core::cfg::CfgSet { features: c.features.clone(), debug_assertions: !o.release, target: zt, cfgs, env: c.env.clone(), test_harness: c.test, ..Default::default() };
             let text = match zust_core::srcmap::load_crate(&c.root, &c.display, &cfg) {
                 Ok((t, _)) => t,
                 Err(e) => match errs.as_mut() {
@@ -767,6 +768,7 @@ fn session_opts(o: &BuildOpts) -> R<Options> {
         Some("wasm32-unknown-unknown") => {
             opts.backend = Some(zustc::wasm_backend::compile);
             opts.module_writer = Some(zustc::wasm_backend::write_module);
+            opts.target = zustc::target::Target::Wasm32;
         }
         #[cfg(not(feature = "backends"))]
         Some("wasm32-unknown-unknown") => return Err("the target `wasm32-unknown-unknown` needs zago's `backends` feature".to_string()),

@@ -15854,6 +15854,41 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
     __PollFn { f, _t: None }
 }
 
+// (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
+// where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
+// waits for that thread, yielding to it)
+pub fn __exr_await<F: Future>(mut f: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match Future::poll(unsafe { Pin::new_unchecked(&mut f) }, &mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => __core_yield_now(),
+        }
+    }
+}
+pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match F::poll(unsafe { Pin::new_unchecked(&mut *f) }, &mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => __core_yield_now(),
+        }
+    }
+}
+// (std's for an `Unpin` F; zustc has no Unpin, nothing moves a value behind the program's back)
+impl<F: Future + ?Sized> Future for &mut F {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(Pin::new(&mut **self.get_mut()), cx)
+    }
+}
+impl<'a, F: Future + ?Sized> Future for Pin<&'a mut F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(self.get_mut().as_mut(), cx)
+    }
+}
+
 impl<P> Pin<P> {
     pub fn new(pointer: P) -> Pin<P> {
         Pin { pointer }
@@ -15902,6 +15937,24 @@ impl<'a, T: ?Sized> Pin<&'a mut T> {
 impl<'a, T> Pin<&'a mut T> {
     pub fn set(&mut self, value: T) {
         *self.pointer = value;
+    }
+}
+// (std's `Option::as_pin_mut` / `as_pin_ref`, whose receiver is `self: Pin<&mut Self>`: here a pinned Option's
+//  own, which is how they are called, `self.project().timer.as_pin_mut()`)
+impl<'a, T> Pin<&'a mut Option<T>> {
+    pub fn as_pin_mut(self) -> Option<Pin<&'a mut T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
+    }
+}
+impl<'a, T> Pin<&'a Option<T>> {
+    pub fn as_pin_ref(self) -> Option<Pin<&'a T>> {
+        match self.pointer {
+            Some(v) => Some(Pin { pointer: v }),
+            None => None,
+        }
     }
 }
 impl<'a, T: ?Sized> Pin<&'a T> {
@@ -16273,6 +16326,10 @@ pub const fn __exr_ptr_cast_mut<T: ?Sized>(ptr: *const T) -> *mut T {
 
 pub const fn __exr_ptr_cast_const<T: ?Sized>(ptr: *mut T) -> *const T {
     ptr as *const T
+}
+
+pub fn __exr_ptr_map_addr<F: FnOnce(usize) -> usize>(addr: usize, map: F) -> usize {
+    map(addr)
 }
 
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it
@@ -16994,7 +17051,7 @@ pub trait Rem {
     type Output;
     fn rem(self, rhs: Self) -> Self::Output;
 }
-// std::error::Error (メソッドは使わない: `Box<dyn Error>` は __DynError で表す)
+// std::error::Error (`Box<dyn Error>` is a trait object of it, as std's)
 pub trait Error: Debug + Display {
     fn __err_mark(&self) {}
     /// (the lower-level error, none unless the impl says: std's default)
@@ -17006,10 +17063,48 @@ pub trait Error: Debug + Display {
         TypeId::of::<Self>()
     }
 }
-// `<dyn Error + 'static>::is` (std's: only a `'static` object has a type to compare)
+// `is` / `downcast_ref` / `downcast_mut` / `downcast` of `dyn Error` (std's: only a `'static` object has a type to
+// compare. Each object's own: `dyn Error + Send (+ Sync)` has them too)
 impl dyn Error + 'static {
     pub fn is<T: Error + 'static>(&self) -> bool {
         self.__err_type_id() == TypeId::of::<T>()
+    }
+    pub fn downcast_ref<T: Error + 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const Self as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: Error + 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut Self as *mut T)) } } else { None }
+    }
+    pub fn downcast<T: Error + 'static>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
+    }
+}
+impl dyn Error + Send + 'static {
+    pub fn is<T: Error + 'static>(&self) -> bool {
+        self.__err_type_id() == TypeId::of::<T>()
+    }
+    pub fn downcast_ref<T: Error + 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const Self as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: Error + 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut Self as *mut T)) } } else { None }
+    }
+    pub fn downcast<T: Error + 'static>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
+    }
+}
+impl dyn Error + Send + Sync + 'static {
+    pub fn is<T: Error + 'static>(&self) -> bool {
+        self.__err_type_id() == TypeId::of::<T>()
+    }
+    pub fn downcast_ref<T: Error + 'static>(&self) -> Option<&T> {
+        if self.is::<T>() { unsafe { Some(&*(self as *const Self as *const T)) } } else { None }
+    }
+    pub fn downcast_mut<T: Error + 'static>(&mut self) -> Option<&mut T> {
+        if self.is::<T>() { unsafe { Some(&mut *(self as *mut Self as *mut T)) } } else { None }
+    }
+    pub fn downcast<T: Error + 'static>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
     }
 }
 // (std's error types are errors: `Some(err)` as `&dyn Error`, `E: Error` bounds)
@@ -17075,17 +17170,21 @@ impl<T> Error for TryLockError<T> {
     fn __err_mark(&self) {}
 }
 
-// `Box<dyn Error>`: 変換した時点で表示 ({}) と Debug ({:?}) の文字列にしておく
-pub struct __DynError {
-    msg: String,
-    dbg: String,
-}
-
-impl Display for __DynError {
+// `Box<dyn Error>` from a `&str` / `String` (std's private wrapper: Display is the text, Debug the string's)
+struct __StrError(String);
+impl Display for __StrError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_fmt_str::<()>(f, self.msg.as_str());
+        __exr_fmt_str::<()>(f, self.0.as_str());
         Ok(())
     }
+}
+impl Debug for __StrError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.0, f)
+    }
+}
+impl Error for __StrError {
+    fn __err_mark(&self) {}
 }
 
 // (std's text for `fmt::Error`)
@@ -17102,15 +17201,13 @@ impl Debug for __FmtError {
         Ok(())
     }
 }
-impl Debug for __DynError {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.buf.push_str(self.dbg.as_str());
-        Ok(())
-    }
+// (the compiler's conversions into a `Box<dyn Error>`: `?`, `.into()`, `Box::new(e)` / `From::from`. The box is
+// made a trait object where it is used)
+fn __exr_box<E>(e: E) -> Box<E> {
+    Box::new(e)
 }
-
-fn __exr_dyn_error<E>(e: E) -> __DynError {
-    __DynError { msg: format!("{}", e), dbg: format!("{:?}", e) }
+fn __exr_str_error<S: Display>(s: S) -> Box<__StrError> {
+    Box::new(__StrError(format!("{}", s)))
 }
 
 // `fn main() -> Result<(), E>` が Err で終わったとき

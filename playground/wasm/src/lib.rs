@@ -30,6 +30,7 @@ fn session() -> Session {
         jobs: 1,
         no_cache: true,
         backend: Some(zust_wasm::compile),
+        target: zust_syntax::target::Target::Wasm32,
         module_writer: Some(zust_wasm::write_module),
         edition: 2024,
         ..Options::default()

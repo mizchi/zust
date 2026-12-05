@@ -394,6 +394,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         prev += r.sv()?;
         let offset = prev as u32;
         let kind = r.u8()?;
+        crate::acg::elf_reloc_kind(kind)?;
         let addend = r.sv()?;
         let tag = r.u8()?;
         let target = match tag {

@@ -222,7 +222,7 @@ Rc など) は、zustc が持つ組み込みの prelude (`crates/syntax/src/prel
   - 引数のパターン（`fn index(&self, (i, j): (usize, usize))`）、参照への演算子の impl（`impl Add for &M`）
   - `Iterator` を受ける引数への `&Vec` / スライス / 配列（`a.iter().zip(&b)`）、範囲の添字を受け手にしたメソッド（`v[a..b].iter()`）
   - ユーザの `impl IntoIterator for &Coll`（`for x in &c`）、型パラメータ以外を縛る where 節（`where C::Item: Debug` / `where Self: Sized`。読み飛ばす）
-  - `Box<dyn Error>`（`dyn Error + Send + Sync` も。変換した時点で `{}` / `{:?}` の文字列にした prelude の型で表す。`?` / `Box::new(e)` / `"msg".into()` で変換）、`impl std::error::Error for E {}`、`fn main() -> Result<(), E>`（Err なら `Error: {:?}` を stderr に出して終了コード 1）
+  - `Box<dyn Error>`（`dyn Error + Send + Sync` も）。std と同じくトレイトオブジェクトで、`?`、`.into()`、`From::from`、`Box::from`、`Box::new(e)` がエラーを箱に入れる。`&str` や `String` はテキストのエラーになる（Display はそのテキスト、Debug は文字列のもの）。`is`、`downcast_ref`、`downcast_mut`、`downcast`、`source()` は元のエラーそのものを見る、`impl std::error::Error for E {}`、`fn main() -> Result<(), E>`（Err なら `Error: {:?}` を stderr に出して終了コード 1）
   - 自分を `Option<Box<..>>` で含むジェネリックな型（`Node<T> { next: Option<Box<Node<T>>> }`）
   - ブランケット impl（`impl<T: Display> Describe for T`。境界は検査せず、メソッドが見つからないときにどの型でも探す）
   - `-> impl Iterator<Item = T>` などクロージャ以外の `impl Trait` の戻り値（プログラムを組み立てた直後に本体を型推論して具体型を入れる。呼び出し側のキャッシュのキーには解いた型が入る）
@@ -295,7 +295,7 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
 ## 未対応
 
 - async: `async fn` / `async {}` / `.await` は受け付けるが、ただのコードとしてコンパイルする。`async fn` は呼ばれた時に本体を実行してその値を返す（future ではない）。そのため一度も poll されない future も実行され、async ブロックに対する `pin!` / `Future::poll` は動かない
-  - 手書きの `impl Future` とその `poll` 関数はただのコードなので動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。ただしそうした型への `.await` は poll し続けるループではなく値そのものなので、型が自分の `Output` と異なる場合は型検査を通らない
+  - 手書きの `impl Future` とその `poll` 関数はただのコードなので動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>`、`Box::pin` したもの）への `.await` は、no-op waker でその場で ready になるまで poll し（`Pending` のたびにスレッドを譲る）、値は impl の `Output` になる。まだ動かないもの: async fn の値を poll するプログラム自身の executor（`fn block_on<F: Future>(f: F)` での `block_on(run())`）。ここではその値は future ではないため
 - `Box<[T]>`、`Box::into_raw` などの Box の関数（`new` 以外）
 - `String + &str` / `Vec` のスライスメソッドの一部（prelude に書いたもの以外。`&v` を `&[T]` にすれば組み込みのスライスメソッドは使える）
 - イテレータの制限：`DoubleEndedIterator` / `ExactSizeIterator` の trait（`rev` は next_back を持つ prelude の型だけ）、`collect` は Vec / String / HashMap / HashSet / BTreeMap / `Option<Vec<T>>` / `Result<Vec<T>, E>` など prelude にあるもの
