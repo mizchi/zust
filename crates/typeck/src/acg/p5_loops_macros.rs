@@ -3670,6 +3670,17 @@ impl Cx<'_> {
         unsupported_path(q.as_deref(), p)
     }
 
+    /// The integer type the first two segments of a three-segment path name as an associated type (`Self::Value`
+    /// of `Self::Value::try_from`, `T::A`), in this instance
+    #[cold]
+    pub(crate) fn assoc_prefix_int(&mut self, p: &crate::parse::Path) -> Option<Ty> {
+        if p.global || p.segs[..2].iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !(p.segs[0].name == "Self" || self.env.params.iter().any(|(n, _)| *n == p.segs[0].name)) {
+            return None;
+        }
+        let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..2].to_vec(), pos: p.pos });
+        self.parse_ty(&syn).ok().filter(|t| t.is_int())
+    }
+
     /// If `m::S` / `crate::m::S` is a static in a module, the path without the modules
     pub(crate) fn static_path(&self, e: &Expr) -> Option<Expr> {
         let Expr::Path(qself, p) = e else { return None };
