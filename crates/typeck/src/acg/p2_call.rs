@@ -1118,7 +1118,7 @@ impl Cx<'_> {
 
     /// A trait method supplied by a where clause for a structured type during generic checking.
     #[cold]
-    fn method_from_where_bound(&self, e: &Expr) -> Option<Expr> {
+    pub(crate) fn method_from_where_bound(&self, e: &Expr, operator_trait: Option<&str>) -> Option<Expr> {
         let Expr::MethodCall(receiver, method, generics, args, span) = e else { return None };
         let predicates = self.prog.fn_preds.get(&self.root)?;
         let receiver_ty = self.peek(receiver)?;
@@ -1127,7 +1127,7 @@ impl Cx<'_> {
         if self.prog.is_placeholder(sid) || !self.prog.holds_placeholder(self_ty, 0) {
             return None;
         }
-        if self.prog.fns_named(method).is_some_and(|fns| fns.iter().any(|&id| {
+        if operator_trait.is_none() && self.prog.fns_named(method).is_some_and(|fns| fns.iter().any(|&id| {
             let sig = &self.prog.sigs[id as usize];
             sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && self.self_fits(id, self_ty)
         })) {
@@ -1142,7 +1142,23 @@ impl Cx<'_> {
                 continue;
             }
             for bound in bounds {
-                let Some((trait_name, _)) = crate::ast_summary::bound_args(bound) else { continue };
+                let Some((trait_name, trait_args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if let Some(wanted) = operator_trait {
+                    if trait_name != wanted {
+                        continue;
+                    }
+                    let rhs = match trait_args.as_slice() {
+                        [] => self_ty,
+                        [rhs] => {
+                            let Ok(rhs) = self.prog.resolve_g(rhs, &names) else { continue };
+                            self.prog.subst(rhs, &types)
+                        }
+                        _ => continue,
+                    };
+                    if args.first().and_then(|arg| self.peek(arg)) != Some(rhs) {
+                        continue;
+                    }
+                }
                 let Some(declarations) = self.prog.traits.get(&trait_name) else { continue };
                 let id = declarations.iter().copied().find(|&id| {
                     let declaration = &self.prog.sigs[id as usize];
@@ -1182,7 +1198,7 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
-        if !self.env.params.is_empty() && self.prog.any_placeholder() && let Some(call) = self.method_from_where_bound(e) {
+        if !self.env.params.is_empty() && self.prog.any_placeholder() && let Some(call) = self.method_from_where_bound(e, None) {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
         }
