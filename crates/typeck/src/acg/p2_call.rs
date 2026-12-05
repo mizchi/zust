@@ -5601,6 +5601,16 @@ impl Cx<'_> {
         if sol.iter().any(|s| s.is_none()) && self.prog.fn_preds.contains_key(&id) {
             self.args_from_fn_preds(id, &sig, &mut sol);
         }
+        // The receiver of a method from a callable blanket impl can supply
+        // parameters that are only named by the receiver's Fn bound.
+        if sig.has_self
+            && let Some(Ty::Param(index)) = sig.self_ty
+            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
+            && sig.comparable_method_regions()
+            && sol.iter().any(Option::is_none)
+        {
+            self.solve_from_fn_bounds(&sig, &mut sol);
+        }
         // prelude の helper のダミーの型引数 `G` (呼ばれた分だけインスタンスにするためのもの) は ()
         for (i, g) in sig.generics.iter().enumerate() {
             if g.0 == "G" && sol[i].is_none() {
