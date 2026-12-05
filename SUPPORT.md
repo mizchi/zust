@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-05, 5ce169c<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-05, f8f2aa5<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -1133,17 +1133,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>codegen</code>: 4 failing (pass tests 31 / 34 · compile-fail 0 / 1)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| build | the trait bound `…` is not satisfied (for `…`) | 1 | [subtyping-enforces-type-equality.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/subtyping-enforces-type-equality.rs) |
-| fail | accepted: no error reported | 1 | [no-mangle-on-panic-handler.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/no-mangle-on-panic-handler.rs) |
-| run | cannot find value `…` (unsupported path) | 1 | [llvm-miscompile-metadata-invalidation-36023.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/llvm-miscompile-metadata-invalidation-36023.rs) |
-| run | mismatched types: expected `…`, found `…` | 1 | [dynamic-size-of-prefix-correctly-36278.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/dynamic-size-of-prefix-correctly-36278.rs) |
-
-</details>
-
 <details><summary><code>diagnostic_namespace</code>: 4 failing (pass tests 4 / 4 · compile-fail 10 / 14)</summary>
 
 | kind | reason | tests | examples |
@@ -1296,6 +1285,16 @@ at no annotated line. Each reason links to some of the tests.
 |---|---|---:|---|
 | run | mismatched types: expected `…`, found `…` | 2 | [autoderef-method-twice-but-not-thrice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-method-twice-but-not-thrice.rs), [autoderef-privacy.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/autoderef-privacy.rs) |
 | check | type annotations needed for `…` | 1 | [auto-deref-on-cow-regression-91489.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/autoref-autoderef/auto-deref-on-cow-regression-91489.rs) |
+
+</details>
+
+<details><summary><code>codegen</code>: 3 failing (pass tests 32 / 34 · compile-fail 0 / 1)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| build | the trait bound `…` is not satisfied (for `…`) | 1 | [subtyping-enforces-type-equality.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/subtyping-enforces-type-equality.rs) |
+| fail | accepted: no error reported | 1 | [no-mangle-on-panic-handler.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/no-mangle-on-panic-handler.rs) |
+| run | cannot find value `…` (unsupported path) | 1 | [llvm-miscompile-metadata-invalidation-36023.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/codegen/llvm-miscompile-metadata-invalidation-36023.rs) |
 
 </details>
 
