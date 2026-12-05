@@ -3220,8 +3220,17 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         } else if d == 0 && ident(j) && tok(j) == b"extern" && j + 1 < toks.len() && tok(j + 1) == b"crate" {
             // A block-local crate binding must stay visible to paths in its impls.
             return Some(AnonBody::Keep);
-        } else if d == 0 && ident(j) && matches!(tok(j), b"use" | b"trait") {
+        } else if d == 0 && ident(j) && tok(j) == b"use" {
             scoped_traits = true;
+        } else if d == 0 && ident(j) && tok(j) == b"trait" {
+            // (a trait with no items, pin-project-lite's `trait MustNotImplDrop {}`, brings no method into scope)
+            let mut b = j + 1;
+            while b < toks.len() && !is_sym(b, b'{') && !is_sym(b, b';') {
+                b += 1;
+            }
+            if !(b + 1 < toks.len() && is_sym(b, b'{') && is_sym(b + 1, b'}')) {
+                scoped_traits = true;
+            }
         } else if d == 0 && ident(j) && matches!(tok(j), b"struct" | b"enum" | b"union" | b"type") && j + 1 < toks.len() && ident(j + 1) && item_start(j) {
             names.push(tok(j + 1));
         } else if d == 0 && ident(j) && matches!(tok(j), b"const" | b"static") && j + 2 < toks.len() && item_start(j) {
