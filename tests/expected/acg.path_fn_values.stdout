@@ -1,0 +1,16 @@
+[Info { n: 0, name: "" }, Info { n: 0, name: "" }]
+[0, 0]
+["", ""]
+""
+0 Info { n: 0, name: "" } false
+Hand(7) [Hand(7), Hand(7)]
+[0, 0] ["", ""] [Info { n: 0, name: "" }, Info { n: 0, name: "" }]
+Info { n: 0, name: "" } 0
+7
+true
+a
+b
+("a/b", "c")
+["x", "y/z"] y/z/w
+true
+true

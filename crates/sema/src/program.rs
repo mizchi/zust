@@ -9730,6 +9730,48 @@ impl Program {
         }
     }
 
+    /// Whether a value of type t given away by its name alone (`*slot = v`, `x.store(v)`) is moved: a type that
+    /// owns something and is not `Copy`. Not a reference (a `&mut` is reborrowed where one is wanted), a pointer or
+    /// a type parameter. The inference (the closure's type) and the lowering (what the closure holds) both ask
+    /// this of a capture, so they agree on which captures a closure holds by value (ast_closure::gives_away)
+    pub fn moved_by_name(&self, t: Ty) -> bool {
+        match t {
+            Ty::Vec(_) | Ty::Box(_) => true,
+            Ty::Struct(sid) => {
+                let sd = &self.structs[sid as usize];
+                if sd.symbolic {
+                    return false;
+                }
+                match &sd.placeholder {
+                    Some(bs) => !sd.name.starts_with('<') && !bs.iter().any(|b| self.bound_implies(b, &["Copy"], false, 0)),
+                    None => !self.implements(t, "Copy"),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the method named name, called on a value of type t by its name (`v.run()`), takes `self` by value:
+    /// a method of the type's own impls (inherent, or a trait's impl for the type), else a default method of a
+    /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
+    /// derefs to (`s.trim()`) is none of these: false
+    pub fn method_takes_self(&self, t: Ty, name: &str) -> bool {
+        // (a Box's value is the receiver where the method is the value's: `b.run()` moves out of the box)
+        let t = if let Ty::Box(i) = t { *i } else { t };
+        let Ty::Struct(sid) = t else { return false };
+        let by_value = |id: u32| matches!(self.sigs[id as usize].params.first(), Some(Ty::Struct(_) | Ty::Param(_)));
+        if let Some(id) = self.self_method(sid, name) {
+            return by_value(id);
+        }
+        // (an impl for a reference to the type has the method (`impl IntoIterator for &S`): the call borrows)
+        if !self.ref_impls.is_empty() && self.method(sid, &format!("__ref_{name}")).is_some() {
+            return false;
+        }
+        // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
+        // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
+        self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+    }
+
     pub fn is_tuple(&self, sid: u32) -> bool {
         self.structs[self.base_of(sid) as usize]
             .name
@@ -14841,6 +14883,9 @@ impl Program {
                 }
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
+                // (`Path::to_owned` as a path, `.map(Path::to_owned)`: a PathBuf, where a `str`'s is a String (a Path
+                // is a str here, so only the path's own name tells them apart))
+                ("Path", "to_owned") if std_path_alias() => return self.index.get("str::to_path_buf").copied(),
                 // (an OsStr is a str: its encoded bytes are the text's own)
                 ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias() => Some("__exr_os_from_bytes"),
                 // (std::os::unix::ffi::OsStrExt's `from_bytes`, by the type or by the trait, `Path::new::<OsStr>(

@@ -832,7 +832,9 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         Expr::Closure(mv, ..) => {
             return if *mv { free_vars(e).iter().any(|n| caps.contains(n)) } else { moves_capture_places(e, caps, takes) };
         }
-        Expr::Assign(place, value) => return moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
+        // (the assignment itself is asked too: `*slot = cap` gives the capture away where its type is not `Copy`,
+        // which only the typed test knows)
+        Expr::Assign(place, value) => return takes(e, caps, None) || moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
         Expr::MethodCall(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
@@ -990,6 +992,26 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
         Some(p) => cap_name(unparen(e), names).is_some_and(|n| by(p, n)),
         None => is_cap(e, names),
     })
+}
+
+/// Whether closure c's body gives its capture n away by its name alone, of a type the caller knows is moved so
+/// (Program::moved_by_name): what moves_capture finds (a plain call's argument, a `let`'s value, the body's value),
+/// and three more uses where only the types tell a move from a read: assigned (`*slot = n`), an argument of a
+/// method call (`core.store(n)`), and the receiver of a method that takes `self` by value (`n.run()`; by_value says
+/// so of a method's name). The summary's `moved` leaves the first three out where the closure also assigns a
+/// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
+/// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
+pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
+    let caps = [n.to_string()];
+    moves_capture(c, &caps)
+        || moves_capture_places(c, &caps, &|e, names, _| {
+            !names.is_empty()
+                && match e {
+                    Expr::Assign(_, v) => is_cap(unparen(v), names),
+                    Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
+                    _ => false,
+                }
+        })
 }
 
 /// As moves_capture_by, with a typed check for moving a capture or one of its fields.

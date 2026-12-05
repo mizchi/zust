@@ -1,0 +1,6 @@
+text / text / "text"
+mine 3 / mine 3 / Mine(3)
+owned / owned / "owned"
+unexpected end of file / none
+Permission denied (os error 13) / none
+x true

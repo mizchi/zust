@@ -1358,7 +1358,7 @@ fn get_of_range(src: &str) -> bool {
 /// The source names `Box::new` / `Box::as_ref` / `Box::as_mut` as a value: no `(` (nor a turbofish) after it
 fn box_fn_value(src: &str) -> bool {
     let b = src.as_bytes();
-    ["Box::new", "Box::as_ref", "Box::as_mut"].iter().any(|pat| {
+    ["Box::new", "Box::as_ref", "Box::as_mut", "Box::into_raw"].iter().any(|pat| {
         src.match_indices(pat).any(|(i, _)| {
             let mut j = i + pat.len();
             // (a longer name, `Box::new_uninit`, is another)
@@ -2134,7 +2134,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("spin_loop_hint") {
         need.insert("spin_loop");
     }
-    if sc.has("array::from_fn") {
+    // (also with one space on each side, as a `macro_rules!` expansion of items writes it: asked of this path alone,
+    // since most programs with a macro have such paths, and asking it of every path costs each of them)
+    if sc.has("array::from_fn") || sc.has_text("array :: from_fn") {
         need.insert("__exr_array_from_fn");
     }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
@@ -2184,7 +2186,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
-        need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut"]);
+        need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
+    }
+    // (`Path::to_owned` as a path: a Path's `to_path_buf`, Program::fn_by_p; also spaced as `array :: from_fn` above,
+    // tokio's `[from, to].map(Path::to_owned)` being in a `cfg_fs! { .. }` expansion)
+    if sc.has("Path::to_owned") || sc.has_text("Path :: to_owned") {
+        need.extend(["to_path_buf", "PathBuf"]);
     }
     // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
     if sc.has("Box<str>") || need.contains("into_boxed_str") {

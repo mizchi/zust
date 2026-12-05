@@ -1,0 +1,19 @@
+[97, 98, 99]
+x
+[1, 2]
+drop t1
+ran
+2
+drop t2
+drop t3
+2
+done x
+5
+["q"]
+3
+[1]
+Some("r")
+drop t4
+2
+[7]
+end
