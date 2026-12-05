@@ -1336,6 +1336,23 @@ mod dep {
         let _ = rename_module_collisions_in(src, &["d".to_string()]);
     }
 
+    #[test]
+    fn precise_capture_bound_does_not_hide_later_module_items() {
+        let src = r#"
+mod d {
+    struct Slot<T>(T);
+    mod worker {
+        use crate::Slot;
+        fn read<T: Copy>(slot: &Slot<T>) -> impl Fn() -> T + use<'_, T> { move || slot.0 }
+        fn next<T: Copy>(slot: &Slot<T>) -> impl Fn() -> T + use<'_, T> { read(slot) }
+    }
+}
+"#;
+        let out = rename_module_collisions_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("fn d__worker__next<T: Copy>(slot: &d__Slot<T>)"), "{out}");
+        assert!(out.contains("{ d__worker__read(slot) }"), "{out}");
+    }
+
     /// A dependency under another name (`dig:common=cc`, a renamed one, mizchi/zust#249): every module of dig sees
     /// `common` as cc (a path, `::common::..`, a `use` of an item and of a module's item, a re-export a dependent's path
     /// goes through), after its own names (a module of the library's name); the root of the source too (`:c=cc`)
@@ -5524,7 +5541,7 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
     let mut uses: Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)> = vec![];
     let mut k = 0;
     while k < toks.len() {
-        if !is_id(k, b"use") {
+        if !is_id(k, b"use") || (k + 1 < toks.len() && is_sym(k + 1, b'<')) {
             k += 1;
             continue;
         }
@@ -6445,7 +6462,8 @@ fn rename_module_collisions_pass(
     });
     let mut k = 0;
     while k < toks.len() {
-        if !is_id(k, b"use") {
+        // Precise capture bounds (`impl Trait + use<T>`) do not introduce an import range.
+        if !is_id(k, b"use") || (k + 1 < toks.len() && is_sym(k + 1, b'<')) {
             k += 1;
             continue;
         }
@@ -8377,6 +8395,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         open_at.iter().rev().find_map(|&o| close_of.get(&o).map(|&c| (o, c)))
     };
     let mut reps: Vec<(usize, Vec<u8>, usize)> = vec![]; // (token, its new text, the size of the use's scope)
+    let is_import = |k: usize| {
+        is_id(k) && tk(k) == b"use" && !is_sym(k + 1, b'<')
+            && !(k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':')))
+    };
     // (the tokens in the braces after a `use` tree's prefix, `use crate::{hir::x, m::Y};`: a path there goes on from
     //  the prefix, so its `m` is the prefix's child, not the module imported as `m` (regex-syntax's hir has
     //  `use crate::unicode;` and `pub use crate::{.., unicode::CaseFoldError};`, #254). Found once a name is imported)
@@ -8385,7 +8407,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let mut v = vec![false; toks.len()];
         let mut k = 0;
         while k < toks.len() {
-            if is_id(k) && tk(k) == b"use" && !(k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':'))) {
+            if is_import(k) {
                 // (the open groups, each whether it goes on from a prefix: `a::{..}` does, and a group in it; a group
                 //  right after `use`, `use {a::q as b};`, names from the scope as the `use` itself does)
                 let mut groups: Vec<bool> = vec![];
@@ -8413,7 +8435,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let mut v = vec![false; toks.len()];
         let mut k = 0;
         while k < toks.len() {
-            if is_id(k) && tk(k) == b"use" && !(k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':'))) {
+            if is_import(k) {
                 while k < toks.len() && !is_sym(k, b';') {
                     v[k] = true;
                     k += 1;
@@ -8427,7 +8449,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     let mut k = 0;
     while k < toks.len() {
         // (`use a::b::m as x;`, in a tree too: `use crate::{arch::m as x, y};`)
-        if !(is_id(k) && tk(k) == b"use") || (k >= 1 && (is_sym(k - 1, b'.') || is_sym(k - 1, b':'))) {
+        if !is_import(k) {
             k += 1;
             continue;
         }
