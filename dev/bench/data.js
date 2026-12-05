@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796487724163,
+  "lastUpdate": 1796487729497,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -184156,6 +184156,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 234.344,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "994b60775e45fbecf5d4b508e9a9a6b8e400508c",
+          "message": "Merge pull request #914 from mizchi/codex/parking-lot-pointer-apis\n\nSupport raw pointer APIs used by parking_lot",
+          "timestamp": "2026-12-06T01:08:21+09:00",
+          "tree_id": "81018ea82e5927b08de90ad8aea0d58afe9ae05d",
+          "url": "https://github.com/mizchi/zust/commit/994b60775e45fbecf5d4b508e9a9a6b8e400508c"
+        },
+        "date": 1796487728615,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.423,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.114,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.11,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 18.695,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.166,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.163,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 13.71,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 303.107,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 234.305,
             "unit": "MiB"
           }
         ]
