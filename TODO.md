@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-05 11:30 UTC on `5ce169c`: 134 of 273 crates build (54.0% of their downloads); 1021 errors in 107 packages.
+Survey of 2026-12-05 14:00 UTC on `f8f2aa5`: 134 of 273 crates build (54.0% of their downloads); 991 errors in 107 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.4% | 3 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 4 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.8% | 1 |
 | 3 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
 | 4 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 3 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.4% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.5% | 1 | mismatched types (to sort by cause) |
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 5.4% | 19 | prelude: type `DefaultFormatter` |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.8% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
@@ -56,7 +56,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.5% | 1 | `**x` through a Deref impl |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.4% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.3% | 1 | a generic type's default parameters taken where inference gives them |
-| T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.3% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
+| T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.2% | 1 | a macro call in item position |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
