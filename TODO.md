@@ -79,7 +79,7 @@ build: the build compiles every body for the instances the program uses.
 | syn, quote, proc-macro2 | clean | builds | |
 | serde_json | clean | fails | its dependency zmij: "in static `zmij__STATIC_DATA`: unsupported expression in constant" (no issue yet, the survey's row) |
 | regex (regex-syntax, regex-automata, aho-corasick) | clean | fails | memchr: "`__m256` cannot be formatted" in a derived `Debug` (no issue yet, the survey's row) |
-| anyhow | 9 errors | | in `error.rs`: "expected `NonNull<T0>`, found `NonNull<BoxedError<..>>`" (3), a `Box<ErrorImpl<..>>` where the prelude's `dyn Error` box is expected (3), two borrow-check errors rustc does not give; `source` on a `dyn Error` (`wrapper.rs`). Its build script needs `cfg!` |
+| anyhow | clean | builds | a program that uses `context`, `chain`, `downcast`, `bail!` and `anyhow!` runs with the same output as rustc's |
 | tokio (default features) | 2 errors | | "borrowed data escapes outside of closure" in a macro's expansion (rustc gives none); a `poll_fn(..)` where its `.await`'s value is expected (the async question below) |
 | tokio (`full`) | 134 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
 
@@ -295,8 +295,8 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   - zustc alone (`zustc build` with no `pm=` dylib, or without the server) still drops an unknown attribute silently
     (`#[wasm_bindgen]`, `#[component]`).
 - libc 0.2.191 and serde_core 1.0.229 build now, and serde_core's build script compiles with zustc. anyhow 1.0.105
-  stops at 9 errors ("The named crates" above); its build script compiles with rustc only (`cfg!` in a build script
-  is not supported).
+  checks clean and a program using it runs ("The named crates" above); its build script compiles with rustc only
+  (`cfg!` in a build script is not supported).
 - wasm-bindgen-shared 0.2.130 (W0 of [#38](https://github.com/mizchi/zust/issues/38)) builds with zago for x86-64 and
   for wasm32. An app that calls its whole API prints, under node, what its cargo build prints
   (`crates/zago/tests/zago.rs`). Next, the wasm-bindgen crate itself (W1). Its `#[wasm_bindgen]` uses expand
