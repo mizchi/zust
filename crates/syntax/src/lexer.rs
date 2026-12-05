@@ -7928,7 +7928,8 @@ fn rename_module_collisions_pass(
             //  (nor a bounded generic parameter's default, `<T: Sized = Token>`: the tokens back to the list's `<` / `,`
             //  are `T: ..`)
             let generic_default = || {
-                if !is_sym(k - 1, b'=') {
+                // (a lone `=`, not a comparison's or a compound assignment's, `order == Acquire`)
+                if !is_sym(k - 1, b'=') || (k >= 2 && toks[k - 2].0 == 1 && toks[k - 2].2 == toks[k - 1].1 && b"=!<>+-*/%&|^".contains(&s[toks[k - 2].1])) {
                     return false;
                 }
                 let (mut q, mut d) = (k - 1, 0i32);
@@ -7942,7 +7943,11 @@ fn rename_module_collisions_pass(
                         }
                         d -= 1;
                     } else if d == 0 && (is_sym(q, b'<') || is_sym(q, b',')) {
-                        return q + 2 < k && toks[q + 1].0 == 0 && is_sym(q + 2, b':');
+                        // (`T:` with one colon, not a path's `u8::`, and a `<` after a name, `<T: Sized = ..>` of a
+                        //  struct / fn / impl, not a comparison's `0 < u8::MAX`)
+                        let one_colon = !(q + 3 < k && is_sym(q + 3, b':') && toks[q + 3].1 == toks[q + 2].2);
+                        let list = !is_sym(q, b'<') || (q >= 1 && toks[q - 1].0 == 0);
+                        return q + 2 < k && toks[q + 1].0 == 0 && is_sym(q + 2, b':') && one_colon && list;
                     } else if is_sym(q, b';') || is_sym(q, b'{') || is_sym(q, b'}') {
                         return false;
                     }

@@ -1868,7 +1868,7 @@ impl Cx<'_> {
         if matches!(p.ty(), Ty::Box(_)) {
             self.check_box_pattern_fields(path, pfields)?;
         }
-        let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on(path, p.ty()) {
+        let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on_record(path, p.ty()) {
             if let Some(fail) = fail {
                 self.test_variant(p, sid, vi, SP, fail)?;
             }
@@ -2458,7 +2458,7 @@ impl Cx<'_> {
                 self.rg_pat_lifetimes(spath);
                 // (the borrow check follows the parts by their names, as for a tuple struct's (`S { x: ax, .. } = a`
                 // moves a.x); the region check does not)
-                let var = self.variant_on(spath, p.ty());
+                let var = self.variant_on_record(spath, p.ty());
                 if let (Some((sid, vi)), Place::Mem(a, o, _)) = (var, p) {
                     self.pat_vars.push((Some(a), o, sid, vi));
                 }
@@ -2904,7 +2904,8 @@ impl Cx<'_> {
     /// The variant (enum, variant) a match arm's pattern names, if it names one: `None`, `E::A(..)`, `E::S { .. }`
     fn pat_variant(&self, pat: &Pat, t: Ty) -> Option<(u32, usize)> {
         match pat {
-            Pat::Path(p) | Pat::TupleStruct(p, _) | Pat::Struct(p, _, _) => self.variant_on(p, t),
+            Pat::Path(p) | Pat::TupleStruct(p, _) => self.variant_on(p, t),
+            Pat::Struct(p, _, _) => self.variant_on_record(p, t),
             Pat::Ident(..) => self.variant_on(&unit_variant_ident(self.prog, pat)?, t),
             _ => None,
         }

@@ -2982,6 +2982,20 @@ impl Cx<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid).is_some()
     }
 
+    /// variant_on for a record pattern's path (`P { .. }`): a struct pattern `Acquire { n }` on a value of `struct
+    /// Acquire { n: u8 }` beside a glob's unit variant `Acquire` is the struct's, whose name the variant only takes as
+    /// a value. (A bare `Acquire` pattern stays the variant, a mismatch on such a value)
+    pub(crate) fn variant_on_record(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
+        let (sid, vi) = self.variant_on(p, t)?;
+        if let (Ty::Struct(x), [seg]) = (t, &p.segs[..]) {
+            let own = self.prog.struct_index.get(&seg.name).is_some_and(|&id| id == self.prog.base_of(x) && !self.prog.structs[id as usize].is_enum);
+            if own && self.prog.structs[sid as usize].variants[vi].fields.is_empty() {
+                return None;
+            }
+        }
+        Some((sid, vi))
+    }
+
     /// Looks up the variant of a pattern's path, matched to the scrutinee's type t (an instance)
     pub(crate) fn variant_on(&self, p: &Path, t: Ty) -> Option<(u32, usize)> {
         // (a variant a fn's `use E::*` brings in over a type of that name the module imports, `PatternID { .. }` of
@@ -2991,14 +3005,6 @@ impl Cx<'_> {
             let [seg] = &p.segs[..] else { return None };
             return self.prog.structs[x as usize].variants.iter().position(|v| crate::program::names_variant(&seg.name, &v.name)).map(|vi| (x, vi));
         };
-        // (a struct pattern `Acquire { n }` on a value of `struct Acquire { n: u8 }` beside a glob's unit variant
-        // `Acquire`: the struct, whose name the variant only takes as a value)
-        if let (Ty::Struct(x), [seg]) = (t, &p.segs[..]) {
-            let own = self.prog.struct_index.get(&seg.name).is_some_and(|&id| id == self.prog.base_of(x) && !self.prog.structs[id as usize].is_enum);
-            if own && self.prog.structs[sid as usize].variants[vi].fields.is_empty() {
-                return None;
-            }
-        }
         // (`A::V(_)` with `type A = E<u8>;`: a variant of that instance only, not of an `E<u16>`)
         let other_alias = || {
             if p.segs.len() == 2 && !self.prog.struct_index.contains_key(&p.segs[0].name) && self.prog.aliases.contains_key(&p.segs[0].name) {

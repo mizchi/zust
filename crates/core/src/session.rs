@@ -2799,24 +2799,14 @@ impl Session {
         // (bindings_with_variant_name (E0170): the names the program's `use`s go through, for which a variant of the
         // name may be in scope)
         for it in &items[..user] {
-            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p')) {
+            // (also past attributes, `#[allow(unused_imports)] use E::*;`)
+            if !matches!(src.as_bytes().get(it.start), Some(b'u' | b'p' | b'#')) {
                 continue;
             }
-            let text = &src[it.start..it.end];
-            let mut ids = it.idents.iter().map(|&(a, b)| (a as usize, b as usize));
-            let Some((a, b)) = ids.next() else { continue };
             // Only tokenize use declarations. In particular a public function may contain local imports.
-            let start = match &src[a..b] {
-                "use" => b,
-                "pub" => {
-                    let rest = text[b - it.start..].trim_start();
-                    let end = if rest.starts_with('(') { rest.find(')').map_or(b, |i| it.end - rest.len() + i + 1) } else { b };
-                    let Some((x, y)) = ids.find(|&(x, _)| x >= end) else { continue };
-                    if &src[x..y] != "use" { continue; }
-                    y
-                }
-                _ => continue,
-            };
+            let t = item_text(&src[it.start..it.end]);
+            let Some(rest) = t.strip_prefix("use").filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == ':' || c == '{')) else { continue };
+            let start = it.end - rest.len();
             // A block import was qualified before hoisting. It cannot make an
             // unqualified variant visible to a sibling block or another function.
             let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
