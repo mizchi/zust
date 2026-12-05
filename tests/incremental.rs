@@ -127,6 +127,39 @@ fn fmt_import_invalidates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn variant_import_invalidates_only_referencing_functions() {
+    let dir = std::env::temp_dir().join(format!("d2cache_variant_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |import: &str| {
+        let src = format!(r#"
+#![allow(bindings_with_variant_name, unreachable_patterns, non_snake_case, unused_variables)]
+enum E {{ Acquire, Other }}
+struct Acquire {{ n: u8 }}
+{import}
+fn pick(value: E) -> u8 {{
+    match value {{ Acquire => 1, _ => 2 }}
+}}
+fn unrelated(n: u8) -> u8 {{ n + 10 }}
+fn main() {{ println!("{{}}", unrelated(pick(E::Other))); }}
+"#);
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let report = session.build(&src, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let result = std::process::Command::new(&out).output().unwrap();
+        assert!(result.status.success());
+        (report.fns_compiled, result.stdout)
+    };
+    assert_eq!(run("").1, b"11\n");
+    assert_eq!(run("use E::*;"), (1, b"12\n".to_vec()));
+    assert_eq!(run("use E::*;"), (0, b"12\n".to_vec()));
+    assert_eq!(run(""), (1, b"11\n".to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An associated type's value changed, the function that writes the projection the same: it is compiled and checked
 /// again (`type Out = u32;` to `u64` changes its size; `&'a u32` to `&'static u32` makes its `let` an error)
 #[test]
