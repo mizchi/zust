@@ -9736,7 +9736,7 @@ impl Program {
     /// this of a capture, so they agree on which captures a closure holds by value (ast_closure::gives_away)
     pub fn moved_by_name(&self, t: Ty) -> bool {
         match t {
-            Ty::Vec(_) | Ty::Box(_) => true,
+            Ty::Box(_) => true,
             Ty::Struct(sid) => {
                 let sd = &self.structs[sid as usize];
                 if sd.symbolic {
@@ -9756,11 +9756,16 @@ impl Program {
     /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
     /// derefs to (`s.trim()`) is none of these: false
     pub fn method_takes_self(&self, t: Ty, name: &str) -> bool {
-        // (a Box's value is the receiver where the method is the value's: `b.run()` moves out of the box)
+        // (a Box's value is the receiver where the method is the value's: `b.run()` moves out of the box; a `Copy`
+        // value is copied out of it, and the box stays where it is)
+        if matches!(t, Ty::Box(i) if self.implements(*i, "Copy")) {
+            return false;
+        }
         let t = if let Ty::Box(i) = t { *i } else { t };
         let Ty::Struct(sid) = t else { return false };
         let by_value = |id: u32| matches!(self.sigs[id as usize].params.first(), Some(Ty::Struct(_) | Ty::Param(_)));
-        if let Some(id) = self.self_method(sid, name) {
+        // (the overload of the receiver's instance, `S<Vec<u8>>::inspect(&self)` beside `S<String>::inspect(self)`)
+        if let Some(id) = self.self_method_of(sid, name) {
             return by_value(id);
         }
         // (an impl for a reference to the type has the method (`impl IntoIterator for &S`): the call borrows)

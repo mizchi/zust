@@ -2733,7 +2733,7 @@ pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
 pub fn __exr_box_as_mut<T: ?Sized>(b: &mut Box<T>) -> &mut T {
     &mut **b
 }
-pub fn __exr_box_into_raw<T>(b: Box<T>) -> *mut T {
+pub fn __exr_box_into_raw<T: ?Sized>(b: Box<T>) -> *mut T {
     Box::into_raw(b)
 }
 
@@ -17010,7 +17010,8 @@ impl Error for IoError {
     fn __err_mark(&self) {}
 }
 // `io::Error::get_ref()`: the error `io::Error::new(kind, e)` holds. It is kept as its text (__IoCustom), so what
-// comes back shows e's Display and Debug; e's own type is not kept (`is::<E>()` says no, `source()` none)
+// comes back shows e's Display and Debug; e's own type is not kept (`source()` is none, and `is::<E>()` /
+// `downcast_ref::<E>()` on it do not type: no such methods of `dyn Error + Send + Sync` here, where std's would find e)
 impl Display for __IoCustom {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.write_str(self.msg.as_str())
