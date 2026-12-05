@@ -874,9 +874,9 @@ impl Cx<'_> {
         let span = SP;
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
-        // (a `&dyn Tr` / `Box<dyn Tr>` inside a value, `Err(Box<dyn Error>)`: x is the place of its pair, as the
-        // object's own glue takes it, so that glue's `fmt`)
+        // Fat references and boxes already store the pointer and metadata that the referent's `fmt` takes.
         let t = match t {
+            Ty::Ref(_, d) | Ty::Box(d) if d.is_dst_struct() => *d,
             Ty::Ref(_, d @ Ty::Dyn(s)) | Ty::Box(d @ Ty::Dyn(s)) if !(debug && self.prog.dyn_any_debug(s)) && (self.dyn_impl_fmt(s, debug).is_some() || self.dyn_has_fmt(s, debug)) => *d,
             _ => t,
         };
