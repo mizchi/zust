@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796482290890,
+  "lastUpdate": 1796482296052,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -246752,6 +246752,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.019,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1a41e0b994947eb40b97ece27dfec5c0942cb269",
+          "message": "KPI: count instructions without glibc's `rep movsb` (#909)\n\nglibc's memcpy copies a large block with `rep movsb` or with a vector\nloop, by the block's size and where it lies, and cachegrind counts each\nbyte `rep movsb` moves as an instruction. So where the heap and the\nstack happen to lie moved one zustc's count: the same binary's patterns\nedit build counted 260.98M to 261.75M (±0.3%) with only the size of its\nenvironment changed, and a change of code layout moves it the same way.\n#908 failed its patterns edit ceiling on this alone (+0.16% in CI; the\nchange itself counts -0.003% once the variance is out).\n\nEvery count now runs with glibc.cpu.x86_rep_movsb_threshold set past\nany copy (ci_bench.VG_ENV, also in the LSP session's wrapper). The same\nbinary then counts within ±0.01% across environments. Counts drop\n(patterns edit -2.5%, crates no-op -5.9%, edit one fn -1.6%); main's\nratchet lowers the ceilings after the merge.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GonjdytUMKB3w49e1v5\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T14:42:05Z",
+          "tree_id": "7cf72abeb395ae8665a0fd0098b4d3ae6d4f9fbb",
+          "url": "https://github.com/mizchi/zust/commit/1a41e0b994947eb40b97ece27dfec5c0942cb269"
+        },
+        "date": 1796482295240,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.296,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.097,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.902,
             "unit": "%"
           }
         ]
