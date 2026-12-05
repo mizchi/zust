@@ -1,0 +1,11 @@
+Ok(13)
+my error 5 / MyErr { code: 5 } / my error 5
+is MyErr: true is Wrap: false
+code 5
+Err("my error 7")
+wrapped -> my error 7
+plain text "plain text" false
+owned "owned" | from | x1 | my error 2
+my error 40
+owned code 40
+still my error 2

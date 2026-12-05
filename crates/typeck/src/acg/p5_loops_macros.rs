@@ -2402,11 +2402,14 @@ impl Cx<'_> {
                     }),
                     _ => None,
                 };
-                let dyn_err = matches!(rety, Ty::Struct(rs) if self.prog.structs[rs as usize].name == "__DynError");
+                // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
+                let dyn_err = match (conv, ev) {
+                    (None, Some(v)) if ety != rety => self.into_dyn_error(v, ety, rety, SP)?,
+                    _ => None,
+                };
                 match (conv, ev) {
                     (Some(id), Some(v)) => self.call_fn_vals(id, &[(v, ety)], SP)?.0,
-                    // Into a `Box<dyn Error>`: as the display string
-                    (None, Some(v)) if dyn_err => self.call_named("__exr_dyn_error", vec![ety], &[(v, ety)], SP)?.0,
+                    _ if dyn_err.is_some() => dyn_err,
                     _ => {
                         self.same(SP, ety, rety)?;
                         ev
@@ -2614,6 +2617,19 @@ impl Cx<'_> {
         // String / Vec it is not: those stay unsupported here
         if name == "from" && n >= 2 && p.segs[n - 2].name == "Box" && cargs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
             let owned = |t: Ty| !matches!(t, Ty::Ref(..) | Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && !matches!(t, Ty::Struct(sid) if matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "String" | "Vec"));
+            // (into a `Box<dyn Error>`, expected or named (`Box::<dyn Error>::from(e)`): std's `From<E: Error>` /
+            // `From<&str>` / `From<String>` of it)
+            let named = match p.segs[n - 2].args.as_slice() {
+                [GArg::Ty(t)] => Some(Ty::Box(intern(self.parse_ty(t)?))),
+                _ => None,
+            };
+            if let Some(want @ Ty::Box(Ty::Dyn(tr))) = named.or(expected) {
+                if crate::types::dyn_autos(tr).0 == "Error" {
+                    if let Some(r) = self.expr_into_dyn_error(&cargs[0], want)? {
+                        return Ok(Some(r));
+                    }
+                }
+            }
             let arg = self.peek(&cargs[0]).or(match expected { Some(Ty::Box(i)) => Some(*i), _ => None });
             // (`Box::from(b)` of a Box of that type: `From<T> for T`, the Box itself)
             if let (Some(a @ Ty::Box(_)), Some(e)) = (arg, expected) {
@@ -2675,14 +2691,6 @@ impl Cx<'_> {
         if name == "new" && n >= 2 && p.segs[n - 2].name == "Box" && !self.prog.struct_index.contains_key("Box") {
             if cargs.len() != 1 {
                 return err(SP, "`Box::new` takes 1 argument");
-            }
-            // `Box::new(MyErr(..))` as a `Box<dyn Error>`: becomes the display string
-            if let Some(Ty::Struct(sid)) = expected {
-                if self.prog.structs[sid as usize].name == "__DynError" {
-                    let (v, t) = self.expr(&cargs[0], None)?;
-                    let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
-                    return self.call_named("__exr_dyn_error", vec![t], &[(v, t)], SP).map(Some);
-                }
             }
             let inner = match expected {
                 // (not an unsized struct (`Box<Wrap<[u8]>>`): the value is built at its sized type and the box coerced)
