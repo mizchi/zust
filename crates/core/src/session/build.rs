@@ -144,6 +144,10 @@ impl Session {
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
+        // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
+        if a.target.is_aarch64() && a.cl.is_none() {
+            return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
+        }
         let mut live = a.prog.reachable(&a.refs);
         if a.archive {
             for (id, seen) in live.iter_mut().enumerate() {

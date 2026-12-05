@@ -13,6 +13,7 @@ self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 out=${OUT:-out/compare_aarch64}
 mkdir -p "$out"
+out=$(cd "$out" && pwd)
 export QEMU_LD_PREFIX=${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}
 # (a run longer than this is a failure: some programs spin under emulation where they would not natively)
 limit=${LIMIT:-60}
@@ -30,7 +31,7 @@ check() {
   if ! ./target/release/zustc "$src" --target aarch64-unknown-linux-gnu --no-cache ${ZFLAGS:-} -o "$exe" >"$exe.log" 2>&1; then
     echo "FAIL $d/$name (zustc: $(head -1 "$exe.log"))"; return 1
   fi
-  (cd tests/expected && timeout "$limit" qemu-aarch64 "../../$exe" </dev/null >"../../$exe.stdout" 2>"../../$exe.stderr.raw"); code=$?
+  (cd tests/expected && timeout "$limit" qemu-aarch64 "$exe" </dev/null >"$exe.stdout" 2>"$exe.stderr.raw"); code=$?
   # (qemu's own lines, `qemu: uncaught target signal 6 (Aborted) - core dumped`, whose wording varies by version,
   # and newer coreutils timeout's `timeout: the monitored command dumped core`)
   grep -v -e '^qemu: ' -e '^timeout: the monitored command dumped core$' "$exe.stderr.raw" >"$exe.stderr"
@@ -58,10 +59,14 @@ if [ $# -gt 0 ]; then
 else
   files=(tests/probe/*.rs examples/*.rs tests/acg/*.rs)
 fi
-printf '%s\n' "${files[@]}" | xargs -P "$(nproc)" -n 1 "$self" --one >"$out/results.txt"
+printf '%s\n' "${files[@]}" | OUT="$out" xargs -P "$(nproc)" -n 1 "$self" --one >"$out/results.txt"
 sort -k2 "$out/results.txt" | grep -v '^ok' || true
 pass=$(grep -c '^ok' "$out/results.txt")
 skip=$(grep -c '^skip' "$out/results.txt")
 fail=$(grep -c '^FAIL' "$out/results.txt")
 echo "aarch64: $pass ok, $skip skipped, $fail failed"
+# (a check that died before it printed its line is a failure the counts above miss)
+if [ $((pass + skip + fail)) -ne ${#files[@]} ]; then
+  echo "$(( ${#files[@]} - pass - skip - fail )) of ${#files[@]} checks printed no result"; exit 1
+fi
 [ "$fail" -eq 0 ]

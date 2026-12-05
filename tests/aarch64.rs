@@ -114,6 +114,17 @@ fn aarch64_objects_are_aarch64_elf() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The library's Session refuses the target with its default backend, minclif, which writes x86-64 code alone (the
+/// CLI refuses `--backend=minclif` for it: aarch64_objects_are_aarch64_elf)
+#[test]
+fn session_refuses_minclif_for_aarch64() {
+    let dir = directory("session");
+    let opts = zustc::Options { target: zustc::target::Target::Aarch64Linux, no_cache: true, ..zustc::Options::default() };
+    let e = zustc::Session::new(opts).build(PROGRAM, &dir.join("p")).err().expect("minclif must refuse aarch64");
+    assert!(e.contains("x86-64 only"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A program with trait objects, a HashMap, formatting, i128 and a panic runs under qemu as on x86-64: its panic's
 /// message and location come from the trap table, through the SIGILL handler, on AArch64 too
 #[test]
@@ -147,6 +158,9 @@ P4f p4f_rev(P4f p) { P4f r = { p.d, p.c, p.b, p.a }; return r; }
 Mix mix_swap(Mix m, int bump) { Mix r = { (long)m.b + bump, (double)m.a }; return r; }
 Small small_inc(Small s) { Small r = { s.a + 1, (char)(s.b + 1) }; return r; }
 double p3f_sum(P3f p, P2d q) { return p.a + p.b + p.c + q.x + q.y; }
+typedef union { double a; double b; } Ud;
+Ud ud_half(Ud u) { Ud r; r.a = u.b / 2; return r; }
+double six_p2d(double a, double b, double c, double d, double e, double f, P2d p) { return a + b + c + d + e + f + p.x * p.y; }
 "#;
 
 const CABI_RS: &str = r#"
@@ -155,6 +169,7 @@ const CABI_RS: &str = r#"
 #[repr(C)] #[derive(Clone, Copy, Debug)] struct Mix { a: i64, b: f64 }
 #[repr(C)] #[derive(Clone, Copy, Debug)] struct Small { a: i32, b: u8 }
 #[repr(C)] #[derive(Clone, Copy, Debug)] struct P3f { a: f32, b: f32, c: f32 }
+#[repr(C)] #[derive(Clone, Copy)] union Ud { a: f64, b: f64 }
 #[link(name = "cabi")]
 unsafe extern "C" {
     fn p2d_scale(p: P2d, k: f64) -> P2d;
@@ -162,6 +177,8 @@ unsafe extern "C" {
     fn mix_swap(m: Mix, bump: i32) -> Mix;
     fn small_inc(s: Small) -> Small;
     fn p3f_sum(p: P3f, q: P2d) -> f64;
+    fn ud_half(u: Ud) -> Ud;
+    fn six_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, p: P2d) -> f64;
 }
 fn main() {
     unsafe {
@@ -170,11 +187,13 @@ fn main() {
         println!("{:?}", mix_swap(Mix { a: 7, b: 9.75 }, 100));
         println!("{:?}", small_inc(Small { a: 41, b: 9 }));
         println!("{}", p3f_sum(P3f { a: 0.5, b: 0.25, c: 0.125 }, P2d { x: 10.0, y: 20.0 }));
+        println!("{}", ud_half(Ud { a: 9.0 }).b);
+        println!("{}", six_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, P2d { x: 0.5, y: 4.0 }));
     }
 }
 "#;
 
-const CABI_STDOUT: &str = "P2d { x: 4.5, y: -6.0 }\nP4f { a: 4.0, b: 3.0, c: 2.0, d: 1.0 }\nMix { a: 109, b: 7.0 }\nSmall { a: 42, b: 10 }\n30.875\n";
+const CABI_STDOUT: &str = "P2d { x: 4.5, y: -6.0 }\nP4f { a: 4.0, b: 3.0, c: 2.0, d: 1.0 }\nMix { a: 109, b: 7.0 }\nSmall { a: 42, b: 10 }\n30.875\n4.5\n23\n";
 
 /// Builds CABI_RS against CABI_C compiled by cc for target (None: the host), and gives the program's stdout
 fn cabi(dir: &Path, cc: &str, target: Option<&str>) -> String {
@@ -197,6 +216,29 @@ fn cabi(dir: &Path, cc: &str, target: Option<&str>) -> String {
     let out = if target.is_some() { qemu(&exe) } else { Command::new(&exe).output().unwrap() };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// A struct by value after the argument registers are used up would go on the stack, whole, which c_call does not
+/// do: refused on both targets (seven doubles, then a struct of two: the eighth FP register and the stack)
+#[test]
+fn c_struct_past_the_registers_is_refused() {
+    let dir = directory("cabi-spill");
+    let src = dir.join("s.rs");
+    std::fs::write(&src, r#"
+#[repr(C)] #[derive(Clone, Copy)] struct P2d { x: f64, y: f64 }
+unsafe extern "C" { fn seven_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, p: P2d) -> f64; }
+fn main() { println!("{}", unsafe { seven_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, P2d { x: 1.0, y: 2.0 }) }); }
+"#).unwrap();
+    for target in [None, Some(TARGET)] {
+        let mut z = Command::new(ZUSTC);
+        z.env("ZUSTC_CC_AARCH64", "true").arg("--no-cache").arg(&src).arg("-o").arg(dir.join("s"));
+        if let Some(t) = target {
+            z.args(["--target", t]);
+        }
+        let r = z.output().unwrap();
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("argument registers are used up"), "{target:?}: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// C structs by value, x86-64's SysV classes (the host)

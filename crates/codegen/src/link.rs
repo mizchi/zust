@@ -160,7 +160,13 @@ pub fn link_many_with(cc: &str, requested: Option<&str>, objs: &[&Path], out: &P
     let keep = std::env::var_os("ZUSTC_NO_STRIP").is_some();
     c.args(objs).arg("-o").arg(out).args(DRIVER_FLAGS.iter().filter(|f| !(keep && **f == "-s")));
     if let Some(l) = requested {
-        c.arg(format!("-fuse-ld={l}"));
+        // (the driver takes a linker by its -fuse-ld name, not its executable's: ld.lld is lld)
+        let name = std::path::Path::new(l).file_name().and_then(|n| n.to_str()).unwrap_or(l);
+        let sel = match name.strip_prefix("ld.").unwrap_or(name) {
+            s @ ("bfd" | "gold" | "lld" | "mold" | "wild") => s,
+            _ => return Err(format!("the linker `{l}` cannot be selected through {cc} (-fuse-ld takes bfd, gold, lld, mold or wild)")),
+        };
+        c.arg(format!("-fuse-ld={sel}"));
     }
     let st = c.status().map_err(|e| format!("failed to run {cc}: {e}"))?;
     if !st.success() {

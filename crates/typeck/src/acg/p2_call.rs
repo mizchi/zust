@@ -8259,6 +8259,9 @@ impl Cx<'_> {
     fn c_classes_a64(&self, t: Ty, size: u32) -> Option<Vec<Type>> {
         let mut leaves = vec![];
         self.c_leaves(t, 0, &mut leaves)?;
+        // (a union's members share an address: one float there is one member of an HFA)
+        leaves.sort_by_key(|l| l.0);
+        leaves.dedup();
         let width = leaves.first().map_or(0, |l| l.2);
         let hfa = (1..=4).contains(&leaves.len())
             && leaves.iter().enumerate().all(|(k, l)| l.1 && l.2 == width && l.0 == k as u32 * width)
@@ -8301,12 +8304,22 @@ impl Cx<'_> {
         };
         // (the registers' bytes: 16, or 32 for AAPCS64's HFA of four doubles)
         let pair = Ty::Array(intern(Ty::U64), if self.prog.aarch64 { 4 } else { 2 });
+        // (the argument registers taken so far, general and FP: a struct goes whole in registers or whole on the
+        // stack, which the struct's scalars, each a Cranelift argument, would not do)
+        let (gprs, fprs) = if self.prog.aarch64 { (8, 8) } else { (6, 8) };
+        let (mut ngrn, mut nsrn) = (args.len(), 0);
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
                 continue;
             }
             let v = it.next().unwrap();
             if !pt.is_agg() {
+                match clif_ty(pt) {
+                    Some(t) if t.is_float() => nsrn += 1,
+                    // (AAPCS64 starts an i128 at an even register)
+                    Some(types::I128) => ngrn = if self.prog.aarch64 { ngrn.next_multiple_of(2) } else { ngrn } + 2,
+                    _ => ngrn += 1,
+                }
                 args.push(v);
                 continue;
             }
@@ -8315,6 +8328,12 @@ impl Cx<'_> {
             };
             if cls.is_empty() {
                 continue;
+            }
+            let floats = cls.iter().filter(|c| c.is_float()).count();
+            ngrn += cls.len() - floats;
+            nsrn += floats;
+            if ngrn > gprs || nsrn > fprs {
+                return err(span, "passing a struct by value to an extern fn after the argument registers are used up is not supported (it would go on the stack)");
             }
             let tmp = self.temp(pair);
             self.copy(tmp, v, pt);

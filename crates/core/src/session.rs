@@ -860,10 +860,9 @@ impl Default for Options {
 }
 
 impl Options {
-    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
-    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
     /// Links objs into the executable out: the host's linker, or for another architecture its C compiler driver
     /// (crate::link::cross_cc)
+    #[cfg(feature = "build")]
     pub fn link(&self, objs: &[&std::path::Path], out: &std::path::Path) -> Result<String, String> {
         match crate::link::cross_cc(self.target.arch()) {
             Some(cc) => crate::link::link_many_with(&cc, self.linker.as_deref(), objs, out),
@@ -871,6 +870,8 @@ impl Options {
         }
     }
 
+    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
+    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
