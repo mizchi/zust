@@ -9389,7 +9389,7 @@ impl Cx<'_> {
 
     /// `{ let __q: &Q = a; (*__q).m(b..) }` (a's form, `&Q` / `&mut Q` / `Q`, as it is passed); a comparison's other
     /// operand as `&Rhs` too, and `==` / `<` .. for `eq` / `lt` ..
-    fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
+    pub(crate) fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
         let ann = match self.peek(first) {
             Some(Ty::Ref(mt, _)) => crate::parse::Ty::Ref(None, mt, Box::new(q.clone())),
             _ => q.clone(),
