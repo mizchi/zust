@@ -1416,6 +1416,10 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
     let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    // The first token must be valid at the start of a `pat` macro fragment.
+    if p.is_punct("..=") {
+        return None;
+    }
     let pat = p.pat().ok()?;
     let guard = if p.eat_ident("if") { Some(p.expr(true).ok()?) } else { None };
     p.eat_punct(",");
@@ -2504,7 +2508,7 @@ impl Parser<'_> {
 
     fn pat_lit_expr(&mut self) -> R<Expr> {
         let p0 = self.pos();
-        if self.fragment && self.is_punct("<") {
+        if self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<")) {
             return self.primary_expr(false);
         }
         if self.eat_punct("-") {
@@ -2578,7 +2582,10 @@ impl Parser<'_> {
         if self.punct_at(0, "..") {
             self.i += 2;
             // (a half-open range `..5` / `..-7` / `..MAX`; `..` alone is the rest)
-            if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit || (t.kind == TokKind::Ident && t.text != "if")) || self.is_punct("-") || self.punct_at(0, "::") {
+            if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit || (t.kind == TokKind::Ident && t.text != "if"))
+                || self.is_punct("-") || self.punct_at(0, "::")
+                || self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<"))
+            {
                 let hi = self.pat_lit_expr()?;
                 return self.range_pat(None, Some(Box::new(hi)), false);
             }

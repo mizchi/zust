@@ -136,6 +136,7 @@ run-pass	associated-consts/assoc-const-in-static-array-size.rs
 check-pass	associated-consts/assoc-const-through-assoc-type-path.rs
 run-pass	associated-consts/associated-const-access.rs
 compile-fail	associated-consts/associated-const-array-len.rs
+run-pass	associated-consts/associated-const-const-eval.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
 compile-fail	associated-consts/associated-const-in-enum-discriminant.rs
 run-pass	associated-consts/associated-const-in-global-const.rs
@@ -146,6 +147,7 @@ check-pass	associated-consts/associated-const-outer-ty-refs.rs
 run-pass	associated-consts/associated-const-overwrite-default.rs
 compile-fail	associated-consts/associated-const-private-impl.rs
 run-pass	associated-consts/associated-const-public-impl.rs
+run-pass	associated-consts/associated-const-range-match-patterns.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
 compile-fail	associated-consts/associated-const-type-parameter-arrays-2.rs
