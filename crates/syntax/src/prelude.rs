@@ -2201,6 +2201,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    if sc.has("Bound") || sc.has("RangeBounds") || sc.has("SliceIndex") {
+        need.extend(["Bound", "__exr_slice_bound_pair"]);
+    }
     // (`I: SliceIndex<[T]>`: the index types its impls are for, which a program may never name)
     if sc.has("SliceIndex") {
         need.extend(["SliceIndex", "__slice_ix", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"]);
@@ -3377,7 +3380,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
-        if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")) {
+        if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase") || need.contains("__exr_slice_bound_pair")) {
             changed |= need.insert("as_mut_str");
         }
         if !as_mut_gate && need.contains("String") && need.contains("as_mut") {

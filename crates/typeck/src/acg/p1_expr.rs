@@ -943,6 +943,16 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(crate) fn builtin_bound_pair_index(&self, base: &Expr, index: &Expr) -> bool {
+        self.prog.index.contains_key("__exr_slice_bound_pair")
+            && self.peek(index).is_some_and(|ty| self.prog.is_slice_bound_pair(ty))
+            && match self.peek(base).map(|ty| self.strip_refs(ty)) {
+                Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str)) => true,
+                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[sid as usize].name == "String",
+                _ => false,
+            }
+    }
+
     /// `s[r]` / `&s[r.clone()]` with `r` a Range value (quick-xml's `slice[(*r).clone()]`, #304) of a sequence or a
     /// string: the index of the written range of its fields, as the type inference reads it
     pub(crate) fn range_value_index(&self, e: &Expr) -> Option<Expr> {
@@ -3546,7 +3556,7 @@ impl Cx<'_> {
                 self.keep_overload.set(previous);
                 return result;
             }
-            if let Expr::Range(..) = &**ix {
+            if matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(b, ix) {
                 let r = self.slice_range(b, ix, m)?;
                 // (a borrow of the elements: `&mut x[1..3]` with x: &[T] is E0596, and it conflicts as `&mut x[1]`)
                 self.bk_borrow(rexpr, m, err_pos(rexpr));
@@ -6584,7 +6594,11 @@ impl Cx<'_> {
                     None => vec![],
                 };
                 let plain = self.prog.trait_supers.get(b).into_iter().flatten().filter(|s| !written.iter().any(|w| head(w) == head(s))).cloned();
-                for sup in written.iter().cloned().chain(plain).collect::<Vec<_>>() {
+                // Std's Eq, PartialOrd and Ord supply PartialEq::eq.
+                let marker = b.rsplit("::").next().unwrap_or(b);
+                let equality_super = (m.name == "eq" && matches!(marker, "Eq" | "PartialOrd" | "Ord")
+                    && !self.prog.tdb.user.contains(marker)).then(|| "PartialEq".to_owned());
+                for sup in written.iter().cloned().chain(plain).chain(equality_super).collect::<Vec<_>>() {
                     // Self in a supertrait's arguments refers to the type bounded by that trait.
                     let sup = if sup.contains("Self") {
                         crate::parse::rewrite_tokens(&sup, &mut |i, tokens| (tokens[i].text == "Self").then(|| qty.clone()))
@@ -6638,6 +6652,12 @@ impl Cx<'_> {
         let text = format!("<{qty} as {b}>::{}{turbofish}", m.name);
         let Ok(Expr::Path(nq, mut np)) = crate::parse::parse_expr(&text) else { return None };
         np.pos = p.pos;
+        if let (Some(subject), [trait_path, method], [first, rest @ ..]) = (&nq, np.segs.as_slice(), cargs)
+            && trait_path.name == "PartialEq" && trait_path.args.is_empty() && method.name == "eq"
+            && method.args.is_empty() && rest.len() == 1 && matches!(self.peek(first), Some(Ty::Ref(..)))
+        {
+            return Some(self.ufcs_block(subject, trait_path, method, p.pos, first, rest));
+        }
         Some(Expr::Call(Box::new(Expr::Path(nq, np)), cargs.to_vec()))
     }
 
@@ -6738,7 +6758,7 @@ impl Cx<'_> {
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);
                 }
-                return self.call(ne, expected);
+                return if matches!(ne, Expr::Call(..)) { self.call(ne, expected) } else { self.expr(ne, expected) };
             }
         }
         // (`(u64::pow)(x, n)`, a macro's `($method)(..)`: the call of the path, as rustc reads it (#259, num-traits'

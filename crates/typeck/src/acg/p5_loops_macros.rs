@@ -812,25 +812,19 @@ impl Cx<'_> {
             };
             // (`m.iter_mut()` is judged by the type of the whole expression, not by the peeled m)
             let has_next = struct_has_next(self, bt) || matches!(strip_paren(fexpr), Expr::MethodCall(..)) && struct_has_next(self, self.peek(fexpr));
-            // (the user's `impl IntoIterator for &Coll` / `for Coll`)
-            let user_into = match bt {
-                Some(Ty::Struct(s)) => {
-                    let by_ref = matches!(strip_paren(fexpr), Expr::Ref(..));
-                    if by_ref && self.prog.method(s, "__ref_into_iter").is_some() {
-                        Some(true)
-                    } else if !by_ref && self.prog.method(s, "into_iter").is_some() {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+            let input = match (strip_paren(fexpr), base_ty) {
+                (Expr::Ref(m, _), Some(t)) => Some(Ty::Ref(*m, intern(t))),
+                (_, t) => t,
             };
+            // The shared and mutable reference implementations are distinct overloads.
+            let borrowed_iter = input.filter(|t| adapters.is_empty() && matches!(t, Ty::Ref(_, Ty::Struct(_))))
+                .and_then(|t| self.prog.trait_fn_for("IntoIterator", "into_iter", t));
+            let user_into = borrowed_iter.is_some() || matches!(input, Some(Ty::Struct(s)) if self.prog.method(s, "into_iter").is_some());
             // (a struct of the program's with a `next` of its own, but no Iterator impl nor `into_iter`: `for x in bogus`
             // is rustc's E0277 at the expression)
             if let Some(Ty::Struct(s)) = bt {
                 let user = self.prog.struct_item.get(s as usize).is_some_and(|&i| i < self.prog.prelude_from);
-                if user && has_next && user_into.is_none() && !matches!(strip_paren(fexpr), Expr::MethodCall(..)) && !self.prog.implements(Ty::Struct(s), "Iterator") {
+                if user && has_next && !user_into && !matches!(strip_paren(fexpr), Expr::MethodCall(..)) && !self.prog.implements(Ty::Struct(s), "Iterator") {
                     let n = self.prog.tn(Ty::Struct(s)).replace('#', "");
                     return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
                 }
@@ -838,9 +832,9 @@ impl Cx<'_> {
             let paren = |x: &Expr| Expr::Paren(Box::new(x.clone()));
             let via: Option<Expr> = if has_next {
                 None
-            } else if let Some(by_ref) = user_into {
-                let fe: &Expr = fexpr;
-                Some(if by_ref { mcall(paren(fe), "__ref_into_iter", vec![]) } else { mcall(paren(fe), "into_iter", vec![]) })
+            } else if let Some(id) = borrowed_iter {
+                let callee = path_expr(&self.prog.names[id as usize]);
+                Some(Expr::Call(Box::new(callee), vec![(**fexpr).clone()]))
             } else {
                 let fe: &Expr = fexpr;
                 Some(match strip_paren(fe) {
@@ -856,7 +850,11 @@ impl Cx<'_> {
             self.scopes.push(vec![]);
             // (the iterator holds what the iterable expression borrows: `for x in &mut xs { xs.push(1) }`)
             self.bk_frame();
+            let previous = borrowed_iter.filter(|_| !has_next).map(|id| self.keep_overload.replace(Some(id)));
             let r = self.expr(src_e, None);
+            if let Some(previous) = previous {
+                self.keep_overload.set(previous);
+            }
             let srcs = self.bk_frame_end();
             let (v, t) = r?;
             if t == Ty::Never {

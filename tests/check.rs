@@ -6440,3 +6440,54 @@ fn const_and_static_array_length_errors_point_to_the_length() {
         assert!(errors[0].msg.contains("would overflow (E0080)"), "{errors:?}");
     }
 }
+
+#[test]
+fn structured_where_bound_selects_the_generic_method() {
+    let source = r#"
+use std::ops::BitAnd;
+
+trait Unsigned {}
+trait Bit {}
+struct End;
+struct First;
+struct Second;
+struct Word<H, L>(H, L);
+impl Unsigned for End {}
+impl<H: Unsigned, L: Bit> Unsigned for Word<H, L> {}
+impl Bit for First {}
+impl Bit for Second {}
+
+trait Normalize { type Output; fn normalize(self) -> Self::Output; }
+impl Normalize for End {
+    type Output = Self;
+    fn normalize(self) -> Self::Output { self }
+}
+impl<H, L> Normalize for Word<H, L> {
+    type Output = Self;
+    fn normalize(self) -> Self::Output { self }
+}
+
+trait Inner<R> { type Output; fn run(self, rhs: R) -> Self::Output; }
+impl<H: Unsigned, L: Bit> Inner<End> for Word<H, L> {
+    type Output = End;
+    fn run(self, _: End) -> Self::Output { End }
+}
+impl<H: Unsigned, G: Unsigned> Inner<Word<G, Second>> for Word<H, First> {
+    type Output = Self;
+    fn run(self, _: Word<G, Second>) -> Self::Output { self }
+}
+
+impl<H: Unsigned, L: Bit, R: Unsigned> BitAnd<R> for Word<H, L>
+where
+    Word<H, L>: Inner<R>,
+    <Word<H, L> as Inner<R>>::Output: Normalize,
+{
+    type Output = <<Word<H, L> as Inner<R>>::Output as Normalize>::Output;
+    fn bitand(self, rhs: R) -> Self::Output { self.run(rhs).normalize() }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

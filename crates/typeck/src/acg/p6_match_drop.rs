@@ -2749,11 +2749,11 @@ impl Cx<'_> {
             return self.expr(e, hint);
         }
         // `a[..2] == [1, 2]`: サイズ不定のスライスは参照で比べる (`[T]` の PartialEq の &self)
-        if let Expr::Index(_, ix, _) = strip_paren(e) {
-            if matches!(&**ix, Expr::Range(..)) {
-                let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
-                return self.expr(r, None);
-            }
+        if let Expr::Index(base, ix, _) = strip_paren(e)
+            && (matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(base, ix))
+        {
+            let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
+            return self.expr(r, None);
         }
         // (`*a == *b` with a: &str / Box<str> / &[T] / Box<[T]>: the unsized places compared by reference too, as
         // `*self.sym == *other` (#315))
@@ -2784,11 +2784,9 @@ impl Cx<'_> {
             if ident_of(p).is_some_and(|id| self.lookup(id).is_none()));
         if is_place_expr(e) && !non_local {
             let r = self.read_no_move(e)?;
-            if self.needs_drop(r.1) || hint.is_none() {
-                return Ok(r);
-            }
-            // (整数リテラルの型合わせなど、期待型の変換が要る場合は通常の評価)
-            if hint == Some(r.1) {
+            // A comparison borrows non-Copy operands, including those with no drop glue.
+            // The other operand's type is only a coercion hint for a Copy value.
+            if hint.is_none_or(|ty| ty == r.1) || !borrowck::is_copy(self.prog, r.1, 0) {
                 return Ok(r);
             }
             return self.expr(e, hint);

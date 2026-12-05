@@ -7418,7 +7418,7 @@ impl Read for &[u8] {
             *self = &[];
             return Err(IoError { code: -3, os: false, cx: 0 });
         }
-        (*self).read(buf)?;
+        <&[u8] as Read>::read(self, buf)?;
         Ok(())
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> {
@@ -14850,6 +14850,23 @@ impl<T> Bound<T> {
     }
 }
 
+// Normalize slice indexing bounds after evaluating the slice and its bound pair.
+fn __exr_slice_bound_pair(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> (usize, usize) {
+    let start = match bounds.0 {
+        Bound::Included(i) => i,
+        Bound::Excluded(i) if i == usize::MAX => panic!("attempted to index slice from after maximum usize"),
+        Bound::Excluded(i) => i + 1,
+        Bound::Unbounded => 0,
+    };
+    let end = match bounds.1 {
+        Bound::Included(i) if i == usize::MAX => panic!("attempted to index slice up to maximum usize"),
+        Bound::Included(i) => i + 1,
+        Bound::Excluded(i) => i,
+        Bound::Unbounded => len,
+    };
+    (start, end)
+}
+
 /// `std::slice::SliceIndex`: what indexes a slice or a str, and the type it gives (`impl<I: SliceIndex<[T]>> Index<I>
 /// for SmallVec<..> { type Output = I::Output; .. }`). Sealed in std, so a program only names it in bounds and
 /// reads its `Output`; the indexing itself is the builtin one, of the instance's index type
@@ -14886,6 +14903,10 @@ impl<T> SliceIndex<[T]> for RangeFull {
     type Output = [T];
     fn __slice_ix(&self) {}
 }
+impl<T> SliceIndex<[T]> for (Bound<usize>, Bound<usize>) {
+    type Output = [T];
+    fn __slice_ix(&self) {}
+}
 impl SliceIndex<str> for Range<usize> {
     type Output = str;
     fn __slice_ix(&self) {}
@@ -14907,6 +14928,11 @@ impl SliceIndex<str> for RangeToInclusive<usize> {
     fn __slice_ix(&self) {}
 }
 impl SliceIndex<str> for RangeFull {
+    type Output = str;
+    fn __slice_ix(&self) {}
+}
+
+impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
     type Output = str;
     fn __slice_ix(&self) {}
 }
