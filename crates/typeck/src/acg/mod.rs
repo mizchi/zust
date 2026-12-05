@@ -289,10 +289,39 @@ pub struct Blob {
     pub clo_facts: Vec<crate::program::CloFact>,
 }
 
+/// The relocation kinds a Blob keeps: (its number in a Blob, the ELF type the backends give, x86-64's: PLT32,
+/// GOTPCREL, PC32, 64). A kind not here is an error where the Blob is made, never another kind. (blob_reloc_kind
+/// and elf_reloc_kind are this table as matches: they run for every relocation a build or a cache read touches)
+pub const RELOC_KINDS: [(u8, u32); 4] = [(4, 4), (5, 9), (6, 2), (7, 1)];
+
+/// A backend's relocation type → its number in a Blob (RELOC_KINDS)
+#[inline]
+pub fn blob_reloc_kind(elf: u32) -> Option<u8> {
+    match elf {
+        4 => Some(4),
+        9 => Some(5),
+        2 => Some(6),
+        1 => Some(7),
+        _ => None,
+    }
+}
+
+/// A Blob's relocation number → the relocation type of the object (RELOC_KINDS)
+#[inline]
+pub fn elf_reloc_kind(kind: u8) -> Option<u32> {
+    match kind {
+        4 => Some(4),
+        5 => Some(9),
+        6 => Some(2),
+        7 => Some(1),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BlobReloc {
     pub offset: u32,
-    /// codegen::RELOC_KINDS の番号 (4 = X86CallPLTRel4, 5 = X86GOTPCRel4)
+    /// RELOC_KINDS の番号 (4 = PLT32, 5 = GOTPCREL, 6 = PC32, 7 = 64)
     pub kind: u8,
     pub addend: i64,
     pub target: Target,
@@ -1024,18 +1053,15 @@ impl Compiled {
     }
 
     /// バックエンドが作った (機械語, 再配置, trap) から Blob を作る
-    pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Blob {
+    pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Result<Blob, String> {
         let Compiled { datas, data_relocs, data_syms, vtables, infos, loc_used, line_base, .. } = self;
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(relocs.len());
         for r in relocs {
-            let target = target_of(&r.name).unwrap_or_else(|| Target::Sym(r.name.clone()));
-            // (ELF の種類 → Blob の番号: PLT32 4、GOTPCREL 5、PC32 6、64 7)
-            let kind = match r.kind {
-                9 => 5,
-                2 => 6,
-                1 => 7,
-                _ => 4,
+            // (ELF の種類 → Blob の番号: RELOC_KINDS)
+            let Some(kind) = blob_reloc_kind(r.kind) else {
+                return Err(format!("relocation type {} (to `{}`) is not one a Blob keeps", r.kind, r.name));
             };
+            let target = target_of(&r.name).unwrap_or_else(|| Target::Sym(r.name.clone()));
             out.push(BlobReloc { offset: r.offset, kind, addend: r.addend, target });
         }
         let mut traps = vec![];
@@ -1046,7 +1072,7 @@ impl Compiled {
                 traps.push((off, info, msg));
             }
         }
-        Blob { align: 16, code, relocs: out, datas, data_relocs, data_syms, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] }
+        Ok(Blob { align: 16, code, relocs: out, datas, data_relocs, data_syms, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] })
     }
 }
 
@@ -6076,6 +6102,17 @@ fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloc_kinds_are_the_table() {
+        for (blob, elf) in RELOC_KINDS {
+            assert_eq!(blob_reloc_kind(elf), Some(blob));
+            assert_eq!(elf_reloc_kind(blob), Some(elf));
+        }
+        // (AArch64's CALL26, a type no Blob keeps yet: an error, not PLT32)
+        assert_eq!(blob_reloc_kind(283), None);
+        assert_eq!(elf_reloc_kind(0), None);
+    }
 
     #[test]
     fn dyn_call_result_preserves_nested_lifetime_binders() {

@@ -8,7 +8,7 @@ share. The LSP uses core with the feature `build` (the workspace check) and zago
 | crate | Contents | Depends on |
 |---|---|---|
 | `crates/base` (`zust-base`) | fxhash (FxMap / FxSet), key (cache keys), prof (time per stage) | none |
-| `crates/syntax` (`zust-syntax`) | front (the flow preprocessing → splitting into items (diff) → attaching the prelude, plus FrontMemo, the memory kept across edits) / lexer / parse (own syntax tree) / cfg / macros / ctors / prep (preprocessing diff) / srcmap / stub / types (item summary types), types_enc / enc (serialization) / ast_types / ast_closure / ast_summary (item summaries) / prelude (selection and prelude_lib.rs.in, build.rs) | base, proc-macro2 |
+| `crates/syntax` (`zust-syntax`) | front (the flow preprocessing → splitting into items (diff) → attaching the prelude, plus FrontMemo, the memory kept across edits) / lexer / parse (own syntax tree) / cfg / macros / ctors / prep (preprocessing diff) / srcmap / stub / target (the target: its cfg values, its part of cache keys) / types (item summary types), types_enc / enc (serialization) / ast_types / ast_closure / ast_summary (item summaries) / prelude (selection and prelude_lib.rs.in, build.rs) | base, proc-macro2 |
 | `crates/sema` (`zust-sema`) | program (tables of names, types, traits and impls; instances) / solver / ast_infer (type inference) / ast_consteval | syntax |
 | `crates/ir` (`zust-ir`) | Types for the instruction sequence (Type / Value / Block / Op …), and Recorder, which only records instructions (it remembers the types of values) | none |
 | `crates/typeck` (`zust-typeck`) | acg (records the syntax tree as an instruction sequence; type checking errors come out here) / build_cache (Blob serialization) | sema, ir, proc-macro2 |
