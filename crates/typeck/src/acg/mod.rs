@@ -2635,6 +2635,22 @@ impl Cx<'_> {
     }
 
     /// 書かれた型 (`Self` と型パラメータは env から)
+    fn parse_let_ty(&self, written: &crate::parse::Ty, stmt: &crate::parse::Stmt) -> R<Ty> {
+        if let crate::parse::Ty::Array(elem, length) = written
+            && crate::ast_types::infer_array_len(length)
+        {
+            let Some(Ty::Array(inferred_element, n)) = self.lets.get(&crate::ast_infer::stmt_key(stmt)).copied()
+                .filter(|t| matches!(t, Ty::Array(_, n) if *n < crate::types::CONST_LEN_BASE))
+            else {
+                return err(SP, "cannot infer the array length (E0284)");
+            };
+            let elem = self.parse_ty(elem)?;
+            let elem = fill_let_holes(self.prog, elem, *inferred_element);
+            return Ok(Ty::Array(intern(elem), n));
+        }
+        self.parse_ty(written)
+    }
+
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&crate::types::TySyn::Named("Self".into()))).map_err(|e| self.item_line_err(e))?;
         let r = self.resolve_body_ty(&ts).map_err(|e| self.local_len_err(t, e))?;
@@ -3747,14 +3763,14 @@ impl Cx<'_> {
                         return err(SP, "`let` without initializer is not supported");
                     };
                     // (a Sized error of the annotation stands: `let (a, b): (Vec<str>, u8) = loop {};`)
-                    let ann = match ann_ty.as_ref().map(|t| self.parse_ty(t)) {
+                    let ann = match ann_ty.as_ref().map(|t| self.parse_let_ty(t, st)) {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
                         // = Ok(1);`)
                         Some(Ok(a)) => Some(match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
                             Some(inf) => fill_let_holes(self.prog, a, inf),
                             _ => a,
                         }),
-                        Some(Err(e)) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
+                        Some(Err(e)) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
                         _ => None,
                     };
                     // (`let Some(n): &mut Option<i32> = &mut &Some(5) else { .. }`: E0596, as for a plain `let`)
@@ -3942,11 +3958,11 @@ impl Cx<'_> {
                     // stays an error))
                     // (a type zustc cannot read yet (`[(); foo()]`, `dyn Send`, `std::num::NonZero<u64>`) is not checked;
                     // a name of none of the program's is an error)
-                    let ann = match ann_ty.as_ref().map(|t| (t, self.parse_ty(t))) {
+                    let ann = match ann_ty.as_ref().map(|t| (t, self.parse_let_ty(t, st))) {
                         Some((_, Ok(a))) => Some(a),
                         Some((t, Err(e))) if e.contains("cannot find type") && !names_std_path(t) => return Err(e),
                         // (and a Sized error, whatever the initializer: `let _: Vec<str> = loop {};`)
-                        Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) => return Err(e),
+                        Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
                         _ => None,
                     };
                     let ann = ann.map(|a| {
@@ -4039,7 +4055,7 @@ impl Cx<'_> {
                     let ann = match ann_ty {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
-                            let a = self.parse_ty(t)?;
+                            let a = self.parse_let_ty(t, st)?;
                             // (a written type that names a struct of the program's whose parameter's bound does not
                             // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
                             if self.user_code {

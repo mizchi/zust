@@ -1273,6 +1273,12 @@ impl Solver<'_> {
         t
     }
 
+    pub fn array_with_len_var(&mut self, elem: u32, encoded_len: u32, length: u32) -> u32 {
+        let array = self.with(Shape::Arr(elem, encoded_len));
+        self.len_vars.insert(array, length);
+        array
+    }
+
     fn resolve0(&mut self, v: u32) -> Option<Ty> {
         let r = self.find(v);
         match self.shape[r as usize] {
@@ -1575,9 +1581,7 @@ impl Solver<'_> {
                     if let Some(Ty::Array(_, l)) = self.resolve(lv) {
                         return self.with(Shape::Arr(i, l));
                     }
-                    let a = self.with(Shape::Arr(i, n));
-                    self.len_vars.insert(a, lv);
-                    return a;
+                    return self.array_with_len_var(i, n, lv);
                 }
                 self.with(Shape::Arr(i, n))
             }

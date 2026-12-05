@@ -2489,10 +2489,14 @@ impl Cx<'_> {
     pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
         // (`[0; _]`: the length the expected array type has)
-        let infer = matches!(strip_paren(len), Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "_");
-        let n = match (infer, expected) {
-            (true, Some(Ty::Array(_, n))) if n < crate::types::CONST_LEN_BASE => n,
-            _ => self.array_len(len)?,
+        let (n, expected) = if crate::ast_types::infer_array_len(len) {
+            let concrete_array = |ty: &Ty| matches!(ty, Ty::Array(_, n) if *n < crate::types::CONST_LEN_BASE);
+            let Some(array @ Ty::Array(_, n)) = expected.filter(concrete_array).or_else(|| self.peek(e).filter(concrete_array)) else {
+                return err(SP, "cannot infer the array length (E0284)");
+            };
+            (n, Some(array))
+        } else {
+            (self.array_len(len)?, expected)
         };
         // (the element's type: of an expected array, or of a slice, as `&[0; N]` where `&[u8]` is expected, behind a
         // reference that is not promoted to static data (a length that is not a literal))

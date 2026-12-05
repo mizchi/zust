@@ -1026,6 +1026,11 @@ impl Inf<'_> {
         }
         match t {
             PTy::Infer => self.var(),
+            PTy::Array(element, length) if crate::ast_types::infer_array_len(length) => {
+                let element = self.ty_var(element);
+                let length = self.var();
+                self.array_with_len_var(element, crate::types::CONST_LEN_BASE, length)
+            }
             PTy::Ref(_, m, i) => {
                 let i = self.ty_var(i);
                 self.with(Shape::Ref(*m, i))
@@ -1415,10 +1420,18 @@ impl Inf<'_> {
         for (i, st) in b.stmts.iter().enumerate() {
             match st {
                 Stmt::Let(pat, ann_ty, init, _, ..) => {
-                    let ann = ann_ty.as_ref().and_then(|t| self.parse_ty(t));
+                    let ann_len = ann_ty.as_ref().filter(|t| {
+                        matches!(t, PTy::Array(_, n) if crate::ast_types::infer_array_len(n))
+                    }).map(|t| self.ty_var(t));
+                    let ann = if ann_len.is_none() { ann_ty.as_ref().and_then(|t| self.parse_ty(t)) } else { None };
                     let v = match init {
+                        Some(init) if let Some(array) = ann_len => {
+                            let init = self.expr_expected_var(init, Some(array));
+                            self.unify(array, init);
+                            array
+                        }
                         Some(init) => self.expr_expected(init, ann),
-                        None => self.var(),
+                        None => ann_len.unwrap_or_else(|| self.var()),
                     };
                     // (a fn pointer type with holes, `let x: fn(u32) -> _ = make();`: its parameters and result
                     // variables, which the uses decide (`let y: u8 = x(22)`))
@@ -2149,6 +2162,10 @@ impl Inf<'_> {
                     match self.shape[root as usize] { Some(Shape::Arr(el, _)) => Some(el), _ => None }
                 });
                 let el = self.expr_for_param(x, element);
+                if crate::ast_types::infer_array_len(n) {
+                    let length = self.var();
+                    return self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length);
+                }
                 let n = match &**n {
                     Expr::Lit(t, _) if num_suffix(t).1.is_empty() && !num_suffix(t).0 => t.replace('_', "").parse::<u32>().ok(),
                     Expr::Lit(t, _) => {

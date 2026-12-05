@@ -245,6 +245,14 @@ fn const_ty_text(t: &PTy, depth: u32) -> Option<String> {
     })
 }
 
+/// An inferred const expression in an array length, possibly parenthesized.
+pub fn infer_array_len(mut expr: &Expr) -> bool {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Path(None, path) if single(path) == Some("_"))
+}
+
 /// A path that is a single identifier
 fn single(p: &Path) -> Option<&str> {
     if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() {
