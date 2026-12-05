@@ -2838,6 +2838,9 @@ impl Session {
                 let is_enum = || prog.struct_index.get(owner).is_some_and(|&id| prog.structs[id as usize].is_enum);
                 if !upper && !is_enum() { continue; }
                 prog.use_prefixes.push(owner.to_owned());
+                if alias == name {
+                    prog.use_leaves.push((owner.to_owned(), std::str::from_utf8(name).unwrap().to_owned()));
+                }
                 if alias == name && (!upper || !prog.variant_binding_levels.is_empty() || !prog.has_mods && is_enum()) {
                     prog.imported_variants.push((owner.to_owned(), std::str::from_utf8(name).unwrap().to_owned()));
                 }

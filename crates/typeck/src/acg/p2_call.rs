@@ -604,8 +604,6 @@ impl Cx<'_> {
         Ok(Some((v, t)))
     }
 
-    /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
-    /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     /// The type a struct's Deref impl reaches, of this instance (`W<Vec<u8>>` with `impl<T> Deref for W<T> { type
     /// Target = T; }`: `Vec<u8>`), when it is known
     pub(crate) fn deref_target(&self, sid: u32) -> Option<Ty> {
@@ -623,6 +621,8 @@ impl Cx<'_> {
         Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
     }
 
+    /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
+    /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
         // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
         self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
