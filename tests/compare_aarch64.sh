@@ -31,14 +31,15 @@ check() {
     echo "FAIL $d/$name (zustc: $(head -1 "$exe.log"))"; return 1
   fi
   (cd tests/expected && timeout "$limit" qemu-aarch64 "../../$exe" </dev/null >"../../$exe.stdout" 2>"../../$exe.stderr.raw"); code=$?
-  grep -v '^qemu: uncaught target signal' "$exe.stderr.raw" >"$exe.stderr"
+  # (qemu's own lines, `qemu: uncaught target signal 6 (Aborted) - core dumped`, whose wording varies by version)
+  grep -v '^qemu: ' "$exe.stderr.raw" >"$exe.stderr"
   local want_out="$exp.stdout"
   [ -f "tests/expected/aarch64/$d.$name.stdout" ] && want_out="tests/expected/aarch64/$d.$name.stdout"
   if ! cmp -s "$exe.stdout" "$want_out"; then
     echo "FAIL $d/$name (stdout differs, exit $code vs $(cat "$exp.code"))"; return 1
   fi
   if ! cmp -s "$exe.stderr" "$exp.stderr"; then
-    echo "FAIL $d/$name (stderr differs, exit $code vs $(cat "$exp.code"))"; return 1
+    echo "FAIL $d/$name (stderr differs, exit $code vs $(cat "$exp.code")): $(diff "$exe.stderr.raw" "$exp.stderr" | head -5 | tr '\n' '|')"; return 1
   fi
   if [ "$code" != "$(tr -d '[:space:]' <"$exp.code")" ]; then
     echo "FAIL $d/$name (exit $code vs $(cat "$exp.code"))"; return 1
