@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796487235777,
+  "lastUpdate": 1796487240868,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -298786,6 +298786,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0ba09e11a7a7b36d71d89dae206b82b70a76695b"
         },
         "date": 1796485937757,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.39,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2148,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "57927ab3d94a6a43517a16069cac843017629d58",
+          "message": "Merge pull request #912 from mizchi/codex/crate-coverage-formatter\n\nResolve imports through crate module aliases and bare re-exports",
+          "timestamp": "2026-12-06T01:05:03+09:00",
+          "tree_id": "19db97f34f0569638581cd253d440c291fd1f833",
+          "url": "https://github.com/mizchi/zust/commit/57927ab3d94a6a43517a16069cac843017629d58"
+        },
+        "date": 1796487239957,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
