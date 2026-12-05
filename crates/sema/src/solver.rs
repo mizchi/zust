@@ -2221,12 +2221,7 @@ impl Solver<'_> {
         let root = self.find(r);
         match self.shape[root as usize] {
             Some(Shape::Bx(inner)) => {
-                let inner = self.find(inner);
-                let element = match self.shape[inner as usize] {
-                    Some(Shape::Slc(el)) => el,
-                    Some(Shape::Known(Ty::Slice(el))) => self.known(*el),
-                    _ => return false,
-                };
+                let Some(element) = self.slice_element_var(inner) else { return false };
                 self.unify(item, element);
                 return true;
             }
@@ -2275,6 +2270,10 @@ impl Solver<'_> {
             // whose impls are its own)
             match (crate::prelude::unrenamed(&name), vars.len()) {
                 ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) => self.unify(item, vars[0]),
+                ("Rc" | "Arc", 1) => {
+                    let Some(element) = self.slice_element_var(vars[0]) else { return false };
+                    self.unify(item, element);
+                }
                 ("BTreeMap", 2) => {
                     let tb = self.prog.tuple_base(2);
                     let t = self.adt(tb, vec![vars[0], vars[1]]);
@@ -2284,6 +2283,15 @@ impl Solver<'_> {
             }
         }
         true
+    }
+
+    fn slice_element_var(&mut self, slice: u32) -> Option<u32> {
+        let root = self.find(slice);
+        match self.shape[root as usize] {
+            Some(Shape::Slc(element)) => Some(element),
+            Some(Shape::Known(Ty::Slice(element))) => Some(self.known(*element)),
+            _ => None,
+        }
     }
 
     /// 算術・比較の被演算子: 整数 (か未知) への参照なら中身

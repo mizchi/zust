@@ -257,6 +257,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
         // (`s.parse::<bool>()`: only for a program that parses a bool by name (BOOL_PARSE))
         ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
+        ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
+        ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),

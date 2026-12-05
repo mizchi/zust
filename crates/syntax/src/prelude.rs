@@ -1697,14 +1697,14 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if !["Rc::<", "Rc <", "Rc ::", "Arc::<", "Arc <", "Arc ::"].iter().any(|p| sc.has(p)) {
         return false;
     }
-    src.match_indices("Rc").any(|(i, _)| {
-        let r = src[i + 2..].trim_start();
+    ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
+        let r = src[i + name.len()..].trim_start();
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
             r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
         })
-    })
+    }))
 }
 
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
@@ -3090,6 +3090,23 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (asked of the From and AsRef gates below, once)
     let mut rc_unsized: Option<bool> = None;
     let mut rc_unsized_of = |sc: &mut PreludeScan| *rc_unsized.get_or_insert_with(|| rc_of_unsized(sc, user_src));
+    if need.contains("collect") && (need.contains("Rc") || need.contains("Arc"))
+        && (rc_unsized_of(&mut sc) || user_items.iter().any(|item| {
+            if item.kind != ItemKind::Normal {
+                return false;
+            }
+            let mut words = item.idents.iter().map(|&(start, end)| &user_src[start as usize..end as usize]);
+            let first = words.find(|&word| matches!(word, "type" | "use" | "fn" | "struct" | "enum" | "const" | "static"));
+            first == Some("type") || first == Some("use") && words.skip_while(|&word| word != "Rc" && word != "Arc").nth(1) == Some("as")
+        }))
+    {
+        if need.contains("Rc") {
+            need.insert("__rc_from_iter");
+        }
+        if need.contains("Arc") {
+            need.insert("__arc_from_iter");
+        }
+    }
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))
