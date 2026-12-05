@@ -3422,6 +3422,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                         continue;
                     }
                 }
+                if name.as_deref() == Some("__from_iter") && !need.contains("Box")
+                    && all[h as usize].0.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == "Box")
+                {
+                    continue;
+                }
             }
             // (Rc's associated fns of common names, called as paths (`Rc::get_mut(&mut rc)`, `Rc::as_ptr(&rc)`,
             // `Rc::make_mut(&mut rc)`): only when the program writes the name, not when another prelude item does (a

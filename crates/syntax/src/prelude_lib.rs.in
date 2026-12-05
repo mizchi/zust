@@ -26595,3 +26595,17 @@ fn __exr_has_nul<G>(p: &[u8]) -> bool {
     }
     false
 }
+
+impl<T> __FromIter for Box<[T]> {
+    fn __from_iter<I: Iterator>(it: I) -> Box<[T]> {
+        let values = <Vec<T> as __FromIter>::__from_iter(it);
+        values.into_boxed_slice()
+    }
+}
+
+impl __FromIter for Box<str> {
+    fn __from_iter<I: Iterator>(it: I) -> Box<str> {
+        let text = <String as __FromIter>::__from_iter(it);
+        text.into_boxed_str()
+    }
+}

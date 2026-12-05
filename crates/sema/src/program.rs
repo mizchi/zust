@@ -5562,7 +5562,7 @@ impl Program {
             Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
-            Ty::Box(_) => matches!(tr, "Sized" | "Drop"),
+            Ty::Box(_) => matches!(tr, "Sized" | "Drop") || self.prim_has(t, tr),
             // `&T: Display` / `Debug` / `Hash` depend on T
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
