@@ -16328,6 +16328,10 @@ pub const fn __exr_ptr_cast_const<T: ?Sized>(ptr: *mut T) -> *const T {
     ptr as *const T
 }
 
+pub fn __exr_ptr_map_addr<F: FnOnce(usize) -> usize>(addr: usize, map: F) -> usize {
+    map(addr)
+}
+
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it
 // 0 -> 1, or else spins a little and then marks it 2 and waits on the futex; the guard's drop sets 0 and wakes one
 // waiter when it was 2. A lock by the thread that holds it waits forever, as std's

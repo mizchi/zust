@@ -2139,7 +2139,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_ptr_eq");
     }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
-    for (name, helper) in [("cast_mut", "__exr_ptr_cast_mut"), ("cast_const", "__exr_ptr_cast_const")] {
+    for (name, helper) in [
+        ("cast_mut", "__exr_ptr_cast_mut"),
+        ("cast_const", "__exr_ptr_cast_const"),
+        ("map_addr", "__exr_ptr_map_addr"),
+    ] {
         if need.contains(name) {
             need.insert(helper);
         }
