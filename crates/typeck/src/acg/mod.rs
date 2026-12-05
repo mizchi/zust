@@ -362,10 +362,6 @@ pub fn clif_ty(t: Ty) -> Option<Type> {
     })
 }
 
-fn abi_param(t: Ty) -> AbiParam {
-    AbiParam::new(clif_ty(t).unwrap())
-}
-
 /// The result is written to a place the caller gives (acg's view: an aggregate result, a fat pointer's included, has
 /// its place as the first of a call's arguments; [`abi_sret`] says whether the machine call passes it too)
 pub fn is_sret(s: &FnSig) -> bool {
@@ -386,27 +382,32 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
 
 pub fn clif_sig(s: &FnSig) -> Signature {
     let mut sig = Signature::default();
-    if abi_sret(s) {
+    let ret_fat = !s.is_main && s.ret.is_fat();
+    if !s.is_main && s.ret.is_agg() && !ret_fat {
         sig.params.push(AbiParam::new(PTR));
     }
     for &p in &s.params {
         if p.is_fat() {
             sig.params.extend([AbiParam::new(PTR), AbiParam::new(PTR)]);
-            continue;
+        } else if let Some(t) = clif_ty(p) {
+            sig.params.push(AbiParam::new(t));
         }
-        if !p.is_agg() && clif_ty(p).is_none() {
-            continue;
-        }
-        sig.params.push(abi_param(p));
     }
-    if s.is_main {
-        sig.returns.push(AbiParam::new(types::I32));
-    } else if s.ret.is_fat() {
-        sig.returns.extend([AbiParam::new(PTR), AbiParam::new(PTR)]);
-    } else if !is_sret(s) && clif_ty(s.ret).is_some() {
-        sig.returns.push(abi_param(s.ret));
-    }
+    sig.returns = abi_rets(s, ret_fat);
     sig
+}
+
+/// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
+fn abi_rets(s: &FnSig, ret_fat: bool) -> Vec<AbiParam> {
+    if s.is_main {
+        vec![AbiParam::new(types::I32)]
+    } else if ret_fat {
+        vec![AbiParam::new(PTR), AbiParam::new(PTR)]
+    } else if s.ret.is_agg() {
+        vec![]
+    } else {
+        clif_ty(s.ret).map(AbiParam::new).into_iter().collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5454,7 +5455,7 @@ impl Cx<'_> {
         if let Some(&f) = self.frefs.get(&id) {
             return f;
         }
-        let rets: Vec<Type> = clif_sig(sig).returns.iter().map(|p| p.value_type).collect();
+        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat()).iter().map(|p| p.value_type).collect();
         // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
         let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
         let f = self.b.import_function(&name, rets);
