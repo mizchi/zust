@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-05 17:17 UTC on `40b0b09`: 137 of 273 crates build (55.3% of their downloads); 1070 errors in 107 packages.
+Survey of 2026-12-05 18:13 UTC on `a118d61`: 138 of 273 crates build (55.7% of their downloads); 1065 errors in 106 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 4 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 4 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 |
 | 3 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 2.2% | 5 |
 | 4 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.8% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 1 | mismatched types (to sort by cause) |
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 4.3% | 18 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.7% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T0 | [#262](https://github.com/mizchi/zust/issues/262) | 2.2% | 1 | cannot infer an `impl Trait` return type |
