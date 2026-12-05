@@ -4,39 +4,40 @@
 # `inv LABEL ANNOTATION` puts `#: ANNOTATION` after the skeleton's label LABEL (a loop head; its name is the
 # function's name and the offset, so it moves when the code does: run.sh fails if the label is gone);
 # `expect NAME checked|reject RULE` is the verdict run.sh requires.
+# zustc passes `&[T]` in two registers (pointer, length), so a slice's contract is the bytes it points to.
 # The frame (16 bytes: ra and s0 saved at 8 and 0) is the prologue zustc's Cranelift backend writes.
 
-fn sum [σ, p, n]
-  in     a0: int(σ)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[8n] ro
+fn sum [p, n]
+  in     a0: int(p), a1: u64(n)
+  borrow p ↦ bytes[8n] ro
   where  0 ≤ n < 2^60, 8 ∣ p
   out    a0: int
   stack  80
   frame  16 slots 0, 8
-inv .Lsum_1c inv [k] a1: u64(k), a2: int(σ) where 0 ≤ k ≤ n decreases n − k
+inv .Lsum_24 inv [k] a1: u64(k), a5: int(n), a4: int(p) where 0 ≤ k ≤ n decreases n − k
 expect sum checked
 
-fn read_at [σ, p, n, i]
-  in     a0: int(σ), a1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn read_at [p, n, i]
+  in     a0: int(p), a1: u64(n), a2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   out    a0: int
   stack  80
   frame  16 slots 0, 8
 expect read_at checked
 
-fn get_nocheck [σ, p, n, i]
-  in     a0: int(σ), a1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn get_nocheck [p, n, i]
+  in     a0: int(p), a1: u64(n), a2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   out    a0: int
   stack  80
   frame  16 slots 0, 8
 expect get_nocheck reject mem-bounds
 
-fn get_off_by_one [σ, p, n, i]
-  in     a0: int(σ), a1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn get_off_by_one [p, n, i]
+  in     a0: int(p), a1: u64(n), a2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   out    a0: int
   stack  80
