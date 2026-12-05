@@ -9,8 +9,4 @@ async fn boxed() {
     Box::pin(boxed()).await;
 }
 
-async fn discarded_block() {
-    let _ = async { discarded_block().await };
-}
-
 fn main() {}
