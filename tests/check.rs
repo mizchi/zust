@@ -6361,7 +6361,7 @@ static mut STATE: u8 = 0;
 static WRITES_STATE: () = unsafe {
     STATE = 1;
 };
-static RECURSIVE: u8 = RECURSIVE;
+static RECURSIVE: u8 = { RECURSIVE };
 static WRITES_ITSELF: (u8, ()) = (0, unsafe {
     (&raw const WRITES_ITSELF.0).cast_mut().write(1);
 });
@@ -6376,12 +6376,20 @@ fn main() {}
     }
 
     let valid = r#"
+#![allow(static_mut_refs)]
 static mut STATE: u8 = 0;
 static ZST: () = ();
 static EMPTY_WRITE: () = unsafe { (&raw const ZST).cast_mut().write(()) };
 static UNTAKEN_WRITE: () = unsafe { if false { STATE = 1; } };
 static REFERENT: u8 = 4;
 static REFERENCE: &u8 = &REFERENT;
+
+struct Storage(u8);
+impl Storage {
+    const fn write(&mut self, _: u8) {}
+}
+static mut STORAGE: Storage = Storage(0);
+static USES_INHERENT_METHOD: () = unsafe { (&mut STORAGE).write(1); };
 fn main() {}
 "#;
     let errors = check(valid);

@@ -16064,7 +16064,12 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
                 prog.structs[id as usize].fields.iter().find(|field| field.0 == *name)
                     .map(|field| (def, field.1))
             }
-            Expr::Unary(op, ptr, _) if op == "*" => pointer(prog, ptr),
+            Expr::Unary(op, ptr, _) if op == "*" => {
+                match crate::acg::strip_paren(ptr) {
+                    Expr::Ref(true, place) => storage(prog, place),
+                    _ => pointer(prog, ptr),
+                }
+            }
             _ => None,
         }
     }
@@ -16072,7 +16077,7 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
     fn pointer<'a>(prog: &'a Program, expr: &Expr) -> Option<Access<'a>> {
         match expr {
             Expr::Paren(x) => pointer(prog, x),
-            Expr::Ref(true, x) | Expr::RawRef(_, x) => storage(prog, x),
+            Expr::RawRef(_, x) => storage(prog, x),
             Expr::MethodCall(x, name, types, args, _) if types.is_empty() && args.is_empty() => {
                 match name.as_str() {
                     "cast_mut" => pointer(prog, x),
@@ -16144,7 +16149,7 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
         }
     }
 
-    if c.stat.is_none() || !(c.expr.contains('=') || c.expr.contains("write") || c.expr.trim() == c.name) {
+    if c.stat.is_none() || !(c.expr.contains('=') || c.expr.contains("write") || c.expr.contains(&c.name)) {
         return None;
     }
     let expr = crate::parse::parse_expr(&c.expr).ok()?;
