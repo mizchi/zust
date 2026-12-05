@@ -15828,6 +15828,43 @@ impl<P> Pin<P> {
     }
 }
 
+// (a pinned `&mut T`'s own: the reborrow a poll loop takes (`f.as_mut().poll(cx)`), `set`, and the projections)
+impl<'a, T: ?Sized> Pin<&'a mut T> {
+    pub fn as_mut(&mut self) -> Pin<&mut T> {
+        Pin { pointer: &mut *self.pointer }
+    }
+    pub fn as_ref(&self) -> Pin<&T> {
+        Pin { pointer: &*self.pointer }
+    }
+    pub fn into_ref(self) -> Pin<&'a T> {
+        Pin { pointer: &*self.pointer }
+    }
+    pub unsafe fn map_unchecked_mut<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(self, f: F) -> Pin<&'a mut U> {
+        Pin { pointer: f(self.pointer) }
+    }
+}
+impl<'a, T> Pin<&'a mut T> {
+    pub fn set(&mut self, value: T) {
+        *self.pointer = value;
+    }
+}
+impl<'a, T: ?Sized> Pin<&'a T> {
+    pub fn as_ref(&self) -> Pin<&T> {
+        Pin { pointer: self.pointer }
+    }
+    pub unsafe fn map_unchecked<U: ?Sized, F: FnOnce(&T) -> &U>(self, f: F) -> Pin<&'a U> {
+        Pin { pointer: f(self.pointer) }
+    }
+}
+impl<T: ?Sized> Pin<Box<T>> {
+    pub fn as_mut(&mut self) -> Pin<&mut T> {
+        Pin { pointer: &mut *self.pointer }
+    }
+    pub fn as_ref(&self) -> Pin<&T> {
+        Pin { pointer: &*self.pointer }
+    }
+}
+
 /// `std::any::TypeId` (`TypeId::of::<T>()` is made by the compiler: a hash of the type's name)
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TypeId {

@@ -640,6 +640,23 @@ fn infer_block(
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
+/// A pattern's identifier that may name a constant or a unit struct, not a binding: one that starts in upper case, as
+/// written or after its modules (`serde_core__de__ignored_any__IgnoredAny`, the name a path through modules or
+/// another crate's item has)
+fn item_like_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    if b.first().is_some_and(u8::is_ascii_uppercase) {
+        return true;
+    }
+    // (what follows the last `__`; a loop over the bytes: this is asked of every binding)
+    for i in (2..b.len()).rev() {
+        if b[i - 1] == b'_' && b[i - 2] == b'_' {
+            return b[i].is_ascii_uppercase();
+        }
+    }
+    false
+}
+
 impl Inf<'_> {
     /// 書かれた型 (`Self` は env から)
     fn parse_ty(&self, t: &PTy) -> Option<Ty> {
@@ -1224,7 +1241,7 @@ impl Inf<'_> {
             }
             // (a const that is not a literal (`const X: u64 = !0 as u16 as u64;`): the scrutinee has its type)
             Pat::Ident(false, false, n, None)
-                if n.starts_with(|c: char| c.is_ascii_uppercase())
+                if item_like_name(n)
                     && self.lookup(n).is_none()
                     && self.prog.const_index.get(n.as_str()).is_some_and(|&ci| self.prog.consts[ci as usize].stat.is_none()) =>
             {
@@ -1235,7 +1252,7 @@ impl Inf<'_> {
                 self.unify(v, k);
             }
             // (a unit struct (`Some(S)` with `struct S;`): the scrutinee is S, the pattern binds nothing)
-            Pat::Ident(false, false, n, None) if n.starts_with(|c: char| c.is_ascii_uppercase()) && self.lookup(n).is_none() && self.unit_struct(n).is_some() => {
+            Pat::Ident(false, false, n, None) if item_like_name(n) && self.lookup(n).is_none() && self.unit_struct(n).is_some() => {
                 let sid = self.unit_struct(n).unwrap();
                 let (v, _) = self.auto_deref(v, mode);
                 self.pat_fields(v, sid, None);
@@ -1537,6 +1554,26 @@ impl Inf<'_> {
             let p0 = sig.params[0];
             let k = self.known_g(p0, vars);
             self.unify(k, recv);
+        }
+    }
+
+    /// The method `n` of a trait impl for a reference to the struct sid (`De::__ref_n`), and whether the reference
+    /// is `&mut`
+    #[cold]
+    #[inline(never)]
+    fn struct_ref_impl_method(&self, sid: u32, n: &str) -> Option<(u32, bool)> {
+        // (asked of every method call on a struct that finds no method of its own: first whether any such impl is
+        // for a reference to this struct)
+        let base = self.prog.base_of(sid);
+        let of_struct = |t: Ty| matches!(t, Ty::Ref(_, &Ty::Struct(s)) if self.prog.base_of(s) == base);
+        if !self.prog.ref_impls.iter().any(|(t, _)| of_struct(*t)) && !self.prog.ref_impl_pats.iter().any(|p| of_struct(p.0)) {
+            return None;
+        }
+        let id = self.prog.method(sid, &format!("__ref_{n}"))?;
+        let sig = &self.prog.sigs[id as usize];
+        match (sig.impl_trait.is_some(), sig.self_ty) {
+            (true, Some(Ty::Ref(m, _))) => Some((id, m)),
+            _ => None,
         }
     }
 
@@ -4293,12 +4330,14 @@ impl Inf<'_> {
         // (a method with `self`: an associated function of the name is none (self_method), by the reference the receiver
         // reaches its struct through last, as the lowering's lookup (self_method_at))
         let mut wrap = None;
+        let mut wrap_var = r;
         let mut v = r;
         while sid.is_some() {
             let x = self.find(v);
             match self.shape[x as usize] {
                 Some(Shape::Ref(m, i)) => {
                     wrap = Some(m);
+                    wrap_var = x;
                     v = i;
                 }
                 Some(Shape::Bx(i)) => {
@@ -4309,6 +4348,18 @@ impl Inf<'_> {
             }
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
+        // (a method of an impl for a reference to the struct, `impl Deserializer for &mut De`'s `d.m()`: Self is the
+        // reference the receiver is, or the one the call takes of it (`De::__ref_m`, as the lowering calls it))
+        if callee.is_none() && !(self.prog.ref_impls.is_empty() && self.prog.ref_impl_pats.is_empty()) {
+            if let Some((id, m)) = sid.and_then(|sid| self.struct_ref_impl_method(sid, n)) {
+                let recv = if wrap == Some(m) { wrap_var } else { self.with(Shape::Ref(m, rv)) };
+                let avs = self.argument_vars(args, Some(id), Some(recv), tf, None, expected);
+                self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+                let r = self.apply_recv(Some(id), avs, recv);
+                self.turbofish = None;
+                return r;
+            }
+        }
         let slice_ty = Ty::Slice(&Ty::Unit);
         if callee.is_none() && tf.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
