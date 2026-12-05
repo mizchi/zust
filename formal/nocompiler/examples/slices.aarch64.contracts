@@ -2,36 +2,39 @@
 # No `out x0: int`: NoCompiler's AArch64 checker requires a known value for an `int` result, and a value loaded from
 # memory has none there. No `frame` clause: AArch64 frames are read from the stp/ldp.
 #
-# `sum` and `read_at` are memory safe but rejected: NoCompiler's AArch64 profile has no stores while a capability
-# has fields (`profile`), and their prologue stores x29/x30 (they call zustc's panic report). zustc passes `&[T]` as
-# the address of its (pointer, length) pair, so the contract needs fields. Leaf functions such as get_nocheck have
-# no store, and are checked for their reads.
+# zustc passes `&[T]` in two registers (pointer, length), so a slice's contract is the bytes it points to, with no
+# fields, which NoCompiler's AArch64 checker (it does not support fields) reads: the out-of-bounds reads of
+# get_nocheck and get_off_by_one are rejected at the read, and the reads of sum and read_at are inside the slice.
+# sum and read_at still stop at their last instruction (`cfg`): the trap after the bounds-check panic is a call
+# (`bl __zust_trap`), and the AArch64 checker (at the pinned commit) takes no call as a function's last instruction,
+# even one whose callee does not return (`where false`); the RV64 checker does. clang's code that ends in a call to
+# a noreturn function stops there too.
 
-fn sum [σ, p, n]
-  in     x0: int(σ)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[8n] ro
+fn sum [p, n]
+  in     x0: int(p), x1: u64(n)
+  borrow p ↦ bytes[8n] ro
   where  0 ≤ n < 2^60, 8 ∣ p
   stack  80
-inv .Lo14 inv [k] x1: u64(k), x2: int(σ) where 0 ≤ k ≤ n decreases n − k
-expect sum reject profile
+inv .Lo1c inv [k] x1: u64(k), x2: int(n), x14: int(p) where 0 ≤ k ≤ n decreases n − k
+expect sum reject cfg
 
-fn read_at [σ, p, n, i]
-  in     x0: int(σ), x1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn read_at [p, n, i]
+  in     x0: int(p), x1: u64(n), x2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   stack  80
-expect read_at reject profile
+expect read_at reject cfg
 
-fn get_nocheck [σ, p, n, i]
-  in     x0: int(σ), x1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn get_nocheck [p, n, i]
+  in     x0: int(p), x1: u64(n), x2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   stack  80
 expect get_nocheck reject mem-bounds
 
-fn get_off_by_one [σ, p, n, i]
-  in     x0: int(σ), x1: u64(i)
-  borrow σ ↦ bytes[16] ro {0: int(p), 8: int(n)}, p ↦ bytes[n] ro
+fn get_off_by_one [p, n, i]
+  in     x0: int(p), x1: u64(n), x2: u64(i)
+  borrow p ↦ bytes[n] ro
   where  0 ≤ n < 2^63
   stack  80
 expect get_off_by_one reject mem-bounds

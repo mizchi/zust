@@ -19,7 +19,7 @@ Nothing here is part of the zust workspace or of the zustc build.
 | `tla/HashMapModel.tla` | what a HashMap does (insert / remove / get / len over 5 keys), as the model `connect/` tests the prelude's HashMap against | idealis |
 | `connect/` | the implementation against the models, in the way of Quint Connect: with idealis-connect: a spec's state graph becomes an idealis `FiniteModel`, action sequences are generated from it (a failure is shrunk), and each runs on the model and on a driver | idealis |
 | `lean/` | the trait solver (`crates/sema/src/traits.rs`): `Holds` (inductive) and the algorithm `solve`, with proofs that its `yes` and `no` are sound, that it is complete with enough fuel, that leaving out what zustc cannot read keeps `no` sound, and that overlap of linear impl heads is decided exactly ([lean/README.md](lean/README.md)) | Lean 4 |
-| `nocompiler/` | zustc's code compiled for AArch64 and RV64 by the same lowering (Cranelift's backends over the minclif recording), checked for memory safety against hand-written contracts by [NoCompiler](https://github.com/h5i-dev/NoCompiler) (a typed assembly checker proved sound in Lean 4); a spike ([nocompiler/README.md](nocompiler/README.md)), run by `formal/nocompiler/run.sh` | NoCompiler |
+| `nocompiler/` | zustc's code compiled for AArch64 and RV64 by the same lowering (Cranelift's backends over the minclif recording), checked for memory safety against hand-written contracts by [NoCompiler](https://github.com/h5i-dev/NoCompiler) (a typed assembly checker proved sound in Lean 4); optional: not run by `formal/run.sh` with no argument, only by `formal/run.sh nocompiler`, and to be looked into further ([nocompiler/README.md](nocompiler/README.md)) | NoCompiler |
 
 ```bash
 formal/run.sh tla
@@ -39,6 +39,10 @@ formal/run.sh kani
 
 ```bash
 formal/run.sh lean
+```
+
+```bash
+formal/run.sh nocompiler
 ```
 
 `run.sh` checks every result against what is expected. Configurations that model a design zustc does not use (or

@@ -1,5 +1,5 @@
-// Functions over `&[T]` for NoCompiler's RV64 checker (formal/nocompiler/run.sh). zustc passes a slice as the
-// address of its (pointer, length) pair, so each contract borrows that pair with its two words as fields.
+// Functions over `&[T]` for NoCompiler's checkers (formal/nocompiler/run.sh). zustc passes a slice in two registers,
+// its pointer and its length, so each contract borrows the bytes the pointer points to.
 
 // checked: the loop reads xs[i] only after `i < xs.len()`
 #[unsafe(no_mangle)]

@@ -1052,7 +1052,7 @@ impl Cx<'_> {
                 let fs = self.insts.lock().unwrap().sig(self.prog, fid).clone();
                 let f = self.fref(fid, &fs);
                 let pair = self.make_fat_v(data, meta);
-                self.b.ins().call(f, &[pair]);
+                self.call_abi(f, &fs, &[pair]);
             }
         }
         let fs = self.prog.structs[s as usize].fields.clone();
@@ -2735,7 +2735,7 @@ impl Cx<'_> {
             self.push_arg(&mut cv, v, pt);
         }
         let f = self.fref(iid, &sig);
-        let call = self.b.ins().call(f, &cv);
+        let call = self.call_abi(f, &sig, &cv);
         if let Some(a) = sret {
             return Ok((Some(a), sig.ret));
         }
@@ -3995,7 +3995,7 @@ impl Cx<'_> {
         self.requested.push(iid);
         let sig = self.insts.lock().unwrap().sig(self.prog, iid).clone();
         let f = self.fref(iid, &sig);
-        self.b.ins().call(f, &[addr]);
+        self.call_abi(f, &sig, &[addr]);
     }
 
     /// スコープを閉じる: そのスコープのローカル変数を逆順に drop する
@@ -4126,7 +4126,7 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let p = self.b.func_params()[0];
+        let p = self.entry_params(sig)[0];
         let Some(Ty::Ptr(_, t)) = sig.params.first() else {
             return Err("internal: bad drop glue signature".into());
         };
@@ -4271,7 +4271,7 @@ impl Cx<'_> {
                         }
                         let fs = self.insts.lock().unwrap().sig(self.prog, fid).clone();
                         let f = self.fref(fid, &fs);
-                        self.b.ins().call(f, &[p]);
+                        self.call_abi(f, &fs, &[p]);
                     }
                 }
                 let sd = &self.prog.structs[sid as usize];

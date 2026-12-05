@@ -114,6 +114,11 @@ src.rs ──srcmap (mod x; のファイル)──▶ macros (macro_rules!) ─�
   - 引数：呼び出し側が一時領域にコピーし、そのアドレスを渡す。
   - 戻り値：呼び出し側が確保した領域のアドレスを、隠れ第 1 引数（sret）で渡す。
   - extern "C" 関数との間で struct を値で受け渡すことはできない（エラーになる）。
+- **fat pointer**（`&[T]`・`&str`・`&dyn Trait`・`Box<[T]>`・`Box<dyn Trait>`・それらへの生ポインタ・末尾がサイズ不定の struct への `&`）：（データのポインタ、長さまたは vtable のアドレス）の 2 ワード。
+  - codegen の中では struct と同じように扱う。メモリ上に置き、16 バイトの組のアドレスで持つ。
+  - 機械語のレベルでは、rustc と同じく 2 ワードのまま受け渡す。引数はレジスタ 2 つを使い、fat pointer の戻り値は sret ではなくレジスタ 2 つで返す。
+  - 2 つの形の変換は、呼び出しと関数の入口だけで行う（`crates/typeck/src/acg/mod.rs` の `Cx::abi_args` と `Cx::entry_params`）。呼び出しは組から 2 ワードを読み、入口は 2 つの引数をフレームのスロットに書く。
+  - struct・配列・enum（`Option<&str>`）の中の fat pointer は、その値のメモリに置いたまま。
 - **レイアウト**：宣言順に自然なアラインメントで並べる（repr(C) 相当）。
 - **クロージャ**（`crates/syntax/src/ast_closure.rs`）
   - 要約の段階で、本体の k 番目（前順）のクロージャを次の 2 つに持ち上げる（lambda lifting）。

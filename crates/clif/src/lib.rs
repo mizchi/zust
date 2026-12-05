@@ -215,6 +215,9 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
     // Turn stack slot fields into Variables (SROA: the same decision as minclif; slots whose address is used only by load /
     // store). Cranelift does not make stack slots SSA, so struct values no longer round-trip through memory
     let mut facc: FMap<u32, Variable> = FMap::default();
+    // (slots whose every access became a Variable: not made, unless an address of one is used after all (made then,
+    // by its CreateStackSlot))
+    let mut promoted: Vec<bool> = vec![];
     if let (Some(tr), true) = (fb.track(), std::env::var_os("ZUSTC_CLIF_NO_SROA").is_none()) {
         let zs: Vec<u32> = zero.iter().map(|z| z.0).collect();
         let (prom, fields, ftys) = minclif::sroa(tr, fb.n_values(), fb.paddr(), fb.n_slots(), &zs);
@@ -240,6 +243,9 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
                     }
                 }
             }
+        }
+        if remat {
+            promoted = prom;
         }
     }
     // (Block params: those made Variables are def_var'd at the start of the block)
@@ -287,7 +293,26 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
             match gvars.get(&$x.0) {
                 Some(&var) => b.use_var(var),
                 None => match saddr.get(&$x.0) {
-                    Some(&(sl, off)) => b.ins().stack_addr(types::I64, slots[&sl], off),
+                    Some(&(sl, off)) => {
+                        let ss = match slots.get(&sl) {
+                            Some(&ss) => ss,
+                            None => {
+                                let (size, align) = fb
+                                    .ops
+                                    .iter()
+                                    .zip(&fb.res)
+                                    .find_map(|(op, r)| match op {
+                                        Op::CreateStackSlot(size, align) if r.first() == Some(&sl) => Some((*size, *align)),
+                                        _ => None,
+                                    })
+                                    .ok_or_else(|| format!("clif_backend: unknown stack slot {sl}"))?;
+                                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size.max(1), align.max(1).trailing_zeros() as u8));
+                                slots.insert(sl, ss);
+                                ss
+                            }
+                        };
+                        b.ins().stack_addr(types::I64, ss, off)
+                    }
                     None => *vals.get(&$x.0).ok_or_else(|| format!("clif_backend: unknown value v{}", $x.0))?,
                 },
             }
@@ -409,6 +434,7 @@ fn build(fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::
                 let x = b.use_var(vars[&var.0]);
                 set1(&mut vals, x);
             }
+            Op::CreateStackSlot(..) if promoted.get(res[0] as usize).copied().unwrap_or(false) => {}
             Op::CreateStackSlot(size, align) => {
                 let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (*size).max(1), (*align).max(1).trailing_zeros() as u8));
                 slots.insert(res[0], ss);

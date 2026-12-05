@@ -126,16 +126,36 @@ fn adapt_rv64(mut c: Vec<u8>, mut r: Vec<Reloc>, traps: &[(u32, u8)]) -> (Vec<u8
     // A call through the GOT (auipc rd, %got_hi(f); ld rd, %pcrel_lo(rd); jalr ra, 0(rd)) becomes a direct call
     // (auipc ra; jalr ra; nop with R_RISCV_CALL_PLT), and a GOT address load a PC-relative one (ld -> addi), as a
     // linker relaxes them. (`safe skeleton` writes no GOT relocations.)
+    // With instructions between the ld and the jalr, as on AArch64: `nop; nop; ..; jal ra, f` when none of them
+    // branches or has a 5-bit register field that could be rd (a conservative test)
     let mut dropped = vec![];
     for rl in r.iter_mut().filter(|rl| rl.kind == R_GOT_HI20) {
         let o = rl.offset as usize;
         let rd = (word(&c, o) >> 7) & 31;
-        let j = if o + 12 <= c.len() { word(&c, o + 8) } else { 0 };
-        if j & 0x7f == 0x67 && (j >> 15) & 31 == rd && (j >> 7) & 31 == 1 && j >> 20 == 0 {
+        let is_call = |j: u32| j & 0x7f == 0x67 && (j >> 15) & 31 == rd && (j >> 7) & 31 == 1 && j >> 20 == 0;
+        let mut call = None;
+        for k in (o + 8..(o + 40).min(c.len())).step_by(4) {
+            let w = word(&c, k);
+            if is_call(w) {
+                call = Some(k);
+                break;
+            }
+            if [0x63, 0x67, 0x6f].contains(&(w & 0x7f)) || [7, 15, 20].iter().any(|&sh| (w >> sh) & 31 == rd) {
+                break;
+            }
+        }
+        if call == Some(o + 8) {
             put(&mut c, o, 0x0000_0097);
             put(&mut c, o + 4, 0x0000_80e7);
             put(&mut c, o + 8, 0x0000_0013);
             rl.kind = R_CALL_PLT;
+            dropped.push(o as u32 + 4);
+        } else if let Some(k) = call {
+            put(&mut c, o, 0x0000_0013);
+            put(&mut c, o + 4, 0x0000_0013);
+            put(&mut c, k, 0x0000_00ef);
+            rl.kind = R_JAL;
+            rl.offset = k as u32;
             dropped.push(o as u32 + 4);
         } else {
             let l = word(&c, o + 4);
