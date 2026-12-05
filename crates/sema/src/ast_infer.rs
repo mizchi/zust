@@ -777,11 +777,11 @@ impl Inf<'_> {
     }
 
     /// A generic fn named as a value with no type arguments written (`map(Path::new)`): a variable that a call through
-    /// it gives the instance's types (Solver::gen_fns). Not a trait's method: its impl is the receiver's
+    /// it gives the instance's types (Solver::gen_fns). A trait method's receiver also constrains its `Self`.
     fn gen_fn_value(&mut self, id: u32, p: &Path) -> u32 {
         let v = self.var();
         let sig = &self.prog.sigs[id as usize];
-        if sig.is_generic() && sig.trait_of.is_none() && p.segs.iter().all(|s| s.args.is_empty()) {
+        if sig.is_generic() && (sig.trait_of.is_none() || sig.has_self) && p.segs.iter().all(|s| s.args.is_empty()) {
             self.gen_fns.push((v, id, None));
         }
         v
