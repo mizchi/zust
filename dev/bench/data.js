@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796510534414,
+  "lastUpdate": 1796510539451,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -302125,6 +302125,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fa1e610f48eccb425ec06bfed63fa0113d9deacb"
         },
         "date": 1796510004572,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 89.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1641,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 91.85,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 124,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 80.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5982,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c2962dcec01ca1e4aeaf6e4a07aaf304c3a071ba",
+          "message": "Merge pull request #927 from mizchi/codex/slice-read-trait\n\nResolve reads through the slice implementation's own trait",
+          "timestamp": "2026-12-06T07:33:39+09:00",
+          "tree_id": "18ba4817073339cdb14c40edbb4f8d7b267cb880",
+          "url": "https://github.com/mizchi/zust/commit/c2962dcec01ca1e4aeaf6e4a07aaf304c3a071ba"
+        },
+        "date": 1796510538873,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
