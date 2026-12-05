@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-05 02:09 UTC on `0825561`: 134 of 273 crates build (54.0% of their downloads); 1419 errors in 107 packages.
+Survey of 2026-12-05 02:29 UTC on `b8404c8`: 134 of 273 crates build (54.0% of their downloads); 1084 errors in 107 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -61,7 +61,6 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
-| T2 | [#319](https://github.com/mizchi/zust/issues/319) | 0.0% | 1 | a program's `Index<Id>` impls for `[T]` / `Vec<T>` |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
 No issue yet, the next to file: build: unsupported expression in constant (1.8%); lifetime may not live long enough (`…` must outlive `…`) (1.4%); unsupported raw pointer method `…` (0.8%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.8%).
