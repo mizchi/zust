@@ -2096,6 +2096,7 @@ check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
 check-pass	consts/const-eval/nonnull_as_ref.rs
 run-pass	consts/const-eval/nrvo.rs
 compile-fail	consts/const-eval/panic-never-type.rs
+compile-fail	consts/const-eval/parse_ints.rs
 check-pass	consts/const-eval/promote-static.rs
 check-pass	consts/const-eval/promote_mutable_zst_mir_borrowck.rs
 compile-fail	consts/const-eval/promoted_const_fn_fail.rs

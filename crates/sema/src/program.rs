@@ -8211,6 +8211,19 @@ impl Program {
                 r
             }
             Expr::Path(None, p) if p.segs.len() == 1 && (p.segs[0].name == "true" || p.segs[0].name == "false") => boolean(p.segs[0].name == "true"),
+            Expr::Call(function, args)
+                if let (Expr::Path(None, path), [Expr::Lit(input, _), radix]) = (strip_parens(function), args.as_slice())
+                    && let [integer, method] = path.segs.as_slice()
+                    && !path.global && Ty::from_suffix(&integer.name).is_some_and(Ty::is_int)
+                    && !self.aliases.contains_key(&integer.name) && !self.struct_index.contains_key(&integer.name)
+                    && method.name == "from_str_radix" && integer.args.is_empty() && method.args.is_empty()
+                    && crate::ast_consteval::str_lit(input).is_some_and(|(bytes, _)| !bytes)
+                    && let Ok((radix, radix_type)) = self.eval_t(radix, depth + 1, It::of_ty(Ty::U32))
+                    && radix_type.is_none_or(|ty| Some(ty) == It::of_ty(Ty::U32))
+                    && !(2..=36).contains(&radix) =>
+            {
+                Err(placed_at("radix must lie in the range `[2, 36]` (E0080)".into(), path.pos))
+            }
             // (`usize::max_value()`: the type's `MAX`, getrandom's `const FD_UNINIT: usize = usize::max_value();` (#265))
             Expr::Call(f, args) if crate::parse::int_bound_call(f, args).is_some() => {
                 let (t, k) = crate::parse::int_bound_call(f, args).unwrap();
