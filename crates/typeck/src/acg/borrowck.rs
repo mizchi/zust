@@ -3175,6 +3175,38 @@ impl Cx<'_> {
         self.bk_pat_proj(Proj::Field(name))
     }
 
+    /// A std conversion can make a `Result` whose error cannot borrow from its receiver.
+    /// Keep the source of the error separate when the match takes it by value.
+    pub(crate) fn bk_result_error_sources(&self, scrut: &Expr) -> Option<Vec<Src>> {
+        let Expr::MethodCall(receiver, name, _, args, _) = strip_paren(scrut) else { return None };
+        if !matches!(name.as_str(), "ok_or_else" | "map_err") || !self.bk_on() {
+            return None;
+        }
+        let [convert] = args.as_slice() else { return None };
+        let convert = strip_paren(convert);
+        if !matches!(convert, Expr::Closure(..)) && self.fn_item(convert).is_none() {
+            return None;
+        }
+        let Ty::Struct(sid) = self.strip_refs(self.peek(receiver)?) else { return None };
+        let base = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        match (self.prog.structs[base].name.as_str(), name.as_str()) {
+            ("Option", "ok_or_else") => {}
+            ("Result", "map_err") => {
+                let [_, error] = self.prog.structs[sid as usize].args.as_slice() else { return None };
+                if has_refs(self.prog, *error, 0) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let mut sources = Vec::new();
+        self.bk_direct(convert, &mut sources);
+        Some(sources)
+    }
+
     /// Bind a pattern against the last scrutinee
     pub(crate) fn bk_bind_begin(&mut self) {
         self.rg.pat = self.rg.scrut.clone();
