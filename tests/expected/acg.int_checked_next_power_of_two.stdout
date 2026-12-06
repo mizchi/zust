@@ -6,3 +6,4 @@ Some(8)
 5
 Some(8) None
 7 7
+Some([1, 2])
