@@ -28149,6 +28149,9 @@ impl<'a> dyn Any + 'a {
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + 'a) as *mut T)) } } else { None }
     }
+    pub fn downcast<T: Any>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
+    }
 }
 // (std's three inherent impls: an object's auto traits make it another type, so `dyn Any + Send`'s `is` is its own)
 impl<'a> dyn Any + Send + 'a {
@@ -28162,6 +28165,9 @@ impl<'a> dyn Any + Send + 'a {
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + Send + 'a) as *mut T)) } } else { None }
     }
+    pub fn downcast<T: Any>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
+    }
 }
 impl<'a> dyn Any + Send + Sync + 'a {
     pub fn is<T: 'static>(&self) -> bool {
@@ -28173,6 +28179,9 @@ impl<'a> dyn Any + Send + Sync + 'a {
     }
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         if self.is::<T>() { unsafe { Some(&mut *(self as *mut (dyn Any + Send + Sync + 'a) as *mut T)) } } else { None }
+    }
+    pub fn downcast<T: Any>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() { unsafe { Ok(Box::from_raw(Box::into_raw(self) as *mut T)) } } else { Err(self) }
     }
 }
 

@@ -8,3 +8,6 @@ true
 true false true
 true Some(true)
 true
+4 6
+42
+1
