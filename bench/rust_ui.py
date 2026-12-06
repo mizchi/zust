@@ -23,6 +23,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZUSTC = os.path.join(ROOT, "target/release/zustc")
+# (`--compiler rustc`: the same tests, run the same way, with the rustc on PATH. Not every test passes even there: the
+# harness is not compiletest (no `-Zui-testing`, no nightly flags, a stable rustc), so the tests rustc fails here are
+# kept in RUSTC_FAILING and left out of the denominator zustc's pass rate is reported against)
+COMPILER = "zustc"
+RUSTC_FAILING = os.path.join(ROOT, "bench/rust_ui_rustc_failing.txt")
 TESTS = os.path.join(ROOT, "out/rust-tests")
 # (rust-lang/rust 1.100.0: the rustc this repository is developed with)
 REPO = "https://github.com/rust-lang/rust"
@@ -170,7 +175,24 @@ def error_lines(text):
 
 
 def crashed(r):
-    return r.returncode < 0 or "panicked at" in r.stderr or "RUST_BACKTRACE" in r.stderr
+    return r.returncode < 0 or "panicked at" in r.stderr or "RUST_BACKTRACE" in r.stderr or "internal compiler error" in r.stderr
+
+
+def reported_lines(stderr):
+    """The source lines the compiler reports errors on: zustc's `error: <file>:<line>:<col>: ..`, rustc's `error..`
+    followed by ` --> <file>:<line>:<col>`"""
+    if COMPILER == "zustc":
+        return {int(m.group(1)) for m in re.finditer(r"^error: [^\n]*?:(\d+):\d+:", stderr, re.M)}
+    got, in_error = set(), False
+    for line in stderr.splitlines():
+        if line.startswith(("error", "warning", "note", "help")) and not line.startswith(" "):
+            in_error = line.startswith("error") and not line.startswith("error: aborting")
+            continue
+        m = re.match(r"\s*--> .*?:(\d+):\d+$", line)
+        if m and in_error:
+            got.add(int(m.group(1)))
+            in_error = False
+    return got
 
 
 def test_helpers():
@@ -239,9 +261,13 @@ def run_one_inner(path, kind, tmp):
     flags = extra_flags(text) or []
     try:
         if kind in ("check-pass", "compile-fail"):
-            r = subprocess.run([*LIMIT, ZUSTC, "check", "-j", "1", path, ed, *flags], capture_output=True, text=True, timeout=30)
+            if COMPILER == "zustc":
+                cmd = [ZUSTC, "check", "-j", "1", path, ed, *flags]
+            else:
+                cmd = ["rustc", path, ed, *flags, "--emit=metadata", "-o", exe + ".rmeta"]
+            r = subprocess.run([*LIMIT, *cmd], capture_output=True, text=True, timeout=30)
             if crashed(r):
-                return "crash", "zustc crashed"
+                return "crash", f"{COMPILER} crashed"
             ok = r.returncode == 0
             if kind == "check-pass":
                 return ("pass", "") if ok else ("fail", first_error(r.stderr))
@@ -249,7 +275,7 @@ def run_one_inner(path, kind, tmp):
                 return "fail", "accepted: no error reported"
             # (rejected: count it only when an error is reported on a line an annotation points at)
             want = error_lines(text)
-            got = {int(m.group(1)) for m in re.finditer(r"^error: [^\n]*?:(\d+):\d+:", r.stderr, re.M)}
+            got = reported_lines(r.stderr)
             # //~? matches an error by message without requiring a source line.
             any_line = re.findall(r"//~\?\s+(?:ERROR|error)[ \t]+([^\n]+)", text)
             if want & got or any_line and any(
@@ -260,9 +286,13 @@ def run_one_inner(path, kind, tmp):
                 return "pass", ""
             return "wrong-line", first_error(r.stderr)
         libs = ["-L", HELPERS] if HELPERS else []
-        r = subprocess.run([*LIMIT, ZUSTC, path, "-o", exe, "--no-cache", ed, *flags, *libs], capture_output=True, text=True, timeout=60)
+        if COMPILER == "zustc":
+            cmd = [ZUSTC, path, "-o", exe, "--no-cache", ed, *flags, *libs]
+        else:
+            cmd = ["rustc", path, "-o", exe, ed, *flags, *libs]
+        r = subprocess.run([*LIMIT, *cmd], capture_output=True, text=True, timeout=60)
         if crashed(r):
-            return "crash", "zustc crashed"
+            return "crash", f"{COMPILER} crashed"
         if r.returncode != 0:
             return "fail", first_error(r.stderr)
         if kind == "build-pass":
@@ -285,7 +315,7 @@ def run_one_inner(path, kind, tmp):
     except subprocess.TimeoutExpired:
         return "timeout", "timeout"
     finally:
-        for suf in ("", ".o", ".cache", ".link"):
+        for suf in ("", ".o", ".cache", ".link", ".rmeta"):
             try:
                 os.remove(exe + suf)
             except OSError:
@@ -306,7 +336,13 @@ def main():
     ap.add_argument("--check", action="store_true", help="with --baseline: exit 1 if a test in the baseline no longer passes, or zustc crashes on any test")
     ap.add_argument("--write-baseline", action="store_true", help="with --baseline: write the passing tests to it")
     ap.add_argument("--bench-json", default=None, help="write pass rates in github-action-benchmark's customBiggerIsBetter format")
+    ap.add_argument("--compiler", choices=["zustc", "rustc"], default="zustc", help="rustc: run the tests with the rustc on PATH")
+    ap.add_argument("--write-rustc-failing", action="store_true", help=f"with --compiler rustc: write the tests rustc does not pass to {os.path.relpath(RUSTC_FAILING, ROOT)}")
     a = ap.parse_args()
+    global COMPILER
+    COMPILER = a.compiler
+    if a.compiler == "rustc" and (a.baseline or a.write_baseline or a.bench_json):
+        raise SystemExit("--compiler rustc does not go with --baseline / --write-baseline / --bench-json (they are zustc's)")
     if a.fetch:
         fetch()
         return
@@ -370,6 +406,33 @@ def main():
                 rows.append({"name": f"tests/ui {k} pass rate", "value": v["pass_rate"], "unit": "%"})
                 rows.append({"name": f"tests/ui {k} passing", "value": v["pass"], "unit": "tests"})
         json.dump(rows, open(a.bench_json, "w"), indent=1)
+    if a.write_rustc_failing:
+        if a.compiler != "rustc" or a.filter or a.limit:
+            raise SystemExit("--write-rustc-failing needs --compiler rustc and a run of every test")
+        rv = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
+        with open(RUSTC_FAILING, "w") as f:
+            f.write(f"# tests/ui tests rustc itself does not pass under bench/rust_ui.py (rust-lang/rust {TAG}, {COMMIT[:9]}; {rv}):\n")
+            f.write("# the harness is not compiletest (stable rustc, no -Zui-testing or nightly flags). zustc's pass rate is also\n")
+            f.write("# reported over the tests not listed here. bench/rust_ui.py --compiler rustc --write-rustc-failing\n")
+            for p, k, r in sorted(res, key=lambda x: (x[1], x[0])):
+                if r != "pass":
+                    f.write(f"{r}\t{k}\t{os.path.relpath(p, ui)}\n")
+    # (zustc against the tests rustc passes here)
+    rustc_failing = set()
+    if a.compiler == "zustc" and os.path.exists(RUSTC_FAILING):
+        rustc_failing = {tuple(l.rstrip("\n").split("\t")[1:3]) for l in open(RUSTC_FAILING) if l.strip() and not l.startswith("#")}
+    if rustc_failing:
+        for k in kinds:
+            ran = [(os.path.relpath(p, ui), r) for p, kk, r in res if kk == k]
+            base = [r for rel, r in ran if (k, rel) not in rustc_failing]
+            extra = [rel for rel, r in ran if (k, rel) in rustc_failing and r == "pass"]
+            n = len(base)
+            out["kinds"][k]["rustc_passes"] = n
+            out["kinds"][k]["pass_of_rustc"] = sum(1 for r in base if r == "pass")
+            out["kinds"][k]["pass_rate_of_rustc"] = round(100 * out["kinds"][k]["pass_of_rustc"] / n, 2) if n else None
+            # (zustc passes a test rustc does not: a test of rustc's own diagnostics, or zustc lets something through)
+            out["kinds"][k]["pass_where_rustc_fails"] = sorted(extra)
+        json.dump(out, open(a.json, "w"), indent=1)
     status = 0
     if a.baseline:
         now = {(k, os.path.relpath(p, ui)): r for p, k, r in res}
@@ -442,7 +505,7 @@ def main():
                 print(f"crash: {k} {p}")
             if crashes and a.check:
                 status = 1
-    print(f"rust-lang/rust tests/ui at {TAG} ({COMMIT[:9]}), {out['seconds']} s")
+    print(f"rust-lang/rust tests/ui at {TAG} ({COMMIT[:9]}), {a.compiler}, {out['seconds']} s")
     print("| kind | applicable | pass | fail | wrong line | crash | timeout | pass rate | not applicable |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for k, v in out["kinds"].items():
@@ -450,6 +513,15 @@ def main():
         rate = "-" if v["pass_rate"] is None else f"{v['pass_rate']}%"
         wl = v["wrong-line"] if k == "compile-fail" else "-"
         print(f"| {k} | {v['applicable']} | {v['pass']} | {v['fail']} | {wl} | {v['crash']} | {v['timeout']} | {rate} | {na} |")
+    if rustc_failing:
+        print()
+        print(f"Over the tests rustc itself passes here ({os.path.relpath(RUSTC_FAILING, ROOT)} lists the others):")
+        print("| kind | rustc passes | zustc passes of them | rate | zustc passes, rustc does not |")
+        print("|---|---:|---:|---:|---:|")
+        for k, v in out["kinds"].items():
+            if "rustc_passes" in v:
+                rate = "-" if v["pass_rate_of_rustc"] is None else f"{v['pass_rate_of_rustc']}%"
+                print(f"| {k} | {v['rustc_passes']} | {v['pass_of_rustc']} | {rate} | {len(v['pass_where_rustc_fails'])} |")
     sys.exit(status)
 
 

@@ -32,6 +32,30 @@ Every change is also measured on its own with `python3 bench/kpi_track.py`, so t
 visible: [bench/kpi_log.md](bench/kpi_log.md) has one row per change with its effect (Δ) and the total since the
 reference (Σ). The [benchmark dashboard](https://mizchi.github.io/zust/dev/bench/) has the CI numbers of every commit.
 
+## Against rustc, every week (real crates included)
+
+The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it
+to rustc: `bench/rustc_ratio.py` measures rustc's time (or size) over zustc's on the same runner, and each ratio has a
+floor in [bench/rustc_ratio.txt](bench/rustc_ratio.txt) that only goes up. Besides generated code it times
+`bench/scenarios.py`: apps of `cratebench/popular` with the library they use (base64, hashbrown, rand, syn) copied out
+of the registry as a path dependency, and edited the way one edits a crate of one's own workspace: the body of a plain
+function, the body of a generic one, a new public function, a comment, the app's `main`, and back to the start.
+
+Measured 2026-12-06 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). Above 1, zustc is ahead:
+
+| rustc / zustc | cold | no-op | edit (plain fn) | edit (generic fn) | edit (the app) |
+|---|---:|---:|---:|---:|---:|
+| gen1000 (generated, one file) | 4.7x | 21x | 9.6x | | |
+| 56 crates, 50 generated (`bench/deps_bench.py`) | 2.4x | 7.8x | 14x (lowest crate) | | 3.6x |
+| base64 (8k lines) | 3.4x | 5.8x | 2.8x | 2.8x | 2.2x |
+| hashbrown (23k lines) | 1.8x | 1.5x | 1.3x | 1.1x | **0.71x** |
+| rand (10k lines, with chacha20 and getrandom) | **0.69x** | 1.4x | **0.79x** | **0.88x** | **0.40x** |
+| syn (50k lines) | **0.76x** | **0.48x** | **0.54x** | **0.59x** | **0.55x** |
+
+On real crates of some size zustc is behind: an edit of the app alone re-reads each library it depends on to hash its
+interface (`interface_hash`: lexing, flattening modules, expanding macros), which is most of that build. The
+floors keep these from falling further while they are worked on.
+
 ## Against rustc, relax and rust-analyzer (snapshots)
 
 Measured with `python3 bench/vs_rustc.py` and `python3 cratebench/run.py` (2026-11-18, 4 cores, rustc 1.100.0; times are
