@@ -399,6 +399,24 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             return write(prog, &result?, ty, v, off, depth + 1);
         }
     }
+    // A const method taking self by value can return an aggregate field of its receiver.
+    if matches!(ty, Ty::Array(..) | Ty::Struct(_))
+        && let Expr::Field(base, field, _) = e
+        && let Some(base_ty @ Ty::Struct(sid)) = prog.const_ty_of(base)
+        && let Some((field_ty, field_offset)) = prog.field(sid, field)
+        && field_ty == ty
+    {
+        let size = prog.size_align(ty).0;
+        let source = eval_at(prog, base, base_ty, depth + 1)?;
+        let end = field_offset + size;
+        v.bytes[off as usize..(off + size) as usize].copy_from_slice(&source.bytes[field_offset as usize..end as usize]);
+        for (at, target) in source.relocs {
+            if (field_offset..end).contains(&at) {
+                v.relocs.push((off + (at - field_offset), target));
+            }
+        }
+        return Ok(());
+    }
     // (a call of a `const fn` whose body is `let`s and a tail: that tail with the parameters and lets put in)
     if let Expr::Call(f, args) = e {
         if let Expr::Path(None, p) = &**f {
@@ -816,8 +834,9 @@ pub fn dump(dv: &DataVal, indent: usize, out: &mut Vec<String>) {
 /// Materialize scalar arguments at the callee's widths before substituting them into the body.
 fn static_const_args(prog: &Program, name: &str, args: &[Expr], depth: u32) -> R<Vec<Expr>> {
     let types = prog.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or(&[]);
+    let receiver = usize::from(prog.const_fns.get(name).is_some_and(|(params, _)| params.first().is_some_and(|name| name == "self")));
     args.iter().enumerate().map(|(i, arg)| {
-        let Some(ty) = types.get(i).and_then(|name| It::of_name(prog.const_decl(name).as_ref())) else { return Ok(arg.clone()) };
+        let Some(ty) = i.checked_sub(receiver).and_then(|i| types.get(i)).and_then(|name| It::of_name(prog.const_decl(name).as_ref())) else { return Ok(arg.clone()) };
         let (value, _) = prog.eval_t(arg, depth, Some(ty))?;
         Ok(crate::program::typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(arg)))
     }).collect()

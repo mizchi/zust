@@ -4049,11 +4049,12 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         let simple_owner = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_));
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);
+        let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
         // The static's type supplies the fields of a constructor of the generic owner.
         let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
             && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
                 && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
-        if (simple_owner && (!sig.has_self || bool_method)) || generic_constructor {
+        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }

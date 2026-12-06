@@ -6229,7 +6229,9 @@ impl Program {
         };
         let name = self.names[id as usize].as_str();
         let user = self.item_of[id as usize].is_some_and(|item| item < self.prelude_from);
-        (user && !self.sigs[id as usize].has_self && self.const_fns.contains_key(name)).then_some(name)
+        let signature = &self.sigs[id as usize];
+        let value_receiver = signature.self_ty.is_some_and(|owner| signature.params.first() == Some(&owner));
+        (user && (!signature.has_self || value_receiver) && self.const_fns.contains_key(name)).then_some(name)
     }
 
     /// x meets the bounds bs (T's of an impl for `&T`): a trait with an impl for references to a type parameter, of
@@ -9484,7 +9486,10 @@ impl Program {
             }
             Expr::Call(function, _) if let Expr::Path(None, path) = &**function => {
                 let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
-                self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct))
+                self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
+                    let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
+                    (!signature.is_generic() && matches!(signature.ret, Ty::Struct(_))).then_some(signature.ret)
+                })
             }
             Expr::Block(None, _, block) => match block.stmts.last()? {
                 crate::parse::Stmt::Expr(tail, false) => self.const_ty_of(tail),
