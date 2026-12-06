@@ -468,6 +468,36 @@ fn macro_use_modules_and_check_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// unused_variables denied by a binary is not applied to the code of a crate it depends on (rustc caps a dependency's
+/// lints): byteorder's `#[inline] fn extend_sign(val: u64, ..)`, whose text a crate with `#![deny(warnings)]` (hash32)
+/// carries, was reported there
+#[test]
+fn denied_unused_variables_skip_dependency_code() {
+    let (actual, expected) = zustc_and_rustc(
+        "dep_unused_vars",
+        &[
+            ("ws.txt", "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("dep.rs", r#"
+#[inline]
+fn extend_sign(val: u64, nbytes: usize) -> i64 {
+    let shift = (8 - nbytes) * 8;
+    (val << shift) as i64 >> shift
+}
+pub trait ByteOrder {
+    fn read_int(buf: &[u8], nbytes: usize) -> i64 {
+        extend_sign(buf[0] as u64, nbytes)
+    }
+}
+pub enum LE {}
+impl ByteOrder for LE {}
+"#),
+            ("app.rs", "#![deny(unused_variables)]\nuse dep::ByteOrder;\nfn main() { println!(\"{}\", dep::LE::read_int(&[0xff], 1)); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "-1\n");
+}
+
 /// unused_parens (#175) in a workspace: a library's own `#![deny(unused_parens)]` is followed (rustc: lib.rs:3:13),
 /// and a binary's is not applied to the code of the crates it depends on (rustc builds it: the dependency only warns)
 #[test]

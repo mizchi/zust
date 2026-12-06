@@ -102,6 +102,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "div_ceil"
             | "wrapping_add_signed"
             | "checked_add_signed"
+            | "wrapping_add_unsigned"
+            | "wrapping_sub_unsigned"
             | "next_power_of_two"
             | "checked_next_power_of_two"
             | "isqrt"
@@ -749,12 +751,13 @@ impl Inf<'_> {
     }
 
     /// The type of `T::C`, a non-generic type's associated const (`StateID::ZERO`), where it is a struct's of the
-    /// program's and names no parameter
+    /// program's and names no parameter, or a number, bool or char (`State::BIT_BUF_SIZE: u8`, whose
+    /// `.div_ceil(8)` is u8's, not an integer literal's i32 (zlib-rs))
     fn assoc_const_ty(&self, segs: &[&str]) -> Option<Ty> {
         let [.., ty, c] = segs else { return None };
         let &ci = self.prog.const_index.get(format!("{ty}::{c}").as_str())?;
         let t = self.prog.consts[ci as usize].ty;
-        (matches!(t, Ty::Struct(_)) && !self.prog.has_param(t)).then_some(t)
+        (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
     }
 
     fn struct_by(&self, p: &Path) -> Option<u32> {
@@ -5859,6 +5862,16 @@ impl Inf<'_> {
                 } else {
                     rv
                 }
+            }
+            // (the argument is the unsigned type of the receiver's width: `pos.wrapping_sub_unsigned(n)`, zlib-rs's)
+            "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
+                if let Some(ut) = self.resolve(rv).filter(|t| t.is_int() && t.signed()).map(unsigned_of) {
+                    for a in avs {
+                        let k = self.known(ut);
+                        self.unify(a, k);
+                    }
+                }
+                rv
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {
