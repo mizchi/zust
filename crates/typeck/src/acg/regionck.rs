@@ -33,9 +33,6 @@ pub const STATIC: u32 = 0;
 #[derive(Default)]
 pub struct Rg {
     pub on: bool,
-    /// Whether a bound's trait asks 'static of its `Self`, through its supertraits (`trait Animal<X>: 'static`), by
-    /// the trait's name (bound_self_static)
-    pub self_static: HashMap<String, bool>,
     /// The function may be checked (its own body, not a closure's), though the gate may have left it out
     pub eligible: bool,
     /// The `let` being lowered: where an error is reported for what has no position of its own (a block)
@@ -132,6 +129,9 @@ fn empty_st() -> &'static RgSt {
 /// What the region check of a function tracks (Rg::st)
 #[derive(Default)]
 pub struct RgSt {
+    /// Whether a bound's trait asks 'static of its `Self`, through its supertraits (`trait Animal<X>: 'static`), by
+    /// the trait's name (bound_self_static)
+    pub self_static: HashMap<String, bool>,
     /// Inferred trait lifetimes of stable local values. Each slot names the first
     /// slot in the same equality group of the selected impl.
     pub dyn_inference_groups: Vec<(Loc, Vec<Option<usize>>)>,
@@ -1661,10 +1661,13 @@ impl RgSt {
                 Some(None) => c.ok = false,
                 None => {}
             },
-            Ty::Dyn(_) => {
-                // (its lifetime: written, or the default: the reference's around it, else 'static in a signature and
-                // inferred in a body)
+            Ty::Dyn(name) => {
+                // A trait requiring static implementors has a static object lifetime even behind a shorter reference.
+                // Otherwise take the containing type's lifetime or the default for a signature or expression.
                 let v = match c.next() {
+                    code if (code == R_DYN_DEFAULT || code == R_ELIDED && c.codes.is_none())
+                        && !prog.trait_self_outlives.is_empty()
+                        && bound_self_static(prog, &mut self.self_static, crate::types::dyn_autos(name).0) => STATIC,
                     R_DYN_DEFAULT => match parent {
                         Some(r) => r,
                         None if self.dyn_infer => self.var(),
@@ -3166,11 +3169,20 @@ impl Cx<'_> {
                 let mut s = crate::regions::Slots { lts: names, tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
                 let mut codes = vec![];
                 s.slots(ty, false, &mut codes);
+                let infer_object = matches!(to, Ty::Ref(_, Ty::Dyn(name)) if codes.get(1) == Some(&R_DYN_DEFAULT)
+                    && (prog.trait_self_outlives.is_empty() || !bound_self_static(prog, &mut self.rg.self_static, crate::types::dyn_autos(name).0)));
+                if infer_object {
+                    // The cast's object lifetime can be longer than its reference, as constrained by its uses.
+                    codes[1] = R_ELIDED;
+                }
                 let lts = self.rg.lts.clone();
                 self.rg.dyn_infer = true;
                 let tree = self.rg.instantiate(prog, to, Some(&codes), &lts, &[], &mut |me| me.var());
                 self.rg.dyn_infer = false;
                 let tree = tree?;
+                if infer_object {
+                    self.rg.wf(prog, to, &tree, super::borrowck::pos(x));
+                }
                 if unsize {
                     self.rg.flow(prog, it, to, &itr, &tree, super::borrowck::pos(x));
                     return Some((to, tree));
