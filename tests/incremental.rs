@@ -128,6 +128,56 @@ fn fmt_import_invalidates() {
 }
 
 #[test]
+fn fmt_import_invalidates_an_inlined_helper() {
+    let dir = std::env::temp_dir().join(format!("d2cache_inline_fmt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let source = r#"
+mod helper {
+    use std::fmt::{self, TRAIT};
+
+    #[inline(always)]
+    fn render(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        "text".fmt(f)
+    }
+
+    #[inline(always)]
+    pub fn show(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render(f)
+    }
+}
+
+mod other {
+    use std::fmt::{self, Debug, Display};
+    fn format_both(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&"debug", f)?;
+        Display::fmt(&"display", f)
+    }
+}
+
+struct Render;
+impl std::fmt::Display for Render {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        helper::show(f)
+    }
+}
+fn main() { println!("{}", Render); }
+"#;
+    let run = |name: &str| {
+        let mut session = Session::new(Options { opt: true, jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        session.build(&source.replace("TRAIT", name), &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        std::process::Command::new(&out).output().unwrap().stdout
+    };
+    assert_eq!(run("Debug"), b"\"text\"\n");
+    assert_eq!(run("Display"), b"text\n");
+    assert_eq!(run("Debug"), b"\"text\"\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn variant_import_invalidates_only_referencing_functions() {
     let dir = std::env::temp_dir().join(format!("d2cache_variant_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

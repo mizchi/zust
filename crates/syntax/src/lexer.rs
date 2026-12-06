@@ -5666,6 +5666,77 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
     out
 }
 
+/// Source range and visible formatting traits in a lexical scope.
+pub type FmtScope = ((u32, u32), (u32, u32), u8);
+
+pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<FmtScope> {
+    let bytes = src.as_bytes();
+    let own;
+    let tokens = match tokens {
+        Some(tokens) => tokens,
+        None => {
+            own = tokenize(bytes);
+            &own
+        }
+    };
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
+    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let position = |i: usize| {
+        let offset = tokens[i].1;
+        let before = newlines.partition_point(|&at| at < offset);
+        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
+        (1 + before as u32, src[start..offset].chars().count() as u32)
+    };
+    let end_of_source = (1 + newlines.len() as u32, u32::MAX);
+    let mut scopes: Vec<FmtScope> = vec![((1, 0), end_of_source, 0)];
+    let mut parents = vec![None];
+    let mut stack = vec![0usize];
+    let mut i = 0;
+    while i < tokens.len() {
+        match text(i) {
+            b"{" => {
+                let module = i >= 2 && text(i - 2) == b"mod";
+                parents.push(if module { None } else { stack.last().copied() });
+                stack.push(scopes.len());
+                scopes.push((position(i), end_of_source, 0));
+            }
+            b"}" if stack.len() > 1 => {
+                let scope = stack.pop().unwrap();
+                scopes[scope].1 = position(i);
+            }
+            b"use" if text(i + 1) != b"<" => {
+                let scope = *stack.last().unwrap();
+                let end = (i + 1..tokens.len()).find(|&at| text(at) == b";").unwrap_or(tokens.len());
+                let mut imports = vec![];
+                use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
+                for (path, binding) in imports {
+                    if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
+                        scopes[scope].2 |= 3;
+                    } else if let [.., module, name] = path.as_slice() && module == b"fmt" {
+                        scopes[scope].2 |= match name.as_slice() {
+                            b"Display" => 1,
+                            b"Debug" => 2,
+                            _ => 0,
+                        };
+                    }
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut out = vec![];
+    for (i, parent) in parents.into_iter().enumerate() {
+        let inherited = parent.map_or(0, |parent| scopes[parent].2);
+        if parent.is_none() || scopes[i].2 & !inherited != 0 {
+            out.push((scopes[i].0, scopes[i].1, scopes[i].2 | inherited));
+        }
+        scopes[i].2 |= inherited;
+    }
+    out
+}
+
 /// The qualifier and partial name at the cursor in an unfinished `use` tree.
 pub fn use_completion_path(source: &str, cursor: usize) -> Option<(Vec<String>, &str)> {
     let before = source.get(..cursor)?;

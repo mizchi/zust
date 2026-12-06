@@ -853,6 +853,7 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
+    pub fmt_scopes: Vec<crate::lexer::FmtScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
@@ -2058,6 +2059,12 @@ impl Program {
             .or(Some(first))
     }
 
+    pub fn fmt_imports_at(&self, position: (u32, u32)) -> u8 {
+        self.fmt_scopes.iter().rev().find_map(|&(lo, hi, bits)| {
+            (lo <= position && position <= hi).then_some(self.fmt_imports & !3 | bits)
+        }).unwrap_or(self.fmt_imports)
+    }
+
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
     /// line). None when no trait name collides
     pub fn traits_at_item(&self, ii: u32) -> Option<&[String]> {
@@ -2376,6 +2383,7 @@ impl Program {
             use_names: FxSet::default(),
             std_fn_imports: vec![],
             fmt_imports: 0,
+            fmt_scopes: vec![],
             op_assign_imports: 0,
             borrow_imported: false,
             impl_selfs: FxMap::default(),
