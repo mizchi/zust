@@ -3869,7 +3869,10 @@ impl Cx<'_> {
         self.bk.store_args = stores0;
         self.rg_took_call(e);
         if into_recv {
-            let srcs = self.bk_frame_end();
+            let mut srcs = self.bk_frame_end();
+            if matches!(recv_ty, Ty::Ref(true, _)) {
+                self.retain_receiver_sources(id, &args, &mut srcs);
+            }
             // (a `&self` receiver is used at the call, after the arguments: what it holds is live while they are
             // made, as rustc's reborrow of it is (a `&mut self` one's two-phase borrow is activated there))
             if matches!(recv_ty, Ty::Ref(false, _)) && recv_is_place {
@@ -6371,6 +6374,32 @@ impl Cx<'_> {
                 || (a >= r.outer && a < R_STATIC && !inner.contains(&a) && !r.outlives.iter().any(|&(x, y)| x == a || y == a))
         };
         r.slots[1..n].iter().flatten().all(|&a| fine(a))
+    }
+
+    /// A short outer borrow of an argument cannot be stored in the receiver.
+    /// Keep the loans already held inside the argument, which may share the receiver's lifetimes.
+    fn retain_receiver_sources(&self, id: u32, args: &[&Expr], srcs: &mut Vec<borrowck::Src>) {
+        use crate::types::{R_ELIDED, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let Some(regions) = sig.regions.as_deref() else { return };
+        let name = &self.prog.names[id as usize];
+        let group = name.split('#').next().unwrap_or(name);
+        if sig.self_ty.is_none_or(|ty| self.prog.has_param(ty)) || self.prog.overloads.contains_key(group) {
+            return;
+        }
+        let receiver_regions = regions.slots.first().and_then(|slots| slots.get(1..)).unwrap_or(&[]);
+        for (i, arg) in args.iter().enumerate() {
+            let Expr::Ref(_, place) = strip_paren(arg) else { continue };
+            if !sig.params.get(i + 1).is_some_and(|&ty| matches!(ty, Ty::Ref(..)) && !self.prog.has_param(ty)) {
+                continue;
+            }
+            let Some(&outer) = regions.slots.get(i + 1).and_then(|slots| slots.first()) else { continue };
+            let fresh = outer == R_ELIDED || (outer >= regions.outer && outer < R_STATIC
+                && !receiver_regions.contains(&outer) && !regions.outlives.iter().any(|&(a, b)| a == outer || b == outer));
+            if fresh && let Some(&loan) = self.bk.loan_of.get(&(&**place as *const Expr as usize)) {
+                srcs.retain(|src| *src != borrowck::Src::Loan(loan));
+            }
+        }
     }
 
     /// Of the fns of id's overload group with id's self type, the one whose parameters the types fit (id when none or
