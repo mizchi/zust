@@ -3560,6 +3560,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
+        if need.contains("Box") && need.contains("Iterator") {
+            changed |= need.insert("__boxed_iterator");
+        }
         let option_from = need.contains("Option") && (need.contains("into") || need.contains("From") || written_option_from);
         if option_from {
             changed |= need.insert("__option_from");

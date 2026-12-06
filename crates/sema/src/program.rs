@@ -5844,7 +5844,7 @@ impl Program {
                             .all(|f| self.implements(f.1, tr)))
             }
             // The inside of flat_map / flatten: an iterator also fits
-            Ty::Struct(_) if tr == "__Flat" && self.implements(t, "Iterator") => true,
+            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" && self.implements(t, "Iterator") => true,
             // Tuples: when every element implements it (as core's impls do)
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
@@ -6824,6 +6824,20 @@ impl Program {
         // (the trait's default, of an impl that leaves m out: one for st, or a blanket one that holds of st)
         let d = self.traits.get(tr)?.iter().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].rsplit("::").next() == Some(m))?;
         (self.implements_concrete(st, tr) || blanket_holds()).then_some(d)
+    }
+
+    pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
+        if !matches!(ty, Ty::Box(Ty::Dyn(_))) {
+            return None;
+        }
+        let id = self.trait_fn_for("Iterator", method, ty)?;
+        let sig = &self.sigs[id as usize];
+        // A consuming adapter takes the sized box itself, rather than its unsized target.
+        (sig.trait_of.as_deref() == Some("Iterator")
+            && sig.has_self
+            && sig.params.first() == Some(&Ty::Param(0))
+            && self.item_of.get(id as usize).copied().flatten().is_some_and(|item| item >= self.prelude_from))
+            .then_some(id)
     }
 
     /// Whether a std prelude trait's method m takes a receiver of type r as it is (Clone's `clone(&self)` at `&X` of
