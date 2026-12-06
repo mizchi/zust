@@ -1672,6 +1672,9 @@ impl Cx<'_> {
                         let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
                         let Expr::MethodCall(deref, ..) = ne else { unreachable!() };
                         self.lets.insert(&**deref as *const Expr as usize, deref_ty);
+                        if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                            self.lets.insert(ne as *const Expr as usize, ty);
+                        }
                         return self.expr(ne, expected);
                     }
                 }
