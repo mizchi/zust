@@ -4788,6 +4788,9 @@ pub fn lower_std_macro_aliases_with_spans(
 
 /// Check for a direct `file!` call or an import that gives it another name.
 pub fn may_use_file_macro(src: &str) -> bool {
+    if !src.contains("file") {
+        return false;
+    }
     src.match_indices("file").any(|(at, name)| {
         if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;

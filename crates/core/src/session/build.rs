@@ -2428,7 +2428,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text)
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_empty()
                 {
                     text.clone()
                 } else {

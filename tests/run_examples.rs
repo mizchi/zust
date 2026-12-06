@@ -85,6 +85,28 @@ fn main() {
 }
 
 #[test]
+fn workspace_file_macro_tracks_a_renamed_source() {
+    let dir = private_dir("zust_workspace_file_macro");
+    for path in ["location.rs", "moved.rs"] {
+        std::fs::write(dir.join(path), "pub const LOCATION: &str = file!();").unwrap();
+    }
+    std::fs::write(dir.join("main.rs"), r#"
+fn main() { println!("{} {}", location::LOCATION, file!()); }
+"#).unwrap();
+
+    for path in ["location.rs", "moved.rs"] {
+        std::fs::write(dir.join("ws.txt"),
+            format!("lib location {path} edition=2024\nbin app main.rs location edition=2024\n")).unwrap();
+        let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+        let actual = std::process::Command::new(dir.join("target/app")).output().unwrap();
+        assert!(actual.status.success(), "{}", String::from_utf8_lossy(&actual.stderr));
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), format!("{path} main.rs\n"));
+    }
+}
+
+#[test]
 fn outputs_match_expected() {
     let dir = private_dir("drv2");
     let mut files: Vec<PathBuf> = vec![];
