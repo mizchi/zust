@@ -4723,7 +4723,7 @@ impl Inf<'_> {
             return elem;
         }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
-            return self.seq_method(r, el, n, args);
+            return self.seq_method(r, el, n, tf, args);
         }
         if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
             let declared = self.gen_root.zip(self.gen_ty(recv, 0));
@@ -4906,7 +4906,7 @@ impl Inf<'_> {
         if callee.is_none() && hops > 0 && matches!(n, "iter" | "iter_mut") && args.is_empty() {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
-                return self.seq_method(rv, el, n, args);
+                return self.seq_method(rv, el, n, tf, args);
             }
         }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
@@ -5455,7 +5455,7 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, r: u32, el: u32, n: &str, args: &[Expr]) -> u32 {
+    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &[GArg], args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
@@ -5463,6 +5463,22 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            "as_chunks" | "as_chunks_mut" if avs.is_empty() => {
+                let length = match tf {
+                    [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
+                    [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
+                    _ => None,
+                }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
+                let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                let mutable = n == "as_chunks_mut";
+                let array = self.with(Shape::Arr(el, length));
+                let chunks = self.with(Shape::Slc(array));
+                let remainder = self.with(Shape::Slc(el));
+                let chunks = self.with(Shape::Ref(mutable, chunks));
+                let remainder = self.with(Shape::Ref(mutable, remainder));
+                let tuple = self.prog.tuple_base(2);
+                self.adt(tuple, vec![chunks, remainder])
+            }
             "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
                 Some(id) => self.apply_seq_helper(id, el, avs),
                 None => self.known(Ty::Usize),
