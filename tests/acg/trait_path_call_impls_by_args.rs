@@ -58,4 +58,5 @@ impl<'a> Contains<&'a u64> for V6 {
 fn main() {
     let n = Net::A(V4(10, 20));
     println!("{} {} {}", n.contains(&Net::A(V4(12, 15))), n.contains(&Addr::A(11)), n.contains(&Addr::B(11)));
+    println!("{} {}", Contains::<&Addr>::contains(&n, &Addr::A(11)), Contains::<&Net>::contains(&n, &Net::A(V4(12, 21))));
 }
