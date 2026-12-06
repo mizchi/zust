@@ -903,6 +903,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn", "EscapeDebug",
+    "__LinkedListIter",
 ];
 
 /// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each

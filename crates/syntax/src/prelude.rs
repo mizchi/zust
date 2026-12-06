@@ -2027,6 +2027,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(tys.iter().copied());
         }
     }
+    // Expanded paths can put whitespace around the path separator.
+    if need.contains("Iter") && sc.has("linked_list") {
+        need.extend(["LinkedList", "__LinkedListIter"]);
+    }
+    if need.contains("LinkedList") || need.contains("__LinkedListIter") {
+        if need.contains("rev") || need.contains("next_back") {
+            need.insert("DoubleEndedIterator");
+        }
+        if need.contains("len") {
+            need.insert("ExactSizeIterator");
+        }
+    }
     if need.contains("Iter") && (sc.has("btree_set::Iter") || sc.has("binary_heap::Iter")) {
         need.extend(["__SetHeapIter", "Iterator", "next"]);
     }
@@ -2223,6 +2235,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`option::IntoIter<T>` / `option::Iter<'a, T>` as types: the prelude's OptIter, what Option's iterators are)
     if sc.has("option::") && (sc.has("IntoIter") || sc.has("Iter<")) {
         need.extend(["OptIter", "Option", "Iterator", "next", "__optiter_ext"]);
+    }
+    if need.contains("Iter") && sc.has("result::Iter") {
+        need.extend(["__ResultIter", "Iterator", "next"]);
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
