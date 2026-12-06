@@ -391,6 +391,7 @@ impl Cx<'_> {
             }
         }
         let bk_ss = self.bk.scrut.clone();
+        let bk_error = self.bk_result_error_sources(scrut);
         let bk_sp = self.bk.scrut_place.clone();
         let rg_ss = self.rg.scrut.clone();
         let sflag = self.last_scrut;
@@ -445,7 +446,12 @@ impl Cx<'_> {
             let ob = self.owned_binds;
             let pm = self.bk.pat_moves;
             let bk_l0 = self.bk.locals.len() as u32;
-            self.bk.scrut = bk_ss.clone();
+            self.bk.scrut = match &bk_error {
+                Some(sources) if matches!(pat, Pat::TupleStruct(path, fields)
+                    if path.segs.last().is_some_and(|seg| seg.name == "Err")
+                        && fields.iter().all(|field| !borrowck::pat_binds_ref(field))) => sources.clone(),
+                _ => bk_ss.clone(),
+            };
             self.bk.scrut_place = bk_sp.clone();
             self.rg.scrut = rg_ss.clone();
             self.bk_bind_begin();

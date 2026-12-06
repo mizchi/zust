@@ -343,7 +343,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     }
     // Other consts / statics are followed by name (an associated const of a named type too, hashbrown's `Tag::EMPTY`)
     if let Expr::Path(None, p) = e {
-        if let Some((ci, id)) = ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id))).or_else(|| assoc_const(prog, p)) {
+        let declared = ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
+            .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
+            .or_else(|| assoc_const(prog, p));
+        if let Some((ci, id)) = declared {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
                 put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
