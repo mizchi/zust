@@ -7470,7 +7470,8 @@ impl Cx<'_> {
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
-                    if self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
+                    if n == 2 && p.segs[0].name == "Self"
+                        && self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
                         && let Some(rt) = self.result_of(t, "Infallible")
                     {
                         let target = crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)));
