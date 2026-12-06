@@ -2152,6 +2152,8 @@ impl Session {
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
+        // (the modules `src0` declares, read at the first attribute path that asks)
+        let declared_mods = std::cell::OnceCell::new();
         for (i, it) in items[..user_src].iter().enumerate() {
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
@@ -2177,7 +2179,7 @@ impl Session {
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
             if head.starts_with("#[") {
-                if let Some(e) = attr_path_error(&src, src0, it.start, leading_attrs(head).len(), it.line) {
+                if let Some(e) = attr_path_error(&src, src0, &declared_mods, it.start, leading_attrs(head).len(), it.line) {
                     return Err(e);
                 }
             }
@@ -12428,7 +12430,9 @@ fn name_line(e: &str, src: &str, items: &[SrcItem]) -> String {
 /// or one `register_tool` names) and no module of the crate's (in `src0`, the source as written); "cannot find `bar`
 /// in `m`" at its second when the first is a module (which shadows a tool of its name). Not a path from `std` /
 /// `core` / `crate` and the like
-fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize) -> Option<String> {
+fn attr_path_error<'s>(
+    src: &str, src0: &'s str, declared_mods: &std::cell::OnceCell<FxSet<&'s str>>, start: usize, len: usize, line: usize,
+) -> Option<String> {
     let text = src.get(start..start + len)?;
     if !text.contains("::") {
         return None;
@@ -12441,13 +12445,32 @@ fn attr_path_error(src: &str, src0: &str, start: usize, len: usize, line: usize)
         let ok = |c: Option<&u8>| c.is_none_or(|&c| !(c == b'_' || c.is_ascii_alphanumeric()));
         hay.match_indices(w).any(|(i, _)| ok(i.checked_sub(1).and_then(|j| b.get(j))) && ok(b.get(i + w.len())))
     };
-    let module = |m: &str| src0.match_indices("mod").any(|(i, _)| {
-        let b = src0.as_bytes();
-        (i == 0 || !(b[i - 1] == b'_' || b[i - 1].is_ascii_alphanumeric())) && src0[i + 3..].starts_with(char::is_whitespace) && {
-            let r = src0[i + 3..].trim_start();
-            r.starts_with(m) && !r[m.len()..].starts_with(|c: char| c == '_' || c.is_alphanumeric())
+    // (`mod m` in `src0`: the name after `mod` and white space, up to the first character no identifier has. Made
+    // once for all of a crate's items: `src0` is the crate's whole source)
+    let ident_char = |c: char| c == '_' || c.is_alphanumeric();
+    let module = |m: &str| {
+        if !m.chars().all(ident_char) {
+            return src0.match_indices("mod").any(|(i, _)| {
+                let b = src0.as_bytes();
+                (i == 0 || !(b[i - 1] == b'_' || b[i - 1].is_ascii_alphanumeric())) && src0[i + 3..].starts_with(char::is_whitespace) && {
+                    let r = src0[i + 3..].trim_start();
+                    r.starts_with(m) && !r[m.len()..].starts_with(ident_char)
+                }
+            });
         }
-    });
+        declared_mods
+            .get_or_init(|| {
+                let b = src0.as_bytes();
+                src0.match_indices("mod")
+                    .filter(|&(i, _)| (i == 0 || !(b[i - 1] == b'_' || b[i - 1].is_ascii_alphanumeric())) && src0[i + 3..].starts_with(char::is_whitespace))
+                    .map(|(i, _)| {
+                        let r = src0[i + 3..].trim_start();
+                        &r[..r.find(|c: char| !ident_char(c)).unwrap_or(r.len())]
+                    })
+                    .collect()
+            })
+            .contains(m)
+    };
     for k in 0..toks.len() {
         if !(tk(k) == "#" && tk(k + 1) == "[" && id(k + 2) && tk(k + 3) == ":" && tk(k + 4) == ":" && id(k + 5)) {
             continue;
