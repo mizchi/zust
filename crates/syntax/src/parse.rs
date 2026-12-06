@@ -3509,7 +3509,10 @@ impl Parser<'_> {
                     }
                     // (`<u16>::from_be_bytes` / `<S>::f`, no trait: the path `u16::from_be_bytes`)
                     if let (Ty::Path(None, qp), true) = (&q, had_as.is_none()) {
-                        if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty() {
+                        // `<S>::default` names S as a type, where its declared defaults apply.
+                        if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty()
+                            && !matches!(path.segs.as_slice(), [seg] if seg.name == "default" && qp.segs[0].args.is_empty())
+                        {
                             let mut segs = qp.segs.clone();
                             segs.extend(path.segs);
                             return Ok(Expr::Path(None, Path { call_origin: None, global: false, segs, pos: qp.pos }));
