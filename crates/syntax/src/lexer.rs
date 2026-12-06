@@ -2542,6 +2542,8 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
     let mut kept: Vec<(usize, usize, Option<&[u8]>)> = vec![];
     let mut macro_tokens = Vec::new();
     let mut item_macro_scopes = Vec::new();
+    let local_matches = explicit.iter().any(|&(_, name)| name == b"matches")
+        || (0..toks.len().saturating_sub(2)).any(|k| is_id(k, b"macro_rules") && is_sym(k + 1, b'!') && is_id(k + 2, b"matches"));
     // (a module's body: only one inside the glob's block, not the module the glob itself is in)
     let mut inner_mods: Vec<(usize, usize)> = vec![];
     for k in 0..toks.len().saturating_sub(2) {
@@ -2549,7 +2551,13 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
             let definition = is_id(k, b"macro_rules");
             let open = if definition { k + 3 } else { k + 2 };
             if open < toks.len() && matches!(s[toks[open].1], b'(' | b'[' | b'{') && close[open] != usize::MAX {
-                macro_tokens.push((open, close[open]));
+                let qualified = k >= 2 && colons(k - 2);
+                let std_macro = qualified && k >= 3 && matches!(tok(k - 3), b"core" | b"std")
+                    && (k < 6 || !colons(k - 5));
+                // `matches!` takes a Rust expression and pattern, which both see the glob.
+                if !is_id(k, b"matches") || (!std_macro && (qualified || local_matches)) {
+                    macro_tokens.push((open, close[open]));
+                }
                 let scope = brace_of[k];
                 if !definition && scope != usize::MAX && scope >= 2 && is_id(scope - 2, b"mod") {
                     item_macro_scopes.push(scope);
