@@ -928,8 +928,8 @@ impl Inf<'_> {
         self.known_g(ret, &mut pv)
     }
 
-    fn array_into_iter_type(&mut self, base: Option<u32>, element: u32, len: u32) -> u32 {
-        if let Some(base) = base {
+    fn array_into_iter_type(&mut self, element: u32, len: u32) -> u32 {
+        if let Some(&base) = self.prog.struct_index.get("__ArrayIntoIter") {
             let len = self.known(Ty::Array(intern(Ty::Unit), len));
             self.adt(base, vec![element, len])
         } else {
@@ -4400,14 +4400,13 @@ impl Inf<'_> {
         }
         // The owning iterator's type carries the array length, including when the element type is still inferred.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
-            let array_base = self.prog.struct_index.get("__ArrayIntoIter").copied();
             if let Expr::Array(xs) = recv {
                 let element = self.var();
                 for x in xs {
                     let value = self.expr(x);
                     self.unify(element, value);
                 }
-                return self.array_into_iter_type(array_base, element, xs.len() as u32);
+                return self.array_into_iter_type(element, xs.len() as u32);
             }
             // Only infer places here. Inferring a method-chain receiver again below would repeat the whole chain.
             let mut place = recv;
@@ -4418,11 +4417,11 @@ impl Inf<'_> {
                 let receiver = self.expr(recv);
                 let root = self.find(receiver);
                 if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
-                    return self.array_into_iter_type(array_base, element, len);
+                    return self.array_into_iter_type(element, len);
                 }
                 if let Some(Ty::Array(element, len)) = self.resolve(receiver) {
                     let element = self.known(*element);
-                    return self.array_into_iter_type(array_base, element, len);
+                    return self.array_into_iter_type(element, len);
                 }
                 let r = receiver;
                 // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
