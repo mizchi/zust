@@ -1,0 +1,1 @@
+6:10: cannot move out of `s` because it is borrowed (at 5:19)

@@ -14512,6 +14512,19 @@ fn elided_impl_lt(text: &str, it: &SrcItem, rest: &str, lts: &crate::fxhash::FxS
     None
 }
 
+/// An `async fn`'s body as written: the parser makes it `{ __exr_async(move || { body }) }`
+fn async_fn_body(b: &Block) -> &[Stmt] {
+    if let [Stmt::Expr(Expr::Call(f, args), false)] = b.stmts.as_slice()
+        && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "__exr_async")
+        && let [Expr::Closure(_, ps, None, body, _)] = args.as_slice()
+        && ps.is_empty()
+        && let Expr::Block(None, false, inner) = &**body
+    {
+        return crate::parse::async_fn_inner(inner);
+    }
+    &b.stmts
+}
+
 /// A cycle of direct, argument-free awaits needs boxing (E0733). Limiting the
 /// edge to a function's only statement keeps unreachable awaits and futures
 /// stored behind indirection out of the graph.
@@ -14538,7 +14551,7 @@ fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
             continue;
         }
         let Ok(Some(item_fn)) = parse_fn(src, item) else { continue };
-        let [Stmt::Expr(expr, _)] = item_fn.block.stmts.as_slice() else { continue };
+        let [Stmt::Expr(expr, _)] = async_fn_body(&item_fn.block) else { continue };
         let Expr::Unary(op, value, _) = acg::strip_paren(expr) else { continue };
         let Expr::Call(function, args) = acg::strip_paren(value) else { continue };
         let Expr::Path(None, path) = acg::strip_paren(function) else { continue };
@@ -14595,7 +14608,10 @@ fn recursive_async_method(src: &str, items: &[SrcItem]) -> Option<String> {
     }
 
     fn sole_expr(block: &Block) -> Option<&Expr> {
-        match block.stmts.as_slice() {
+        sole_stmt_expr(&block.stmts)
+    }
+    fn sole_stmt_expr(stmts: &[Stmt]) -> Option<&Expr> {
+        match stmts {
             [Stmt::Expr(expr, _)] => Some(acg::strip_paren(expr)),
             _ => None,
         }
@@ -14635,7 +14651,7 @@ fn recursive_async_method(src: &str, items: &[SrcItem]) -> Option<String> {
         }
         let Ok(Some(method)) = parse_fn(src, item) else { continue };
         if !matches!(method.sig.recv.as_deref(), Some("self" | "&self" | "&mut self" | "mut self"))
-            || !sole_expr(&method.block).is_some_and(|e| awaits_self(e, &method.sig.name))
+            || !sole_stmt_expr(async_fn_body(&method.block)).is_some_and(|e| awaits_self(e, &method.sig.name))
         {
             continue;
         }

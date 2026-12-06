@@ -16032,6 +16032,48 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
     __PollFn { f, _t: None }
 }
 
+// (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
+// it polls where it stands). Also what `Pin<Box<dyn Future<Output = T>>>` is: a future of T behind a pointer)
+pub struct __AsyncFut<T> {
+    f: Option<Box<dyn FnOnce() -> T>>,
+}
+impl<T> Future for __AsyncFut<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+        let f = unsafe { self.get_unchecked_mut() }.f.take().expect("`async fn` resumed after completion");
+        Poll::Ready(f())
+    }
+}
+unsafe impl<T> Send for __AsyncFut<T> {}
+unsafe impl<T> Sync for __AsyncFut<T> {}
+pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
+    __AsyncFut { f: Some(Box::new(f)) }
+}
+// (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
+pub fn __exr_async_args<A, T, F: FnOnce(A) -> T>(a: A, f: F) -> __AsyncFut<T> {
+    __exr_async(move || f(a))
+}
+// (`Box::pin(fut)` where a `Pin<Box<dyn Future<Output = T>>>` is wanted: fut polled where it stands at the first poll)
+pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
+    __exr_async(move || __exr_await(f))
+}
+// (`Box::pin(x)`)
+pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
+    Pin { pointer: Box::new(x) }
+}
+impl<F: Future> Pin<Box<F>> {
+    // (a `Pin<Box<F>>` where a `Pin<Box<dyn Future<Output = F::Output>>>` is wanted (`__AsyncFut`))
+    pub fn __into_async(self) -> __AsyncFut<F::Output> {
+        __exr_async_from(self)
+    }
+}
+impl<F: Future + ?Sized> Future for Pin<Box<F>> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(unsafe { self.get_unchecked_mut() }.as_mut(), cx)
+    }
+}
+
 // (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
 // where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
 // waits for that thread, yielding to it)
