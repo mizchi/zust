@@ -8377,8 +8377,9 @@ impl Cx<'_> {
                         (self.b.ins().load(PTR, mf(), v, 0), pt)
                     }
                 }
-                // (`&mut x` for a `*mut T` parameter)
-                (Ty::Ref(m1, a), Ty::Ptr(m2, b)) if a == b && (m1 || !m2) && !a.is_fat() => (v, pt),
+                // A reference and raw pointer to the same pointee have the same representation.
+                // This also covers a thin pointer to a stored fat reference.
+                (Ty::Ref(m1, a), Ty::Ptr(m2, b)) if a == b && (m1 || !m2) => (v, pt),
                 // (a `&mut [T]` for a generic `&T`, `size_of_val(iv_dst)`: the same value, thin or fat)
                 (Ty::Ref(true, a), Ty::Ref(false, b)) if a == b => (v, pt),
                 // (a `*mut T` for a `*const T` parameter, `ptr::copy(p.add(1), p, n)` with p: *mut u8: the same
