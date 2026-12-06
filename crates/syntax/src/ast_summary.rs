@@ -2974,14 +2974,25 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     let ItemKind::Type(_, _, _, Some(PTy::Impl(bs))) = &it.kind else { return out };
     let Some(Bound::Trait(_, p)) = bs.first() else { return out };
     let Some(last) = p.segs.last() else { return out };
+    // The caller can resolve Self against the owner of this bound.
+    let self_ty = TySyn::Named("Self".into());
     for a in &last.args {
         if let crate::parse::GArg::Bind(n, t) = a {
-            if let Ok(ts) = tysyn(t, None) {
+            if let Ok(ts) = tysyn(t, Some(&self_ty)) {
                 out.push((n.clone(), ts));
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn assoc_bindings_preserve_self() {
+    assert_eq!(
+        assoc_bindings("Sampler<Item = Self>"),
+        [("Item".into(), TySyn::Named("Self".into()))],
+    );
 }
 
 // ---------------------------------------------------------------- Closure lifting
