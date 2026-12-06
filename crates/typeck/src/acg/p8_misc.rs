@@ -1013,7 +1013,7 @@ impl Cx<'_> {
         let (t, src) = (c.ty, c.expr.clone());
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time
-        if t.is_int() {
+        if t.is_int() && !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params) {
             match prog.const_int(&c.name, 0) {
                 Ok(v) => {
                     let (lo, hi) = (crate::program::prim_assoc_const(t, "MIN").unwrap_or(0), crate::program::prim_assoc_const(t, "MAX").unwrap_or(0));
