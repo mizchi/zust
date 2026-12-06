@@ -3499,7 +3499,15 @@ impl Program {
                         .filter_map(|(n, g, v)| {
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
-                            (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| (n.clone(), gat_g.to_vec(), v.clone()))
+                            (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
+                                let mut value = v.clone();
+                                if let TySyn::Array(_, length) = &mut value
+                                    && let Some(Ok(n)) = p.impl_array_length(length, items, h)
+                                {
+                                    *length = ArrLen::Lit(n);
+                                }
+                                (n.clone(), gat_g.to_vec(), value)
+                            })
                         })
                         .collect(),
                     _ => vec![],
@@ -10842,18 +10850,23 @@ impl Program {
 
     /// An associated array type may use a constant from the same impl as its length.
     fn resolve_assoc_value(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
-        let TySyn::Array(element, ArrLen::Const(length)) = value else { return self.resolve_g(value, generics) };
-        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return self.resolve_g(value, generics) };
-        if let Some(member) = length.strip_prefix("Self::")
-            && let Some(candidates) = self.const_by_last.get(member)
-            && let Some(constant) = candidates.iter().map(|&index| &self.consts[index as usize]).find(|constant| {
-                items[constant.item as usize].kind == crate::lexer::ItemKind::ImplMember(header)
-            })
+        if let TySyn::Array(element, length) = value
+            && let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
+            && let Some(length) = self.impl_array_length(length, items, header)
         {
-            let length = self.const_usize(&constant.name)?;
-            return self.resolve_g(&TySyn::Array(element.clone(), ArrLen::Lit(length)), generics);
+            return self.resolve_g(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics);
         }
         self.resolve_g(value, generics)
+    }
+
+    fn impl_array_length(&self, length: &ArrLen, items: &[SrcItem], header: u32) -> Option<R<u64>> {
+        let ArrLen::Const(length) = length else { return None };
+        let member = length.strip_prefix("Self::")?;
+        let candidates = self.const_by_last.get(member)?;
+        let constant = candidates.iter().map(|&index| &self.consts[index as usize]).find(|constant| {
+            items[constant.item as usize].kind == crate::lexer::ItemKind::ImplMember(header)
+        })?;
+        Some(self.const_usize(&constant.name))
     }
 
     fn relayout_instances(&mut self) {
