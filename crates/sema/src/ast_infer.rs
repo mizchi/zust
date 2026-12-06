@@ -103,6 +103,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "div_ceil"
             | "wrapping_add_signed"
             | "checked_add_signed"
+            | "saturating_add_signed"
             | "wrapping_add_unsigned"
             | "wrapping_sub_unsigned"
             | "next_power_of_two"
@@ -5929,7 +5930,7 @@ impl Inf<'_> {
                 self.known(Ty::Bool)
             }
             // (the argument is the signed type of the receiver's width)
-            "wrapping_add_signed" | "checked_add_signed" => {
+            "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" => {
                 let st = match self.resolve(rv) {
                     Some(Ty::U8) => Some(Ty::I8),
                     Some(Ty::U16) => Some(Ty::I16),

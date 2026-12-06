@@ -7000,7 +7000,7 @@ impl Program {
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
                         let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned");
-                        let unsigned_only = matches!(m, "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two" | "cast_signed");
+                        let unsigned_only = matches!(m, "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two" | "cast_signed");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -9517,6 +9517,22 @@ impl Program {
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
             {
                 result
+            }
+            Expr::MethodCall(recv, method, types, args, _) if method == "saturating_add_signed"
+                && types.is_empty() && let [rhs] = args.as_slice() =>
+            {
+                let (left, Some(ty)) = eval(recv, depth, None)? else { return Err("expected an unsigned integer receiver".into()) };
+                if ty.signed || ty == It::BOOL {
+                    return Err("expected an unsigned integer receiver".into());
+                }
+                let argument = It { signed: true, ..ty };
+                let (right, inferred) = eval(rhs, depth, Some(argument))?;
+                if inferred.is_some_and(|it| it.name() != argument.name()) {
+                    return Err(format!("expected `{}` for signed offset", argument.name()));
+                }
+                let maximum = u128::MAX >> (128 - ty.bits);
+                let sum = (left as u128).saturating_add_signed(right).min(maximum);
+                Ok((sum as i128, Some(ty)))
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;

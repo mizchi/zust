@@ -1480,7 +1480,7 @@ impl Cx<'_> {
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name.as_str(), "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
+        let unsigned_only = matches!(name.as_str(), "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
@@ -1495,7 +1495,7 @@ impl Cx<'_> {
         {
             return Ok(None);
         }
-        if name == "is_multiple_of" && args.len() != 1 {
+        if matches!(name.as_str(), "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
             return err(SP, format!("expected 1 argument, found {}", args.len()));
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
@@ -1543,15 +1543,8 @@ impl Cx<'_> {
             // (unsigned: `sum.wrapping_add_signed(isize::from(d))`, unicode-width's; the bits of the signed one added)
             // (and `i.checked_add_signed(offset)`, matchit's: None below 0 or past MAX, where the sum's bits are past
             // the receiver's on the side the signed one's sign is not)
-            "wrapping_add_signed" | "checked_add_signed" => {
-                let st = match t {
-                    Ty::U8 => Ty::I8,
-                    Ty::U16 => Ty::I16,
-                    Ty::U32 => Ty::I32,
-                    Ty::U64 => Ty::I64,
-                    Ty::U128 => Ty::I128,
-                    _ => Ty::Isize,
-                };
+            "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" => {
+                let st = crate::ast_infer::signed_of(t);
                 let b = arg(self, 0, st)?;
                 let v = self.b.ins().iadd(a, b);
                 if name == "wrapping_add_signed" {
@@ -1562,7 +1555,13 @@ impl Cx<'_> {
                     let below = self.b.ins().icmp(IntCC::UnsignedGreaterThan, v, a);
                     let past = self.b.ins().icmp(IntCC::UnsignedLessThan, v, a);
                     let of = self.b.ins().select(neg, below, past);
-                    self.option_if(v, t, of)?
+                    if name == "saturating_add_signed" {
+                        let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                        let limit = self.b.ins().select(neg, z, max);
+                        (Some(self.b.ins().select(of, limit, v)), t)
+                    } else {
+                        self.option_if(v, t, of)?
+                    }
                 }
             }
             // (signed: the bits of the unsigned one of its width added or taken, `pos.wrapping_sub_unsigned(n)`)
@@ -2334,7 +2333,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "cast_signed", "cast_unsigned", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
-    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
+    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed", "saturating_add_signed",
     "wrapping_add_unsigned", "wrapping_sub_unsigned",
     "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
