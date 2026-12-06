@@ -320,6 +320,8 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
+    /// Vec element variables and the result variables of their Into calls.
+    vec_box_conversions: Vec<(u32, u32)>,
     /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
     /// gives the operand's, it is the fn's (finish_try_errs)
     try_errs: Vec<(u32, u32)>,
@@ -518,6 +520,7 @@ fn infer_block(
             .collect(),
         into_of: vec![],
         box_try_into: vec![],
+        vec_box_conversions: vec![],
         try_errs: vec![],
         char_try_into: vec![],
         ptr_casts: vec![],
@@ -604,6 +607,7 @@ fn infer_block(
         s.constrain_opaque_return(ret, written);
     }
     s.finish_box_try_into();
+    s.finish_vec_box_conversions();
     s.finish_unsize();
     s.finish_late_bounds();
     s.finish_bound_hints();
@@ -1309,6 +1313,26 @@ impl Inf<'_> {
         self.unify(b, rv);
         self.ret = saved;
         self.scopes.pop();
+    }
+
+    /// Equate the element types when the inferred result is a boxed slice.
+    fn finish_vec_box_conversions(&mut self) {
+        for (element, result) in std::mem::take(&mut self.vec_box_conversions) {
+            let root = self.find(result);
+            let target = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Box(Ty::Slice(item)))) => self.known(**item),
+                Some(Shape::Bx(boxed)) => {
+                    let boxed = self.find(boxed);
+                    match self.shape[boxed as usize] {
+                        Some(Shape::Slc(item)) => item,
+                        Some(Shape::Known(Ty::Slice(item))) => self.known(*item),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            self.unify(element, target);
+        }
     }
 
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
@@ -4187,6 +4211,23 @@ impl Inf<'_> {
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
+        if n == "into" && args.is_empty() && tf.is_empty()
+            && named.as_deref().is_none_or(|name| name == "Into")
+            && self.prog.user_trait_methods(n).is_empty()
+            && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+        {
+            let receiver = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            let root = self.find(receiver);
+            if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
+                && self.is_vec(base) && self.prog.self_method(base, n).is_none()
+            {
+                let element = self.adt_args[start as usize];
+                let result = self.method_call_rest(recv, n, tf, args, expected);
+                self.vec_box_conversions.push((element, result));
+                return result;
+            }
+        }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
