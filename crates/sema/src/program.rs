@@ -719,6 +719,13 @@ impl<T> std::ops::Deref for CloneMutex<T> {
     }
 }
 
+#[derive(Clone, Default)]
+struct ConstFnSpecializations {
+    functions: Vec<(TySyn, String)>,
+    /// A bare owner can be inferred only when there is one inherent definition.
+    inherent_definitions: usize,
+}
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -964,6 +971,8 @@ pub struct Program {
     pub const_fns: HashMap<String, (Vec<String>, String)>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
+    /// Associated const functions defined for specific instances of a generic type.
+    const_fn_specializations: FxMap<String, ConstFnSpecializations>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -2434,6 +2443,7 @@ impl Program {
             repr_c: Default::default(),
             const_fns: Default::default(),
             const_fn_tys: Default::default(),
+            const_fn_specializations: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -2523,10 +2533,21 @@ impl Program {
                 // (an associated const fn's `Self::f(..)` / `Self::C` / `Self { .. }`: its type's, by name, as the
                 // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
-                p.const_fns.insert(n.clone(), (ps.clone(), body));
-            }
-            for (n, ps, r) in &sm.const_fn_tys {
-                p.const_fn_tys.insert(n.clone(), (ps.clone(), r.clone()));
+                let key = if let Some(owner) = sm.fns.iter().find_map(|(name, sig)| {
+                    (name == n && sig.generics.is_empty() && !sig.has_self && sig.impl_trait.is_none())
+                        .then_some(sig.self_ty.as_ref()).flatten().filter(|ty| matches!(ty, TySyn::App(..)))
+                }) {
+                    let group = p.const_fn_specializations.entry(n.clone()).or_default();
+                    let key = format!("{n}#const{}", group.functions.len());
+                    group.functions.push((owner.clone(), key.clone()));
+                    key
+                } else {
+                    n.clone()
+                };
+                p.const_fns.insert(key.clone(), (ps.clone(), body));
+                if let Some((_, parameters, result)) = sm.const_fn_tys.iter().find(|(name, _, _)| name == n) {
+                    p.const_fn_tys.insert(key, (parameters.clone(), result.clone()));
+                }
             }
             for (tr, n, bs) in &sm.assoc_bounds {
                 // (a trait's where clause on an associated type (`where <Self as X>::U: Clone`): with the member's
@@ -2583,6 +2604,13 @@ impl Program {
                     if !e.contains(&b) {
                         e.push(b);
                     }
+                }
+            }
+        }
+        if !p.const_fn_specializations.is_empty() {
+            for (name, sig) in sums.iter().flat_map(|sm| &sm.fns) {
+                if sig.impl_trait.is_none() && let Some(group) = p.const_fn_specializations.get_mut(name) {
+                    group.inherent_definitions += 1;
                 }
             }
         }
@@ -6226,6 +6254,28 @@ impl Program {
         let [first, rest @ ..] = p.segs.as_slice() else { return None };
         if rest.is_empty() {
             return self.const_fns.contains_key(first.name.as_str()).then_some(first.name.as_str());
+        }
+        if !self.const_fn_specializations.is_empty()
+            && let [.., owner, method] = p.segs.as_slice()
+            && (p.segs.len() == 2 || self.strip_mods_p(&PPath::of(p)).is_some_and(|path| path.segs.len() == 2))
+            && let Some(group) = self.const_fn_specializations.get(&format!("{}::{}", owner.name, method.name))
+        {
+            if !method.args.is_empty() {
+                return None;
+            }
+            if owner.args.is_empty() {
+                return (group.inherent_definitions == 1).then(|| group.functions[0].1.as_str());
+            }
+            let written = crate::parse::Ty::Path(None, crate::parse::Path {
+                segs: vec![owner.clone()], global: false, pos: p.pos, call_origin: None,
+            });
+            let written = crate::ast_types::tysyn(&written, None).ok()?;
+            let resolved = self.resolve(&written).ok();
+            let mut matches = group.functions.iter().filter(|(owner, _)| {
+                *owner == written || resolved.is_some_and(|ty| self.resolve(owner) == Ok(ty))
+            });
+            let (_, name) = matches.next()?;
+            return matches.next().is_none().then_some(name.as_str());
         }
         let Some(id) = self.fn_by_p(&PPath::of(p), None) else {
             // Const parameters can need the body before method signatures have been registered.

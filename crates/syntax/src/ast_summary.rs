@@ -4047,6 +4047,9 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     };
     if !ow.is_trait && ow.impl_trait.is_none() {
         let simple_owner = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_));
+        let specialized = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::App(..))
+            && !sig.has_self && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)
+            && !item.init_text.contains("Self");
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);
         let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
@@ -4054,7 +4057,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
             && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
                 && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
-        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor {
+        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
