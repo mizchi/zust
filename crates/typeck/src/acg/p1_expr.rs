@@ -7851,6 +7851,21 @@ impl Cx<'_> {
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
                                 self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
+                            if receiver_trait.is_some() && explicit_impl.is_none()
+                                && self.prog.tdb.user.contains(&p.segs[0].name)
+                                && !self.prog.holds_placeholder(st, 0) && !wa.iter().any(|&ty| self.prog.holds_placeholder(ty, 0))
+                            {
+                                let answer = crate::traits::EXPLICIT_ARGS.with(|flag| {
+                                    let previous = flag.replace(true);
+                                    let answer = self.prog.tdb.holds_with(self.prog, st, &p.segs[0].name, wa.clone());
+                                    flag.set(previous);
+                                    answer
+                                });
+                                if answer == crate::traits::Ans::No {
+                                    let args = wa.iter().map(|&ty| self.prog.tn(ty)).collect::<Vec<_>>().join(", ");
+                                    return err(p.pos, format!("the trait bound `{}: {}<{args}>` is not satisfied (E0277)", self.prog.tn(st), p.segs[0].name));
+                                }
+                            }
                         }
                         if let Some(selected) = explicit_impl {
                             id = selected;
