@@ -3289,8 +3289,8 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut params = Vec::new();
         for (i, (_, t)) in cps.iter().enumerate() {
             match t {
-                Some(t) => params.push(tysyn(t, self_ty)?),
-                None => {
+                Some(t) if !has_infer(t) => params.push(tysyn(t, self_ty)?),
+                _ => {
                     let g = format!("__P{i}");
                     params.push(TySyn::Named(g.clone()));
                     generics.push(g);
@@ -3426,7 +3426,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             }
         }
         for (i, (_, t)) in tps.iter().enumerate() {
-            if t.is_none() {
+            if t.as_ref().is_none_or(has_infer) {
                 match bargs.get(i) {
                     Some(t) => args.push(t.clone()),
                     None => return err("closure has more parameters than the bound"),
