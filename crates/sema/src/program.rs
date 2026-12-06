@@ -9531,7 +9531,7 @@ impl Program {
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, types, args, _)
                 if m == "len" && types.is_empty() && args.is_empty()
-                    && let Some(Ty::Array(_, len)) = self.const_ty_of(recv) && len < CONST_LEN_BASE =>
+                    && let Some(len) = self.const_array_len(recv) =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
             }
@@ -9695,6 +9695,28 @@ impl Program {
                 None => (value, inferred),
             })
         })())
+    }
+
+    /// The length of an array constant, including when a layout needs it before its type is resolved.
+    fn const_array_len(&self, e: &crate::parse::Expr) -> Option<u64> {
+        if let Some(Ty::Array(_, len)) = self.const_ty_of(e) {
+            return (len < CONST_LEN_BASE).then_some(u64::from(len));
+        }
+        let crate::parse::Expr::Path(None, path) = strip_parens(e) else { return None };
+        let (index, _) = crate::ast_consteval::assoc_const(self, path)?;
+        let mut ty = self.consts[index as usize].ty;
+        while let Ty::Ref(_, inner) = ty {
+            ty = *inner;
+        }
+        if let Ty::Array(_, len) = ty {
+            return (len < CONST_LEN_BASE).then_some(u64::from(len));
+        }
+        let mut declared = self.early_syn.get(&index)?;
+        while let TySyn::Ref(_, inner) = declared {
+            declared = inner;
+        }
+        let TySyn::Array(_, ArrLen::Lit(len)) = declared else { return None };
+        (*len < u64::from(CONST_LEN_BASE)).then_some(*len)
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
