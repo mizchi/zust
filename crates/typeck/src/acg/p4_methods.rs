@@ -1164,6 +1164,33 @@ impl Cx<'_> {
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
+            "replace" if matches!(pt, Ty::Ptr(true, _)) => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [value] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                self.check_unsafe_op("replace", span.at)?;
+                if self.prog.maybe_unsized(elem) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(elem)));
+                }
+                let (new, ty) = self.expr(value, Some(elem))?;
+                if ty == Ty::Never {
+                    return Ok(Some((None, Ty::Never)));
+                }
+                self.same(span.at, ty, elem)?;
+                let place = Place::Mem(p, 0, elem);
+                let old = if elem.is_agg() {
+                    let old = self.temp(elem);
+                    self.copy(old, p, elem);
+                    Some(old)
+                } else {
+                    self.read(place).0
+                };
+                self.write(place, new);
+                (old, elem)
+            }
             "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset" => {
                 let it = if name.contains("offset") {
                     Ty::Isize
