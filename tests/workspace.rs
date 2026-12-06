@@ -771,6 +771,40 @@ fn main() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn reexports_of_modules_through_dependency_aliases() {
+    let (got, want) = zustc_and_rustc(
+        "modules_through_dependency_aliases",
+        &[
+            ("numbers.rs", r#"mod generated {
+    pub mod constants { pub type Small = u16; }
+}
+pub use crate::generated::constants;
+"#),
+            ("wrapper.rs", r#"pub use numbers;
+"#),
+            ("common.rs", r#"pub use wrapper::numbers;
+"#),
+            ("consumer.rs", r#"pub use common::{numbers, numbers::constants};
+"#),
+            ("app.rs", r#"use consumer::constants::Small;
+fn main() {
+    let number: Small = 513;
+    println!("{}", number);
+}
+"#),
+            ("ws.txt", r#"lib numbers numbers.rs
+lib wrapper wrapper.rs numbers
+lib common common.rs wrapper
+lib consumer consumer.rs common
+bin app app.rs consumer
+"#),
+        ],
+    );
+    assert_eq!(want, "513\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {

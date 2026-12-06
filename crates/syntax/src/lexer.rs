@@ -6490,6 +6490,7 @@ fn rename_module_collisions_pass(
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
     let mut deferred_module_imports = Vec::new();
+    let module_names: LSet<&[u8]> = mods.iter().filter_map(|m| m.0.last().map(Vec::as_slice)).collect();
     // A single-byte search skips most of the source before comparing either name.
     let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
         at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
@@ -6551,7 +6552,10 @@ fn rename_module_collisions_pass(
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
-                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate"))
+                    || matches!(path.as_slice(), [root, _] if !lead && root == b"crate")
+                    // An intermediate module can be a re-export, as in
+                    // `pub use common::typenum::consts`.
+                    || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
                 {
                     deferred_module_imports.push((k, path, local));
                 }
