@@ -2440,15 +2440,18 @@ fn write_elf(
     let split = trap_functions.is_some();
     let mut out = vec![0u8; 64];
     let mut sections = Vec::with_capacity(FIRST_DEFINITION + if split { funcs.len() + datas.len() } else { 2 });
-    sections.resize_with(FIRST_DEFINITION, ElfSection::default);
+    for _ in 0..FIRST_DEFINITION {
+        sections.push(ElfSection::default());
+    }
     let mut shstr = vec![0];
     let text_name = elf_string(&mut shstr, ".text");
     let data_name = elf_string(&mut shstr, ".data");
     let (func_positions, grouped_text) = match trap_functions {
         Some(traps) => {
             let codes = |grouped| funcs.iter().zip(traps).filter(move |(_, trap)| **trap == grouped).map(|(f, _)| f.1.as_slice());
-            let mut grouped = elf_definition_sections(&mut out, &mut sections, text_name, 6, codes(true), false, machine.text_fill()).into_iter();
-            let grouped_text = grouped.as_slice().first().map(|&(section, _)| section);
+            let grouped = elf_definition_sections(&mut out, &mut sections, text_name, 6, codes(true), false, machine.text_fill());
+            let grouped_text = grouped.first().map(|&(section, _)| section);
+            let mut grouped = grouped.into_iter();
             let mut split = elf_definition_sections(&mut out, &mut sections, text_name, 6, codes(false), true, machine.text_fill()).into_iter();
             let positions = traps.iter().map(|trap| if *trap { grouped.next().unwrap() } else { split.next().unwrap() }).collect();
             (positions, grouped_text)
@@ -2464,7 +2467,7 @@ fn write_elf(
     let mut strtab = vec![0];
     // (name, info, (section, offset), size)
     let mut symbols = vec![(0u32, 0u8, (0u32, 0u64), 0u64)];
-    let mut symbol_index = FMap::default();
+    let mut symbol_index: FMap<String, u32> = FMap::default();
     for global in [false, true] {
         for (i, (name, code, _, exported)) in funcs.iter().enumerate() {
             if *exported == global {
