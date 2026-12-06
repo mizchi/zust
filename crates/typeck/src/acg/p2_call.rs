@@ -3093,7 +3093,14 @@ impl Cx<'_> {
             if watch {
                 self.bk_frame();
             }
-            let hint = self.uninit_receiver_hint(recv, method, expected);
+            let hint = self.uninit_receiver_hint(recv, method, expected).or_else(|| {
+                if !matches!(method, "unwrap" | "unwrap_or_else") {
+                    return None;
+                }
+                let ty @ Ty::Struct(id) = self.peek(recv)? else { return None };
+                (matches!(self.std_struct_name(id), "Option" | "Result") && !self.prog.has_param(ty)
+                    && !has_hole(self.prog, ty)).then_some(ty)
+            });
             let r = self.expr(recv, hint);
             let srcs = if watch { self.bk_frame_end() } else { vec![] };
             let r = r?;
