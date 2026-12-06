@@ -1623,3 +1623,39 @@ fn main() {
     assert_eq!(want, "Ok(3) 103\nentry\nentry\n2\nmask\n0\n0\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn workspace_blanket_method_prefers_crate_when_scope_has_no_candidate() {
+    let (got, want) = zustc_and_rustc(
+        "blanket_scope_crate_fallback",
+        &[
+            ("peer.rs", r#"pub(crate) trait Pull: Iterator + Sized {
+    fn pull(self) -> u8 { 9 }
+}
+impl<I: Iterator> Pull for I {}
+pub fn peer_answer<I: Iterator>(values: I) -> u8 { values.pull() }
+"#),
+            ("library.rs", r#"mod odd { pub(crate) trait Marker {} }
+mod even { pub(crate) trait Marker {} }
+
+pub(crate) trait Pull: Iterator + Sized {
+    fn pull(self) -> u8 { 17 }
+}
+impl<I: Iterator> Pull for I {}
+pub fn library_answer<I: Iterator>(values: I) -> u8 { values.pull() }
+pub fn through_peer<I: Iterator>(values: I) -> u8 { peer::peer_answer(values) }
+"#),
+            ("app.rs", r#"mod upper { pub trait Marker {} }
+mod lower { pub trait Marker {} }
+
+fn main() {
+    let data = [1u8, 2];
+    println!("{} {}", library::library_answer(data.iter()), library::through_peer(data.iter()));
+}
+"#),
+            ("ws.txt", "lib peer peer.rs\nlib library library.rs peer\nbin app app.rs library\n"),
+        ],
+    );
+    assert_eq!(want, "17 9\n");
+    assert_eq!(got, want);
+}
