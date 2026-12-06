@@ -341,6 +341,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let args = args_typed.as_deref().unwrap_or(args);
                     match inline_const_fn(ps, body, args) {
                         Ok(tail) => return write(prog, &tail, ty, v, off, depth + 1),
+                        Err(_) if let Ty::Struct(sid) = ty
+                            && !prog.structs[sid as usize].is_enum
+                            && prog.structs[sid as usize].fields.iter().all(|(_, field, _)| It::of_ty(*field).is_some()) =>
+                        {
+                            let value = prog.const_record_value(e, depth + 1)?;
+                            return write(prog, &value, ty, v, off, depth + 1);
+                        }
                         Err(error) if associated && args.len() == ps.len() && let Ty::Struct(sid) = ty => {
                             let Expr::Block(None, _, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
                             if !args.is_empty() {
@@ -844,6 +851,7 @@ enum CVal {
     Bool(bool),
     /// The values, their integer type when known, and whether they are booleans.
     Arr(Vec<i128>, Option<It>, bool),
+    Record(Expr),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -931,6 +939,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                 Some((_, CVal::Int(x, t))) => lit(*x, *t),
                 Some((_, CVal::Bool(b))) => Expr::Lit(b.to_string(), Default::default()),
                 Some((_, CVal::Arr(..))) => return Err("unsupported array constant".to_string()),
+                Some((_, CVal::Record(record))) => record.clone(),
                 None => {
                     let ci = ident(p).and_then(|n| prog.const_index.get(n).copied()).or_else(|| assoc_const(prog, p).map(|(ci, _)| ci));
                     if ci.is_some_and(|ci| prog.consts[ci as usize].ty == Ty::Bool) {
@@ -952,6 +961,10 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                 _ => return Err("unsupported array constant".to_string()),
             },
             Expr::Paren(x) => Expr::Paren(r(x)?),
+            Expr::Field(base, field, span) => Expr::Field(r(base)?, field.clone(), *span),
+            Expr::Struct(path, fields, None) => Expr::Struct(
+                path.clone(), fields.iter().map(|(name, value)| put(prog, value, env).map(|value| (name.clone(), value))).collect::<R<_>>()?, None,
+            ),
             Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
             // (`i < n && t[i] == 0`: the right side only where the left does not decide, as it is evaluated)
             Expr::Binary(op, a, b, sp) if op == "&&" || op == "||" => {
@@ -1205,6 +1218,9 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                         }
                     }
                     let v = match init {
+                        x if matches!(prog.const_ty_of(x), Some(Ty::Struct(_))) => {
+                            CVal::Record(prog.const_record_value(&put(prog, x, env)?, 0)?)
+                        }
                         Expr::Repeat(x, len) => {
                             let expr = put(prog, x, env)?;
                             let boolean = boolean_elements() || crate::program::is_bool_expr(&expr);
