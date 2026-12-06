@@ -502,6 +502,30 @@ fn kept_program_follows_the_lines_of_impls() {
     }
 }
 
+#[test]
+fn slice_iterator_fields_imply_outlives_for_drop_impls() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let standard = check(r#"
+use std::slice;
+struct Shared<'a, T>(::core::slice::Iter<'a, T>);
+struct Mut<'a, T>(slice::IterMut<'a, T>);
+impl<'a, T: 'a> Drop for Shared<'a, T> { fn drop(&mut self) {} }
+impl<'a, T: 'a> Drop for Mut<'a, T> { fn drop(&mut self) {} }
+fn main() {}
+"#);
+    assert!(standard.is_empty(), "{standard:?}");
+
+    let custom = check(r#"
+mod slice {
+    pub struct IterMut<'a, T>(core::marker::PhantomData<(&'a (), T)>);
+}
+struct Mut<'a, T>(slice::IterMut<'a, T>);
+impl<'a, T: 'a> Drop for Mut<'a, T> { fn drop(&mut self) {} }
+fn main() {}
+"#);
+    assert!(custom.iter().any(|diagnostic| diagnostic.msg.contains("E0367")), "{custom:?}");
+}
+
 /// Each constant and static is checked against its type where it is defined, used or not (as rustc does), with the
 /// inference of a fn body (`{ let mut b = 1; b }` is a u32). Fixing one clears its diagnostic
 #[test]
