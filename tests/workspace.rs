@@ -715,6 +715,62 @@ fn exported_macro_uses_defining_crate_with_a_renamed_dependency() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn nested_standard_crate_reexports_resolve_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "nested_standard_crate_reexports",
+        &[
+            ("shim.rs", r#"#[doc(hidden)]
+pub mod __private {
+    pub use core;
+}
+
+#[macro_export]
+macro_rules! forward_fmt {
+    ($value:expr, $formatter:expr) => {{
+        $crate::__private::core::fmt::Display::fmt($value, $formatter)
+    }};
+}
+
+pub mod aliases {
+    pub mod core {
+        pub fn local_value() -> u8 { 9 }
+    }
+
+    pub use ::core as external;
+    pub use core as local;
+}
+"#),
+            ("app.rs", r#"use std::fmt::{Debug, Display, Formatter};
+
+struct Word;
+
+impl Display for Word {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("word")
+    }
+}
+
+impl Debug for Word {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        shim::forward_fmt!(self, f)
+    }
+}
+
+fn main() {
+    let size = ::shim::__private::core::mem::size_of::<u32>();
+    let external = shim::aliases::external::mem::size_of::<u64>();
+    let local = shim::aliases::local::local_value();
+    println!("{:?} {} {} {}", Word, size, external, local);
+}
+"#),
+            ("ws.txt", "lib shim shim.rs\nbin app app.rs shim\n"),
+        ],
+    );
+    assert_eq!(want, "word 4 8 9\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {
