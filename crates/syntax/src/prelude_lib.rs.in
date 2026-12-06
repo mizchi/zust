@@ -16877,10 +16877,10 @@ impl<T> NonNull<T> {
     pub fn as_ptr(self) -> *mut T {
         self.p
     }
-    pub unsafe fn as_ref(&self) -> &T {
+    pub unsafe fn as_ref<'a>(&self) -> &'a T {
         &*self.p
     }
-    pub unsafe fn as_mut(&mut self) -> &mut T {
+    pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
         &mut *self.p
     }
     pub fn cast<U>(self) -> NonNull<U> {
