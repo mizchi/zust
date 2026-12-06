@@ -1738,6 +1738,31 @@ fn mentions_std_env(src: &str) -> bool {
     false
 }
 
+/// Whether a use tree imports all the traits re-exported by the Unix prelude.
+fn imports_unix_prelude(src: &str) -> bool {
+    if !src.contains("prelude") || !src.contains('*') {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let is = |i, kind, text: &[u8]| tokens.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
+    for i in 0..tokens.len() {
+        if !is(i, 0, b"use") {
+            continue;
+        }
+        let end = (i + 1..tokens.len()).find(|&k| is(k, 1, b";")).unwrap_or(tokens.len());
+        let mut imports = vec![];
+        crate::lexer::use_walk(&tokens, bytes, i + 1, end, vec![], &mut imports);
+        if imports.iter().any(|(path, local)| {
+            local == b"*" && matches!(path.as_slice(), [root, os, unix, prelude]
+                if root == b"std" && os == b"os" && unix == b"unix" && prelude == b"prelude")
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -2312,6 +2337,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
     let process_name = sc.has("process");
+    if need.contains("Command") && !need.contains("CommandExt") && sc.has("unix")
+        && sc.any("unix_prelude_import", &imports_unix_prelude)
+    {
+        need.insert("CommandExt");
+    }
+
     if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
