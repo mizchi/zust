@@ -380,6 +380,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         let (element, _, _) = prog.const_index_part(base, idx, *span, depth)?;
         return write(prog, &element, ty, v, off, depth + 1);
     }
+    if let Expr::Unary(op, pointer, span) = e
+        && op == "*"
+        && !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char)
+        && let Some(pointee) = prog.const_array_pointee(pointer, *span, depth + 1)
+    {
+        let (element, _, _) = pointee?;
+        return write(prog, &element, ty, v, off, depth + 1);
+    }
     match ty {
         t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
             // (as the static's type: `static B: u8 = !0 >> 4` is 15)
