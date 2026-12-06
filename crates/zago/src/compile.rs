@@ -4,15 +4,15 @@
 //! Build scripts run first (build_script.rs); their cfgs and environment, and cargo's `CARGO_PKG_*`, go to each
 //! crate. A proc-macro dependency is a stub library (proc_macro_stub.rs): using one of its macros is an error
 //! (mizchi/zust#29). A renamed dependency (`common = { package = "crypto-common" }`) is the library under another
-//! name in its dependent alone (CrateSpec::aliases, rustc's `--extern common=..`). Not yet (mizchi/zust#28): two
-//! versions of one library (zustc's workspace has one name per crate).
+//! name in its dependent alone (CrateSpec::aliases, rustc's `--extern common=..`). Packages that export the same
+//! library name get unique workspace names, with aliases for Cargo's dependency names.
 
 use crate::build_script::{self, Compiler, Runner};
 use crate::proc_macro_stub;
 use crate::metadata::extern_name;
 use crate::platform::Target;
 use crate::resolve::{self, Graph, Mode, Node, Opts};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zust_core::session::{CrateCheck, CrateSpec, Options, Session, parse_edition};
 
@@ -211,25 +211,34 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             return Err(format!("no bin target named `{}`", missing.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("`, `")));
         }
     }
-    // (two packages of one library name, found before the build scripts run: what follows would stop at it anyway,
-    //  after seconds of building them)
-    {
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in order.iter().map(|n| n.0).chain(pms.iter().map(|n| n.0)) {
-            let Some(lib) = &g.pkgs[p].m.lib else { continue };
-            match seen.get(lib.name.as_str()) {
-                Some(&other) if other != p => {
-                    return Err(format!(
-                        "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
-                        lib.name,
-                        g.pkgs[other].display(),
-                        g.pkgs[p].display()
-                    ));
-                }
-                _ => {
-                    seen.insert(lib.name.as_str(), p);
-                }
+    // The compiler namespace is unique per package. Preserve the Cargo
+    // library name at each dependency edge, even when its target is renamed.
+    let mut groups = BTreeMap::<&str, BTreeSet<usize>>::new();
+    for &(package, _) in order.iter().chain(&pms) {
+        if let Some(lib) = &g.pkgs[package].m.lib {
+            groups.entry(&lib.name).or_default().insert(package);
+        }
+    }
+    let mut used_names: BTreeSet<String> = groups.keys().map(|name| (*name).to_string()).collect();
+    let mut lib_names = BTreeMap::new();
+    for (name, packages) in groups {
+        if packages.len() == 1 {
+            lib_names.insert(*packages.first().unwrap(), name.to_string());
+            continue;
+        }
+        if packages.iter().any(|&p| g.pkgs[p].m.is_proc_macro()) {
+            return Err(format!("multiple packages give the proc-macro library `{name}` (mizchi/zust#28)"));
+        }
+        for package in packages {
+            let version = g.pkgs[package].m.version.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let stem = format!("{name}_v{version}");
+            let mut name = stem.clone();
+            let mut suffix = 1;
+            while !used_names.insert(name.clone()) {
+                suffix += 1;
+                name = format!("{stem}_{suffix}");
             }
+            lib_names.insert(package, name);
         }
     }
     // (build scripts, dependencies first)
@@ -250,7 +259,6 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         }
     }
     let mut crates: Vec<CrateSpec> = vec![];
-    let mut lib_of: BTreeMap<String, usize> = BTreeMap::new();
     // (a stub for each proc-macro dependency; a crate of the build that uses one of their derives or attributes is
     //  an error, as zustc would drop the attribute)
     // (the proc macros of each stub, checked against the crates once they are all planned)
@@ -298,15 +306,6 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let p = pn.0;
             let pk = &g.pkgs[p].m;
             let Some(lib) = &pk.lib else { continue };
-            // (two proc-macro packages of one library name: one stub cannot stand for both)
-            if let Some(&other) = lib_of.get(&lib.name) {
-                return Err(format!(
-                    "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
-                    lib.name,
-                    g.pkgs[other].display(),
-                    g.pkgs[p].display()
-                ));
-            }
             // (a check: one whose root cannot be read, or that does not build, is its crate's error; it is not a stub
             //  then, whose uses would be errors of their own)
             let mut failed = false;
@@ -355,7 +354,6 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     None => eprintln!("note: `{} v{}` is a proc-macro crate: built as a stub, as the toolchain has no proc-macro server (mizchi/zust#29)", pk.name, pk.version),
                 }
             }
-            lib_of.insert(lib.name.clone(), p);
             crates.push(CrateSpec {
                 name: lib.name.clone(),
                 root: stub.clone(),
@@ -382,23 +380,14 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     for &n in &order {
         let pk = &g.pkgs[n.0];
         let Some(lib) = &pk.m.lib else { continue };
-        if let Some(&other) = lib_of.get(&lib.name) {
-            return Err(format!(
-                "two packages give the library `{}`: `{}` and `{}`. Two versions of one crate are not supported yet (mizchi/zust#28)",
-                lib.name,
-                g.pkgs[other].display(),
-                pk.display()
-            ));
-        }
-        lib_of.insert(lib.name.clone(), n.0);
         let (cfgs, env) = build_script::crate_env(&pk.m, &lib.name, bs_out.get(&n));
-        let (mut deps, aliases) = deps_of(g, &r, n, false);
+        let (mut deps, aliases) = deps_of(g, &r, &lib_names, n, false);
         if pm_api && uses_proc_macro(&lib.path) {
             deps.push("proc_macro".into());
         }
         node_of.push(n);
         crates.push(CrateSpec {
-            name: lib.name.clone(),
+            name: lib_names[&n.0].clone(),
             root: lib.path.clone(),
             display: display(&lib.path),
             lib: true,
@@ -429,9 +418,13 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             if !missing_features(g, &r, n, b).is_empty() {
                 continue;
             }
-            let (mut deps, aliases) = deps_of(g, &r, n, false);
+            let (mut deps, mut aliases) = deps_of(g, &r, &lib_names, n, false);
             if let Some(l) = &pk.m.lib {
-                deps.insert(0, l.name.clone());
+                let actual = &lib_names[&m];
+                deps.insert(0, actual.clone());
+                if &l.name != actual {
+                    aliases.push((l.name.clone(), actual.clone()));
+                }
             }
             if pm_api && uses_proc_macro(&b.path) {
                 deps.push("proc_macro".into());
@@ -440,7 +433,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             //  bin's crate name)
             let mut name = b.name.clone();
             let mut k = 0;
-            while lib_of.contains_key(&name) || crates.iter().any(|c| c.name == name) {
+            while used_names.contains(&name) || crates.iter().any(|c| c.name == name) {
                 k += 1;
                 name = if k == 1 { format!("{}-bin", b.name) } else { format!("{}-bin{k}", b.name) };
             }
@@ -478,7 +471,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         for &m in &selected {
             let pk = &g.pkgs[m];
             let n = (m, false);
-            let (dev, dev_aliases) = deps_of(g, &r, n, true);
+            let (dev, dev_aliases) = deps_of(g, &r, &lib_names, n, true);
             let lib = pk.m.lib.as_ref().filter(|l| !l.is_proc_macro());
             let mut units: Vec<(String, &crate::manifest::Target, bool)> = vec![];
             if let Some(l) = lib {
@@ -505,23 +498,28 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             });
             for (label, t, with_lib) in units {
                 let mut deps = dev.clone();
-                if with_lib {
-                    if let Some(l) = lib {
-                        deps.retain(|d| *d != l.name);
-                        deps.insert(0, l.name.clone());
+                if lib.is_some() {
+                    let actual = &lib_names[&m];
+                    // A library's own unit tests do not depend on itself.
+                    deps.retain(|d| d != actual);
+                    if with_lib {
+                        deps.insert(0, actual.clone());
                     }
-                } else if let Some(l) = lib {
-                    // (the lib's own unit tests are the lib: a dev-dependency on the package itself is left out)
-                    deps.retain(|d| *d != l.name);
                 }
                 // (a test crate whose root writes `extern crate proc_macro;`: the API too, as its lib or bin has it)
                 if pm_api && uses_proc_macro(&t.path) && !deps.iter().any(|d| d == "proc_macro") {
                     deps.push("proc_macro".into());
                 }
-                let aliases: Vec<(String, String)> = dev_aliases.iter().filter(|x| deps.contains(&x.1)).cloned().collect();
+                let mut aliases: Vec<(String, String)> = dev_aliases.iter().filter(|x| deps.contains(&x.1)).cloned().collect();
+                if let (true, Some(l)) = (with_lib, lib) {
+                    let actual = &lib_names[&m];
+                    if &l.name != actual {
+                        aliases.push((l.name.clone(), actual.clone()));
+                    }
+                }
                 let kind = if t.kind.iter().any(|k| k == "test") { "test" } else if t.kind.iter().any(|k| k == "bin") { "bin" } else { "lib" };
                 let mut name = format!("{}_{kind}_test", t.name.replace('-', "_"));
-                while lib_of.contains_key(&name) || crates.iter().any(|c| c.name == name) {
+                while used_names.contains(&name) || crates.iter().any(|c| c.name == name) {
                     name.push('_');
                 }
                 // (the executable is named after the crate's unique name: two packages' targets cannot share it)
@@ -677,7 +675,7 @@ fn pm_reach(g: &Graph, r: &resolve::Resolved, n: Node, memo: &mut BTreeMap<Node,
 /// A node's normal dependencies, as zustc's workspace names them (the library names), and those it renames: (the
 /// name it uses, the library's name), rustc's `--extern common=..` (`common = { package = "crypto-common" }`)
 /// (`dev`: the dev-dependencies too, for a test crate)
-fn deps_of(g: &Graph, r: &resolve::Resolved, n: Node, dev: bool) -> (Vec<String>, Vec<(String, String)>) {
+fn deps_of(g: &Graph, r: &resolve::Resolved, lib_names: &BTreeMap<usize, String>, n: Node, dev: bool) -> (Vec<String>, Vec<(String, String)>) {
     let mut out: Vec<String> = vec![];
     let mut aliases: Vec<(String, String)> = vec![];
     for &(ei, t) in &r.nodes[&n].edges {
@@ -686,13 +684,13 @@ fn deps_of(g: &Graph, r: &resolve::Resolved, n: Node, dev: bool) -> (Vec<String>
             continue;
         }
         let to = &g.pkgs[t.0].m;
-        let Some(lib) = &to.lib else { continue };
+        let Some(actual) = lib_names.get(&t.0) else { continue };
         let name = extern_name(d, to);
-        if name != lib.name && !aliases.iter().any(|x| x.0 == name) {
-            aliases.push((name, lib.name.clone()));
+        if &name != actual && !aliases.iter().any(|x| x.0 == name) {
+            aliases.push((name, actual.clone()));
         }
-        if !out.contains(&lib.name) {
-            out.push(lib.name.clone());
+        if !out.contains(actual) {
+            out.push(actual.clone());
         }
     }
     (out, aliases)
