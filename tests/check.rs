@@ -5227,6 +5227,33 @@ fn associated_type_bounds_in_generics_and_trait_arguments_they_do_not_give() {
 }
 
 #[test]
+fn a_bound_selects_the_associated_type_before_an_unrelated_blanket_impl() {
+    let source = r#"
+mod legacy {
+    pub trait Pin {}
+    pub trait Fallible { type Error; }
+    impl<T: Pin> Fallible for T { type Error = (); }
+}
+mod pwm {
+    pub trait Error {}
+    pub trait ErrorType { type Error: Error; }
+    impl<T: ErrorType + ?Sized> ErrorType for &mut T { type Error = T::Error; }
+}
+trait Base { type Output; }
+trait Derived: Base {}
+impl<T: Derived> Base for T { type Output = u8; }
+fn byte<T: Derived>() -> T::Output { 1u8 }
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let ok = session.check(source);
+    assert!(ok.is_empty(), "{ok:?}");
+    let invalid = source.replace("type Error = T::Error;", "type Error = ();");
+    let errors = session.check(&invalid);
+    assert!(errors.iter().any(|error| error.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
 fn a_raw_pointer_s_drop_in_place() {
     let errs = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
