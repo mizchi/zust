@@ -480,7 +480,7 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
         _ => return,
     };
     for a in args {
-        extended_refs(prog, a, out);
+        collect_refs(prog, a, out, true);
     }
 }
 
@@ -667,8 +667,14 @@ fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
 
 /// The temporaries a `let`'s initializer borrows that the `let` extends: `&e` (direct_ref) as the initializer or
 /// within its extending expressions, the arguments of a tuple struct's or a variant's constructor, the fields of a
-/// tuple, array or struct literal, a block's tail (`let x = Some((&temp(), W(&temp())));`)
+/// tuple, array or struct literal (`let x = Some((&temp(), W(&temp())));`). Block tails of let initializers
+/// receive their extension when lowering the block itself.
 pub fn extended_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>) {
+    collect_refs(prog, e, out, false);
+}
+
+/// Function arguments can carry borrows through block tails nested in their fields.
+fn collect_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>, block_tails: bool) {
     let mut x = e;
     while let Expr::Paren(p) | Expr::Cast(p, _) = x {
         x = p;
@@ -677,23 +683,21 @@ pub fn extended_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>) {
         Expr::Ref(..) => direct_ref(prog, x, out),
         Expr::Call(f, a) if is_ctor_path(prog, f) => {
             for y in a {
-                extended_refs(prog, y, out);
+                collect_refs(prog, y, out, block_tails);
             }
         }
         Expr::Tuple(xs) | Expr::Array(xs) => {
             for y in xs {
-                extended_refs(prog, y, out);
+                collect_refs(prog, y, out, block_tails);
             }
         }
         Expr::Struct(_, fs, None) => {
             for f in fs {
-                extended_refs(prog, &f.1, out);
+                collect_refs(prog, &f.1, out, block_tails);
             }
         }
-        Expr::Block(_, _, block) => {
-            if let Some(tail) = block_tail(block) {
-                extended_refs(prog, tail, out);
-            }
+        Expr::Block(_, _, block) if block_tails && let Some(tail) = block_tail(block) => {
+            collect_refs(prog, tail, out, block_tails);
         }
         _ => {}
     }
