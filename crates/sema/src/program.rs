@@ -7952,6 +7952,12 @@ impl Program {
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                 }
                 Stmt::Expr(x, _) => {
+                    if let Some(result) = self.const_assert_statement(x, |condition| {
+                        self.eval_t(&subst_consts(condition, env), depth + 1, None)
+                    }) {
+                        result?;
+                        continue;
+                    }
                     let x = subst_consts(x, env);
                     self.note_refs(&x);
                     self.eval_t(&x, depth + 1, None)?;
@@ -8193,6 +8199,33 @@ impl Program {
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),
+        })
+    }
+
+    /// Execute a unit-valued assertion in a const block.
+    pub(crate) fn const_assert_statement(
+        &self, expr: &crate::parse::Expr,
+        evaluate: impl FnOnce(&crate::parse::Expr) -> R<(i128, Option<It>)>,
+    ) -> Option<R<()>> {
+        let crate::parse::Expr::Macro(path, group, span) = expr else { return None };
+        let name = match path.segs.as_slice() {
+            [name] if !path.global => name,
+            [owner, name] if matches!(owner.name.as_str(), "std" | "core") && owner.args.is_empty() => name,
+            _ => return None,
+        };
+        if !name.args.is_empty() || !matches!(name.name.as_str(), "assert" | "debug_assert") {
+            return None;
+        }
+        let args = crate::ast_closure::macro_args_in(group, span.at)?;
+        let condition = args.first()?;
+        if self.opt && name.name == "debug_assert" {
+            return Some(Ok(()));
+        }
+        Some(match evaluate(condition) {
+            Ok((value, Some(ty))) if ty == It::BOOL && value != 0 => Ok(()),
+            Ok((_, Some(ty))) if ty == It::BOOL => Err(placed_at("assertion failed (E0080)".to_string(), span.start)),
+            Ok(_) => Err("assertion expects a boolean constant".into()),
+            Err(error) => Err(error),
         })
     }
 
