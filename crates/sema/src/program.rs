@@ -4948,7 +4948,7 @@ impl Program {
             && let Some((_, args)) = crate::ast_summary::bound_args(tr)
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
-            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| {
+            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other])).or_else(|| {
                 if head == "TryInto" {
                     self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
                 } else {
@@ -12010,8 +12010,13 @@ impl Program {
             found = Some(v);
         }
         found.or_else(|| {
-            if name == "Error" && tr == "TryInto" && let [target] = args {
-                return self.std_try_into_via_try_from(t, *target).map(|(_, _, error)| error);
+            if name == "Error" {
+                if let Some(error) = self.std_fallible_int_try_error(t, tr, args) {
+                    return Some(error);
+                }
+                if tr == "TryInto" && let [target] = args {
+                    return self.std_try_into_via_try_from(t, *target).map(|(_, _, error)| error);
+                }
             }
             None
         })
@@ -12024,6 +12029,24 @@ impl Program {
         }
         let &sid = self.struct_index.get("Infallible")?;
         self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
+    }
+
+    /// Standard integer conversions that can fail use `TryFromIntError` in either direction.
+    fn std_fallible_int_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let [other] = args else { return None };
+        if self.user_traits.contains(tr) {
+            return None;
+        }
+        let (source, target) = match tr {
+            "TryFrom" => (*other, ty),
+            "TryInto" => (ty, *other),
+            _ => return None,
+        };
+        if !source.is_int() || !target.is_int() || prim_from(source, target) {
+            return None;
+        }
+        let &id = self.struct_index.get("TryFromIntError")?;
+        self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
     }
 
     /// The concrete `TryFrom<Source> for Target` used by the standard blanket `TryInto` impl.

@@ -3127,6 +3127,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
         need.insert("__fwr");
     }
+    // A fallible integer trait projection can name the error without calling the conversion.
+    if need.contains("TryFrom") || need.contains("TryInto") {
+        need.insert("TryFromIntError");
+    }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
