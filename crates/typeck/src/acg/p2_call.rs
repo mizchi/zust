@@ -9386,7 +9386,10 @@ impl Cx<'_> {
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
         let ref_multi = !unit_ref && matches!(t, Ty::Ref(..)) && self.prog.multi_blanket_methods.contains(method);
-        if !(unit_ref || ref_multi || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        // A reference supplied for a type parameter can also expose a built-in method of its referent.
+        let ref_inherent = matches!(t, Ty::Ref(..)) && self.explicit_trait.is_none()
+            && Program::std_inherent(self.strip_refs(t), method);
+        if !(unit_ref || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -9435,6 +9438,8 @@ impl Cx<'_> {
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
                     let id = if unit_ref {
                         self.prog.trait_fn_for(tr, method, t)
+                    } else if ref_inherent {
+                        self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
                     } else {
                         self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t))
                     };
