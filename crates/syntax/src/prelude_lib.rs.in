@@ -16365,27 +16365,33 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
 // (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
 // it polls where it stands). Also what `Pin<Box<dyn Future<Output = T>>>` is: a future of T behind a pointer)
 pub struct __AsyncFut<T> {
-    f: Option<Box<dyn FnOnce() -> T>>,
+    f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
 impl<T> Future for __AsyncFut<T> {
     type Output = T;
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
-        let f = unsafe { self.get_unchecked_mut() }.f.take().expect("`async fn` resumed after completion");
-        Poll::Ready(f())
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (unsafe { self.get_unchecked_mut() }.f)(cx)
     }
 }
 unsafe impl<T> Send for __AsyncFut<T> {}
 unsafe impl<T> Sync for __AsyncFut<T> {}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
-    __AsyncFut { f: Some(Box::new(f)) }
+    let mut f = Some(f);
+    __AsyncFut { f: Box::new(move |_cx: &mut Context<'_>| {
+        let f = f.take().expect("`async fn` resumed after completion");
+        Poll::Ready(f())
+    }) }
 }
 // (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
 pub fn __exr_async_args<A, T, F: FnOnce(A) -> T>(a: A, f: F) -> __AsyncFut<T> {
     __exr_async(move || f(a))
 }
-// (`Box::pin(fut)` where a `Pin<Box<dyn Future<Output = T>>>` is wanted: fut polled where it stands at the first poll)
+// Poll a converted future once per call, with the caller's context and a stable address for its state.
 pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
-    __exr_async(move || __exr_await(f))
+    let mut f = Box::new(f);
+    __AsyncFut { f: Box::new(move |cx: &mut Context<'_>| {
+        Future::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx)
+    }) }
 }
 // (`Box::pin(x)`)
 pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
