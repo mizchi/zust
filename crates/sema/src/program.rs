@@ -1250,6 +1250,42 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
     }
 }
 
+/// Retain the bound's trait on an unqualified parameter projection in a signature.
+fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)]) {
+    match ty {
+        TySyn::Assoc(base, name) => {
+            qualify_bound_projections(p, base, generics);
+            if let TySyn::Named(param) = &**base
+                && !name.starts_with('#') && p.assoc_traits_of(name) > 1
+                && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
+            {
+                let mut owners = bounds.iter().filter_map(|b| {
+                    let (tr, args) = crate::ast_summary::bound_args(b)?;
+                    (p.assoc_bounds.contains_key(&(tr.clone(), name.clone())) || tr == "Future" && name == "Output").then_some((tr, args))
+                });
+                if let Some((tr, args)) = owners.next() && owners.next().is_none() {
+                    if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let parts = std::iter::once((**base).clone()).chain(args).collect();
+                        **base = TySyn::Tuple(parts);
+                        *name = format!("{}{tr}#{name}", crate::ast_types::TARGS_PREFIX);
+                    } else {
+                        *name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                    }
+                }
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+            qualify_bound_projections(p, inner, generics);
+        }
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for ty in args {
+                qualify_bound_projections(p, ty, generics);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
@@ -3409,14 +3445,21 @@ impl Program {
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
                 }
+                let bound_projections = !ss.generics.is_empty() && (syn_has_assoc(&ss.ret) || ss.params.iter().any(syn_has_assoc));
                 let ss_own;
-                let ss = if own.is_empty() {
+                let ss = if own.is_empty() && !bound_projections {
                     ss
                 } else {
-                    let st = ss.self_ty.clone().unwrap();
                     let mut c = ss.clone();
-                    c.params = c.params.iter().map(|t| own_assoc_syn(t, &st, &own, 0)).collect();
-                    c.ret = own_assoc_syn(&c.ret, &st, &own, 0);
+                    if !own.is_empty() && let Some(st) = &ss.self_ty {
+                        c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
+                        c.ret = own_assoc_syn(&c.ret, st, &own, 0);
+                    }
+                    if bound_projections {
+                        for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
+                            qualify_bound_projections(&p, ty, &ss.generics);
+                        }
+                    }
                     ss_own = c;
                     &ss_own
                 };
@@ -7414,7 +7457,8 @@ impl Program {
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
+                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX)
+                            || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
                         _ => n.to_string(),
