@@ -965,6 +965,43 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         // Standalone archives' code reads its own table, including when several archives are linked together.
         datas.push((tname, bytes, rs, !a.archive));
     }
+    if a.target == crate::target::Target::X86_64Linux {
+        // These leaf helpers use the System V calling convention. Keep them
+        // local to each object that selects their prelude declarations.
+        let helpers: &[(&str, &[u8])] = &[
+            (
+                "__exr_x86_cpuid_count",
+                &[
+                    0x53,                         // push rbx (callee saved)
+                    0x49, 0x89, 0xd0,             // mov r8, rdx (result)
+                    0x89, 0xf8,                   // mov eax, edi (leaf)
+                    0x89, 0xf1,                   // mov ecx, esi (sub-leaf)
+                    0x0f, 0xa2,                   // cpuid
+                    0x41, 0x89, 0x00,             // mov [r8], eax
+                    0x41, 0x89, 0x58, 0x04,       // mov [r8 + 4], ebx
+                    0x41, 0x89, 0x48, 0x08,       // mov [r8 + 8], ecx
+                    0x41, 0x89, 0x50, 0x0c,       // mov [r8 + 12], edx
+                    0x5b,                         // pop rbx
+                    0xc3,                         // ret
+                ],
+            ),
+            (
+                "__exr_x86_xgetbv",
+                &[
+                    0x89, 0xf9,                   // mov ecx, edi (register)
+                    0x0f, 0x01, 0xd0,             // xgetbv
+                    0x48, 0xc1, 0xe2, 0x20,       // shl rdx, 32
+                    0x48, 0x09, 0xd0,             // or rax, rdx
+                    0xc3,                         // ret
+                ],
+            ),
+        ];
+        for &(name, code) in helpers {
+            if prog.index.contains_key(name) && !funcs.iter().any(|f| f.0 == name) {
+                funcs.push((name.to_string(), code.to_vec(), vec![], false));
+            }
+        }
+    }
     match writer {
         Some(w) => w(&funcs, &datas),
         None => {
