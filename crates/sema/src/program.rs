@@ -4922,6 +4922,18 @@ impl Program {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
         }
+        if (tr.starts_with("Try") || tr.starts_with("std::convert::Try") || tr.starts_with("core::convert::Try"))
+            && let Some(head) = tr.split_once('<').map(|(head, _)| head.trim().rsplit("::").next().unwrap_or(head))
+            && matches!(head, "TryFrom" | "TryInto")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [other] = args.as_slice()
+            && let Ok(other) = self.resolve(other)
+            && let Some(error) = self.std_reflexive_try_error(t, head, &[other])
+        {
+            return Some(crate::ast_summary::assoc_bindings(tr).into_iter().all(|(name, ty)| {
+                name == "Error" && self.resolve(&ty) == Ok(error)
+            }));
+        }
         // Slice-to-array conversions are lowered by acg. A generic caller can also require their std trait bound.
         if let Ty::Array(element, _) = t
             && let Some(source) = tr.strip_prefix("TryFrom").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))
@@ -11809,6 +11821,9 @@ impl Program {
 
     fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.rsplit("::").next().unwrap_or(tr);
+        if name == "Error" && let Some(error) = self.std_reflexive_try_error(t, tr, args) {
+            return Some(error);
+        }
         if tr == "Index" && name == "Output" && !self.user_traits.contains(tr)
             && let Ty::Slice(element) | Ty::Array(element, _) = t
             && args == [Ty::Usize]
@@ -11836,6 +11851,15 @@ impl Program {
             found = Some(v);
         }
         found
+    }
+
+    /// The standard `TryFrom<T> for T` and its `TryInto` counterpart cannot fail.
+    pub fn std_reflexive_try_error(&self, t: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        if !matches!(tr, "TryFrom" | "TryInto") || self.user_traits.contains(tr) || args != [t] || self.has_param(t) || self.maybe_unsized(t) {
+            return None;
+        }
+        let &sid = self.struct_index.get("Infallible")?;
+        self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
     }
 
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a
