@@ -2543,7 +2543,7 @@ fn collect_defs(
     text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>,
     crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool),
     mut generated_exports: Option<&mut String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, _) = brackets(b, &toks);
@@ -2628,7 +2628,7 @@ fn collect_defs(
             }
         }
         *text = String::from_utf8(bb).map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(exported_here)
 }
 
 /// Two `macro_rules!` of one name (serde_core's `seq_impl` in de/impls.rs and in ser/impls.rs): textual scope, a call
@@ -3431,7 +3431,7 @@ fn expand_joined(
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
     collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), None)?;
-    let exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
+    let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
     if let Some(mpos) = text.find(DEP_MACROS_MARKER) {
@@ -3478,7 +3478,8 @@ fn expand_joined(
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?;
+            exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
+                &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -3488,7 +3489,8 @@ fn expand_joined(
         }
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?;
+            exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
+                &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
