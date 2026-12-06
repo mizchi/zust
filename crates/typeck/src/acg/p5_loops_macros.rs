@@ -2614,6 +2614,7 @@ impl Cx<'_> {
                 self.check_unsafe_op("Box::from_raw", p.pos)?;
             }
             let want = match (name.as_str(), expected) {
+                ("into_raw", Some(Ty::Ptr(_, i))) => Some(Ty::Box(i)),
                 ("from_raw", Some(Ty::Box(i))) => Some(Ty::Ptr(true, i)),
                 _ => None,
             };
