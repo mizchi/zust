@@ -2996,7 +2996,7 @@ impl Program {
                     continue;
                 }
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_g(&a.value, &gn)) {
+                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &gn, items, ii)) {
                     let (ngen, ngat) = gat_split(&gn);
                     let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
                     if syn_has_assoc(&a.value) {
@@ -3061,7 +3061,7 @@ impl Program {
                 }
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_g(&a.value, &gn)) else {
+                let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &gn, items, ii)) else {
                     return true;
                 };
                 let (ngen, ngat) = gat_split(&gn);
@@ -3088,7 +3088,7 @@ impl Program {
                 break;
             }
         }
-        p.reread_assoc_values(&reread, sums, mixed_editions, edition);
+        p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
         for id in 0..sdefs.len() {
             if deferred.iter().any(|d| d.0 == id) {
                 continue;
@@ -3303,7 +3303,7 @@ impl Program {
                     .resolve_g(&a.self_ty, &gn)
                     .map_err(|e| format!("{}:1: {e}", it.line))?;
                 let value = p
-                    .resolve_g(&a.value, &gn)
+                    .resolve_assoc_value(&a.value, &gn, items, ii)
                     .map_err(|e| format!("{}:1: {e}", it.line))?;
                 let (ngen, ngat) = gat_split(&gn);
                 let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
@@ -3329,7 +3329,7 @@ impl Program {
                 p.assoc_items.push(ii as u32);
             }
         }
-        p.reread_assoc_values(&reread, sums, mixed_editions, edition);
+        p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
         let trait_self = TySyn::Named("Self".into());
@@ -10744,7 +10744,7 @@ impl Program {
     }
 
 
-    fn reread_assoc_values(&mut self, reread: &[(usize, usize, usize)], sums: &[Summary], mixed_editions: bool, edition: u16) {
+    fn reread_assoc_values(&mut self, reread: &[(usize, usize, usize)], items: &[SrcItem], sums: &[Summary], mixed_editions: bool, edition: u16) {
         // (twice: a value may name one read again here)
         for _ in 0..2 {
             for &(at, ii, k) in reread {
@@ -10753,11 +10753,27 @@ impl Program {
                 }
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let Ok(v) = self.resolve_g(&a.value, &gn) {
+                if let Ok(v) = self.resolve_assoc_value(&a.value, &gn, items, ii) {
                     self.assocs[at].value = v;
                 }
             }
         }
+    }
+
+    /// An associated array type may use a constant from the same impl as its length.
+    fn resolve_assoc_value(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
+        let TySyn::Array(element, ArrLen::Const(length)) = value else { return self.resolve_g(value, generics) };
+        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return self.resolve_g(value, generics) };
+        if let Some(member) = length.strip_prefix("Self::")
+            && let Some(candidates) = self.const_by_last.get(member)
+            && let Some(constant) = candidates.iter().map(|&index| &self.consts[index as usize]).find(|constant| {
+                items[constant.item as usize].kind == crate::lexer::ItemKind::ImplMember(header)
+            })
+        {
+            let length = self.const_usize(&constant.name)?;
+            return self.resolve_g(&TySyn::Array(element.clone(), ArrLen::Lit(length)), generics);
+        }
+        self.resolve_g(value, generics)
     }
 
     fn relayout_instances(&mut self) {
