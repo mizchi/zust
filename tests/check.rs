@@ -186,6 +186,26 @@ fn main() {}
         let errors = check(&invalid);
         assert!(errors.iter().any(|error| error.msg.contains("T: Child") && error.msg.contains("E0277")), "{errors:?}");
     }
+
+    let source = r#"
+trait Feed { type Item; }
+trait TryFeed: Feed {}
+impl<S: ?Sized, T, E> TryFeed for S where S: Feed<Item = Result<T, E>> {}
+struct Needs<S: ?Sized + TryFeed>(*const S);
+impl<S: ?Sized, T, E> Needs<S> where S: Feed<Item = Result<T, E>> {}
+fn main() {}
+"#;
+    for valid in [source.to_string(), source.replace("impl<S: ?Sized, T, E> Needs", "impl<E, S: ?Sized, T> Needs")] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    for invalid in [
+        source.replace("Needs<S> where S: Feed<Item = Result<T, E>>", "Needs<S> where S: Feed<Item = (T, E)>"),
+        source.replace("S: ?Sized, T, E> TryFeed", "S: ?Sized, T: Copy, E> TryFeed"),
+    ] {
+        let errors = check(&invalid);
+        assert!(errors.iter().any(|error| error.msg.contains("S: TryFeed") && error.msg.contains("E0277")), "{errors:?}");
+    }
 }
 
 #[test]

@@ -21889,6 +21889,61 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             })
         }))
     }
+    // An associated equality can determine the blanket impl's other parameters.
+    // Use only facts stated on this parameter and verify the resulting substitution.
+    fn associated_blanket_proves(
+        prog: &Program, sums: &[Summary], want: &str, parameter: Ty, bounds: &[String], gens: &[String],
+        may_be_unsized: &dyn Fn(Ty) -> bool,
+    ) -> bool {
+        let Some(clauses) = prog.tdb.clauses.get(want) else { return false };
+        if !bounds.iter().any(|bound| bound.contains('=')) {
+            return false;
+        }
+        let gens: Vec<&str> = gens.iter().map(String::as_str).collect();
+        let facts: Vec<&str> = bounds.iter().map(String::as_str).filter(|b| !b.contains('\'')).collect();
+        let facts = crate::traits::preds_of(prog, parameter, &facts, &gens);
+        clauses.iter().any(|clause| {
+            if !clause.exact || !clause.where_ok || clause.self_ty != Some(Ty::Param(0))
+                || !clause.args.as_ref().is_some_and(Vec::is_empty)
+            {
+                return false;
+            }
+            let summary = &sums[clause.item];
+            if summary.hdr_regions.as_ref().is_some_and(|regions| !regions.ty_outlives.is_empty()) {
+                return false;
+            }
+            let mut solution = vec![None; clause.n];
+            solution[0] = Some(parameter);
+            let mut equalities = vec![];
+            for need in &clause.body {
+                if need.ty != Ty::Param(0) || need.raw.contains('\'') || need.hr.is_some() || !need.eqs_read
+                    || !need.args.as_ref().is_some_and(Vec::is_empty)
+                {
+                    return false;
+                }
+                let Some(fact) = facts.iter().find(|fact| fact.tr == need.tr && fact.args == need.args && fact.eqs_read
+                    && need.eqs.iter().all(|(name, _)| fact.eqs.iter().any(|(found, _)| found == name))) else { return false };
+                for (name, pattern) in &need.eqs {
+                    let actual = fact.eqs.iter().find(|(found, _)| found == name).unwrap().1;
+                    if !prog.match_ty_exact(*pattern, actual, &mut solution) {
+                        return false;
+                    }
+                    equalities.push((*pattern, actual));
+                }
+            }
+            // Matching can skip type arguments when both sides share the same
+            // interned type. Try the identity binding for those parameters and
+            // check the entire equality below.
+            let Some(solution) = solution.into_iter().enumerate().map(|(index, value)| {
+                value.or_else(|| gens.get(index).map(|_| Ty::Param(index as u8)))
+            }).collect::<Option<Vec<_>>>() else { return false };
+            !equalities.is_empty()
+                && summary.impl_generics.iter().zip(&solution).all(|((name, _), &ty)| {
+                    summary.adt_unsized.contains(name) || !prog.maybe_unsized_with(ty, may_be_unsized)
+                })
+                && equalities.into_iter().all(|(pattern, actual)| prog.subst(pattern, &solution) == actual)
+        })
+    }
     let word = |text: &str, w: &str| text.match_indices(w).any(|(i, _)| {
         let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         ok(text[..i].chars().next_back()) && ok(text[i + w.len()..].chars().next())
@@ -21908,6 +21963,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     } else {
                         bs.iter().any(|b| b == tr || prog.bound_implies(b, &[tr.as_str()], true, 0)) || word(text, tr)
                             || (prog.tdb.clauses.contains_key(tr) && blanket_proves(prog, sums, tr, &bs, sized(), 0))
+                            || associated_blanket_proves(prog, sums, tr, *a, &bs, gens, &|ty| {
+                                matches!(ty, Ty::Assoc(_)) || matches!(ty, Ty::Param(k) if gens.get(k as usize).is_none_or(|name| {
+                                    maybe_unsized(text, name) && !bounds(name).iter().any(|b| implies_sized(b))
+                                }))
+                            })
                     };
                     if !held {
                         return Some(format!("the trait bound `{n}: {tr}` is not satisfied (E0277)"));
