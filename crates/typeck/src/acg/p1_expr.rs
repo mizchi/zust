@@ -5454,10 +5454,16 @@ impl Cx<'_> {
             // (of one name in `impl dyn O` and in `impl Ext for dyn O`, the others are overloads: a named trait's
             // takes its impl's, an unnamed call the inherent one, as rustc's lookup does)
             let key = format!("__dyn_{base}::{name}");
-            let cands: Vec<u32> = match self.prog.overloads.get(&key) {
+            let candidates = |key: &str| match self.prog.overloads.get(key) {
                 Some(cs) => cs.clone(),
-                None => self.prog.index.get(&key).copied().into_iter().collect(),
+                None => self.prog.index.get(key).copied().into_iter().collect(),
             };
+            let mut cands = candidates(&key);
+            if let Some(tr @ ("Debug" | "Display")) = named.as_deref().and_then(|n| n.rsplit("::").next())
+                && name == "fmt"
+            {
+                cands.extend(candidates(&format!("__dyn_{base}::<{tr}>::{name}")));
+            }
             // (of `impl dyn Error`, `impl dyn Error + Send` ..: the one for this object, its auto traits too)
             let own_obj = |c: u32| match self.prog.sigs[c as usize].params.first() {
                 Some(Ty::Ref(_, Ty::Dyn(d)) | Ty::Box(Ty::Dyn(d))) => **d == *tr_full,
