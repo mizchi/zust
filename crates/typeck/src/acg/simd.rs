@@ -208,7 +208,7 @@ impl Cx<'_> {
             let imm = if matches!(
                 x.op,
                 "cmp" | "extract" | "insert" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
-                    | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch" | "sha1rnds4"
+                    | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch" | "sha1rnds4" | "extracti32x4" | "clmulepi64"
             ) || (x.op == "shuffle" && x.suffix != "epi8")
                 || crate::simd_sig::x86_gather(x).is_some()
             {
@@ -224,6 +224,7 @@ impl Cx<'_> {
                 "prefetch" => 7,
                 "extractf128" | "extracti128" | "insertf128" | "inserti128" => 1,
                 "insert" => if x.suffix == "epi64" { 1 } else { 3 },
+                "extracti32x4" => 3,
                 "extract" => u32::MAX,
                 // (a blend's bits are its lanes': blend_pd 2, blend_ps / blend_epi32 / _mm256_blend_pd 4;
                 // blend_epi16's 8 bits are each 128-bit half's)
@@ -683,6 +684,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
         "and" => m.simd(sh, VOp::And, v),
         "or" => m.simd(sh, VOp::Or, v),
         "xor" => m.simd(sh, VOp::Xor, v),
+        "clmulepi64" => carryless_vector_multiply(m, w, v[0], v[1], imm),
         // (!a & b)
         "andnot" => m.simd(sh, VOp::AndNot, &[v[1], v[0]]),
         "sqrt" if f => m.simd(sh, VOp::Sqrt, v),
@@ -809,18 +811,27 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
         op if op.starts_with("cast") || op.starts_with("zext") => {
             let src = crate::simd_sig::x86_width(op).unwrap_or(x.bits);
             let dst = crate::simd_sig::x86_width(x.suffix).unwrap_or(x.bits);
-            match src.cmp(&dst) {
-                std::cmp::Ordering::Equal => v[0],
-                // (to the low half)
-                std::cmp::Ordering::Greater => m.simd(Shape::new(Lane::I8, VBits::from_bits(src as u32).unwrap()), VOp::Half(false), v),
-                // (from a half: the rest 0, as `_mm256_zextps128_ps256`; `cast`'s is undefined)
-                std::cmp::Ordering::Less => {
-                    let z = zero(m, VBits::from_bits(src as u32).unwrap());
-                    m.simd(Shape::new(Lane::I8, VBits::from_bits(dst as u32).unwrap()), VOp::Concat, &[v[0], z])
-                }
+            let mut value = v[0];
+            let mut width = src;
+            while width > dst {
+                let shape = Shape::new(Lane::I8, VBits::from_bits(width as u32).unwrap());
+                value = m.simd(shape, VOp::Half(false), &[value]);
+                width /= 2;
             }
+            // Zero-fill new lanes, including the unspecified lanes of widening casts.
+            while width < dst {
+                let zeros = zero(m, VBits::from_bits(width as u32).unwrap());
+                width *= 2;
+                let shape = Shape::new(Lane::I8, VBits::from_bits(width as u32).unwrap());
+                value = m.simd(shape, VOp::Concat, &[value, zeros]);
+            }
+            value
         }
         "extractf128" | "extracti128" => half(m, v[0], imm & 1 == 1),
+        "extracti32x4" => {
+            let bank = half(m, v[0], imm & 2 != 0);
+            m.simd(Shape::new(Lane::I32, VBits::B256), VOp::Half(imm & 1 != 0), &[bank])
+        }
         "insertf128" | "inserti128" => {
             let s = Shape::new(Lane::I8, w);
             if imm & 1 == 1 {
@@ -1141,6 +1152,53 @@ fn sha1_emit(m: &mut crate::ir::Recorder, op: &str, imm: u32, a: Value, b: Value
         result = m.simd(shape, VOp::Replace(index as u8), &[result, word]);
     }
     result
+}
+
+/// Each 128-bit group contributes an independent 64-by-64-bit polynomial product.
+fn carryless_vector_multiply(m: &mut crate::ir::Recorder, width: VBits, a: Value, b: Value, imm: u32) -> Value {
+    let lanes = Shape::new(Lane::I64, width);
+    let mut result = zero(m, width);
+    for pair in 0..(width.bits() / 128) as u8 {
+        let low = 2 * pair;
+        let x = m.simd(lanes, VOp::Extract(low + (imm & 1) as u8), &[a]);
+        let y = m.simd(lanes, VOp::Extract(low + ((imm >> 4) & 1) as u8), &[b]);
+        let (lo, hi) = carryless_product(m, x, y);
+        result = m.simd(lanes, VOp::Replace(low), &[result, lo]);
+        result = m.simd(lanes, VOp::Replace(low + 1), &[result, hi]);
+    }
+    result
+}
+
+/// Multiply over GF(2) with a fixed number of iterations. XOR accumulates the selected partial products.
+fn carryless_product(m: &mut crate::ir::Recorder, a: Value, b: Value) -> (Value, Value) {
+    let loop_block = m.create_block();
+    let done_block = m.create_block();
+    let zero = m.iconst(Type::I64, 0);
+    let one = m.iconst(Type::I64, 1);
+    let top_bit = m.iconst(Type::I64, 63);
+    let [lo, hi, shifted_lo, shifted_hi, bits, counter] =
+        std::array::from_fn(|_| m.append_block_param(loop_block, Type::I64));
+    let result_lo = m.append_block_param(done_block, Type::I64);
+    let result_hi = m.append_block_param(done_block, Type::I64);
+    m.jump(loop_block, &[zero, zero, a, zero, b, zero]);
+    m.switch_to_block(loop_block);
+
+    let bit = m.band(bits, one);
+    let mask = m.ineg(bit);
+    let selected_lo = m.band(shifted_lo, mask);
+    let selected_hi = m.band(shifted_hi, mask);
+    let lo = m.bxor(lo, selected_lo);
+    let hi = m.bxor(hi, selected_hi);
+    let carry = m.ushr(shifted_lo, top_bit);
+    let shifted_lo = m.ishl(shifted_lo, one);
+    let shifted_hi = m.ishl(shifted_hi, one);
+    let shifted_hi = m.bor(shifted_hi, carry);
+    let bits = m.ushr(bits, one);
+    let counter = m.iadd_imm(counter, 1);
+    let done = m.icmp_imm(IntCC::Equal, counter, 64);
+    m.brif(done, done_block, &[lo, hi], loop_block, &[lo, hi, shifted_lo, shifted_hi, bits, counter]);
+    m.switch_to_block(done_block);
+    (result_lo, result_hi)
 }
 
 /// Applies f to each 128-bit half of the operands (all of width w) and joins the results
