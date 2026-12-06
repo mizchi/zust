@@ -808,6 +808,12 @@ impl Cx<'_> {
                 return Ok(None);
             }
         }
+        if matches!(qself.as_deref(), Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1)
+            && path.segs.len() == 1
+            && self.callee(func).is_some_and(|(_, sig)| sig.has_body && sig.impl_trait.is_none() && sig.trait_of.is_none())
+        {
+            return Ok(None);
+        }
         let exp = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
         // (`m::S::default()`: skip the module part)
         let stripped = if qself.is_none() { self.prog.strip_mods_p(&PPath::of(path)) } else { None };
