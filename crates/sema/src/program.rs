@@ -15832,6 +15832,25 @@ impl Program {
     /// prelude's) or one of std's the lowering takes without a declaration (STD_PATH_TRAITS). strip_mods_p
     /// leaves std paths alone, so that `std::mem::swap` is not a `swap` of the program's: here the segment before the
     /// fn must be such a trait. The number of leading segments to leave out
+    /// Whether a standard `Index::index` / `IndexMut::index_mut` path borrows mutably.
+    pub fn std_index_call(&self, p: &crate::parse::Path) -> Option<bool> {
+        let [prefix @ .., tr, method] = p.segs.as_slice() else { return None };
+        if p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || self.user_traits.contains(&tr.name) {
+            return None;
+        }
+        match prefix {
+            [] if !p.global && !self.struct_index.contains_key(&tr.name) && !self.aliases.contains_key(&tr.name) => {}
+            [ops] if !p.global && ops.name == "ops" && !self.user_traits.contains(&format!("ops__{}", tr.name)) => {}
+            [root, ops] if matches!(root.name.as_str(), "std" | "core") && ops.name == "ops" => {}
+            _ => return None,
+        }
+        match (tr.name.as_str(), method.name.as_str()) {
+            ("Index", "index") => Some(false),
+            ("IndexMut", "index_mut") => Some(true),
+            _ => None,
+        }
+    }
+
     pub fn std_trait_path_skip(&self, p: &crate::parse::Path) -> Option<usize> {
         let n = p.segs.len();
         // (most paths stop here: one or two segments, or not std's)

@@ -3529,6 +3529,15 @@ impl Inf<'_> {
         if let Some((t, _)) = crate::parse::int_bound_call(f, args) {
             return self.known(t);
         }
+        if let (Expr::Path(None, path), [receiver, subscript]) = (f, args)
+            && let Some(mutable) = self.prog.std_index_call(path)
+        {
+            let argument = self.expr(receiver);
+            if matches!(self.resolve(argument), Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) if m || !mutable) {
+                let indexed = self.index(receiver, subscript);
+                return self.with(Shape::Ref(mutable, indexed));
+            }
+        }
         // (`std::clone::Clone::clone(&x)`, `std::fmt::Write::write_str(&mut s, ..)`: as the call its last two segments
         // make, `Clone::clone(&x)` (#153))
         if let Expr::Path(None, p) = f {
