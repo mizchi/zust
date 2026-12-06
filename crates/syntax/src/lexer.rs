@@ -6131,7 +6131,7 @@ fn is_standard_future_type(path: &[u8]) -> bool {
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
-        (b"std" | b"core", b"fmt" | b"ptr") => NS_TYPE,
+        (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
@@ -7098,6 +7098,7 @@ fn rename_module_collisions_pass(
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
+    let mut direct_ptr_imports = Vec::new();
     let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
     let sync_names = names_with!(&final_globs, &no_imports);
@@ -7445,6 +7446,15 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
+            // An unaliased standard ptr module only disambiguates ptr::replace. Adding it to
+            // the ordinary name map also rewrites value bindings and struct fields named ptr.
+            if std_item && local == b"ptr"
+                && matches!(path.as_slice(), [root, name] if matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
+                && (use_lead(k) || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none())
+            {
+                direct_ptr_imports.push((sc, in_block, path[0].clone()));
+                continue;
+            }
             // Keep imports of shared function names tied to the module they name.
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
                 (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy") | (Some(b"ptr"), b"replace"));
@@ -8016,7 +8026,24 @@ fn rename_module_collisions_pass(
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc
             }).map(|b| b.0).max();
-            let selected = if let Some(binding) = binding {
+            let direct_ptr = (first == b"ptr" && segs[1] == b"replace").then(|| {
+                direct_ptr_imports.iter().filter(|(module, range, _)| {
+                    *module == sc && range.is_none_or(|(start, end)| start < k && k < end)
+                }).max_by_key(|(_, range, _)| range.map(|(start, _)| start))
+            }).flatten();
+            let selected = if let Some((_, range, root)) = direct_ptr.filter(|(_, range, _)| {
+                let start = range.map(|(start, _)| start);
+                let other = binding.map(|b| b.0).max(source_block);
+                other.is_none() || other < start
+            }) {
+                if range.is_some() || names.child(sc, sc, first).is_none() {
+                    let mut path = root.clone();
+                    path.extend_from_slice(b"::ptr");
+                    Some(path)
+                } else {
+                    None
+                }
+            } else if let Some(binding) = binding {
                 source_block.is_none_or(|block| block < binding.0).then(|| binding.3.clone())
             } else if source_block.is_none() && names.child(sc, sc, first).is_none() {
                 names.lookup_type(sc, first)

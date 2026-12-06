@@ -13,7 +13,12 @@ fn main() {
     let second = unsafe { ptr_replace(address, String::from("third")) };
     let third = {
         use core::ptr;
-        unsafe { ptr::replace(address, String::from("fourth")) }
+        struct Slot {
+            ptr: *mut String,
+        }
+        let ptr = address;
+        let slot = Slot { ptr };
+        unsafe { ptr::replace(slot.ptr, String::from("fourth")) }
     };
     println!("{first} {second} {third} {data} {}", ptr::replace(40));
 }
