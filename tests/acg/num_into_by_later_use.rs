@@ -18,6 +18,7 @@ fn main() {
     let t = T { fast: [1024, -5, 3, 0] };
     println!("{:?} {:?}", t.lookup(0), t.lookup(1));
     println!("{}", extra(&L { num_extra: 4 }));
+    println!("{} {}", initial_id(true).unwrap().0, initial_id(false).unwrap().0);
 }
 struct L { num_extra: u8 }
 fn read_bits(n: u32) -> u32 { n * 3 }
@@ -25,4 +26,14 @@ fn read_bits(n: u32) -> u32 { n * 3 }
 fn extra(l: &L) -> u32 {
     let num_extra = l.num_extra.into();
     read_bits(num_extra)
+}
+
+struct StreamId(u32);
+impl From<u32> for StreamId {
+    fn from(value: u32) -> Self { Self(value) }
+}
+
+fn initial_id(server: bool) -> Result<StreamId, ()> {
+    let next = if server { 1 } else { 2 };
+    Ok(next.into())
 }
