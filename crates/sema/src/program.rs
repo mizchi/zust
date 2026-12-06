@@ -649,6 +649,20 @@ fn placed_at(e: String, p: crate::parse::Pos) -> String {
 }
 
 pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
+    // Floats only have these integer constants. Names like BITS can belong to a trait.
+    if t.is_float() {
+        let f32t = t == Ty::F32;
+        return Some(match name {
+            "RADIX" => 2,
+            "MANTISSA_DIGITS" => if f32t { 24 } else { 53 },
+            "DIGITS" => if f32t { 6 } else { 15 },
+            "MIN_EXP" => if f32t { -125 } else { -1021 },
+            "MAX_EXP" => if f32t { 128 } else { 1024 },
+            "MIN_10_EXP" => if f32t { -37 } else { -307 },
+            "MAX_10_EXP" => if f32t { 38 } else { 308 },
+            _ => return None,
+        });
+    }
     let bits = t.bits();
     Some(match (name, t.signed()) {
         ("BITS", _) => bits as i128,
@@ -660,20 +674,6 @@ pub fn prim_assoc_const(t: Ty, name: &str) -> Option<i128> {
         ("MAX", false) if t == Ty::Char => 0x10FFFF,
         ("MAX", false) => (u128::MAX >> (128 - bits)) as i128,
         ("MIN", false) => 0,
-        // (a float's integer consts: `f64::MANTISSA_DIGITS` in zmij's `const NUM_SIG_BITS`)
-        _ if t.is_float() => {
-            let f32t = t == Ty::F32;
-            match name {
-                "RADIX" => 2,
-                "MANTISSA_DIGITS" => if f32t { 24 } else { 53 },
-                "DIGITS" => if f32t { 6 } else { 15 },
-                "MIN_EXP" => if f32t { -125 } else { -1021 },
-                "MAX_EXP" => if f32t { 128 } else { 1024 },
-                "MIN_10_EXP" => if f32t { -37 } else { -307 },
-                "MAX_10_EXP" => if f32t { 38 } else { 308 },
-                _ => return None,
-            }
-        }
         _ => return None,
     })
 }
