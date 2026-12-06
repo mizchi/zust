@@ -1010,6 +1010,51 @@ pub unsafe fn __core_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *
 pub unsafe fn __core_dealloc(ptr: *mut u8, _layout: Layout) {
     unsafe { __exr_free(ptr) };
 }
+// The system allocator shares the libc allocation paths used by the alloc module.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct System;
+
+pub unsafe trait GlobalAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8;
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { self.alloc(layout) };
+        if !ptr.is_null() {
+            unsafe { __exr_memset(ptr, 0, layout.size()) };
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        let new_ptr = unsafe { self.alloc(new_layout) };
+        if !new_ptr.is_null() {
+            let count = if new_size < layout.size() { new_size } else { layout.size() };
+            unsafe {
+                __exr_memcpy(new_ptr, ptr as *const u8, count);
+                self.dealloc(ptr, layout);
+            }
+        }
+        new_ptr
+    }
+}
+
+unsafe impl GlobalAlloc for System {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { __core_alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { __core_alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe { __core_realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { __core_dealloc(ptr, layout) }
+    }
+}
+
 // (std's message, then abort)
 pub fn __core_handle_alloc_error(layout: Layout) -> ! {
     __exr_err_str::<()>("memory allocation of ");

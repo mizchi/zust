@@ -256,7 +256,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
 
 fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str> {
     idents.iter().map(|&(a, b)| &src[a as usize..b as usize]).find(|w| {
-        matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher"
+        matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
@@ -272,6 +272,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
     words.extend(idents.iter().map(|&(a, b)| &src[a as usize..b as usize]));
     match words.as_slice() {
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+        ["unsafe", "impl", "GlobalAlloc", "for", "System"] | ["impl", "GlobalAlloc", "for", "System"] => Some("System"),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
             if param == target && tr == bound && matches!(*tr, "Read" | "BufRead" | "Write") => Some(*tr),
         // (the descriptor traits of a raw descriptor and of a reference, and an address's conversions: impls of no
