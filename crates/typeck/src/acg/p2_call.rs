@@ -2606,6 +2606,16 @@ impl Cx<'_> {
                         return Ok((Some(v), t));
                     }
                     Some(Ty::Struct(sid)) => {
+                        let converted = Ty::Struct(sid);
+                        // The generic body can use the caller's From bound even when
+                        // no concrete implementation applies to the placeholder.
+                        if let Some(source) = rt
+                            && self.has_structured_bound("From", converted, &[source])
+                            && self.insts.lock().unwrap().lenient
+                        {
+                            let (_, ty) = self.expr(recv, Some(source))?;
+                            return Ok(self.zero_of(if ty == Ty::Never { ty } else { converted }));
+                        }
                         if let Some(id) = self.prog.method(sid, "from") {
                             // (an unsized receiver, `b"ab"[..].into()` as a `Cow<[u8]>`: by reference, as the method
                             // probe takes it (`From<&[T]>`))
@@ -3663,7 +3673,7 @@ impl Cx<'_> {
                     prog.implements(t, "Copy")
                 }
             }
-            let copy = copy_ty(self.prog, st, 0);
+            let copy = copy_ty(self.prog, st, 0) || self.has_structured_bound("Copy", st, &[]);
             if matches!(p0, Some(Ty::Struct(_) | Ty::Param(_))) && self.prog.sigs[id as usize].has_self && !copy {
                 // (the reference itself as Self, by an impl of the method's trait for references: `self.into_token_stream()`
                 // with `self: &T` of quote's `impl<T: ?Sized + ToTokens> ToTokens for &T`, rustc's by-value step on the
@@ -6120,11 +6130,16 @@ impl Cx<'_> {
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
     }
 
-    /// In a generic body, a predicate for the exact operands may supply `Sub`
-    /// before any concrete implementation can be selected.
-    #[cold]
     pub(crate) fn has_structured_sub_bound(&self, lhs: Ty, rhs: Ty) -> bool {
-        if !self.prog.holds_placeholder(lhs, 0) || !self.prog.fn_preds.contains_key(&self.root) {
+        self.has_structured_bound("Sub", lhs, &[rhs])
+    }
+
+    /// Whether a generic body's where clause supplies this exact trait bound.
+    #[cold]
+    pub(crate) fn has_structured_bound(&self, trait_name: &str, subject: Ty, arguments: &[Ty]) -> bool {
+        if !self.prog.fn_preds.contains_key(&self.root)
+            || !(self.prog.holds_placeholder(subject, 0) || arguments.iter().any(|&ty| self.prog.holds_placeholder(ty, 0)))
+        {
             return false;
         }
         let sig = &self.prog.sigs[self.root as usize];
@@ -6133,8 +6148,8 @@ impl Cx<'_> {
             return false;
         };
         let mut candidates = Vec::new();
-        self.caller_pred_targs("Sub", lhs, 1, &names, &types, &mut candidates);
-        candidates.iter().any(|args| args.as_slice() == [rhs])
+        self.caller_pred_targs(trait_name, subject, arguments.len(), &names, &types, &mut candidates);
+        candidates.iter().any(|args| args == arguments)
     }
 
     /// A type parameter that only another one's bound names (`fn check<'r, I, T: Itble<'r, usize, I>>(cont: &T)` called
