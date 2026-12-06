@@ -2436,7 +2436,11 @@ impl Inf<'_> {
                     }
                     // (a constant, `[0; SIZE]` with `const SIZE: usize = 2;` or `size_of::<u16>()`: its value, so the element
                     // keeps its type's link (bytes' `let mut buf = [0; SIZE]; self.copy_to_slice(&mut buf)`, #259))
-                    x => self.prog.eval_const(x, 0).ok().and_then(|v| u32::try_from(v).ok()),
+                    x => self.prog.eval_const(x, 0).ok().and_then(|v| u32::try_from(v).ok()).or_else(|| {
+                        let length = PTy::Array(Box::new(PTy::Tuple(vec![])), Box::new(x.clone()));
+                        let Ty::Array(_, n) = self.parse_ty(&length)? else { return None };
+                        (n < crate::types::CONST_LEN_BASE).then_some(n)
+                    }),
                 };
                 match n {
                     Some(n) => self.with(Shape::Arr(el, n)),
