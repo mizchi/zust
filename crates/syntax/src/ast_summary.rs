@@ -3400,9 +3400,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 match ty.or_else(|| local_ty_syn(body, n, int_hint)) {
                     Some(t) => args.push(t),
                     None => {
-                        return Err(format!(
-                            "a returned closure can only capture parameters and locals with an obvious type (`{n}`; annotate it: `let {n}: T = ..`)"
-                        ));
+                        // A capture initialized by a call needs the resolved signature.
+                        // Infer the hidden type once the rest of the program is known.
+                        sig.ret = TySyn::Named(OPAQUE_RET.into());
+                        sm.closures = out;
+                        return Ok(());
                     }
                 }
             } else {
