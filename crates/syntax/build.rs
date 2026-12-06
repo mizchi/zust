@@ -309,6 +309,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
+        ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),

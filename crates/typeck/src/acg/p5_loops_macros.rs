@@ -4258,6 +4258,10 @@ impl Cx<'_> {
             match r {
                 DRef::Anon(i) => to.push((off, self.data_index_val(i)?)),
                 DRef::Func(f) => syms.push((off, DataSym::Func(f))),
+                DRef::FuncInst(base, arguments) => {
+                    let id = self.insts.lock().unwrap().request(self.prog, base, arguments)?;
+                    syms.push((off, DataSym::Func(id)));
+                }
                 DRef::Static(ci, addend) => syms.push((off, DataSym::Static(ci, addend))),
                 // (the vtable is one of this fn's, as a coercion in its body makes: `to_dyn`)
                 DRef::Vtable(vt) => {
