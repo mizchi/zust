@@ -6033,7 +6033,7 @@ impl Cx<'_> {
         let Some((rty, mut rtr)) = self.rt_expr(recv) else { return };
         let selft = match rty {
             Ty::Ref(_, i) | Ty::Box(i) => *i,
-            t => t,
+            t => self.pinned_reference(t).map_or(t, |(_, target)| target),
         };
         // (a Box's content or an object place (`(*b).get()`) is borrowed for a `&self` method)
         if let (Ty::Box(_) | Ty::Dyn(_), Some(Ty::Ref(..))) = (rty, self.prog.sigs[decl as usize].params.first()) {

@@ -3158,6 +3158,28 @@ impl Cx<'_> {
                 }
             }
         };
+        if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
+            && let Some((mutable, Ty::Dyn(object))) = self.pinned_reference(receiver)
+            && self.prog.method(sid, method).is_none()
+        {
+            let (principal, _) = self.dyn_trait_args(object);
+            let matching = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
+                let declaration = &self.prog.sigs[id as usize];
+                declaration.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method)
+                    && declaration.params.first().and_then(|&ty| self.pinned_reference(ty)) == Some((mutable, Ty::Param(0)))
+            });
+            if let Some(id) = matching {
+                self.check_unsafe_call(id, msp.start)?;
+                if recv_is_place && mutable {
+                    self.drop_move_check(recv)?;
+                }
+                // Keep the evaluated pointer and vtable together across argument evaluation.
+                let source = self.addr_plus(address, offset);
+                let fat = self.temp(receiver);
+                self.copy(fat, source, receiver);
+                return self.dyn_method_call_on(fat, object, e, Some(receiver), expected);
+            }
+        }
         let name = method.to_string();
         // (the receiver before any deref: a `self: Pin<&mut Self>` method takes the Pin itself)
         let p0 = p;
