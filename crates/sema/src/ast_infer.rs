@@ -4234,6 +4234,11 @@ impl Inf<'_> {
         if n == "as_ref" && args.is_empty() {
             let r = self.expr(recv);
             let rv = self.deref_expr(r);
+            let root = self.find(rv);
+            if tf.is_empty() && let Some(Shape::Arr(element, 0)) = self.shape[root as usize] {
+                let slice = self.with(Shape::Slc(element));
+                return self.with(Shape::Ref(false, slice));
+            }
             let string = self.prog.struct_index.get("String").copied();
             // (std's Cow, whose one AsRef is what it derefs to: `&str` of a `Cow<str>` (`__CowStr`), `&[T]` of a
             // `Cow<[T]>` (the prelude's `Cow<T>`))
