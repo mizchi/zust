@@ -5461,15 +5461,16 @@ fn derive_names_are_macros_not_glob_items() {
     assert_eq!(first(src).map(|d| (d.0, d.2)), Some((8, "cannot find derive macro `Foo` in this scope".to_string())), "{src}");
 }
 
-/// `impl Trait` in a generic parameter's bound is rejected; an associated type bound naming the raw identifier
-/// `r#impl` is no `impl` (CodeRabbit on #224)
+/// Inline bounds on functions can bind an associated type to `impl Trait`.
+/// Struct generics still reject that syntax.
 #[test]
 fn impl_in_generics_but_not_a_raw_identifier() {
     let first = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
         s.check(src).first().map(|d| d.msg.clone())
     };
-    assert_eq!(first("fn f<T: Iterator<Item = impl Copy>>() {}\nfn main() {}\n").as_deref(), Some("`impl Trait` is not allowed in generics"));
+    assert_eq!(first("fn f<T: Iterator<Item = impl Copy>>() {}\nfn main() {}\n"), None);
+    assert_eq!(first("struct S<T: Iterator<Item = impl Copy>>(T);\nfn main() {}\n").as_deref(), Some("`impl Trait` is not allowed in generics"));
     assert_eq!(first("trait r#impl {}\nfn f<T: Iterator<Item: r#impl>>() {}\nfn main() {}\n"), None);
 }
 
