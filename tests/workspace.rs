@@ -593,6 +593,62 @@ fn zustc_and_rustc(name: &str, files: &[(&str, &str)]) -> (String, String) {
     (got, want)
 }
 
+#[test]
+fn reference_type_argument_uses_supertrait_method() {
+    let (got, want) = zustc_and_rustc(
+        "reference_supertrait_method",
+        &[
+            ("lib.rs", r#"pub struct Table<T>(pub T);
+
+mod keys {
+    use crate::Table;
+
+    pub trait Key: Lookup {}
+
+    pub trait Lookup {
+        fn find<T>(&self, table: &Table<T>) -> Option<(usize, usize)>;
+    }
+
+    impl Key for &str {}
+
+    impl Lookup for &str {
+        fn find<T>(&self, table: &Table<T>) -> Option<(usize, usize)> {
+            let _ = table;
+            (!self.is_empty()).then_some((0, 0))
+        }
+    }
+}
+
+impl<T> Table<T> {
+    pub fn get_mut<K>(&mut self, key: K) -> Option<&mut T>
+    where
+        K: keys::Key,
+    {
+        match key.find(self) {
+            Some((_, _)) => Some(&mut self.0),
+            None => None,
+        }
+    }
+
+    pub fn find(&self, offset: u32) -> u32 {
+        offset
+    }
+}
+"#),
+            ("app.rs", r#"fn main() {
+    let mut table = store::Table(String::from("value"));
+    table.get_mut("key").unwrap().push('!');
+    let offset = "word".find("or").unwrap();
+    println!("{} {} {}", table.0, table.find(8), offset);
+}
+"#),
+            ("ws.txt", "lib store lib.rs\nbin app app.rs store\n"),
+        ],
+    );
+    assert_eq!(want, "value! 8 1\n");
+    assert_eq!(got, want);
+}
+
 /// `::common::..` is the renamed dependency past a module `common` of the crate's own (edition 2018 on): in a `use` of an
 /// item, of the crate itself (`as c`) and of its module (`as i`), and in an expression; `common::..` is the module
 #[test]
