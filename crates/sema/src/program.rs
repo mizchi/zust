@@ -7377,8 +7377,13 @@ impl Program {
             let p = s.split('+').next().unwrap_or("").trim();
             // (`ObjectTrait < u8 >` as the object's text spaces it: the name alone)
             let p = p.split('<').next().unwrap_or(p).rsplit("::").next().unwrap_or(p).trim();
-            if let Some(&id) = self.index.get(&format!("__dyn_{p}::{name}")) {
-                return Some(id);
+            let key = format!("__dyn_{p}::{name}");
+            if let Some(&id) = self.index.get(&key) {
+                // The auto traits are part of the object type and can appear in the method's result.
+                return self.overloads.get(&key).and_then(|ids| ids.iter().copied().find(|&id| {
+                    let sig = &self.sigs[id as usize];
+                    sig.impl_trait.is_none() && matches!(sig.params.first(), Some(Ty::Ref(_, inner) | Ty::Box(inner)) if **inner == t)
+                })).or(Some(id));
             }
         }
         if let Some(&id) = base.and_then(|g| self.index.get(&format!("{g}::{name}"))) {
