@@ -532,6 +532,13 @@ fn tail_temps<'e>(e: &'e Expr, out: &mut Vec<(&'e Expr, &'e Expr)>, depth: u32) 
     }
 }
 
+/// A const fn std marks `#[rustc_promotable]` whose call of constants is promoted to a static as a constructor's is:
+/// `&RawWakerVTable::new(clone, wake, wake_by_ref, drop)` (tokio's `waker_vtable::<W>()`)
+pub(crate) fn rustc_promotable_call(p: &crate::parse::Path) -> bool {
+    let n = p.segs.len();
+    n >= 2 && p.segs[n - 2].name == "RawWakerVTable" && p.segs[n - 1].name == "new"
+}
+
 fn made_temp(prog: &Program, x: &Expr) -> bool {
     let mut x = x;
     while let Expr::Paren(p) = x {
@@ -542,6 +549,7 @@ fn made_temp(prog: &Program, x: &Expr) -> bool {
         // (a fn's call; a constructor's (`Some(v)`, `W(v)`) is promoted to a static only when its arguments are
         // constants, as a tuple literal is)
         Expr::Call(f, args) => match &**f {
+            Expr::Path(_, p) if rustc_promotable_call(p) => args.iter().any(|a| runtime_value(prog, a)),
             Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) => true,
             // (`AddFlags(1)` of a fn named so, beside a braced `struct AddFlags`: a call, as the lowering takes it)
             Expr::Path(_, p) => args.iter().any(|a| runtime_value(prog, a)) || prog.fn_by_p(&crate::program::PPath::of(p), None).is_some(),
@@ -999,6 +1007,15 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
     }
 }
 
+/// Whether a trait object's text says it holds no reference: its principal trait is `Any` (`'static` by its
+/// supertrait) or a bound is `'static`
+pub(crate) fn static_dyn_text(n: &str) -> bool {
+    let mut parts = n.split('+').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    let principal = first.rsplit("::").next().unwrap_or(first);
+    principal == "Any" || n.split('+').any(|b| b.trim() == "'static")
+}
+
 pub fn is_view(prog: &Program, sid: u32) -> bool {
     let b = prog.base_of(sid);
     VIEWS.contains(&prog.structs[b as usize].name.as_str()) && prog.struct_item.get(b as usize).is_some_and(|&i| i >= prog.prelude_from)
@@ -1011,7 +1028,11 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
         match t {
             Ty::Ref(..) => true,
             Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(prog, *i, seen, memo),
-            Ty::Dyn(_) | Ty::Param(_) => true,
+            // (a trait object holds what it was made of, unless its type says it is `'static`: `dyn Any` (whose
+            // trait has `'static` for a supertrait, as a panic's payload, `Box<dyn Any + Send>`) or one written
+            // `+ 'static`)
+            Ty::Dyn(n) => !static_dyn_text(n),
+            Ty::Param(_) => true,
             Ty::Struct(sid) => {
                 // (a recursive type: what it holds is what the rest of it holds)
                 if seen.contains(&sid) {
@@ -5399,7 +5420,7 @@ impl Cx<'_> {
         if let Expr::Ref(m, t) = x {
             let made = match &**t {
                 Expr::MethodCall(..) => true,
-                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
+                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if !rustc_promotable_call(p) && p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
                 Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| s.name == "vec" || s.name == "format"),
                 _ => false,
             };

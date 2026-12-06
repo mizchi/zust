@@ -3456,6 +3456,24 @@ impl Cx<'_> {
                     return r;
                 }
             }
+            // (`self: Arc<Self>` / `self: Rc<Self>` of a receiver of that type: the Arc itself moves into the call, as a
+            // `self: Box<Self>`'s Box does, not what it derefs to (tokio's `self.lock_owned()` of a `self: Arc<Self>`))
+            let rc = matches!(self.prog.structs[base as usize].name.as_str(), "Arc" | "Rc") && self.prog.is_prelude_rc(base);
+            if rc && (p0t == Ty::Struct(ps) || self.prog.match_ty_exact(Ty::Struct(ps), p0t, &mut vec![None; self.prog.sigs[id as usize].generics.len()])) {
+                if let Place::Mem(a0, o0, _) = p0 {
+                    let v0 = self.addr_plus(a0, o0);
+                    match recv_temp {
+                        Some(f) => self.clear_flag(f),
+                        None => {
+                            self.mark_moved(recv);
+                            // (the Arc moves into the call: a use of it after is E0382)
+                            self.bk_acc(recv, borrowck::Acc::Move);
+                        }
+                    }
+                    self.check_unsafe_call(id, msp.start)?;
+                    return self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                }
+            }
         }
         // (E0507: a method that takes `self` by value, found on what the receiver derefs to (`Rc::new(v).into_iter()`,
         // `MyBox(v).into_iter()` with MyBox's Deref): it would move the value out from behind the deref, which only gives
@@ -9749,6 +9767,18 @@ impl Cx<'_> {
                                 // call with the trait named, as fmt_method takes it)
                                 if !(ms == "fmt" && matches!(tr.as_str(), "Display" | "Debug"))
                                     && self.prog.index.get(&key).is_some_and(|&i| self.prog.sigs[i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() != tr)) {
+                                    return None;
+                                }
+                            }
+                            // (a struct with this trait's impl and another trait's method of the same name: the path call,
+                            // whose dispatch takes the named trait's impl, not `x.m()`, which may reach the other one:
+                            // `io::BufRead::consume(c, n)` beside tokio's `impl AsyncBufRead for Cursor<T>`'s `consume`)
+                            if let Ty::Struct(sid) = t {
+                                let key = format!("{}::{ms}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+                                let other = |i: &u32| self.prog.sigs[*i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() != tr);
+                                if self.trait_candidate(&key, &tr).is_some()
+                                    && (self.prog.index.get(&key).is_some_and(other) || self.prog.overloads.get(&key).is_some_and(|os| os.iter().any(other)))
+                                {
                                     return None;
                                 }
                             }

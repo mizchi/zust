@@ -134,6 +134,16 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
     )
 }
 
+/// A raw pointer's inherent methods that the code generator lowers itself (p4_methods): they come before a trait's
+/// method of the name, as rustc's inherent methods do
+fn raw_ptr_method(n: &str) -> bool {
+    matches!(
+        n,
+        "add" | "sub" | "offset" | "offset_from" | "offset_from_unsigned" | "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile"
+            | "write_unaligned" | "write_bytes"
+    )
+}
+
 fn macro_name(p: &Path) -> &str {
     p.segs.last().map(|s| s.name.as_str()).unwrap_or("")
 }
@@ -4024,6 +4034,9 @@ impl Inf<'_> {
             Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t)),
             // (a future the program implements or gets, polled where it stands: its Output)
             Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
+            // (a program's future whose arguments are still open (`Timeout<F::IntoFuture>` of a generic body, solved
+            // later): its Output is no type known here, not the future itself)
+            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => self.var(),
             _ => v,
         }
     }
@@ -4860,7 +4873,10 @@ impl Inf<'_> {
                         rr = self.find(i) as usize;
                     }
                 }
-                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                // (a raw pointer's own method before a trait's of the name that a blanket impl gives every type:
+                // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
+                let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
+                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     return self.apply_recv(Some(id), avs, rv);
                 }
                 // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the

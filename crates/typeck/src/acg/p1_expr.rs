@@ -1938,6 +1938,16 @@ impl Cx<'_> {
                         return self.call_fn_vals(method, &[(value, ty)], span.at);
                     }
                 }
+                // (a future whose type inference left open (`timeout(self.reserve()).await` in a generic body, its
+                // `Timeout<F::IntoFuture>` solved only here): polled where it stands, as the arm above does)
+                if let Some(value) = value
+                    && self.prog.future_output(ty).is_some()
+                {
+                    return match ty {
+                        Ty::Ref(true, inner) => self.call_named("__exr_await_mut", vec![*inner], &[(value, ty)], span.at),
+                        _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
+                    };
+                }
                 Ok((value, ty))
             }
             Expr::Unary(..) => self.unary(e, expected),
@@ -3458,6 +3468,19 @@ impl Cx<'_> {
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
         let m = *m;
+        // (`&RawWakerVTable::new(clone, wake, wake_by_ref, drop)`, which std marks `#[rustc_promotable]`: a `&'static
+        // RawWakerVTable` (tokio's `waker_vtable::<W>()`), as the prelude's struct literal of the four fns is)
+        if let Expr::Call(f, args) = strip_paren(rexpr)
+            && !m
+            && args.len() == 4
+            && matches!(strip_paren(f), Expr::Path(None, p) if borrowck::rustc_promotable_call(p))
+            && self.prog.struct_index.contains_key("RawWakerVTable")
+        {
+            let Expr::Path(_, p) = path_expr("RawWakerVTable") else { unreachable!() };
+            let fs = ["clone", "wake", "wake_by_ref", "drop"].iter().zip(args).map(|(n, a)| (n.to_string(), a.clone())).collect();
+            let lit = self.keep_expr(Expr::Ref(false, Box::new(Expr::Struct(p, fs, None))));
+            return self.reference(lit, expected);
+        }
         if m && !self.known_var.is_empty() {
             self.forget_variant(rexpr);
         }

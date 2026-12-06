@@ -7267,22 +7267,21 @@ fn __exr_cursor_read(data: &[u8], pos: &mut u64, buf: &mut [u8]) -> usize {
     n
 }
 
-impl Read for Cursor<Vec<u8>> {
+// (std's `impl<T: AsRef<[u8]>> Read / BufRead / Seek for Cursor<T>`: a Vec, a slice, an array, a str, a String)
+impl<T: AsRef<[u8]>> Read for Cursor<T> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        Ok(__exr_cursor_read(self.inner.as_slice(), &mut self.pos, buf))
+        Ok(__exr_cursor_read(self.inner.as_ref(), &mut self.pos, buf))
     }
 }
 
-impl Read for Cursor<&[u8]> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        Ok(__exr_cursor_read(self.inner, &mut self.pos, buf))
+impl<T: AsRef<[u8]>> BufRead for Cursor<T> {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        let data = self.inner.as_ref();
+        let at = if (self.pos as usize) < data.len() { self.pos as usize } else { data.len() };
+        Ok(&data[at..])
     }
-}
-
-// (a cursor over an array, `io::Cursor::new([1, 2])` / `io::Cursor::new([])`: std's `T: AsRef<[u8]>`)
-impl<const N: usize> Read for Cursor<[u8; N]> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        Ok(__exr_cursor_read(&self.inner, &mut self.pos, buf))
+    fn consume(&mut self, amt: usize) {
+        self.pos += amt as u64;
     }
 }
 
@@ -7327,21 +7326,9 @@ fn __exr_cursor_seek(len: usize, pos: &mut u64, to: SeekFrom) -> Result<u64, IoE
     }
 }
 
-impl Seek for Cursor<Vec<u8>> {
+impl<T: AsRef<[u8]>> Seek for Cursor<T> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
-        __exr_cursor_seek(self.inner.len(), &mut self.pos, pos)
-    }
-}
-
-impl Seek for Cursor<&[u8]> {
-    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
-        __exr_cursor_seek(self.inner.len(), &mut self.pos, pos)
-    }
-}
-
-impl<const N: usize> Seek for Cursor<[u8; N]> {
-    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
-        __exr_cursor_seek(N, &mut self.pos, pos)
+        __exr_cursor_seek(self.inner.as_ref().len(), &mut self.pos, pos)
     }
 }
 
@@ -14617,8 +14604,9 @@ pub fn __core_panicking() -> bool { false }
 
 /// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
 /// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
-/// (std's runs no panic hook either)
-pub fn __core_resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+/// (std's runs no panic hook either). The payload is any value: a `Box<dyn Any + Send>`, or the Err of a
+/// `thread::Result` (the prelude's __ThreadPanic), which std's is the same type as
+pub fn __core_resume_unwind<P>(payload: P) -> ! {
     core::mem::forget(payload);
     __core_process_exit(101)
 }
@@ -15984,6 +15972,20 @@ impl<'a> Context<'a> {
 pub trait Future {
     type Output;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+}
+// (`std::future::IntoFuture`: what `.await` and `F: IntoFuture` bounds take; every future is one (tokio's
+// `maybe_done(f)` of an `async fn`'s value))
+pub trait IntoFuture {
+    type Output;
+    type IntoFuture: Future<Output = Self::Output>;
+    fn into_future(self) -> Self::IntoFuture;
+}
+impl<F: Future> IntoFuture for F {
+    type Output = F::Output;
+    type IntoFuture = F;
+    fn into_future(self) -> F {
+        self
+    }
 }
 
 // (`std::future::Ready<T>` / `ready(v)`: a future that is ready at its first poll)

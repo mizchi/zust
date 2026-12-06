@@ -1919,7 +1919,9 @@ impl Solver<'_> {
             for (g, (_, bounds)) in prog.sigs[id as usize].generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
-                    pending.push((v, b.split('<').next().unwrap_or(b).trim()));
+                    if !self.hint_as_ref_slice(v, b) {
+                        pending.push((v, b.split('<').next().unwrap_or(b).trim()));
+                    }
                 }
             }
         }
@@ -1959,9 +1961,30 @@ impl Solver<'_> {
         for (g, (_, bounds)) in gs.iter().enumerate() {
             let Some(Some(gv)) = pv.get(g).copied() else { continue };
             for b in bounds {
-                self.hint_impl(gv, b.split('<').next().unwrap_or(b).trim(), depth + 1);
+                if !self.hint_as_ref_slice(gv, b) {
+                    self.hint_impl(gv, b.split('<').next().unwrap_or(b).trim(), depth + 1);
+                }
             }
         }
+        true
+    }
+
+    /// An `AsRef<[E]>` bound (E a primitive) on an array or slice whose element is not known: std's `impl<T, const N:
+    /// usize> AsRef<[T]> for [T; N]` (and `[T]`'s) alone fit it, so the element is E (`Cursor::new([])` read through
+    /// `impl<T: AsRef<[u8]>> Read for Cursor<T>`: a `[u8; 0]`)
+    fn hint_as_ref_slice(&mut self, v: u32, b: &str) -> bool {
+        let t: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(e) = t.strip_prefix("AsRef<[").and_then(|x| x.strip_suffix("]>")).and_then(Ty::from_suffix) else { return false };
+        let r = self.find(v);
+        let x = match self.shape[r as usize] {
+            Some(Shape::Arr(x, _) | Shape::Slc(x)) => x,
+            _ => return false,
+        };
+        if self.resolve(x).is_some() {
+            return false;
+        }
+        let k = self.known(e);
+        self.unify(x, k);
         true
     }
 
