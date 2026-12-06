@@ -33,6 +33,49 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn reexported_location_macros_use_the_consumer_location() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_location_reexports_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib location_defs helper.rs\nbin app app.rs location_defs\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), r#"
+pub mod location {
+    pub use core::{file, line as source_line, module_path};
+}
+
+#[macro_export]
+macro_rules! describe {
+    () => { ($crate::location::file!(), $crate::location::source_line!(), $crate::location::module_path!()) };
+}
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), "mod inner;\nfn main() { inner::print(); }\n").unwrap();
+    std::fs::write(dir.join("inner.rs"), r#"
+static LOCATION: (&str, u32, &str) = location_defs::describe!();
+pub fn print() {
+    println!("{} {} {}", LOCATION.0, LOCATION.1, LOCATION.2);
+}
+"#).unwrap();
+
+    let rustc_lib = Command::new("rustc").current_dir(&dir)
+        .args(["--edition=2021", "--crate-name", "location_defs", "--crate-type=rlib", "helper.rs"])
+        .status().unwrap();
+    assert!(rustc_lib.success());
+    let rustc_app = Command::new("rustc").current_dir(&dir)
+        .args(["--edition=2021", "--extern", "location_defs=liblocation_defs.rlib", "app.rs", "-o", "app-rustc"])
+        .status().unwrap();
+    assert!(rustc_app.success());
+
+    let crates = read_workspace(&workspace).unwrap();
+    let target = dir.join("target");
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), run(&dir.join("app-rustc"), &dir, 0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dependency_deny_warnings_does_not_deny_consumer_imports() {
     use zustc::session::{Options, Session, read_workspace};
 
