@@ -1643,6 +1643,11 @@ impl Cx<'_> {
                 if self.prog.self_method(sid, &name).is_some() {
                     return Ok(None);
                 }
+                let iterator_cmp = self.prog.self_default_method(sid, &name)
+                    .is_some_and(|id| self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator"));
+                if iterator_cmp && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Iterator") {
+                    return Ok(None);
+                }
             }
         }
         let (v, t) = self.operand(&**receiver, None, true)?;

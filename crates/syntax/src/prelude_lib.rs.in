@@ -3536,6 +3536,40 @@ pub trait Iterator {
         }
         (a, b)
     }
+    fn cmp<I: IntoIterator<Item = Self::Item>>(mut self, other: I) -> Ordering
+    where Self::Item: Ord,
+    {
+        let mut other = other.into_iter();
+        loop {
+            match (self.next(), other.next()) {
+                (Some(left), Some(right)) => {
+                    let ordering = Ord::cmp(&left, &right);
+                    if ordering != Ordering::Equal {
+                        return ordering;
+                    }
+                }
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+            }
+        }
+    }
+    fn partial_cmp<I: IntoIterator>(mut self, other: I) -> Option<Ordering>
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        let mut other = other.into_iter();
+        loop {
+            match (self.next(), other.next()) {
+                (Some(left), Some(right)) => match PartialOrd::partial_cmp(&left, &right) {
+                    Some(Ordering::Equal) => {}
+                    ordering => return ordering,
+                },
+                (None, None) => return Some(Ordering::Equal),
+                (None, Some(_)) => return Some(Ordering::Less),
+                (Some(_), None) => return Some(Ordering::Greater),
+            }
+        }
+    }
     // 2 つの列が同じ要素を同じ順に持つか
     fn eq<I: Iterator>(self, other: I) -> bool {
         let mut a = self;
