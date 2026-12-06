@@ -947,10 +947,31 @@ impl Inf<'_> {
                 for bound in bounds {
                     let Bound::Trait(false, trait_path) = bound else { continue };
                     let Some(seg) = trait_path.segs.last() else { continue };
+                    let names = seg.args.iter().filter_map(|arg| match arg {
+                        GArg::Bind(name, ty) => Some((name, ty)),
+                        _ => None,
+                    });
+                    let mut trait_args = Vec::new();
                     for arg in &seg.args {
-                        let GArg::Bind(name, ty) = arg else { continue };
-                        let assoc_name = format!("{}{}:{name}", crate::ast_types::TRAIT_ASSOC, seg.name);
-                        if let Some(assoc) = self.assoc_var(var, &assoc_name) {
+                        match arg {
+                            GArg::Bind(..) | GArg::Lifetime(_) => {}
+                            GArg::Const(value) => {
+                                let Some(value) = self.prog.eval_const(value, 0).ok().and_then(|v| u32::try_from(v).ok()) else { break };
+                                trait_args.push(Ty::Array(intern(Ty::Unit), value));
+                            }
+                            GArg::Ty(ty) => {
+                                let arg = self.ty_var(ty);
+                                let Some(ty) = self.resolve(arg).filter(|_| self.known_in_full(arg, 0)) else { break };
+                                trait_args.push(ty);
+                            }
+                        }
+                    }
+                    let count = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_))).count();
+                    if trait_args.len() != count {
+                        continue;
+                    }
+                    for (name, ty) in names {
+                        if let Some(assoc) = self.opaque_assoc_var(var, &seg.name, &trait_args, name) {
                             let expected = self.ty_var(ty);
                             self.unify(assoc, expected);
                         }
@@ -973,6 +994,44 @@ impl Inf<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Keep unresolved receiver arguments rigid while matching the impl, then
+    /// reconnect the selected associated type to their inference variables.
+    fn opaque_assoc_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
+        let root = self.find(var);
+        let mut params = Vec::new();
+        let receiver = match self.shape[root as usize]? {
+            Shape::Adt(base, start, len) => {
+                // Keep the temporary parameters distinct from parameters in the impl
+                // patterns. An identical symbolic type would bypass pattern binding.
+                let impl_params = self.prog.assocs.iter()
+                    .filter(|a| a.trait_name == tr && a.name == name)
+                    .map(|a| a.ngen)
+                    .max()
+                    .unwrap_or_default();
+                params.resize(impl_params, None);
+                let mut args = Vec::new();
+                for arg in self.adt_vars_of(start, len) {
+                    if self.known_in_full(arg, 0) {
+                        args.push(self.resolve(arg)?);
+                    } else {
+                        let arg = self.find(arg);
+                        let id = params.iter().position(|slot| *slot == Some(arg)).unwrap_or_else(|| {
+                            params.push(Some(arg));
+                            params.len() - 1
+                        });
+                        let id = u8::try_from(id).ok().filter(|&i| i < crate::program::HOLE)?;
+                        args.push(Ty::Param(id));
+                    }
+                }
+                Ty::Struct(self.prog.instantiate(base, args).ok()?)
+            }
+            _ if self.known_in_full(var, 0) => self.resolve(var)?,
+            _ => return None,
+        };
+        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
+        Some(self.known_g(assoc, &mut params))
     }
 
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {

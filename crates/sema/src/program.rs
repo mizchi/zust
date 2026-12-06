@@ -10911,6 +10911,15 @@ impl Program {
     /// The associated type `name` of the impl of trait tr with arguments args for t: the impls whose self type and
     /// trait arguments match exactly (crate::traits::mtch), one definition or none
     pub fn assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.assoc_of_targs_matching(t, tr, args, name, false)
+    }
+
+    /// Resolve a projection used as an inference constraint only when one impl matches.
+    pub fn unique_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.assoc_of_targs_matching(t, tr, args, name, true)
+    }
+
+    fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.rsplit("::").next().unwrap_or(tr);
         let mut found: Option<Ty> = None;
         for a in &self.assocs {
@@ -10927,7 +10936,7 @@ impl Program {
             }
             let full: Vec<Ty> = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
             let v = self.subst(a.value, &full);
-            if found.is_some_and(|f| f != v) {
+            if found.is_some_and(|f| unique || f != v) {
                 return None;
             }
             found = Some(v);
