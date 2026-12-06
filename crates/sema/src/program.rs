@@ -4928,7 +4928,13 @@ impl Program {
             && let Some((_, args)) = crate::ast_summary::bound_args(tr)
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
-            && let Some(error) = self.std_reflexive_try_error(t, head, &[other])
+            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| {
+                if head == "TryInto" {
+                    self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
+                } else {
+                    None
+                }
+            })
         {
             return Some(crate::ast_summary::assoc_bindings(tr).into_iter().all(|(name, ty)| {
                 name == "Error" && self.resolve(&ty) == Ok(error)
@@ -7662,14 +7668,15 @@ impl Program {
                 // type Output = R; }` (typenum's PrivateInvert): the self type alone, once known, does not say which)
                 // (and a known type's with an argument that is not: among its several impls of the trait, `impl PA<A> for
                 // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
-                if self.targ_traits.contains(tr.rsplit("::").next().unwrap_or(tr)) || tr == "Index" && name == "Output" && args == [Ty::Usize] {
+                let trn = tr.rsplit("::").next().unwrap_or(tr);
+                let fallible_conversion = matches!(trn, "TryFrom" | "TryInto") && name == "Error" && args.len() == 1;
+                if self.targ_traits.contains(trn) || fallible_conversion || tr == "Index" && name == "Output" && args == [Ty::Usize] {
                     let nm = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
-                    let trn = tr.rsplit("::").next().unwrap_or(tr);
                     let several = || {
                         let fits = |a: &&AssocDef| a.name == nm && a.trait_name == trn && a.ngat == 0 && self.match_ty(a.self_ty, bt, &mut vec![None; a.ngen]);
                         self.assocs.iter().filter(fits).nth(1).is_some()
                     };
-                    if self.has_param(bt) || (args.iter().any(|&a| self.has_param(a)) && several()) {
+                    if self.has_param(bt) || (args.iter().any(|&a| self.has_param(a)) && (fallible_conversion || several())) {
                         let tup = r(&TySyn::Tuple(parts.clone()))?;
                         return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
                     }
@@ -11850,7 +11857,12 @@ impl Program {
             }
             found = Some(v);
         }
-        found
+        found.or_else(|| {
+            if name == "Error" && tr == "TryInto" && let [target] = args {
+                return self.std_try_into_via_try_from(t, *target).map(|(_, _, error)| error);
+            }
+            None
+        })
     }
 
     /// The standard `TryFrom<T> for T` and its `TryInto` counterpart cannot fail.
@@ -11860,6 +11872,27 @@ impl Program {
         }
         let &sid = self.struct_index.get("Infallible")?;
         self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
+    }
+
+    /// The concrete `TryFrom<Source> for Target` used by the standard blanket `TryInto` impl.
+    pub fn std_try_into_via_try_from(&self, source: Ty, target: Ty) -> Option<(u32, Ty, Ty)> {
+        if self.user_traits.contains("TryFrom") || self.user_traits.contains("TryInto") {
+            return None;
+        }
+        let &result = self.struct_index.get("Result")?;
+        let mut matches = self.fns_named("try_from")?.iter().copied().filter_map(|id| {
+            let sig = &self.sigs[id as usize];
+            if sig.is_generic() || sig.self_ty != Some(target) || sig.params != [source]
+                || sig.impl_trait.as_deref().is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() != Some("TryFrom"))
+            {
+                return None;
+            }
+            let Ty::Struct(sid) = sig.ret else { return None };
+            let [value, error] = self.structs[sid as usize].args.as_slice() else { return None };
+            (self.base_of(sid) == result && *value == target).then_some((id, sig.ret, *error))
+        });
+        let selected = matches.next()?;
+        matches.next().is_none().then_some(selected)
     }
 
     /// The region codes of the associated type just pushed (the k-th of item ii's summary), if its value names a

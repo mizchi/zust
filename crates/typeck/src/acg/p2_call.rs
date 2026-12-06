@@ -2714,12 +2714,20 @@ impl Cx<'_> {
             if !recv_own && gargs.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
                 && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
                 && let Some(source) = self.peek(recv)
-                && self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
-                && let Some(result) = self.result_of(source, "Infallible")
-                && (target == Some(result) || self.conversion_bound_target(recv, source, "TryInto") == Some(source))
             {
-                let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
-                return self.expr(ok, Some(result));
+                let destination = self.conversion_bound_target(recv, source, "TryInto");
+                if self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
+                    && let Some(result) = self.result_of(source, "Infallible")
+                    && (target == Some(result) || destination == Some(source))
+                {
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
+                    return self.expr(ok, Some(result));
+                }
+                if let Some(destination) = destination
+                    && let Some((id, result, _)) = self.prog.std_try_into_via_try_from(source, destination)
+                {
+                    return self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                }
             }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)
             if !recv_own && target.is_none() {
