@@ -8228,20 +8228,28 @@ impl Cx<'_> {
             self.closure_prelude = false;
             self.closure_fn_only = false;
             // (a `Box` of a closure, or a reference to one, where the bound wants more than the closure is: the Box
-            // is what its closure is (std's impls), so E0525 as for the closure passed by name)
+            // is what its closure is (std's impls), so E0525 as for the closure passed by name.
+            // A closure behind nested shared references must also be callable by shared borrow.)
             if let Some(x) = &fbt {
                 let (by_ref, mut inner) = match t {
                     Ty::Ref(m, i) if !matches!(pt, Ty::Ref(..)) => (Some(m), *i),
                     _ => (None, t),
                 };
+                let mut nested_shared = false;
+                if by_ref == Some(false) {
+                    while let Ty::Ref(false, target) = inner {
+                        inner = *target;
+                        nested_shared = true;
+                    }
+                }
                 let mut boxed = false;
                 while let Ty::Box(i) = inner {
                     inner = *i;
                     boxed = true;
                 }
                 let want = x.2.trim_start();
-                let kind = if boxed { ["FnOnce", "FnMut", "Fn"].into_iter().find(|k| want.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('('))) } else { None };
-                if let (true, Ty::Struct(_), Some(kind)) = (boxed, inner, kind) {
+                let kind = if boxed || nested_shared { ["FnOnce", "FnMut", "Fn"].into_iter().find(|k| want.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('('))) } else { None };
+                if let (true, Ty::Struct(_), Some(kind)) = (boxed || nested_shared, inner, kind) {
                     // (what the closure must be: behind `&` an `Fn`, behind `&mut` an `FnMut`)
                     let need = match by_ref {
                         Some(false) => "Fn",

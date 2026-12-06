@@ -76,6 +76,73 @@ fn main() {
 }
 
 #[test]
+fn trait_argument_candidates_use_the_same_type_variable() {
+    let source = r#"
+struct Shared<T>(std::mem::MaybeUninit<T>);
+trait Pick<X> { fn pick(&self); }
+impl Pick<Shared<u8>> for Shared<u8> { fn pick(&self) {} }
+impl Pick<Shared<u16>> for Shared<u8> { fn pick(&self) {} }
+fn consume<P: Pick<P>>(_: P) {}
+fn main() {
+    consume(Shared(std::mem::MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_applies_the_impl_bound() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T> {}
+trait Marker { fn marker(&self); }
+impl Marker for MaybeUninit<u32> { fn marker(&self) {} }
+struct Wrap<T>(T);
+impl<T: Marker> Choice<u8> for Wrap<T> {}
+fn choose<R: Choice<u8>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_preserves_omitted_defaults() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T, U = u8> { fn marker(&self); }
+struct Wrap<T>(MaybeUninit<T>);
+impl Choice<u16, u8> for Wrap<u32> { fn marker(&self) {} }
+fn choose<R: Choice<u16>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn nested_shared_closure_requires_fn() {
+    let source = r#"
+fn accept<F: Fn(&str) -> usize>(_: F) {}
+fn main() {
+    let mut value = String::new();
+    let append = |part: &str| {
+        value.push_str(part);
+        value.len()
+    };
+    accept(&&append);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("only implements the `FnMut` trait") || d.msg.contains("only implements `FnMut`")), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
