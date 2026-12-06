@@ -7475,9 +7475,11 @@ impl Cx<'_> {
             let n = p.segs.len();
             // (`<i32 as Foo<i32>>::get`: the segment before the fn is the trait, not the self type)
             let trait_seg = qs.is_some() && n == 2;
-            if let (true, Some(q)) = (trait_seg, qs) {
-                // (Self is the qualified type, when it is known: `<&'static u32 as Bazoom<_>>::method`)
+            if let Some(q) = qs {
+                // The type fixes Self for both `<[u8]>::make` and `<[u8] as Tr>::make`.
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+            }
+            if trait_seg {
                 // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
                 // for S`, which overrides `get`, and `impl Get<u8> for S {}`, the path found the other impl's method:
                 // the trait's is called instead (its default for `u8`))
