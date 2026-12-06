@@ -7705,16 +7705,17 @@ impl Cx<'_> {
                 }
             }
             let ref_self = hold_ref_self && i == 0;
-            let top_ref = self.bk_on() && {
+            let pointee = if self.bk_on() {
                 let actual = strip_paren(a);
-                matches!(if ref_self { tail_only(actual) } else { actual }, Expr::Ref(..))
+                match if ref_self { tail_only(actual) } else { actual } {
+                    Expr::Ref(_, place) => Some(&**place),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            // A reference coerced to a raw pointer cannot pass its outer loan to the result.
-            let flows = !top_ref || match pt {
-                Ty::Ptr(..) => false,
-                Ty::Ref(..) => self.bk_ret_from(id, i + skip) || store_args.contains(&(i + skip)),
-                _ => true,
-            };
+            let top_ref = pointee.is_some();
+            let flows = !(top_ref && matches!(pt, Ty::Ref(..)) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
             // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
             let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
             // (a call's result passed for a reference: the loans it holds live until the call too, as a `&x`
@@ -7807,7 +7808,25 @@ impl Cx<'_> {
             if top_ref {
                 // (the loan of an argument `&x` / `&mut x` lasts until the call: `f(&mut x, &x)` conflicts)
                 let srcs = self.bk_frame_end_quiet();
+                // The borrow used to take a raw pointer's address ends at the call.
+                // Loans from references inside its pointee still flow through ptr::read.
+                let address_local = pointee.filter(|_| matches!(pt, Ty::Ptr(..))).and_then(|mut place| {
+                    if let Some(&loan) = self.bk.loan_of.get(&(place as *const Expr as usize)) {
+                        return Some(self.bk.loans[loan as usize].place.local);
+                    }
+                    // Include loans from an overloaded deref used to find the address.
+                    loop {
+                        place = match place {
+                            Expr::Paren(base) | Expr::Field(base, ..) | Expr::Index(base, ..) => base,
+                            Expr::Unary(op, base, _) if op == "*" => base,
+                            _ => break self.bk_place(place).map(|(p, _)| p.local),
+                        };
+                    }
+                });
                 for &s in &srcs {
+                    if matches!(s, borrowck::Src::Loan(loan) if address_local == Some(self.bk.loans[loan as usize].place.local)) {
+                        continue;
+                    }
                     if flows || matches!(s, borrowck::Src::Local(_)) {
                         self.bk.src(s);
                     }

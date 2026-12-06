@@ -24,4 +24,8 @@ fn main() {
     let taken = extract(value);
     taken[1] = 42;
     println!("{:?}", buffer);
+
+    let number = 17u8;
+    let references = unsafe { ptr::read(&[&number]) };
+    println!("{}", references[0]);
 }
