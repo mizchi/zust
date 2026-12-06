@@ -214,3 +214,4 @@ zustc / zust-analyzer の作業の記録 (日付順)。数値はそれぞれの�
 | 2026-12-04 | [AArch64 での NoCompiler: zustc の AArch64 コードと、macOS への移植に要るもの](2026-12-04-02-nocompiler-aarch64.md) |
 | 2026-12-06 | [調査メモ: forge と、zustc が取り入れられるもの](2026-12-06-01-forge-survey.md) |
 | 2026-12-06 | [設計メモ: プロジェクトが共有する、crate ごとの出力のストア (F)](2026-12-06-02-shared-store-design.md) |
+| 2026-12-06 | [設計メモ: 依存 crate の準備済みインターフェース (rmeta)](2026-12-06-03-rmeta-design.md) |
