@@ -21,10 +21,10 @@ closures_in_macros.binary_bytes 37069
 closures_in_macros.cache_bytes 69400
 closures_in_macros.object_bytes 54280
 collections.binary_bytes 83286
-collections.cache_bytes 168500
+collections.cache_bytes 169600
 collections.object_bytes 122186
 defaults.binary_bytes 37388
-defaults.cache_bytes 74594
+defaults.cache_bytes 75600
 defaults.object_bytes 53121
 drop.binary_bytes 16422
 drop.cache_bytes 19614

@@ -637,6 +637,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("btree_map", "IntoIter") => Some("BtIntoIter"),
             ("btree_map", "IntoKeys") => Some("__BtIntoKeys"),
             ("btree_map", "IntoValues") => Some("__BtIntoValues"),
+            ("hash_set", "Iter") => Some("HmSetIter"),
             ("hash_set", "IntoIter") => Some("SetIntoIter"),
             ("vec_deque", "Iter") => Some("DqIter"),
             ("linked_list", "Iter") => Some("__LinkedListIter"),
@@ -658,11 +659,6 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
                 let heap = p.segs[n - 2].name == "binary_heap";
                 args.push(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(heap as u64)));
                 return Ok(TySyn::App("__SetHeapIter".into(), args));
-            }
-            // (a HashSet's `iter()` is its map's keys)
-            ("hash_set", "Iter") => {
-                let a = tys()?;
-                return Ok(TySyn::App("HmKeys".into(), a.into_iter().chain([TySyn::Prim(Ty::Unit)]).collect()));
             }
             ("btree_map", "Keys" | "Values") => {
                 let mut args = tys()?;
