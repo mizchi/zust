@@ -575,6 +575,31 @@ fn main() {}
     assert!(d.len() == 1 && d[0].0 == 6 && d[0].1.contains("because it is borrowed"), "{d:?}");
 }
 
+#[test]
+fn pin_can_shorten_the_lifetime_of_its_trait_object() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+struct Holder<'a, T> { value: Pin<Box<dyn Future<Output = T> + Send + 'a>> }
+impl<'a, T> Holder<'a, T> {
+    fn get(&mut self) -> Pin<&mut (dyn Future<Output = T> + Send)> { self.value.as_mut() }
+}
+fn main() {}
+"#;
+    assert_eq!(check(source), vec![]);
+
+    let source = r#"
+use std::pin::Pin;
+trait Obj {}
+fn extend<'a, 'b>(value: Pin<&'a mut (dyn Obj + 'a)>) -> Pin<&'a mut (dyn Obj + 'b)> where 'b: 'a {
+    value
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.iter().any(|(line, msg)| *line == 5 && msg.contains("must outlive")), "{errors:?}");
+}
+
 /// The types an item writes are well formed: `&'a T` needs T: 'a (E0309), `&'static T` T: 'static (E0310),
 /// `&'a &'b U` 'b: 'a (E0491), as declared or implied by the signature's or the impl header's types
 #[test]

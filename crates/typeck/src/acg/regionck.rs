@@ -1795,17 +1795,19 @@ impl RgSt {
         if sub.is_empty() || sup.is_empty() {
             return;
         }
-        // (`&mut (dyn Tr + 'a)` to `&mut (dyn Tr + 'b)` with 'a: 'b, `Box` too: an unsizing coercion. The object's
-        // lifetime right under the pointer shortens, though `&mut` is invariant)
-        if let (Ty::Ref(_, Ty::Dyn(_)), Ty::Ref(_, Ty::Dyn(_))) | (Ty::Box(Ty::Dyn(_)), Ty::Box(Ty::Dyn(_))) = (from, to) {
-            if from == to && sub.len() == sup.len() {
+        if from == to {
+            // One pointer layer can shorten a dyn lifetime by unsizing, even for
+            // `&mut`. Standard Pin forwards that coercion to its pointer.
+            let pointer = match from {
+                Ty::Struct(sid) if prog.is_prelude_pin(sid) => prog.structs[sid as usize].args.first().copied().unwrap_or(from),
+                _ => from,
+            };
+            if matches!(pointer, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) && sub.len() == sup.len() {
                 for (&x, &y) in sub.iter().zip(sup) {
                     self.constrain(x, y, Var::Co, sp);
                 }
                 return;
             }
-        }
-        if from == to {
             return self.relate(prog, to, sub, sup, sp);
         }
         let (mut i, mut j) = (0, 0);
