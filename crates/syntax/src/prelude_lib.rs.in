@@ -9606,6 +9606,10 @@ pub type Path = str;
 pub type OsStr = str;
 pub type OsString = String;
 
+pub fn __exr_str_to_os_string<G>(s: &str) -> OsString {
+    String::from(s)
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PathBuf {
     s: String,
