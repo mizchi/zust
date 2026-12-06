@@ -1640,8 +1640,12 @@ impl Cx<'_> {
             // any reference)
             if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
                 let mutable = deref_mut && self.takes_mut_self(target, method);
-                let deref = Expr::Unary("*".into(), recv.clone(), Default::default());
-                let inner = Expr::Paren(Box::new(Expr::Ref(mutable, Box::new(deref))));
+                let deref = Box::new(Expr::Unary("*".into(), recv.clone(), msp));
+                let direct = self.bk.direct.len();
+                if method == "drain" && self.bk.direct.contains(&(&**recv as *const Expr as usize)) && self.temp_root(&deref).is_some() {
+                    self.bk.direct.push(&*deref as *const Expr as usize);
+                }
+                let inner = Expr::Paren(Box::new(Expr::Ref(mutable, deref)));
                 let target = Ty::Ref(mutable, intern(target));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(inner), method.to_string(), gargs.clone(), margs.clone(), msp));
                 // (the new receiver's type, for what looks the method up by it: String's and Vec's builtin methods)
@@ -1651,7 +1655,9 @@ impl Cx<'_> {
                         self.lets.insert(&**i as *const Expr as usize, target);
                     }
                 }
-                return self.expr(ne, expected);
+                let result = self.expr(ne, expected);
+                self.bk.direct.truncate(direct);
+                return result;
             }
         }
         if let Some(ne) = self.bound_method_call(recv, method, gargs, margs) {

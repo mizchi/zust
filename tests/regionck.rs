@@ -3063,6 +3063,15 @@ fn mutable_method_on_a_field_behind_pin_borrows_the_pin() {
     assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("E0596"), "{d:?}");
 }
 
+#[test]
+fn drain_borrows_the_mutex_guard() {
+    for receiver in ["mutex.lock().unwrap()", "(*mutex.lock().unwrap())"] {
+        let d = check(&format!("use std::sync::Mutex;\nfn main() {{\n    let mutex = Mutex::new(vec![1u8]);\n    let drain = {receiver}.drain(..);\n    let _count = drain.count();\n}}\n"));
+        assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("E0716"), "{receiver}: {d:?}");
+    }
+    assert!(check("use std::sync::Mutex;\nfn main() {\n    let mutex = Mutex::new(vec![1u8]);\n    let mut guard = mutex.lock().unwrap();\n    let drain = guard.drain(..);\n    let _count = drain.count();\n}\n").is_empty());
+}
+
 /// A block's value that holds what one of its locals holds (`{ let x = 1; let y = &x; y }`, or a call's result through
 /// a local, `f(a, b)` of `let f = &shorten_lifetime;`, nll/promoted-bounds.rs) used after the block: x does not live
 /// long enough (E0597). It was checked only when a `let` took a tail that borrowed directly (`{ let x = 1; &x }`), as
