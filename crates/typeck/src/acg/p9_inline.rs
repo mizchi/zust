@@ -127,6 +127,8 @@ impl<'p> Cx<'p> {
         let s_label = self.pending_label.take();
         let s_ret = std::mem::replace(&mut self.ret, sig.ret);
         let s_main = std::mem::replace(&mut self.is_main, false);
+        // (a closure body's `let _ = s;` of what it does not capture reads nothing, as where it is compiled on its own)
+        let s_fake = std::mem::replace(&mut self.fake_reads, self.prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default());
         let user_origin = self.inl.user_origins.get(&body_id).copied();
         let s_user = std::mem::replace(&mut self.user_code, user_origin.is_some());
         let s_ovf = std::mem::replace(&mut self.overflow_checks, self.prog.overflow_checks && user_origin.is_some());
@@ -181,6 +183,7 @@ impl<'p> Cx<'p> {
         self.pending_label = s_label;
         self.ret = s_ret;
         self.is_main = s_main;
+        self.fake_reads = s_fake;
         self.user_code = s_user;
         self.origin = caller_origin;
         self.overflow_checks = s_ovf;

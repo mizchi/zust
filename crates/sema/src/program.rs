@@ -781,8 +781,10 @@ pub struct Program {
     /// By an associated type's index in assocs: the Fn bounds of its impl's parameters that the self type names,
     /// `impl<T: FnOnce() -> R, R> Future for BlockingTask<T> { type Output = R; }` (tokio): the parameter, and the
     /// bound's parameters and result, which solve the impl's parameters the self type does not say (R) from the
-    /// closure or fn that T is. Beside assocs and not in AssocDef: few impls have one, and the lookup walks them all
-    pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Vec<Ty>, Ty)>>,
+    /// closure or fn that T is. A `Future<Output = X>` bound has no parameters (None) and X for its result, solved from
+    /// the future that its parameter is. Beside assocs and not in AssocDef: few impls have one, and the lookup walks
+    /// them all
+    pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -1296,7 +1298,7 @@ fn impl_self_fn_bound(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usiz
 
 /// The Fn bounds of an impl's parameters (Program::assoc_param_fn_bounds), where its self type is no parameter itself
 /// (that one is impl_self_fn_bound's) and some parameter is one the self type does not name
-fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str], self_ty: Ty) -> Vec<(u8, Vec<Ty>, Ty)> {
+fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str], self_ty: Ty) -> Vec<(u8, Option<Vec<Ty>>, Ty)> {
     if matches!(self_ty, Ty::Param(_)) || gn.len() < 2 {
         return vec![];
     }
@@ -1308,7 +1310,10 @@ fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: us
     // (most bounds are no Fn bound: by the text first. And only for an impl with a parameter its self type does not
     // name, the one such a bound may say: an iterator adapter's `impl<I, F: FnMut(I::Item) -> B, B> .. for Map<I, F, B>`
     // has none, and its associated types are looked up often)
-    if !sm.impl_generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn"))) {
+    // (also a `Future<Output = X>` bound: tokio's `impl<F1, F2, T1, T2, E> Future for TryJoin<F1, F2>` with `F1:
+    // Future<Output = Result<T1, E>>`, its Output of what the futures give)
+    let fut = |b: &str| b.contains("Output") && b.split('<').next().is_some_and(|h| h.trim().rsplit("::").next() == Some("Future"));
+    if !sm.impl_generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn") || fut(b))) {
         return vec![];
     }
     // (by a walk of the self type: no instance is made for the question)
@@ -1317,11 +1322,19 @@ fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: us
     }
     let mut out = vec![];
     for (name, bs) in &sm.impl_generics {
-        let Some((_, ps, r)) = bs.iter().filter(|b| b.contains("Fn")).find_map(|b| parse_fn_bound(b)) else { continue };
         let Some(k) = gn.iter().position(|g| g == name) else { continue };
+        let out_of = |b: &String| crate::ast_summary::assoc_bindings(b).into_iter().find(|(n, _)| n == "Output").map(|(_, t)| t);
+        if let Some(o) = bs.iter().filter(|b| fut(b)).find_map(out_of)
+            && let Ok(o) = p.resolve_g(&o, gn)
+        {
+            out.push((k as u8, None, o));
+            continue;
+        }
+
+        let Some((_, ps, r)) = bs.iter().filter(|b| b.contains("Fn")).find_map(|b| parse_fn_bound(b)) else { continue };
         let Some(ps) = ps.iter().map(|t| p.resolve_g(t, gn).ok()).collect::<Option<Vec<Ty>>>() else { continue };
         let Ok(r) = p.resolve_g(&r, gn) else { continue };
-        out.push((k as u8, ps, r));
+        out.push((k as u8, Some(ps), r));
     }
     out
 }
@@ -10971,6 +10984,10 @@ impl Program {
             .or_else(|| self.assocs.iter().find(of_tr))?;
         let mut sol = vec![None; a.ngen];
         self.match_ty(a.self_ty, t, &mut sol);
+        // (the parameters the self type leaves open, from their parameters' Fn / Future bounds, as assoc_of0)
+        if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
+            self.solve_param_fn_bounds(a, &mut sol);
+        }
         let args = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
         Some(self.subst(a.value, &args))
     }
@@ -11302,11 +11319,43 @@ impl Program {
             if sol.iter().all(Option::is_some) {
                 break;
             }
-            let Some((ps, r)) = sol.get(*k as usize).copied().flatten().and_then(|ct| self.callable_sig(ct)) else { continue };
+            let Some(ct) = sol.get(*k as usize).copied().flatten() else { continue };
+            // (a `Future<Output = X>` bound: X from the parameter's future's Output)
+            let Some(bps) = bps else {
+                if let Some(o) = self.future_output_direct(ct, 0).or_else(|| self.future_output(ct)) {
+                    self.match_ty(*bret, o, sol);
+                }
+                continue;
+            };
+            let Some((ps, r)) = self.callable_sig(ct) else { continue };
             if bps.len() == ps.len() && bps.iter().zip(&ps).all(|(&b, &x)| self.match_ty(b, x, sol)) {
                 self.match_ty(*bret, r, sol);
             }
         }
+    }
+
+    /// The Output of a program's or the prelude's `impl Future for S<..>` for t, read from the impls without
+    /// assoc_of (whose nested lookups give nothing while one runs: solve_param_fn_bounds asks it in one), its open
+    /// parameters solved from their own bounds in turn
+    fn future_output_direct(&self, t: Ty, depth: u32) -> Option<Ty> {
+        if depth > 4 || !matches!(t, Ty::Struct(_)) {
+            return None;
+        }
+        let at = |a: &AssocDef| (a as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assocs.iter().filter(|a| a.name == "Output" && a.trait_name == "Future" && a.ngat == 0 && !matches!(a.self_ty, Ty::Param(_))).find_map(|a| {
+            let mut sol = vec![None; a.ngen];
+            if !self.match_ty_exact(a.self_ty, t, &mut sol) {
+                return None;
+            }
+            for (k, bps, bret) in self.assoc_param_fn_bounds.get(&(at(a) as u32)).map(Vec::as_slice).unwrap_or(&[]) {
+                if let (None, Some(ct)) = (bps, sol.get(*k as usize).copied().flatten())
+                    && let Some(o) = self.future_output_direct(ct, depth + 1)
+                {
+                    self.match_ty(*bret, o, &mut sol);
+                }
+            }
+            Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
+        })
     }
 
     /// The F of the prelude's `AssertUnwindSafe<F>`, which is callable as F is, without arguments (std's `impl<R, F:
@@ -14833,6 +14882,18 @@ impl Program {
     pub fn struct_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         // `std::cmp::Reverse` / `core::cmp::Ordering` and the like by the last segment (a prelude type)
         if p.segs.len() > 1 && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
+            // (std::process's types, whose prelude names are not std's, as the type paths are read:
+            // `std::process::Output { status, stdout, stderr }` (tokio's `wait_with_output`))
+            if p.segs.len() == 3 && p.segs[1].name == "process" {
+                let ty = match p.segs[2].name.as_str() {
+                    "Output" => "__ProcOutput",
+                    "ExitStatus" => "__ExitStatus",
+                    _ => "",
+                };
+                if let Some(&sid) = self.struct_index.get(ty) {
+                    return Some(sid);
+                }
+            }
             return self.struct_index.get(&p.segs.last().unwrap().name).copied();
         }
         if p.segs.len() > 1 {
