@@ -1510,6 +1510,16 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
+        if dt != t {
+            if expected == Some(dt) {
+                return Ok((dv, dt));
+            }
+            if let (Some(want @ Ty::Ref(false, target)), Ty::Ref(true, pointee)) = (expected, dt)
+                && target == pointee
+            {
+                return Ok((dv, want));
+            }
+        }
         if let (Some(want @ Ty::Ref(m, target @ (Ty::Str | Ty::Slice(_)))), Some(v0), Ty::Ref(m1, Ty::Box(inner @ Ty::Struct(sid)))) = (expected, dv, dt)
             && (m1 || !m)
             && self.unsized_deref_of(**inner, m).is_some_and(|(_, _, ty)| ty == want)
