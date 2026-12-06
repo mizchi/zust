@@ -21,6 +21,18 @@ pub fn stmt_key(st: &Stmt) -> usize {
 /// 推論結果: (let と式の型, 戻り値型, 引数の型)
 pub type Full = (LetTypes, Option<Ty>, Vec<Option<Ty>>);
 
+/// Whether successive built-in dereferences can reach a shared reference.
+fn shared_ref_coerces(mut from: Ty, to: Ty) -> bool {
+    let Ty::Ref(false, target) = to else { return false };
+    while let Ty::Ref(_, inner) = from {
+        if inner == target {
+            return true;
+        }
+        from = *inner;
+    }
+    false
+}
+
 /// The unsigned integer type of an integer type's width (itself when unsigned): `unsigned_abs`'s
 pub fn unsigned_of(t: Ty) -> Ty {
     match t {
@@ -2337,15 +2349,37 @@ impl Inf<'_> {
                 let expected = self.aggregate_var(e);
                 let sv = self.expr(x);
                 let r = self.var();
+                let mut shared = Some(Ty::Never);
+                let mut coerced = false;
                 for arm in arms {
                     self.scopes.push(vec![]);
                     self.pat(&arm.pat, sv, None);
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
-                    let t = self.expr_expected_var(&arm.body, expected);
-                    self.unify(r, t);
+                    let next = self.expr_expected_var(&arm.body, expected);
+                    if let Some(prev) = shared {
+                        shared = self.resolve(next).and_then(|ty| match (prev, ty) {
+                            (prev, Ty::Never) => Some(prev),
+                            (Ty::Never, ty @ Ty::Ref(..)) => Some(ty),
+                            (prev, ty) if prev == ty => Some(prev),
+                            (prev, ty) if shared_ref_coerces(ty, prev) => {
+                                coerced = true;
+                                Some(prev)
+                            }
+                            (prev, ty) if shared_ref_coerces(prev, ty) => {
+                                coerced = true;
+                                Some(ty)
+                            }
+                            _ => None,
+                        });
+                    }
+                    self.unify(r, next);
                     self.scopes.pop();
+                }
+                // The match's common reference is independent of arm order.
+                if coerced && let Some(ty) = shared {
+                    return self.known(ty);
                 }
                 r
             }
