@@ -3119,6 +3119,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(m);
         }
     }
+    if need.contains("reduce") {
+        need.insert("fold");
+    }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);
