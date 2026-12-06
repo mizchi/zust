@@ -3711,7 +3711,7 @@ impl Cx<'_> {
                 if let Some(bv) = bv {
                     let moved_field = match recv_temp {
                         Some(f) => { self.clear_flag(f); None }
-                        None if p0t == Ty::Box(bi) && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                        None if p0t == Ty::Box(bi) && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => {
                             self.own_temp(bv, p0t)
                         }
                         None => {
@@ -3772,7 +3772,7 @@ impl Cx<'_> {
                     let v0 = self.addr_plus(a0, o0);
                     let moved_field = match recv_temp {
                         Some(f) => { self.clear_flag(f); None }
-                        None if matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                        None if matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => {
                             self.own_temp(v0, p0t)
                         }
                         None => {
@@ -3969,7 +3969,7 @@ impl Cx<'_> {
         if !matches!(recv_ty, Ty::Ref(..)) && self.needs_drop(st) {
             match recv_temp {
                 Some(f) => self.clear_flag(f),
-                None if !through_ref && !via_deref && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                None if !through_ref && !via_deref && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => {
                     moved_field = self.own_temp(recv_v, st);
                 }
                 None => self.mark_moved(recv),

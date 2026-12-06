@@ -13,3 +13,9 @@ consume token 42
 drop token
 drop sibling
 drop result
+bound empty
+drop empty
+consume empty
+drop empty
+drop empty
+after consuming sibling

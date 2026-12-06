@@ -1867,7 +1867,7 @@ impl Cx<'_> {
                     }
                     // A field moved out of a temporary leaves the other fields owned until their normal drop scope.
                     if let (Expr::Field(..), Place::Mem(a, o, t), Some(v)) = (strip_paren(e), p, r.0) {
-                        if self.split_temp_field(p) {
+                        if self.split_temp_field(e, p) {
                             let v = if t.is_agg() {
                                 let tmp = self.temp(t);
                                 self.copy(tmp, v, t);

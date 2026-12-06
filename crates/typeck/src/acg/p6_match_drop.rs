@@ -3721,21 +3721,50 @@ impl Cx<'_> {
     }
 
     /// Keep the remaining fields live after moving a field out of a temporary.
-    pub(crate) fn split_temp_field(&mut self, place: Place) -> bool {
+    pub(crate) fn split_temp_field(&mut self, mut expr: &Expr, place: Place) -> bool {
         let Place::Mem(base, off, ty) = place else { return false };
-        let Some(owner) = self.temps.iter().rev().find(|o| o.loc == Loc::Ptr(base) && o.off == 0).copied() else {
+        let Some(owner) = self.temps.iter().rev().find(|o| o.loc == Loc::Ptr(base) && o.off == 0 && o.extendable).copied() else {
             return false;
         };
-        let start = self.temps.len();
-        if !self.own_rest(owner.loc, owner.ty, Some((vec![(off, ty)], vec![]))) {
+        let mut fields = Vec::new();
+        while let Expr::Field(outer, field, _) = strip_paren(expr) {
+            fields.push(field.as_str());
+            expr = outer;
+        }
+        let mut rest = Vec::new();
+        if self.temp_fields_after_move(owner.ty, 0, &fields, &mut rest) != Some((off, ty)) {
             return false;
         }
         self.clear_flag(owner.flag);
         // A borrow in the moved field's type cannot extend the rest of its former owner.
-        for part in &mut self.temps[start..] {
-            part.extendable = false;
+        for (off, ty) in rest.into_iter().rev() {
+            let flag = self.new_flag(true);
+            self.temps.push(Owned { loc: owner.loc, ty, flag, depth: owner.depth, off, extendable: false });
         }
         true
+    }
+
+    /// Follow field names so that zero-sized siblings at the same offset remain distinct.
+    fn temp_fields_after_move(&self, ty: Ty, offset: i32, path: &[&str], rest: &mut Vec<(i32, Ty)>) -> Option<(i32, Ty)> {
+        let Some((name, inner)) = path.split_last() else { return Some((offset, ty)) };
+        let Ty::Struct(sid) = ty else { return None };
+        let sd = &self.prog.structs[sid as usize];
+        let base = self.prog.base_of(sid);
+        if sd.is_enum || ty.is_dst_struct() || self.prog.drop_impls.contains(&base)
+            || self.prog.unions.contains(&self.prog.structs[base as usize].name)
+        {
+            return None;
+        }
+        let mut moved = None;
+        for (field, ty, off) in &sd.fields {
+            let off = offset + *off as i32;
+            if field.as_str() == *name {
+                moved = Some(self.temp_fields_after_move(*ty, off, inner, rest)?);
+            } else if self.needs_drop(*ty) {
+                rest.push((off, *ty));
+            }
+        }
+        moved
     }
 
     /// A pattern moved parts out of a temporary (its flag f, `let (_, v) = pair();`, `match next() { Some((k, _)) =>
