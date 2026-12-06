@@ -138,6 +138,8 @@ pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> S
                     if close[q] == usize::MAX {
                         break;
                     }
+                    // An opaque return can be nested in a tuple or array.
+                    keep = keep || (q + 1..close[q]).any(|token| id(token, b"impl"));
                     q = close[q];
                 }
                 q += 1;
@@ -612,5 +614,11 @@ pub fn next() {}
             norm(&o),
             norm("pub mod m { pub fn a(x: u32) -> u32 { loop {} } pub fn g<T: Copy>(x: T) -> T { x } pub fn h(x: impl Fn()) { x() } pub const fn c() -> u8 { 3 } pub fn o() -> impl Iterator<Item = u8> { 0..3 } struct S; impl S { fn m(&self) -> u8 { loop {} } } impl<T> W<T> { fn n(&self) { body() } } trait Tr { fn d(&self) -> u8 { 2 } } fn w<T>(t: T) where T: Copy { t; } mod inner { fn z() { loop {} } } }")
         );
+    }
+
+    #[test]
+    fn keeps_bodies_for_nested_opaque_returns() {
+        let source = "struct Guard; impl Guard { fn next(&self) -> Option<(u8, impl FnOnce() -> u8)> { Some((31, || 32)) } }";
+        assert_eq!(interface_text(source), source);
     }
 }
