@@ -5809,6 +5809,28 @@ fn ref_binding_through_a_returned_reference() {
 }
 
 #[test]
+fn mutex_guard_cannot_outlive_loop_binding() {
+    let src = r#"
+use std::sync::{Arc, Mutex, MutexGuard};
+fn bad(parent: &Arc<Mutex<u32>>) -> u32 {
+    let mut previous: Option<MutexGuard<'_, u32>> = None;
+    for _ in 0..2 {
+        let local = parent.clone();
+        if let Some(guard) = previous.take() { return *guard; }
+        previous = Some(match local.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => local.lock().unwrap(),
+        });
+    }
+    0
+}
+fn main() { let _ = bad(&Arc::new(Mutex::new(31))); }
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    assert!(diagnostics.iter().any(|d| d.line == 8 && d.msg.contains("`local` does not live long enough")), "{diagnostics:?}");
+}
+
+#[test]
 fn mut_self_method_stores_only_what_its_signature_lets() {
     // (a `&mut self` method of a type that holds references stores an argument borrowed for one of the type's own
     // lifetimes, not one borrowed for an elided lifetime. Each expected line is rustc 1.100's; None where rustc
