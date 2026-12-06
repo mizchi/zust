@@ -16703,6 +16703,15 @@ impl<F: Future + ?Sized> Future for Pin<Box<F>> {
     }
 }
 
+impl<F: Future> Future for AssertUnwindSafe<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let wrapper = unsafe { self.get_unchecked_mut() };
+        let inner = unsafe { Pin::new_unchecked(&mut wrapper.0) };
+        F::poll(inner, cx)
+    }
+}
+
 // (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
 // where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
 // waits for that thread, yielding to it)
