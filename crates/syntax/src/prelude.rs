@@ -2148,6 +2148,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("array::from_fn") || sc.has_text("array :: from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    if need.contains("into_iter") || sc.has("array::IntoIter") || sc.has_text("array :: IntoIter") {
+        need.extend(["__ArrayIntoIter", "__exr_array_into_iter", "ExactSizeIterator", "DoubleEndedIterator", "FusedIterator"]);
+    }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
     if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {

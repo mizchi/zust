@@ -704,7 +704,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     if !last.args.is_empty() && (n == 1 || p.segs[n - 2].name == "primitive") && (Ty::prim(&last.name).is_some() || last.name == "str") {
         return Err(builtin_args_err(last));
     }
-    let s = last.name.clone();
+    let s = if n == 3 && matches!(p.segs[0].name.as_str(), "std" | "core") && p.segs[1].name == "array" && last.name == "IntoIter" {
+        "__ArrayIntoIter".to_string()
+    } else {
+        last.name.clone()
+    };
     let mut generic_args = Vec::new();
     for a in &last.args {
         match a {

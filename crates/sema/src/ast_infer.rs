@@ -928,6 +928,16 @@ impl Inf<'_> {
         self.known_g(ret, &mut pv)
     }
 
+    fn array_into_iter_type(&mut self, base: Option<u32>, element: u32, len: u32) -> u32 {
+        if let Some(base) = base {
+            let len = self.known(Ty::Array(intern(Ty::Unit), len));
+            self.adt(base, vec![element, len])
+        } else {
+            let base = self.prog.struct_index["IntoIter"];
+            self.adt(base, vec![element])
+        }
+    }
+
     /// apply_helper for a slice helper of the prelude (`__exr_slice_splitn<T, F>(s: &[T], ..)`): its first type
     /// parameter is the receiver's element el
     fn apply_seq_helper(&mut self, id: u32, el: u32, args: Vec<u32>) -> u32 {
@@ -4388,36 +4398,33 @@ impl Inf<'_> {
                 return self.known(Ty::Ref(false, intern(t)));
             }
         }
-        // 値としての `[a, b].into_iter()`
+        // The owning iterator's type carries the array length, including when the element type is still inferred.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
+            let array_base = self.prog.struct_index.get("__ArrayIntoIter").copied();
             if let Expr::Array(xs) = recv {
-                let el = self.var();
+                let element = self.var();
                 for x in xs {
-                    let v = self.expr(x);
-                    self.unify(el, v);
+                    let value = self.expr(x);
+                    self.unify(element, value);
                 }
-                let ib = self.prog.struct_index["IntoIter"];
-                return self.adt(ib, vec![el]);
+                return self.array_into_iter_type(array_base, element, xs.len() as u32);
             }
-            // (an array by value of values that need drop, `a.into_iter()`: their iterator, as edition 2021's, which the
-            // code generator makes a Vec's (vec_from); a Copy one's is `a.iter().copied()`, of the same Item. Of a place
-            // only: a receiver inferred here is inferred again below, which a long chain of calls must not do)
+            // Only infer places here. Inferring a method-chain receiver again below would repeat the whole chain.
             let mut place = recv;
-            while let Expr::Paren(i) = place {
-                place = i;
+            while let Expr::Paren(inner) = place {
+                place = inner;
             }
             if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
-                let r = self.expr(recv);
-                let root = self.find(r);
-                if let Some(Shape::Arr(element, _)) = self.shape[root as usize] {
-                    let ib = self.prog.struct_index["IntoIter"];
-                    return self.adt(ib, vec![element]);
+                let receiver = self.expr(recv);
+                let root = self.find(receiver);
+                if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
+                    return self.array_into_iter_type(array_base, element, len);
                 }
-                if let Some(Ty::Array(e, _)) = self.resolve(r) {
-                    let ib = self.prog.struct_index["IntoIter"];
-                    let el = self.known(*e);
-                    return self.adt(ib, vec![el]);
+                if let Some(Ty::Array(element, len)) = self.resolve(receiver) {
+                    let element = self.known(*element);
+                    return self.array_into_iter_type(array_base, element, len);
                 }
+                let r = receiver;
                 // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
                 // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
                 // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
