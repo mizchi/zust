@@ -17560,6 +17560,10 @@ impl<T> OnceLock<T> {
 
 // A Cell has the same layout as its value, including the metadata for unsized values.
 impl<T: ?Sized> Cell<T> {
+    pub const fn as_ptr(&self) -> *mut T {
+        &self.val as *const T as *mut T
+    }
+
     pub fn from_mut(t: &mut T) -> &Cell<T> {
         unsafe { &*(t as *mut T as *const Cell<T>) }
     }

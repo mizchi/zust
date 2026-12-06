@@ -7505,6 +7505,37 @@ impl Cx<'_> {
             return Ok(r);
         }
         let Some((mut id, _)) = self.callee(func) else {
+            // A blanket impl can provide the default associated function of a supertrait bound.
+            if !self.prog.blanket_bounds.is_empty()
+                && let Expr::Path(None, p) = &**func
+                && !p.global
+                && let [owner, member] = p.segs.as_slice()
+                && owner.args.is_empty()
+                && let Some(ty @ Ty::Struct(_)) = self.path_self_ty(p)
+                && !self.prog.holds_placeholder(ty, 0)
+                && !self.prog.has_param(ty)
+            {
+                let scope = self.traits_in_scope();
+                let mut candidates = self.prog.blanket_bounds.keys().filter(|trait_name| {
+                    self.prog.trait_ngen.get(*trait_name) == Some(&1)
+                        && scope.is_none_or(|scope| scope.contains(trait_name))
+                        && self.prog.traits.get(*trait_name).is_some_and(|methods| methods.iter().any(|&id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            sig.has_body && !sig.has_self && sig.params.len() == cargs.len()
+                                && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
+                        }))
+                        && self.prog.implements(ty, trait_name)
+                });
+                if let (Some(trait_name), None) = (candidates.next(), candidates.next()) {
+                    let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![owner.clone()], pos: p.pos });
+                    let mut qualifier = owner.clone();
+                    qualifier.name = trait_name.clone();
+                    qualifier.text = trait_name.clone();
+                    let path = Path { call_origin: p.call_origin, global: false, segs: vec![qualifier, member.clone()], pos: p.pos };
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(Some(Box::new(ty)), path)), cargs.clone()));
+                    return self.expr(call, expected);
+                }
+            }
             // A value call: a closure / `&dyn Fn`
             return self.call_value(c, expected);
         };
