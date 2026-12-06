@@ -5143,6 +5143,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
     for (t, bs) in &g.preds {
         // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
         let tr = match t {
+            PTy::Path(None, p) if !p.global && matches!(p.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty() && s.fn_args.is_none()) => String::new(),
             PTy::Path(None, p) if p.segs.iter().any(|seg| !seg.args.is_empty()) => String::new(),
             PTy::Path(None, p) => {
                 let [a, _] = p.segs.as_slice() else { continue };
@@ -5179,7 +5180,7 @@ fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
         }
         let Ok(f) = crate::parse::parse_file(&format!("type __P = {t};")) else { continue };
         let Some(crate::parse::ItemKind::Type(_, _, _, Some(pt))) = f.items.first().map(|i| &i.kind) else { continue };
-        if let Ok(ts) = tysyn(pt, None) {
+        if let Ok(ts) = tysyn(pt, hs.impl_self_ty.as_ref()) {
             out.push((ts, tr.clone(), bs[1..].to_vec()));
         }
     }
