@@ -15576,6 +15576,22 @@ impl Program {
         !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
     }
 
+    /// The prelude wrapper for a built-in Box method named as a function value.
+    pub fn box_fn_value(&self, path: &crate::parse::Path) -> Option<u32> {
+        let [owner, method] = path.segs.as_slice() else { return None };
+        if owner.name != "Box" || !owner.args.is_empty() || self.struct_index.contains_key("Box") {
+            return None;
+        }
+        let wrapper = match method.name.as_str() {
+            "new" => "__exr_box_new",
+            "as_ref" => "__exr_box_as_ref",
+            "as_mut" => "__exr_box_as_mut",
+            "into_raw" => "__exr_box_into_raw",
+            _ => return None,
+        };
+        self.index.get(wrapper).copied()
+    }
+
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         if let Some(r) = self.fn_by_p_inner(p, self_sid) {
             return Some(r);

@@ -789,12 +789,13 @@ impl Inf<'_> {
     /// A fn named as a value (`f`, `S::new`): its fn pointer type
     fn fn_path_value(&mut self, p: &Path) -> u32 {
         // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
-        if self.fn_by(p).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
+        let id = self.fn_by(p).or_else(|| self.prog.box_fn_value(p));
+        if id.is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
             let v = self.var();
             self.intrinsic_vals.push(v);
             return v;
         }
-        match self.fn_by(p) {
+        match id {
             Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
                 let s = &self.prog.sigs[id as usize];
                 let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
@@ -815,14 +816,6 @@ impl Inf<'_> {
                 }
             }
             Some(id) => self.gen_fn_value(id, p),
-            // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
-            // compiler's, as acg takes it (path_value))
-            None if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "new" | "into_raw") && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
-                match self.prog.index.get(if p.segs[1].name == "new" { "__exr_box_new" } else { "__exr_box_into_raw" }) {
-                    Some(&id) => self.gen_fn_value(id, p),
-                    None => self.var(),
-                }
-            }
             // (`Info::default` as a value of a type with no fn of the name (a derive's Default, std's): a `fn() -> Info`,
             // as acg takes it (path_value))
             None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
