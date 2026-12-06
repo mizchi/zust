@@ -1392,6 +1392,19 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // Pin stores its pointer unchanged. Unsize the Box without moving its pointee.
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+            && self.prog.is_prelude_pin(ws)
+            && self.prog.is_prelude_pin(gs)
+            && let [Ty::Box(Ty::Dyn(tr))] = self.prog.structs[ws as usize].args.as_slice()
+            && let [Ty::Box(inner)] = self.prog.structs[gs as usize].args.as_slice()
+            && !inner.is_unsized()
+        {
+            let ptr = self.b.ins().load(PTR, mf(), v, 0);
+            let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
+            return Ok((Some(fat), want));
+        }
         // `Pin<Box<F>>` → `Pin<Box<dyn Future<Output = T>>>` (the prelude's `__AsyncFut<T>`, see the parser): F polled
         // where it stands at the first poll
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
