@@ -7245,10 +7245,13 @@ fn rename_module_collisions_pass(
                 _ => path,
             };
             if path.len() < 2 {
-                if !use_lead(k) && let [name] = path.as_slice()
-                    && name.starts_with(b"atomic__h") && local_atomic_type(sc, k, name).is_some()
-                {
-                    add(local, name.clone(), NS_TYPE);
+                if let [name] = path.as_slice() {
+                    let standard_crate = matches!(name.as_slice(), b"std" | b"core" | b"alloc")
+                        && (use_lead(k) || resolve_path(sc, &path, k, &use_names, false).is_none());
+                    let hoisted_atomic = !use_lead(k) && name.starts_with(b"atomic__h") && local_atomic_type(sc, k, name).is_some();
+                    if standard_crate || hoisted_atomic {
+                        add(local, name.clone(), NS_TYPE);
+                    }
                 }
                 continue;
             }
