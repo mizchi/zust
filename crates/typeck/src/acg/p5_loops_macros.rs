@@ -3460,7 +3460,22 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
-        if let Some(id) = self.fn_item(e) {
+        let item = self.fn_item(e);
+        // The standard Default for a sized Box<T> can share its lookup name with an impl for Box<Dst>.
+        // Use the expected Box type before trying to solve the unrelated impl's parameters.
+        if q.is_none() && let [owner, member] = p.segs.as_slice()
+            && owner.name == "Box" && member.name == "default" && owner.args.is_empty() && member.args.is_empty()
+            && self.lookup("Box").is_none() && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+            && let Some(Ty::Fn(signature)) = _expected
+            && signature.params.is_empty() && let Ty::Box(inner) = signature.ret
+            && (item.is_none() || !self.prog.maybe_unsized(*inner) && self.prog.implements(*inner, "Default"))
+            && self.prog.implements(signature.ret, "Default")
+            && let Some(&id) = self.prog.index.get("__exr_default")
+        {
+            let default = self.keep_expr(path_expr("__exr_default"));
+            return self.fn_value(default, id, _expected);
+        }
+        if let Some(id) = item {
             return self.fn_value(e, id, _expected);
         }
         // (`std::u32::MAX` / `core::f64::MANTISSA_DIGITS`: the deprecated modules of the primitive types, the type's
@@ -3643,14 +3658,6 @@ impl Cx<'_> {
         // body the code generator makes for the type, as a call `Info::default()` is)
         if q.is_none() && segs.len() == 2 && segs[1] == "default" && p.segs[1].args.is_empty() && self.lookup(&segs[0]).is_none() {
             let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
-            if segs[0] == "Box" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
-                && let Some(Ty::Fn(signature)) = _expected
-                && signature.params.is_empty() && matches!(signature.ret, Ty::Box(_)) && self.prog.implements(signature.ret, "Default")
-                && let Some(&id) = self.prog.index.get("__exr_default")
-            {
-                let default = self.keep_expr(path_expr("__exr_default"));
-                return self.fn_value(default, id, _expected);
-            }
             if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
                 let mut np = crate::acg::path_of("__exr_default");
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];

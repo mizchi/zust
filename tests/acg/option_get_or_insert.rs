@@ -16,6 +16,14 @@ fn make_default<T: Default>() -> T {
     T::default()
 }
 
+struct BucketSlice<K, V>([(K, V)]);
+
+impl<K, V> Default for Box<BucketSlice<K, V>> {
+    fn default() -> Self {
+        panic!("default for buckets was selected for a different Box type")
+    }
+}
+
 fn main() {
     let mut value = Some(Value(1));
     value.get_or_insert(Value(2)).0 += 10;
