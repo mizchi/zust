@@ -18705,6 +18705,13 @@ impl Display for NonZeroU64 {
         write!(f, "{}", self.0)
     }
 }
+impl TryFrom<u64> for NonZeroU64 {
+    type Error = TryFromIntError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        NonZeroU64::new(value).ok_or(TryFromIntError(()))
+    }
+}
 impl Debug for NonZeroU64 {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         write!(f, "{}", self.0)
