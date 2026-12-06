@@ -1492,6 +1492,14 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
         assert!(!out.contains("dep__Table::SHIFT__h"), "{out}");
     }
 
+    #[test]
+    fn hoisting_preserves_standard_paths_that_match_block_items() {
+        let src = "fn a() { fn catch_unwind() { ::std :: panic /* keep */ :: catch_unwind(); } catch_unwind(); }\nfn b() { fn catch_unwind() {} catch_unwind(); }";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("::std :: panic /* keep */ :: catch_unwind();"), "{out}");
+        assert!(out.contains("fn catch_unwind__h0()") && out.contains("catch_unwind__h0();"), "{out}");
+    }
+
     /// The names the hoisting gave `name` in a text, in the order of their first use
     fn hoisted_names_of(out: &str, name: &str) -> Vec<String> {
         let pre = format!("{name}__h");
@@ -4914,6 +4922,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
+            let mut root = k;
+            while root >= 3 && is_sym(root - 1, b":") && is_sym(root - 2, b":")
+                && toks[root - 2].2 == toks[root - 1].1 && toks[root - 3].0 == 0
+            {
+                root -= 3;
+            }
+            if root < k && matches!(tok(root), b"std" | b"core" | b"alloc")
+                && !nested_names.iter().any(|(name, _, ns)| *ns != HOIST_NS_VALUE && name == tok(root))
+            {
+                return true;
+            }
             // The module pass can qualify an imported atomic hint before this
             // pass lifts a same-named item out of the block.
             let atomic = if k >= 3 && tok(k) == b"spin_loop_hint" && tok(k - 3) == b"atomic"
