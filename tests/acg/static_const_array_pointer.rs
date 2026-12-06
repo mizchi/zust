@@ -9,7 +9,8 @@ static FIELD: u16 = unsafe { (*PAIRS.as_ptr().add(1)).low };
 static PAIR: Pair = unsafe { *PAIRS.as_ptr().add(1) };
 
 const fn read(index: usize) -> u16 {
-    let pair = unsafe { *PAIRS.as_ptr().add(index) };
+    const COUNT: usize = PAIRS.len();
+    let pair = unsafe { *PAIRS.as_ptr().add(index % COUNT) };
     pair.low + pair.high as u16
 }
 

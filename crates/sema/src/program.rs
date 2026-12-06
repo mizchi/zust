@@ -8997,6 +8997,12 @@ impl Program {
                 }
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
+            Expr::MethodCall(recv, m, types, args, _)
+                if m == "len" && types.is_empty() && args.is_empty()
+                    && let Some(Ty::Array(_, len)) = self.const_ty_of(recv) && len < CONST_LEN_BASE =>
+            {
+                Ok((i128::from(len), It::of_name("usize")))
+            }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
                 let bits = t.map_or(128, |it| it.bits);
