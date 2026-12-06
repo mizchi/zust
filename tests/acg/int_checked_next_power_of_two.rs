@@ -8,7 +8,8 @@ type Word = storage::Word;
 type ChannelWord = Word;
 
 fn channel_bytes(words: &[ChannelWord]) -> impl Iterator<Item = [u8; 2]> + Clone + '_ {
-    words.iter().copied().map(ChannelWord::to_be_bytes)
+    type LocalWord = ChannelWord;
+    words.iter().copied().map(LocalWord::to_be_bytes)
 }
 
 trait SignedPower {

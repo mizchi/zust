@@ -263,7 +263,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             // (through a type alias, `type T = ST6; impl T { .. }`)
             self_ty = impls
                 .and_then(|v| v.iter().rev().find(|x| x.0 < k && k < x.1).map(|x| x.2.clone()))
-                .map(|n| if ar.iter().any(|a| a.0.is_empty() && a.1 == n) { n } else { alias_of(s, &toks, &n).map_or(n, |(alias, _)| alias.to_owned()) })
+                .map(|n| if ar.iter().any(|a| a.0.is_empty() && a.1 == n) { n } else { alias_of(s, &toks, &n, false).map_or(n, |(alias, _)| alias.to_owned()) })
                 .unwrap_or_default();
             if self_ty.is_empty() {
                 k += 1;
@@ -435,15 +435,23 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
 }
 
 /// The first name of a type alias's target and whether it is the entire target.
-fn alias_of<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &str) -> Option<(&'a str, bool)> {
+fn alias_of<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &str, top_level: bool) -> Option<(&'a str, bool)> {
     let tok = |j: usize| -> &[u8] { &s[toks[j].1..toks[j].2] };
     let sym = |j: usize, c: u8| j < toks.len() && toks[j].0 == 1 && tok(j) == [c];
-    let start = (0..toks.len().saturating_sub(3))
-        .find(|&j| toks[j].0 == 0 && tok(j) == b"type" && toks[j + 1].0 == 0 && tok(j + 1) == name.as_bytes() && sym(j + 2, b'=') && toks[j + 3].0 == 0)?;
+    let mut depth = 0usize;
+    let start = (0..toks.len().saturating_sub(3)).find(|&j| {
+        if top_level && sym(j, b'{') {
+            depth += 1;
+        } else if top_level && sym(j, b'}') {
+            depth = depth.saturating_sub(1);
+        }
+        depth == 0 && toks[j].0 == 0 && tok(j) == b"type" && toks[j + 1].0 == 0 && tok(j + 1) == name.as_bytes()
+            && sym(j + 2, b'=') && toks[j + 3].0 == 0
+    })?;
     Some((std::str::from_utf8(tok(start + 3)).ok()?, sym(start + 4, b';')))
 }
 
-/// Follow simple aliases after module flattening, stopping on cyclic aliases.
+/// Follow simple aliases after nested items are hoisted and modules flattened.
 fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a str) -> Option<crate::types::Ty> {
     let mut visited = Vec::new();
     loop {
@@ -454,7 +462,7 @@ fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a s
             return None;
         }
         visited.push(name);
-        let (target, true) = alias_of(s, toks, name)? else { return None };
+        let (target, true) = alias_of(s, toks, name, true)? else { return None };
         name = target;
     }
 }
@@ -473,5 +481,16 @@ mod tests {
             fn take<Ok, Err>(_: Result<Ok, Err>) {}\n";
         let expected = source.replace("map(Ok)", "map(|__c0| Ok(__c0))");
         assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn primitive_alias_chains_ignore_associated_type_definitions() {
+        let source = "struct Wrapper;\n\
+            trait Types { type Item; }\n\
+            impl Types for Wrapper { type Item = u16; }\n\
+            type Item = Wrapper;\n\
+            type Alias = Item;\n\
+            fn callback() { take(Alias::to_be_bytes); }\n";
+        assert_eq!(rewrite_ctor_values(source, true), None);
     }
 }
