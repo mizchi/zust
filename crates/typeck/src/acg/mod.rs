@@ -5314,17 +5314,7 @@ impl Cx<'_> {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
             }
-            let mut i = by_ty(t, &m)?;
-            // (`<Box<[u8]>>::from_abi(js)`: among impls for instances of one type, the one for the type itself)
-            let group = self.prog.names[i as usize].split('#').next().unwrap_or("");
-            if let Some(cs) = self.prog.overloads.get(group) {
-                let own = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
-                if !own(i) {
-                    if let Some(&c) = cs.iter().find(|&&c| own(c)) {
-                        i = c;
-                    }
-                }
-            }
+            let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
             return Some((i, &self.prog.sigs[i as usize]));
         }
         // (`T::A::m(..)`: a fn of the associated type A of the type parameter T)
@@ -5407,6 +5397,20 @@ impl Cx<'_> {
         Some((i, &self.prog.sigs[i as usize]))
     }
 
+    /// Select the overload for the exact type named by an associated function path.
+    fn overload_for_exact_self(&self, id: u32, t: Ty) -> u32 {
+        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+        let Some(candidates) = self.prog.overloads.get(group) else { return id };
+        let own = |id: u32| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+        };
+        if own(id) {
+            return id;
+        }
+        candidates.iter().copied().find(|&candidate| own(candidate)).unwrap_or(id)
+    }
+
     /// The fn m of `<T as Tr>::A::m` / `T::A::m`: the path without its last segment is a type (an associated one), whose
     /// fn m it is, by by_ty
     #[cold]
@@ -5415,7 +5419,7 @@ impl Cx<'_> {
         let (m, pre) = p.segs.split_last()?;
         let ty = crate::parse::Ty::Path(q.cloned(), Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos });
         let t = self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))?;
-        by_ty(t, &m.name)
+        Some(self.overload_for_exact_self(by_ty(t, &m.name)?, t))
     }
 
     /// blk's statements (index, statement), with each destructuring `let pat = S::<&'a u32> {..};` (type arguments
