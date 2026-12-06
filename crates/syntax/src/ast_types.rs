@@ -375,6 +375,10 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 Expr::Path(None, p) if single(p).is_some() => ArrLen::Const(single(p).unwrap().to_string()),
                 // Associated consts `[u8; Buf::CAP]` / `[u8; Self::CAP]`
                 Expr::Path(None, p) if !p.global && p.segs.len() == 2 => ArrLen::Const(format!("{}::{}", self_name(&p.segs[0].name, self_ty), p.segs[1].name)),
+                Expr::Path(Some(q), p) if p.segs.len() == 1 && matches!(&**q, PTy::Path(None, qp) if single(qp).is_some()) => {
+                    let PTy::Path(None, qp) = &**q else { unreachable!() };
+                    ArrLen::Const(format!("{}::{}", self_name(single(qp).unwrap(), self_ty), p.segs[0].name))
+                }
                 // (`[u8; <Foo as Bar>::SIZE]`: the impl's associated const, `Foo as Bar::SIZE` when an inherent
                 // `Foo::SIZE` took the plain name, else `Foo::SIZE`)
                 Expr::Path(Some(q), p) if p.segs.len() == 2 && matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].args.is_empty()) => {

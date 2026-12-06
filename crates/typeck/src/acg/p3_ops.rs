@@ -2450,6 +2450,18 @@ impl Cx<'_> {
 
     /// An array's length (a literal or a const)
     pub(crate) fn array_len(&self, e: &Expr) -> R<u32> {
+        let alias_const = if let Expr::Path(owner, path) = e {
+            let parts = match (owner.as_deref(), path.segs.as_slice()) {
+                (None, [alias, name]) => Some((alias, name)),
+                (Some(crate::parse::Ty::Path(None, owner)), [name]) if owner.segs.len() == 1 => Some((&owner.segs[0], name)),
+                _ => None,
+            };
+            // The alias carries the concrete arguments of the associated constant's owner.
+            parts.filter(|(alias, _)| alias.args.is_empty() && self.prog.aliases.contains_key(&alias.name))
+                .map(|(alias, name)| format!("{}::{}", alias.name, name.name))
+        } else {
+            None
+        };
         match e {
             Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Int(_))) => {
                 let Some(Lit::Int(i)) = lit::lit(l) else { unreachable!() };
@@ -2460,11 +2472,13 @@ impl Cx<'_> {
             Expr::Path(None, p) if self.user_code && self.const_of(e).is_none() && ident_of(p).is_some_and(|n| self.lookup(n).is_some()) => {
                 Err(self.at(p.pos, "attempt to use a non-constant value in a constant (E0435)".to_string()))
             }
-            Expr::Path(_, p) if ident_of(p).is_some() || self.const_of(e).is_some() => {
-                // (an associated constant `S::N` is looked up by its const name `S::N`)
-                let name = match self.const_of(e) {
-                    Some(ci) => self.prog.consts[ci as usize].name.clone(),
-                    None => ident_of(p).unwrap().to_string(),
+            Expr::Path(_, p) if alias_const.is_some() || ident_of(p).is_some() || self.const_of(e).is_some() => {
+                let name = if let Some(alias) = alias_const {
+                    alias
+                } else if let Some(ci) = self.const_of(e) {
+                    self.prog.consts[ci as usize].name.clone()
+                } else {
+                    ident_of(p).unwrap().to_string()
                 };
                 let ts = crate::types::TySyn::Array(Box::new(crate::types::TySyn::Prim(Ty::U8)), crate::types::ArrLen::Const(name));
                 match self.prog.resolve(&ts) {
