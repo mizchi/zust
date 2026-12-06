@@ -17504,10 +17504,13 @@ pub trait Borrow {
 pub trait BorrowMut {
     fn borrow_mut(&mut self) -> &mut Self;
 }
-// (`impl ToOwned for BStr` (winnow): a program's own; `to_owned` of a str, a slice and a Clone type is the compiler's)
+// A program can implement ToOwned for its own borrowed types, such as winnow's BStr.
 pub trait ToOwned {
     type Owned;
     fn to_owned(&self) -> Self::Owned;
+}
+pub fn __exr_to_owned_clone<T: Clone>(value: &T) -> T {
+    Clone::clone(value)
 }
 pub trait FromIterator {
     fn from_iter<I>(iter: I) -> Self;

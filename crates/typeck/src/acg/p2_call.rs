@@ -2657,6 +2657,27 @@ impl Cx<'_> {
             self.rg_builtin(e, recv, r.1);
             return Ok(r);
         }
+        // The standard Clone fallback of `ToOwned`, after string and slice methods.
+        if method == "to_owned" && gargs.is_empty() && margs.is_empty()
+            && self.explicit_trait.is_none()
+            && self.prog.index.contains_key("__exr_to_owned_clone")
+            && let Some(ty) = self.peek(recv)
+            && self.prog.ref_own_method(ty, method).is_none()
+            && match self.strip_refs(ty) {
+                Ty::Struct(sid) => self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none(),
+                target => self.prog.prim_self_method(target, method).is_none(),
+            }
+        {
+            let arg = match ty {
+                Ty::Ref(_, inner) if self.prog.implements(*inner, "Clone") => Some(recv.clone()),
+                _ if self.prog.implements(ty, "Clone") => Some(Expr::Ref(false, Box::new(recv.clone()))),
+                _ => None,
+            };
+            if let Some(arg) = arg {
+                let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_to_owned_clone")), vec![arg]));
+                return self.expr(call, expected);
+            }
+        }
         if !prim_own {
             // (the result's tree is the call's, as on the other paths: `x.m()` of an `impl X for u8` with
             // `fn m(&self) -> &u8` borrows x)
