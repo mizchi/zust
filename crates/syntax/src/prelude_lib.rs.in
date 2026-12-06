@@ -282,6 +282,13 @@ impl Option<String> {
     }
 }
 
+pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
+    match option {
+        Some(value) => Some(Deref::deref(value)),
+        None => None,
+    }
+}
+
 // (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
 // (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
 // kind of Ok value, as an Option's above)
