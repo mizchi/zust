@@ -963,6 +963,11 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
                 const_enum_value(prog, no, depth + 1)
             }
         }
+        Expr::Match(scrutinee, arms) => {
+            let selected = const_enum_match(prog, scrutinee, arms, depth + 1)
+                .ok_or("unsupported enum match in a constant")??;
+            const_enum_value(prog, &selected, depth + 1)
+        }
         Expr::Call(target, args)
             if let Expr::Path(None, path) = &**target
                 && let Some(name) = prog.const_fn_name(path) =>
@@ -1081,11 +1086,14 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
             Expr::If(r(condition)?, yes, no.as_ref().map(|no| r(no)).transpose()?)
         }
         Expr::Match(scrutinee, arms) if env.is_empty() => Expr::Match(r(scrutinee)?, arms.clone()),
-        Expr::Match(scrutinee, arms) if arms.iter().all(|arm| scalar_const_pattern(&arm.pat)) => {
+        Expr::Match(scrutinee, arms) => {
             let mut arms = arms.clone();
             for arm in &mut arms {
-                arm.body = subst(&arm.body, env)?;
-                arm.guard = arm.guard.as_ref().map(|guard| subst(guard, env)).transpose()?;
+                let mut bindings = Vec::new();
+                crate::ast_closure::pat_idents(&arm.pat, &mut bindings);
+                let scope: Vec<_> = env.iter().filter(|(name, _)| !bindings.contains(name)).cloned().collect();
+                arm.body = subst(&arm.body, &scope)?;
+                arm.guard = arm.guard.as_ref().map(|guard| subst(guard, &scope)).transpose()?;
             }
             Expr::Match(r(scrutinee)?, arms)
         }
