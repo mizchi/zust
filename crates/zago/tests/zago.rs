@@ -184,6 +184,99 @@ fn proc_macros_run_like_cargo() {
     assert_eq!(got.lines().last(), Some("shared v2"), "{got}");
 }
 
+/// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script
+/// that writes to OUT_DIR, built into two target directories, gets the same names (and so the same rustc commands,
+/// which a cache in front of rustc can serve)
+#[test]
+fn host_library_names_do_not_depend_on_the_target_directory() {
+    let sc = Scratch::new("host-lib-names");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"hlapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhlpm = { path = \"hlpm\" }\n\n[workspace]\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", hlpm::answer!());\n}\n"),
+        ("hlpm/Cargo.toml", "[package]\nname = \"hlpm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n\n[dependencies]\nhldep = { path = \"../hldep\" }\n"),
+        ("hlpm/src/lib.rs", "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream {\n    hldep::VALUE.to_string().parse().unwrap()\n}\n"),
+        ("hldep/Cargo.toml", "[package]\nname = \"hldep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n"),
+        ("hldep/build.rs", "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/value.rs\"), \"pub const VALUE: u32 = 42;\").unwrap();\n}\n"),
+        ("hldep/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/value.rs\"));\n"),
+    ]);
+    let m = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &sc.0.join("cargo-target"));
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let names = |t: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(t.join("zust/debug/build/deps"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rlib") || n.ends_with(".so"))
+            .collect();
+        v.sort();
+        v
+    };
+    // (the second through a `RUSTC_WRAPPER`, as cargo runs it: `wrapper rustc args`. The build script is zustc's)
+    let log = sc.0.join("wrapper.log");
+    let wrapper = sc.0.join("wrapper.sh");
+    std::fs::write(&wrapper, format!("#!/bin/sh\necho \"$2 $3\" >> '{}'\nexec \"$@\"\n", log.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut seen = vec![];
+    for t in ["t1", "t2"] {
+        let td = sc.0.join(t);
+        let mut cmd = Command::new(ZAGO);
+        // (no wrapper the environment has: CI's kache, which passes rustc flags of its own, for the first)
+        cmd.arg("run").arg("--manifest-path").arg(&m).env("CARGO_TARGET_DIR", &td).env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER");
+        if t == "t2" {
+            cmd.env("RUSTC_WRAPPER", &wrapper);
+        }
+        let (ok, out, err) = run(&mut cmd);
+        assert!(ok, "zago run: {err}");
+        assert_eq!(out, "42\n");
+        seen.push(names(&td));
+    }
+    assert_eq!(seen[0].len(), 2, "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1]);
+    // (and the same files: the path of the OUT_DIR file hldep includes is the target directory's, remapped)
+    for n in &seen[0] {
+        let f = |t: &str| std::fs::read(sc.0.join(t).join("zust/debug/build/deps").join(n)).unwrap();
+        assert!(f("t1") == f("t2"), "{n} differs");
+    }
+    let mut calls: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+    calls.sort();
+    assert_eq!(calls, ["--crate-name hldep", "--crate-name hlpm"]);
+}
+
+/// The store shared by projects (`ZUST_STORE`): a registry crate one project built (thiserror, whose build script
+/// writes the code it includes to OUT_DIR, and whose proc macro rustc builds) comes from the store in another
+/// project, which prints the same; the project's own crates are compiled
+#[test]
+fn registry_crates_come_from_the_store_in_another_project() {
+    let sc = Scratch::new("store");
+    let store = sc.0.join("store");
+    let m0 = fixture("thiserror/Cargo.toml");
+    let (ok, _, err) = cargo(&["fetch", "--locked"], &m0, &tdir("thiserror"));
+    assert!(ok, "cargo fetch: {err}");
+    let mut outs = vec![];
+    for p in ["a", "b"] {
+        copy_dir(&fixture("thiserror"), &sc.0.join(p));
+        let m = sc.0.join(p).join("Cargo.toml");
+        let (ok, out, err) = run(Command::new(ZAGO).args(["run", "--time", "--manifest-path"]).arg(&m).env("CARGO_TARGET_DIR", sc.0.join(p).join("target")).env("ZUST_STORE", &store));
+        assert!(ok, "zago run ({p}): {err}");
+        let from_store: Vec<&str> = err.lines().filter(|l| l.ends_with("from the store")).filter_map(|l| l.split_whitespace().next()).collect();
+        assert_eq!(from_store, if p == "a" { vec![] } else { vec!["thiserror"] }, "{p}:\n{err}");
+        // (and rustc's host libraries: the proc macro and its dependencies)
+        let mut host: Vec<&str> = err.lines().filter(|l| l.ends_with("from the store (rustc)")).filter_map(|l| l.split_whitespace().next()).collect();
+        host.sort();
+        assert_eq!(host, if p == "a" { vec![] } else { vec!["proc_macro2", "quote", "syn", "thiserror_impl", "unicode_ident"] }, "{p}:\n{err}");
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1]);
+    let (ok, out, err) = run(Command::new(ZAGO).args(["store", "stats"]).env("ZUST_STORE", &store));
+    assert!(ok, "{err}");
+    // (thiserror's object, and rustc's five host libraries)
+    assert!(out.contains(": 6 entries"), "{out}");
+}
+
 /// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`
 /// (proc-macro2 does) gets zago's `proc_macro`, whose `is_available()` is false as rustc's is there, and whose types it
 /// can name

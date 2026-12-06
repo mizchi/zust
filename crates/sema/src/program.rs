@@ -488,7 +488,7 @@ impl std::hash::Hash for It {
 }
 
 impl It {
-    const BOOL: It = It { bits: 1, signed: false, ptr: false };
+    pub(crate) const BOOL: It = It { bits: 1, signed: false, ptr: false };
     pub const U8: It = It { bits: 8, signed: false, ptr: false };
     pub const U32: It = It { bits: 32, signed: false, ptr: false };
     pub const I32: It = It { bits: 32, signed: true, ptr: false };

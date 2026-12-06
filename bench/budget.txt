@@ -24,7 +24,7 @@ collections.binary_bytes 83286
 collections.cache_bytes 171200
 collections.object_bytes 122186
 defaults.binary_bytes 37388
-defaults.cache_bytes 76200
+defaults.cache_bytes 76300
 defaults.object_bytes 53121
 drop.binary_bytes 16422
 drop.cache_bytes 19614
@@ -69,7 +69,7 @@ iterators.binary_bytes 39958
 iterators.cache_bytes 74995
 iterators.object_bytes 57624
 macros.binary_bytes 33457
-macros.cache_bytes 71900
+macros.cache_bytes 72000
 macros.object_bytes 46502
 methods.binary_bytes 12238
 methods.cache_bytes 11517

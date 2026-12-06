@@ -386,36 +386,60 @@ impl Session {
             }
             None => output.with_extension("o"),
         };
-        // (and the output was linked from that object: not older than it)
-        // (a regular file: a directory at the output path is not an executable)
-        let mtime = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-        // Open the regular output only after checking its metadata so a FIFO cannot block the build.
-        // The object can be byte-identical when switching between an executable and an archive.
-        let same = std::fs::read(&obj_path).is_ok_and(|old| old == obj)
-            && matches!((mtime(output), mtime(&obj_path)), (Some(e), Some(o)) if e >= o)
-            && std::fs::File::open(output).is_ok_and(|mut f| {
-                use std::io::Read;
-                let mut header = [0; 8];
-                match f.read_exact(&mut header) {
-                    Ok(()) => (header == *b"!<arch>\n") == a.archive,
-                    Err(_) => false,
-                }
-            });
+        // The link is skipped when the object is the one the output was last linked from. The cache keeps that
+        // object's hash and the output's stat stamp right after the link (forge leaves a hash next to each output
+        // in the same way), so the object itself need not stay on disk: it is written for the linker and removed
+        // after it, unless `--keep-obj`. (A stamp that moved means the output was changed or replaced since: a
+        // directory, a FIFO or another kind of output at the path never matches a regular file's stamp.)
+        let link_key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("zustc-linked-object");
+            h.add(&a.archive);
+            h.finish()
+        };
+        let obj_hash = object_hash(&obj);
+        // (portable fields only: zust-core is also built for wasm32, where `std::os::unix` does not exist)
+        let linked = |obj_hash: crate::key::Key| -> Option<Vec<u8>> {
+            let m = std::fs::metadata(output).ok().filter(|m| m.is_file())?;
+            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let mut v = Vec::with_capacity(40);
+            v.extend_from_slice(&obj_hash.to_le_bytes());
+            for x in [m.len(), t.as_secs(), t.subsec_nanos() as u64] {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            Some(v)
+        };
+        let same = self.get(link_key).is_some_and(|old| linked(obj_hash).is_some_and(|now| now == old));
         if same {
             tm.lap("link", "skipped (object unchanged)".to_string());
         } else {
             std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
-            let used = if a.archive {
-                write_archive(&obj_path, output)?;
-                "ar".to_string()
+            let res = if a.archive {
+                write_archive(&obj_path, output).map(|()| "ar".to_string())
             } else {
                 let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
                 let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
                 objs.extend(libs.iter().map(|l| l.as_path()));
-                self.opts.link(&objs, output)?
+                self.opts.link(&objs, output)
             };
+            if !self.opts.keep_obj {
+                let _ = std::fs::remove_file(&obj_path);
+            }
+            let used = res?;
+            if let Some(v) = linked(obj_hash) {
+                self.put(link_key, v);
+            }
             rep.linked = true;
             tm.lap("link", used);
+        }
+        // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
+        // older zustc goes)
+        if same {
+            if !self.opts.keep_obj {
+                let _ = std::fs::remove_file(&obj_path);
+            } else if !std::fs::read(&obj_path).is_ok_and(|old| old == obj) {
+                std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
+            }
         }
         if self.opts.time {
             eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);
@@ -441,6 +465,28 @@ impl Analysis {
 
 /// Start a fresh archive so removed members cannot survive a rebuild. Replace
 /// the output only once the archiver has produced a complete file.
+/// The hash of an object, for skipping an unchanged link. Every build that links hashes its whole object, so this
+/// takes four independent multiply-rotate lanes of 8 bytes each (about half the instructions of KeyHasher's two
+/// mixes per word); the lanes, the tail and the length then go through KeyHasher. Not cryptographic: the object
+/// is zustc's own output.
+fn object_hash(b: &[u8]) -> crate::key::Key {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+    let mut i = 0;
+    while i + 32 <= b.len() {
+        for (l, x) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(b[i + 8 * l..i + 8 * l + 8].try_into().unwrap());
+            *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+        }
+        i += 32;
+    }
+    let mut k = crate::key::KeyHasher::new();
+    k.add(&h);
+    k.add(&b[i..]);
+    k.add(&(b.len() as u64));
+    k.finish()
+}
+
 fn write_archive(obj: &std::path::Path, output: &std::path::Path) -> R<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1331,6 +1377,12 @@ pub struct CrateSpec {
     /// (a proc-macro crate, which zago builds as a stub library of its name: the dylib rustc built from it. The
     /// crates that reach it use its macros (crate::pm, the toolchain's proc-macro server runs them). `pm=PATH`)
     pub proc_macro: Option<std::path::PathBuf>,
+    /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
+    /// of the dylib's path and time, which name the project
+    pub proc_macro_key: Option<String>,
+    /// the crate's sources do not change (a registry package): its outputs may go to the store of outputs shared by
+    /// projects (Options::store) and come from it
+    pub shared: bool,
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
     /// (crate::test_harness). The crate's cfgs then include `test`
     pub test: bool,
@@ -1434,6 +1486,8 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 .collect(),
             env: w[3..].iter().filter_map(|s| s.strip_prefix("env=")).filter_map(|s| s.split_once('=')).map(|(k, v)| (ws_unescape(k), ws_unescape(v))).collect(),
             proc_macro: w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| dir.join(ws_unescape(p))),
+            proc_macro_key: None,
+            shared: false,
             test: w[3..].contains(&"test=true"),
         });
     }
@@ -1457,6 +1511,9 @@ pub struct WsReport {
     /// The number of .o files rewritten
     pub objects_written: usize,
     pub linked: usize,
+    /// The crates taken from the store shared by projects (Options::store), and those put there
+    pub from_store: usize,
+    pub stored: usize,
 }
 
 /// Sorts in dependency order (what is depended on comes first)
@@ -1558,6 +1615,15 @@ fn parse_hex(s: &str) -> Option<u128> {
     Some(v)
 }
 
+/// A crate's key in the store shared by projects: its fingerprint (`.fp`: the compiler, the settings, the text, the
+/// dependencies' interfaces, nothing of the project), and the store's format
+fn store_key(fp: &str) -> String {
+    let mut h = KeyHasher::new();
+    h.add("zust-store-1");
+    h.add(fp);
+    key_hex(h.finish())
+}
+
 fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
@@ -1576,23 +1642,55 @@ fn mkdir_all(dir: &std::path::Path) -> R<()> {
     if dir.is_dir() { Ok(()) } else { Err(format!("{}: cannot create the directory", dir.display())) }
 }
 
+/// The variables of a crate's environment whose values are paths of the project (zago's): see add_crate_cfg
+const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
+
+/// Whether a crate's text names one of PATH_ENV (`env!("OUT_DIR")`)
+fn names_path_env(text: &str) -> bool {
+    text.contains("OUT_DIR") || text.contains("CARGO_MANIFEST_")
+}
+
+/// A display name for a fingerprint: without the build's directory, which names the project (zago's proc-macro stubs
+/// are there)
+fn portable_display<'a>(f: &'a str, out_dir: &str) -> &'a str {
+    match f.strip_prefix(out_dir) {
+        Some(rest) if !out_dir.is_empty() && (rest.starts_with('/') || rest.starts_with('\\')) => rest,
+        _ => f,
+    }
+}
+
 /// A crate's edition, features, cfgs and compile-time environment, for its fingerprints (and its dependents': a `cfg!` or an
 /// `env!($k)` in a macro_rules! body is only evaluated after expansion, so the text alone does not show a change of
 /// them)
-fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options) {
+/// (paths: whether the crate or a dependency of it names a variable of PATH_ENV in its text. If none does, their
+/// values (paths of the project) are left out: the fingerprints then name nothing of the project, and the crate can
+/// come from the store shared by projects. An `include!` of a file in `OUT_DIR` is in the text already, expanded)
+fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) {
     // (the lists as they are: no string built for each, as every no-op build computes this)
     h.add(&c.edition.unwrap_or(opts.edition));
     h.add(&c.features);
     h.add(&c.cfgs);
-    h.add(&c.env);
+    if paths {
+        h.add(&c.env);
+    } else {
+        h.add(&(c.env.len() as u64));
+        for (k, v) in &c.env {
+            h.add(k);
+            if !PATH_ENV.contains(&k.as_str()) {
+                h.add(v);
+            }
+        }
+    }
     if c.test || opts.test {
         // Macro expansion can remove a generated #[test] function without changing the input text.
         h.add("test harness");
     }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
-    // (a proc macro's dylib: also when it is rebuilt in place)
-    if let Some(p) = &c.proc_macro {
+    // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
+    if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
+        h.add(k);
+    } else if let Some(p) = &c.proc_macro {
         h.add(p.as_os_str());
         if let Ok(m) = std::fs::metadata(p) {
             h.add(&m.len());
@@ -1930,6 +2028,8 @@ impl Session {
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         prepared: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>],
+        paths: bool,
+        out_dir: &str,
     ) -> (String, Vec<(usize, usize)>) {
         // (name → (crate, item))
         let mut by_name: FxMap<String, Vec<(usize, usize)>> = FxMap::default();
@@ -1996,7 +2096,8 @@ impl Session {
         // (the backend: a wasm32 crate's object is its module parts, an x86-64 one an ELF object)
         h.add(&self.opts.backend_id());
         h.add(&(c.lib as u8));
-        add_crate_cfg(&mut h, c, &self.opts);
+        h.add(&c.name);
+        add_crate_cfg(&mut h, c, &self.opts, paths);
         h.add(own);
         if !own_map.crate_aliases.is_empty() {
             h.add(&own_map.crate_aliases);
@@ -2005,7 +2106,7 @@ impl Session {
             h.add(spans);
         }
         for f in &own_map.files {
-            h.add(f);
+            h.add(portable_display(f, out_dir));
         }
         for &j in deps {
             h.add(&crates[j].name);
@@ -2021,11 +2122,11 @@ impl Session {
                 h.add(spans);
             }
             for f in &loaded[j].as_ref().unwrap().1.files {
-                h.add(f);
+                h.add(portable_display(f, out_dir));
             }
         }
         for &(j, k) in &reached {
-            h.add(&(j as u64));
+            h.add(&crates[j].name);
             h.add(&dep_items[j].as_ref().unwrap()[k].hash);
         }
         (key_hex(h.finish()), reached)
@@ -2172,12 +2273,23 @@ impl Session {
                 }
             };
         }
+        // (whether a crate or a dependency of it names a path of the project in its environment: add_crate_cfg)
+        // (only for a crate that has such a variable: the texts are searched once each, when asked)
+        let mut names_paths: Vec<Option<bool>> = vec![None; crates.len()];
+        let mut paths: Vec<bool> = vec![false; crates.len()];
+        for i in 0..crates.len() {
+            if crates[i].env.iter().any(|(k, _)| PATH_ENV.contains(&k.as_str())) {
+                paths[i] = std::iter::once(i).chain(all_deps(i)).any(|j| *names_paths[j].get_or_insert_with(|| loaded[j].as_ref().is_some_and(|l| names_path_env(&l.0))));
+            }
+        }
+        let out_s = out_dir.to_str().unwrap_or("");
         // (each crate's features, cfgs and environment: add_crate_cfg)
         let cfg_keys: Vec<Key> = crates
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let mut h = KeyHasher::new();
-                add_crate_cfg(&mut h, c, &self.opts);
+                add_crate_cfg(&mut h, c, &self.opts, paths[i]);
                 h.finish()
             })
             .collect();
@@ -2200,7 +2312,7 @@ impl Session {
                 h.add(&map.crate_aliases);
             }
             for f in &map.files {
-                h.add(f);
+                h.add(portable_display(f, out_s));
             }
             let disabled_items = std::mem::take(&mut map.disabled_items);
             // The configured text has spaces in place of these items. Include
@@ -2218,7 +2330,7 @@ impl Session {
                     h.add(&map.crate_aliases);
                 }
                 for f in &map.files {
-                    h.add(f);
+                    h.add(portable_display(f, out_s));
                 }
             }
             let fp = key_hex(h.finish());
@@ -2230,6 +2342,20 @@ impl Session {
                 }
                 rep.crates.push((c.name.clone(), BuildReport::default()));
                 continue;
+            }
+            // (a crate of a registry package another project built: its object and its expansion from the store)
+            if let Some(st) = self.opts.store.as_ref().filter(|_| c.shared && c.proc_macro.is_none() && !self.opts.no_cache && self.ws_diags.is_none()) {
+                if disabled_items.iter().all(|d| d.error().is_none()) && st.restore(&store_key(&fp), out_dir, &c.name) {
+                    let _ = std::fs::write(fp_path.as_path(), &fp);
+                    let _ = std::fs::remove_file(out_dir.join(format!("{}.fp2", c.name).as_str()));
+                    if self.opts.time {
+                        eprintln!("  {:<12} from the store", c.name);
+                    }
+                    changed[i] = true;
+                    rep.from_store += 1;
+                    rep.crates.push((c.name.clone(), BuildReport::default()));
+                    continue;
+                }
             }
             if let Some(e) = disabled_items.iter().find_map(crate::srcmap::DisabledItems::error) {
                 if checking {
@@ -2381,11 +2507,11 @@ impl Session {
                 }
                 // (the expansion's cfg follows the target: `cfg(target_arch = "wasm32")` in a macro's output)
                 kh.add(&self.opts.backend_id());
-                add_crate_cfg(&mut kh, &crates[i], &self.opts);
+                add_crate_cfg(&mut kh, &crates[i], &self.opts, paths[i]);
                 // (the proc macros' dylibs: also when one is rebuilt in place)
                 for &j in &dependencies {
                     if crates[j].proc_macro.is_some() {
-                        add_crate_cfg(&mut kh, &crates[j], &self.opts);
+                        add_crate_cfg(&mut kh, &crates[j], &self.opts, paths[j]);
                     }
                 }
                 for l in &pms {
@@ -2520,7 +2646,7 @@ impl Session {
                     }
                 }
                 let (own, own_map) = own_v[i].as_ref().unwrap();
-                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items);
+                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, paths[i], out_s);
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
                 if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(p2.as_path()).is_ok_and(|old| old == fp2) {
@@ -2738,6 +2864,20 @@ impl Session {
             rep.linked += 1;
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms  link {} objects", format!("link {}", c.name), (now_ns() - t1) as f64 / 1e6, objs.len());
+            }
+        }
+        // (the crates of registry packages built here, for other projects: put in the store under their
+        //  fingerprints, then the store kept within its budget)
+        if let Some(st) = self.opts.store.as_ref().filter(|_| !self.opts.no_cache && self.ws_diags.is_none()) {
+            for c in crates.iter().filter(|c| c.shared && c.proc_macro.is_none()) {
+                if let Ok(fp) = std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())) {
+                    if st.put(&store_key(&fp), out_dir, &c.name) {
+                        rep.stored += 1;
+                    }
+                }
+            }
+            if rep.stored > 0 {
+                st.gc(st.max);
             }
         }
         self.ctx = CrateCtx::default();
