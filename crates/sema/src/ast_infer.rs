@@ -2378,18 +2378,7 @@ impl Inf<'_> {
                 if op == "*" {
                     self.deref_var(v)
                 } else if op == "await" {
-                    let r = self.find(v);
-                    match self.shape[r as usize] {
-                        Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) => {
-                            self.adt_vars_of(start, len).first().copied().unwrap_or(v)
-                        }
-                        Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => {
-                            self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t))
-                        }
-                        // (a future the program implements or gets, polled where it stands: its Output)
-                        Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
-                        _ => v,
-                    }
+                    self.await_output(v, 0)
                 } else {
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
@@ -3504,10 +3493,6 @@ impl Inf<'_> {
             if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 return self.with(Shape::Bx(avs[0]));
             }
-            // (`Box::pin(fut)`: the value itself, as the code generator takes it)
-            if callee.is_none() && n == 2 && p.segs[1].name == "pin" && p.segs[0].name == "Box" && avs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
-                return avs[0];
-            }
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
             self.pre_pv = pre;
@@ -4018,6 +4003,29 @@ impl Inf<'_> {
         let r = self.apply_recv(Some(f), avs, sv);
         self.turbofish = None;
         Some(r)
+    }
+
+    /// The value of `x.await` for x's variable v
+    fn await_output(&mut self, v: u32, depth: u32) -> u32 {
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            // (std's Ready, and an `async` block's `__AsyncFut<T>` (its T maybe still to be inferred): T)
+            Some(Shape::Adt(sid, start, len)) if self.prog.is_std_ready(sid) || self.prog.is_async_fut(sid) => self.adt_vars_of(start, len).first().copied().unwrap_or(v),
+            // (`Pin<Box<F>>` (`Box::pin(fut)`) and `&mut F`: F's)
+            Some(Shape::Adt(sid, start, len)) if depth < 4 && self.prog.is_prelude_pin(sid) => {
+                let Some(a) = self.adt_vars_of(start, len).first().copied() else { return v };
+                let ra = self.find(a);
+                match self.shape[ra as usize] {
+                    Some(Shape::Bx(i) | Shape::Ref(true, i)) => self.await_output(i, depth + 1),
+                    _ => v,
+                }
+            }
+            Some(Shape::Ref(true, i)) if depth < 4 => self.await_output(i, depth + 1),
+            Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_std_ready(sid) => self.prog.structs[sid as usize].args.first().copied().map_or(v, |t| self.known(t)),
+            // (a future the program implements or gets, polled where it stands: its Output)
+            Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
+            _ => v,
+        }
     }
 
     /// The type of e as the generic body writes it (the code generator's gen_ty): a binding gen_vars has, through `&`,

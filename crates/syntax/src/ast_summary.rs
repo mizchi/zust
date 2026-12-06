@@ -2691,6 +2691,28 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
 fn ret_from(sig: &PSig) -> u64 {
     const KNOWN: u64 = 1 << 63;
+    // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
+    // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
+    if sig.quals.iter().any(|q| q == "async") {
+        let mut inputs: Vec<&PTy> = vec![];
+        if let Some(r) = &sig.recv_ty {
+            inputs.push(r);
+        }
+        inputs.extend(sig.params.iter().map(|p| &p.1));
+        if inputs.len() > 62 {
+            return 0;
+        }
+        let mut mask = KNOWN;
+        for (i, t) in inputs.iter().enumerate() {
+            let (mut l, mut e, mut o) = (vec![], false, false);
+            lifetimes(t, &mut l, &mut e, &mut o);
+            l.retain(|x| x != "'static");
+            if e || o || !l.is_empty() {
+                mask |= 1 << i;
+            }
+        }
+        return mask;
+    }
     let Some(ret) = &sig.ret else { return KNOWN };
     let (mut rl, mut relided, mut opaque) = (vec![], false, false);
     lifetimes(ret, &mut rl, &mut relided, &mut opaque);
@@ -2963,9 +2985,10 @@ pub fn assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
 
 fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     let mut out = Vec::new();
-    let Ok(f) = parse_file(&format!("type __B = dyn {s};")) else { return out };
+    // (read as an `impl` type's bounds: a `dyn Future<Output = T>` is a marker type of the parser's)
+    let Ok(f) = parse_file(&format!("type __B = impl {s};")) else { return out };
     let Some(it) = f.items.first() else { return out };
-    let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &it.kind else { return out };
+    let ItemKind::Type(_, _, _, Some(PTy::Impl(bs))) = &it.kind else { return out };
     let Some(Bound::Trait(_, p)) = bs.first() else { return out };
     let Some(last) = p.segs.last() else { return out };
     for a in &last.args {

@@ -1980,6 +1980,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
+    // (an `async fn` / block's `__AsyncFut<T>`, which the parser names: before the `no_std` return too (the rest of
+    //  its items below))
+    if sc.has("async") {
+        need.insert("__AsyncFut");
+    }
     // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
     let no_std = sc.has("no_std");
     if need.is_empty() && no_std {
@@ -2831,6 +2836,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if ["pending", "Pending", "r#pending", "r#Pending"].iter().any(|name| need.contains(name)) {
             need.extend(["__FutPending", "__exr_future_pending", "Future"]);
         }
+    }
+    // (an `async fn` / `async { .. }`'s value, and `Pin<Box<dyn Future<Output = T>>>`: `__AsyncFut<T>`, which the parser
+    // names)
+    if sc.has("async") || (sc.has("Future") && (sc.has("dyn") || sc.has("impl"))) {
+        need.extend(["__AsyncFut", "__exr_async", "__exr_async_args", "__exr_async_from", "Future", "poll", "__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin", "__into_async", "as_mut", "get_unchecked_mut", "Deref", "deref", "deref_mut"]);
+    }
+    // (`Box::pin(x)`: `__exr_box_pin(x)`, a `Pin<Box<T>>`; also `Box::<T>::pin` and a spaced `Box :: pin`)
+    if sc.has("Box::pin")
+        || (sc.has("Box::<") && sc.has("pin"))
+        || (sc.has("pin") && crate::lexer::may_have_module_function(user_src, "Box", "pin") && has_module_function(user_src, b"Box", b"pin"))
+    {
+        need.extend(["__exr_box_pin", "Pin", "Deref", "deref", "deref_mut"]);
     }
     // (`fut.await` of a future the program implements or gets: `__exr_await` polls it (Program::future_output))
     if need.contains("Future") && sc.has("await") {

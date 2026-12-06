@@ -17,45 +17,45 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 00:08 UTC on `74b6583`: 144 of 273 crates build (57.7% of their downloads); 1226 errors in 103 packages.
+Survey of 2026-12-06 00:25 UTC on `c3aab6d`: 149 of 273 crates build (60.0% of their downloads); 1336 errors in 102 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 3 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.5% | 1 |
-| 3 | false E0277 from recursive impls (typenum) | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.0% | 3 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.6% | 1 |
+| 3 | a const generic parameter in an associated const / repeat length | [#662](https://github.com/mizchi/zust/issues/662) | 2.1% | 2 |
 | 4 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 3 |
-| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
-| 6 | `…` is not an iterator (E0277) | none yet | 1.2% | 3 |
-| 7 | build: unsupported expression in constant | none yet | 1.1% | 2 |
-| 8 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 0 |
-| 9 | a const generic parameter in an associated const / repeat length | [#662](https://github.com/mizchi/zust/issues/662) | 0.9% | 0 |
-| 10 | cannot find struct `…` for impl | none yet | 0.8% | 1 |
-| 11 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 0.8% | 0 |
-| 12 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.8% | 2 |
+| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.5% | 0 |
+| 6 | build: unsupported expression in constant | none yet | 1.1% | 2 |
+| 7 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.9% | 2 |
+| 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
+| 9 | cannot find struct `…` for impl | none yet | 0.8% | 1 |
+| 10 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 0.8% | 0 |
+| 11 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 0 |
+| 12 | x86_64 intrinsics zustc lacks | [#666](https://github.com/mizchi/zust/issues/666) | 0.8% | 2 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 5.6% | 1 | mismatched types (to sort by cause) |
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 4.4% | 23 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T1 | [#660](https://github.com/mizchi/zust/issues/660) | 1.9% | 1 | false E0277 from recursive impls (typenum) |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 4.6% | 23 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.0% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.6% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#662](https://github.com/mizchi/zust/issues/662) | 2.1% | 1 | a const generic parameter in an associated const / repeat length |
 | T1 | [#257](https://github.com/mizchi/zust/issues/257) | 1.9% | 1 | parser: syntax zustc does not parse |
-| T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 1 | E0277: std impls the prelude lacks, found as a bound |
-| T2 | [#662](https://github.com/mizchi/zust/issues/662) | 0.9% | 1 | a const generic parameter in an associated const / repeat length |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
+| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.8% | 1 | x86_64 intrinsics zustc lacks |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.8% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.7% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#28](https://github.com/mizchi/zust/issues/28) | 0.7% | 1 | zago: two versions of one crate in a graph |
 | T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.7% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
-| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.6% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.5% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.5% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.5% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.4% | 1 | `**x` through a Deref impl |
-| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.3% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.4% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.3% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.3% | 1 | a macro call in item position |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.2% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#303](https://github.com/mizchi/zust/issues/303) | 0.1% | 1 | `Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy` |
@@ -63,15 +63,15 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.4%); `…` is not an iterator (E0277) (1.2%); build: unsupported expression in constant (1.1%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.8%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.5%); build: unsupported expression in constant (1.1%); closure may outlive the current function, but it borrows `…`… (0.9%); cannot find struct `…` for impl (0.8%); the parameter type `…` may not live long enough (it must out… (0.8%).
 
 <!-- /crate-priorities -->
 
 ### The named crates: serde, tokio, anyhow, syn, regex
 
-Where each stands on main at `bb2ec16` (2026-12-04). "check" is `zago check` of a package that depends on the crate;
-"build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean can still fail to
-build: the build compiles every body for the instances the program uses.
+Where each stands on main at `bb2ec16` (2026-12-04; tokio on 2026-12-05). "check" is `zago check` of a package that
+depends on the crate; "build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean
+can still fail to build: the build compiles every body for the instances the program uses.
 
 | crate | check | build | what is left |
 |---|---|---|---|
@@ -80,20 +80,17 @@ build: the build compiles every body for the instances the program uses.
 | serde_json | clean | fails | its dependency zmij: "in static `zmij__STATIC_DATA`: unsupported expression in constant" (no issue yet, the survey's row) |
 | regex (regex-syntax, regex-automata, aho-corasick) | clean | fails | memchr: "`__m256` cannot be formatted" in a derived `Debug` (no issue yet, the survey's row) |
 | anyhow | clean | builds | a program that uses `context`, `chain`, `downcast`, `bail!` and `anyhow!` runs with the same output as rustc's |
-| tokio (default features) | 2 errors | | "borrowed data escapes outside of closure" in a macro's expansion (rustc gives none); a `poll_fn(..)` where its `.await`'s value is expected (the async question below) |
-| tokio (`full`) | 134 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
+| tokio (default features) | clean | | |
+| tokio (`full`) | 54 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
 
-What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842)):
+What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842), 66 before the
+deferred async model):
 
-- About 60 are one question: `.await` on a hand-written future. zustc compiles `async` as plain code, so `.await` is
-  the value itself ([#8](https://github.com/mizchi/zust/issues/8), [docs/language.md](docs/language.md)); tokio awaits
-  its own `Future` types (`Acquire`, `Sleep`, `JoinHandle`, `poll_fn(..)`) and gives async blocks to `F: Future`.
-  This needs a decision on the async model before more code.
-- About 25 borrow-check false positives (E0515 / E0506 / E0373 / E0507 through guards and `Arc` derefs).
-- 9 "moving a captured value out of a closure is not supported" ([#823](https://github.com/mizchi/zust/issues/823)),
-  3 closure result inferences.
-- std gaps: `File::set_permissions`, `DirEntryExt::ino`, `io::Error::get_ref`, `Vec::as_mut`, `panic::resume_unwind`,
-  `thread::available_parallelism`, `array::from_fn`, `Box::into_raw` / `Path::to_owned` as path values.
+- About 30 borrow-check false positives (E0515 / E0505 / E0506 / E0373 / E0507 / E0597 through guards, `Arc` derefs and
+  closures), and 4 "lifetime may not live long enough".
+- About 12 type mismatches and inferences (closure results, `cannot find associated type`, a turbofish).
+- `ReusableBoxFuture` (tokio::signal) keeps a `NonNull<dyn Future>` and reuses its allocation by layout, which the
+  erased `dyn Future` (`__AsyncFut<T>`, docs/language.md) cannot give.
 
 ## Security: holes zustc does not catch yet (`tests/security/`)
 
@@ -374,7 +371,22 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   `fn f<A: AsRef<str>, B: AsRef<[u8]>>(a: A, b: B)` with a text `B`, `b.as_ref()` is inferred as `&str`.
 - `include!("x.rs")` as an item shifts the line numbers after it (`line!()`, panic locations) by the lines of the
   included file: its code goes in as it is, not on one line.
-- async is erased (an `async fn` runs when called): [#8](https://github.com/mizchi/zust/issues/8).
+- async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): an `async fn` / block / closure is a future
+  whose body runs whole at its first poll, so `select!` / `join!` run their arms one after another. The checks inside
+  an `async fn`'s body that look at the fn's signature (lifetime elision and `'a` mismatches of what it returns, a
+  closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
+  futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
+  `F: 'static` and two async blocks given as one `F` are not caught; and every future is `Send` / `Sync` whatever it
+  captures (`__AsyncFut` erases its captures: an async block holding an `Rc` given to `F: Send` is not caught). An
+  `async fn`'s future dropped before its first poll drops its parameters last first (rustc: first first; after the
+  body they drop last first in both).
+  rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
+  self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
+  spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
+  issue-74497-lifetime-in-opaque}, async-await/issues/{issue-62097, issue-63388-1,
+  issue-63388-2, issue-78938-async-block}, suggestions/lifetimes/type-param-missing-lifetime. And
+  async-closures/cast-as-infer-self-borrows, which passed only through a wrong E0507 (its E0282 for `x as _` is not
+  made, as for a plain closure).
 - wasm-bindgen's ABI (32-bit pointers, imports and exports for JS, its custom section): W2 / W3 of
   [#38](https://github.com/mizchi/zust/issues/38).
 - Macros: larger tt-munchers (`pin_project!`, `bitflags!`), `#[macro_use] extern crate`, `#[macro_use] mod` in a file

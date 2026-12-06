@@ -1392,6 +1392,34 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
+        // `Pin<Box<F>>` → `Pin<Box<dyn Future<Output = T>>>` (the prelude's `__AsyncFut<T>`, see the parser): F polled
+        // where it stands at the first poll
+        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
+            && ws != gs
+            && self.prog.is_async_fut(ws)
+            && self.prog.is_prelude_pin(gs)
+            && matches!(self.prog.structs[gs as usize].args.first(), Some(Ty::Box(_)))
+            && let Some(m) = self.prog.method(gs, "__into_async")
+        {
+            let (r, rt) = self.call_fn_vals(m, &[(v, t)], SP)?;
+            if rt == want {
+                return Ok((r, want));
+            }
+        }
+        // A future F → `impl Future<Output = T>` in a result (`__AsyncFut<T>`, see the parser): F polled where it
+        // stands at the first poll (`__exr_async_from`)
+        if let (Some(want @ Ty::Struct(ws)), Some(v)) = (expected, v)
+            && t != want
+            && self.prog.is_async_fut(ws)
+            && self.prog.index.contains_key("__exr_async_from")
+            && !self.prog.has_param(t)
+            && self.prog.future_output(t).is_some_and(|o| self.prog.structs[ws as usize].args.first() == Some(&o))
+        {
+            let (r, rt) = self.call_named("__exr_async_from", vec![t], &[(v, t)], SP)?;
+            if rt == want {
+                return Ok((r, want));
+            }
+        }
         // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
         // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
         // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
@@ -6769,11 +6797,12 @@ impl Cx<'_> {
                 return Err(self.at(p.pos, "explicit use of destructor method (E0040)".to_string()));
             }
         }
-        // (`std::clone::Clone::clone(&x)`, `std::fmt::Write::write_str(&mut s, ..)`: the call its last two segments
-        // make, `Clone::clone(&x)`, as the type inference reads it (#153))
-        if let Expr::Path(None, p) = &**func {
+        // Calls through std's modules use the last two segments of the trait path.
+        // Keep the receiver type of `<S as std::fmt::Display>::fmt` on the shortened path.
+        if let Expr::Path(owner, p) = &**func {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let path = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), ..p.clone() };
+                let tail = Expr::Path(owner.clone(), path);
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
             }

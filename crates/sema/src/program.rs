@@ -11298,10 +11298,21 @@ impl Program {
             && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
     }
 
+    /// The prelude's `Pin<P>` (not a program's own type of that name)
+    pub fn is_prelude_pin(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
+    /// The prelude's `__AsyncFut<T>`: the future an `async fn` / block / closure gives (its body run at the first poll)
+    pub fn is_async_fut(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.structs[base as usize].name == "__AsyncFut" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// `<t as Future>::Output`, when `t.await` polls t (`__exr_await`): t is a type with a Future impl, other than
-    /// std's Ready (which `.await` takes apart itself). An async fn's or block's result is its value, not a future
-    /// (see `async` in docs/language.md), so this is a future the program implements or gets (`poll_fn`, a
-    /// hand-written `impl Future`)
+    /// std's Ready (which `.await` takes apart itself): an `async fn`'s or block's `__AsyncFut<T>`, or a future the
+    /// program implements or gets (`poll_fn`, a hand-written `impl Future`)
     pub fn future_output(&self, t: Ty) -> Option<Ty> {
         // (`(&mut fut).await`: std's `impl Future for &mut F` polls F (`__exr_await_mut`))
         if let Ty::Ref(true, inner) = t {
@@ -11309,6 +11320,15 @@ impl Program {
         }
         if !matches!(t, Ty::Struct(_)) || !self.index.contains_key("__exr_await") || !self.traits.contains_key("Future") {
             return None;
+        }
+        // (a generic body's `F: Future<Output = T>`, checked with a placeholder for F: T, or `<F# as Future>::Output#`)
+        if let Ty::Struct(sid) = t
+            && let Some(bs) = self.structs[sid as usize].placeholder.as_ref()
+        {
+            if !bs.iter().any(|b| b.split('<').next().unwrap_or(b).trim().rsplit("::").next() == Some("Future")) {
+                return None;
+            }
+            return self.placeholder_binding(sid, "Output").or_else(|| self.assoc_placeholder(sid, "Output").map(Ty::Struct));
         }
         if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
             return None;
@@ -15113,6 +15133,7 @@ impl Program {
                     Some("__core_spin_loop")
                 }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
+                ("Box", "pin") if !self.struct_index.contains_key("Box") => Some("__exr_box_pin"),
                 ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
                 ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),

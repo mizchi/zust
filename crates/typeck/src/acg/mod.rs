@@ -4926,13 +4926,6 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 self.prog.struct_by_p(&PPath::of(p), self.self_sid).map(Ty::Struct)
             }
-            // (`Box::pin(fut)`: the value itself, as the code generator takes it (call_path))
-            Expr::Call(f, a)
-                if a.len() == 1 && !self.prog.struct_index.contains_key("Box")
-                    && matches!(&**f, Expr::Path(None, p) if matches!(&p.segs[..], [b, n] if b.name == "Box" && n.name == "pin")) =>
-            {
-                self.peek(&a[0])
-            }
             Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2) => {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
@@ -5238,6 +5231,12 @@ impl Cx<'_> {
                     && let Some(id) = self.prog.traits.get(tr).and_then(|decls| decls.iter().copied().find(|&id| self.is_prelude_sub_declaration(id)))
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
+                }
+                if m == "fmt" && matches!(tr.as_str(), "Display" | "Debug") && matches!(t, Ty::Struct(_)) {
+                    let name = format!("{}::<{tr}>::fmt", self.ty_key(t));
+                    if let Some(id) = self.trait_candidate_where(&name, tr, |id| self.self_fits(id, t)) {
+                        return Some((id, &self.prog.sigs[id as usize]));
+                    }
                 }
                 // (among impls of the trait for instances of one type, `<Box<[f32]> as FromWasmAbi>::from_abi` beside
                 // Box<[u8]>'s: the one for the type itself)
