@@ -2027,15 +2027,13 @@ impl Program {
         }
         let Some(all) = self.blanket_all.get(name) else { return Some(first) };
         let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return Some(first) };
-        if let Some(vis) = self.traits_at_item(ii) {
-            return all
-                .iter()
-                .copied()
-                .find(|&id| {
-                    let sig = &self.sigs[id as usize];
-                    sig.impl_trait.as_deref().or(sig.trait_of.as_deref()).and_then(|tr| tr.split('<').next()).is_some_and(|tr| vis.iter().any(|v| v == tr))
-                })
-                .or(Some(first));
+        if let Some(vis) = self.traits_at_item(ii)
+            && let Some(id) = all.iter().copied().find(|&id| {
+                let sig = &self.sigs[id as usize];
+                sig.impl_trait.as_deref().or(sig.trait_of.as_deref()).and_then(|tr| tr.split('<').next()).is_some_and(|tr| vis.iter().any(|v| v == tr))
+            })
+        {
+            return Some(id);
         }
         // (with dependency crates: the trait of the calling item's crate, as a `pub(crate)` extension trait is seen
         // only in its own)
