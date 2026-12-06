@@ -3820,8 +3820,18 @@ impl Inf<'_> {
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 0));
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
-            if callee.is_none() && n >= 2 && p.segs[n - 1].name == "new" && p.segs[n - 2].name == "Box" && avs.len() == 1 {
-                return self.with(Shape::Bx(avs[0]));
+            if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
+                let arg = avs[0];
+                match p.segs[n - 1].name.as_str() {
+                    "new" => return self.with(Shape::Bx(arg)),
+                    "into_raw" if !self.prog.struct_index.contains_key("Box") => {
+                        let pointee = self.var();
+                        let boxed = self.with(Shape::Bx(pointee));
+                        self.unify(arg, boxed);
+                        return self.with(Shape::Ptr(true, pointee));
+                    }
+                    _ => {}
+                }
             }
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics)) {
