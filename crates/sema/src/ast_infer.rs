@@ -5061,6 +5061,14 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            "binary_search" | "binary_search_by" | "binary_search_by_key" => {
+                let suffix = &n["binary_search".len()..];
+                let id = self.prog.index.get(&format!("__exr_slice_bsearch{suffix}")).copied();
+                match id {
+                    Some(id) => self.apply_seq_helper(id, el, avs),
+                    None => self.var(),
+                }
+            }
             // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
             "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
                 let root = self.find(r);
