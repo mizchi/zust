@@ -3071,6 +3071,34 @@ impl Cx<'_> {
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 
+    /// Retain the trait arguments when taking an associated function from a type parameter's bound.
+    #[cold]
+    fn parameterized_fn_value_path(&self, p: &Path) -> Option<Expr> {
+        let [parameter, method] = p.segs.as_slice() else { return None };
+        if p.global || !parameter.args.is_empty() || !method.args.is_empty() {
+            return None;
+        }
+        let signature = self.prog.sigs.get(self.root as usize)?;
+        let (_, bounds) = signature.generics.iter().find(|(name, _)| name == &parameter.name)?;
+        let mut candidates = bounds.iter().filter_map(|bound| {
+            let (name, args) = crate::ast_summary::bound_args(bound)?;
+            self.prog.traits.get(&name)?.iter().any(|&id| {
+                !self.prog.sigs[id as usize].has_self
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+            }).then_some((bound, args))
+        });
+        let (selected, args) = candidates.next()?;
+        if args.is_empty() || candidates.next().is_some() {
+            return None;
+        }
+        let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
+            &format!("<{} as {selected}>::{}", parameter.name, method.name), p.pos,
+        ).ok()? else { return None };
+        let [.., trait_segment, _] = path.segs.as_mut_slice() else { return None };
+        trait_segment.args.retain(|arg| !matches!(arg, crate::parse::GArg::Bind(..)));
+        Some(Expr::Path(owner, path))
+    }
+
     /// `Tr::f` (a fn a trait declares, by the trait's path) where a fn of the type ft is expected: `<X as Tr>::f`, X
     /// the type Self is when the declaration's parameters and result are ft's. None when the path is not a trait's
     /// fn, or ft leaves Self open
@@ -3498,6 +3526,10 @@ impl Cx<'_> {
         // the trait of the fn a call `T::m(..)` takes)
         if q.is_none() && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
             let tr = self.callee(e).and_then(|(_, sg)| sg.trait_of.clone().or(sg.impl_trait.clone()));
+            if let Some(path) = self.parameterized_fn_value_path(p) {
+                let path = self.keep_expr(path);
+                return self.expr(path, _expected);
+            }
             if let Some(tr) = tr.filter(|tr| !tr.contains('<') && self.prog.trait_ngen.get(tr).is_none_or(|&n| n <= 1)) {
                 if let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {tr}>::{}", p.segs[0].name, p.segs[1].name)) {
                     let ne: &Expr = self.keep_expr(ne);
