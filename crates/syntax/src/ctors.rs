@@ -139,22 +139,23 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         false
     };
-    // Inside use statements and struct / enum definitions is not rewritten
-    let mut in_use = vec![false; toks.len()];
+    // Item headers and constructor definitions contain types, even when a
+    // parameter or associated type is named like a variant (`Ok`, `Err`).
+    let mut skip = vec![false; toks.len()];
     for &(a, b) in &defs {
-        for x in &mut in_use[a..b.min(toks.len())] {
-            *x = true;
-        }
+        skip[a..b.min(toks.len())].fill(true);
     }
     let mut k = 0;
     while k < toks.len() {
-        if toks[k].0 == 0 && tok(k) == b"use".as_slice() {
-            let mut j = k;
-            while j < toks.len() && !is_sym(j, b';') {
-                in_use[j] = true;
-                j += 1;
-            }
-            k = j;
+        if toks[k].0 == 0 {
+            let end = match tok(k) {
+                b"use" => (k + 1..toks.len()).find(|&j| is_sym(j, b';')).unwrap_or(toks.len()),
+                b"impl" | b"trait" | b"struct" | b"enum" | b"union" => declaration_end(k + 1, toks.len(), is_sym),
+                b"fn" if toks.get(k + 1).is_some_and(|t| t.0 == 0) => declaration_end(k + 1, toks.len(), is_sym),
+                _ => k,
+            };
+            skip[k..end].fill(true);
+            k = end;
         }
         k += 1;
     }
@@ -162,7 +163,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut k = 1;
     while k < toks.len() {
-        if toks[k].0 != 0 || in_use[k] {
+        if toks[k].0 != 0 || skip[k] {
             k += 1;
             continue;
         }
@@ -349,6 +350,32 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     Some(out)
 }
 
+/// End of an item header, skipping groups and braces in const arguments.
+fn declaration_end(start: usize, len: usize, is_sym: impl Fn(usize, u8) -> bool) -> usize {
+    let (mut angles, mut groups) = (0usize, 0usize);
+    for i in start..len {
+        if groups == 0 {
+            if is_sym(i, b';') || is_sym(i, b'}') || (angles == 0 && is_sym(i, b'{')) {
+                return i;
+            }
+            if is_sym(i, b'<') {
+                angles += 1;
+            } else if is_sym(i, b'>') && !is_sym(i - 1, b'-') {
+                angles = angles.saturating_sub(1);
+            }
+        }
+        if is_sym(i, b'(') || is_sym(i, b'[') || is_sym(i, b'{') {
+            groups += 1;
+        } else if is_sym(i, b')') || is_sym(i, b']') || is_sym(i, b'}') {
+            if groups == 0 {
+                return i;
+            }
+            groups -= 1;
+        }
+    }
+    len
+}
+
 /// The impls' bodies (from their `{` to their `}`, by token) and the names of their types (`impl<T> Tr for W<T>`:
 /// `W`), in the order they start: an inner one after the one around it
 fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, String)> {
@@ -414,4 +441,21 @@ fn alias_of(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> Option<String>
     (0..toks.len().saturating_sub(3))
         .find(|&j| toks[j].0 == 0 && tok(j) == b"type".as_slice() && toks[j + 1].0 == 0 && tok(j + 1) == name.as_bytes() && sym(j + 2, b'=') && toks[j + 3].0 == 0)
         .map(|j| String::from_utf8_lossy(tok(j + 3)).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_ctor_values;
+
+    #[test]
+    fn constructor_values_do_not_rewrite_declaration_headers() {
+        let source = "trait Project { type Ok; type Err; }\n\
+            struct Wrapper<T>(T);\n\
+            impl<T, Ok, Err> Wrapper<T> where T: Project<Ok = Ok, Err = Err> {\n\
+                fn convert(value: Option<Ok>) -> Option<Result<Ok, Err>> { value.map(Ok) }\n\
+            }\n\
+            fn take<Ok, Err>(_: Result<Ok, Err>) {}\n";
+        let expected = source.replace("map(Ok)", "map(|__c0| Ok(__c0))");
+        assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
 }
