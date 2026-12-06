@@ -390,7 +390,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         }
     }
     if matches!(ty, Ty::Struct(_)) {
-        if let Expr::Const(block) = e && let Ok(tail) = inline_const_block(block, Vec::new()) {
+        if let Expr::Const(block) = e && let Ok(tail) = inline_const_block(prog, block, Vec::new()) {
             return write(prog, &tail, ty, v, off, depth + 1);
         }
         if let Expr::Match(scrutinee, arms) = e
@@ -411,7 +411,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
                     let args_typed = (associated || array).then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
                     let args = args_typed.as_deref().unwrap_or(args);
-                    let error = match inline_const_fn(ps, body, args) {
+                    let error = match inline_const_fn(prog, ps, body, args) {
                         Ok(tail) => match write(prog, &tail, ty, v, off, depth + 1) {
                             Err(error) if array => error,
                             result => return result,
@@ -932,14 +932,14 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
                 _ => return Err("unsupported constant enum pattern".into()),
             }
             if let Some(guard) = &arm.guard {
-                let guard = subst(guard, &bindings)?;
+                let guard = subst(prog, guard, &bindings)?;
                 let (value, ty) = prog.eval_t(&guard, depth + 1, It::of_ty(Ty::Bool))?;
                 if ty != Some(It::BOOL) && !crate::program::is_bool_expr(&guard) {
                     return Err("constant match guard must be boolean".into());
                 }
                 if !bool_from_bits(value) { continue; }
             }
-            return subst(&arm.body, &bindings);
+            return subst(prog, &arm.body, &bindings);
         }
         Err("no matching arm in constant".into())
     })())
@@ -952,12 +952,12 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
     match expression {
         Expr::Paren(inner) => const_enum_value(prog, inner, depth + 1),
         Expr::Block(None, _, block) | Expr::Const(block) => {
-            let tail = inline_const_block(block, Vec::new())?;
+            let tail = inline_const_block(prog, block, Vec::new())?;
             const_enum_value(prog, &tail, depth + 1)
         }
         Expr::If(condition, yes, Some(no)) => {
             if const_enum_if_condition(prog, condition, depth)? {
-                let tail = inline_const_block(yes, Vec::new())?;
+                let tail = inline_const_block(prog, yes, Vec::new())?;
                 const_enum_value(prog, &tail, depth + 1)
             } else {
                 const_enum_value(prog, no, depth + 1)
@@ -1013,50 +1013,87 @@ fn inline_enum_const_fn(prog: &Program, parameters: &[String], src: &str, args: 
     let mut stmts = block.stmts.as_slice();
     while let Some((Stmt::Expr(Expr::If(condition, yes, None), _), rest)) = stmts.split_first() {
         let [Stmt::Expr(Expr::Return(Some(value), _), _)] = yes.stmts.as_slice() else { break };
-        let condition = subst(condition, &env)?;
+        let condition = subst(prog, condition, &env)?;
         if const_enum_if_condition(prog, &condition, depth)? {
-            return subst(value, &env);
+            return subst(prog, value, &env);
         }
         stmts = rest;
     }
-    inline_const_stmts(stmts, env)
+    inline_const_stmts(prog, stmts, env)
 }
 
 /// A float constant: a literal, `-x`, `+ - * /` of them, a cast of an integer constant, another const
 /// A `const fn`'s body (`let`s and a tail expression) as one expression of its arguments
-fn inline_const_fn(ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
+fn inline_const_fn(prog: &Program, ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
     if ps.len() != args.len() {
         return Err("wrong number of arguments in a constant call".into());
     }
     let env = ps.iter().cloned().zip(args.iter().map(|a| Expr::Paren(Box::new(a.clone())))).collect();
     let Expr::Block(_, _, b) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-    inline_const_block(&b, env)
+    inline_const_block(prog, &b, env)
 }
 
-fn inline_const_block(b: &crate::parse::Block, env: Vec<(String, Expr)>) -> R<Expr> {
-    inline_const_stmts(&b.stmts, env)
+fn inline_const_block(prog: &Program, b: &crate::parse::Block, env: Vec<(String, Expr)>) -> R<Expr> {
+    inline_const_stmts(prog, &b.stmts, env)
 }
 
-fn inline_const_stmts(stmts: &[crate::parse::Stmt], mut env: Vec<(String, Expr)>) -> R<Expr> {
+fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec<(String, Expr)>) -> R<Expr> {
+    use crate::parse::{Pat, Stmt};
     let n = stmts.len();
     for (i, st) in stmts.iter().enumerate() {
         match st {
-            crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, _, name, None), _, Some(init), None, _) if i + 1 < n => {
-                let x = subst(init, &env)?;
+            Stmt::Let(Pat::Ident(false, _, name, None), _, Some(init), None, _) if i + 1 < n => {
+                let x = subst(prog, init, &env)?;
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
-            crate::parse::Stmt::Item(item) if matches!(item.kind, crate::parse::ItemKind::Use(_)) => {}
-            crate::parse::Stmt::Expr(x, false) if i + 1 == n => return subst(x, &env),
+            Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {
+                let value = subst(prog, init, &env)?;
+                let fields = const_destructured_array(prog, value)?;
+                if fields.len() != patterns.len() {
+                    return Err("array pattern length does not match the constant".into());
+                }
+                for (pattern, value) in patterns.iter().zip(fields) {
+                    match pattern {
+                        Pat::Ident(false, _, name, None) => env.push((name.clone(), Expr::Paren(Box::new(value)))),
+                        Pat::Wild => {}
+                        _ => return Err("unsupported array pattern in a constant".into()),
+                    }
+                }
+            }
+            Stmt::Item(item) if matches!(item.kind, crate::parse::ItemKind::Use(_)) => {}
+            Stmt::Expr(x, false) if i + 1 == n => return subst(prog, x, &env),
             _ => return Err("unsupported const fn body in a constant".into()),
         }
     }
     Err("unsupported const fn body in a constant".into())
 }
 
+fn const_destructured_array(prog: &Program, mut expr: Expr) -> R<Vec<Expr>> {
+    while let Expr::Paren(inner) = expr {
+        expr = *inner;
+    }
+    match expr {
+        Expr::Array(items) => Ok(items),
+        Expr::MethodCall(receiver, method, generics, arguments, span)
+            if generics.is_empty() && arguments.is_empty() && matches!(method.as_str(), "to_le_bytes" | "to_be_bytes") =>
+        {
+            let (value, ty) = prog.eval_t(&receiver, 0, None)?;
+            let bytes = ty.filter(|ty| ty.bits >= 8).ok_or("expected a typed integer in a constant byte conversion")?.bits / 8;
+            let mut items: Vec<_> = value.to_le_bytes()[..bytes as usize].iter()
+                .map(|&byte| crate::program::typed_lit(i128::from(byte), Some(It::U8), span.start)).collect();
+            if method == "to_be_bytes" {
+                items.reverse();
+            }
+            Ok(items)
+        }
+        _ => Err("unsupported array value in a constant pattern".into()),
+    }
+}
+
 /// e with the names bound in env replaced by their expressions (only the shapes a constant is made of)
-fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
-    let r = |x: &Expr| subst(x, env).map(Box::new);
-    let all = |xs: &[Expr]| xs.iter().map(|x| subst(x, env)).collect::<R<Vec<Expr>>>();
+fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
+    let r = |x: &Expr| subst(prog, x, env).map(Box::new);
+    let all = |xs: &[Expr]| xs.iter().map(|x| subst(prog, x, env)).collect::<R<Vec<Expr>>>();
     Ok(match e {
         Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => match env.iter().rev().find(|(n, _)| *n == p.segs[0].name) {
             Some((_, x)) => x.clone(),
@@ -1076,11 +1113,11 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         Expr::Repeat(x, n) => Expr::Repeat(r(x)?, r(n)?),
         Expr::Field(x, f, sp) => Expr::Field(r(x)?, f.clone(), *sp),
         Expr::Index(x, i, sp) => Expr::Index(r(x)?, r(i)?, *sp),
-        Expr::Struct(p, fs, None) => Expr::Struct(p.clone(), fs.iter().map(|(n, x)| subst(x, env).map(|x| (n.clone(), x))).collect::<R<Vec<_>>>()?, None),
-        Expr::Block(None, _, b) => inline_const_block(b, env.to_vec())?,
+        Expr::Struct(p, fs, None) => Expr::Struct(p.clone(), fs.iter().map(|(n, x)| subst(prog, x, env).map(|x| (n.clone(), x))).collect::<R<Vec<_>>>()?, None),
+        Expr::Block(None, _, b) => inline_const_block(prog, b, env.to_vec())?,
         Expr::If(condition, yes, no) => {
             let yes = crate::parse::Block {
-                stmts: vec![crate::parse::Stmt::Expr(inline_const_block(yes, env.to_vec())?, false)],
+                stmts: vec![crate::parse::Stmt::Expr(inline_const_block(prog, yes, env.to_vec())?, false)],
                 spos: yes.spos.clone(),
             };
             Expr::If(r(condition)?, yes, no.as_ref().map(|no| r(no)).transpose()?)
@@ -1092,8 +1129,8 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
                 let mut bindings = Vec::new();
                 crate::ast_closure::pat_idents(&arm.pat, &mut bindings);
                 let scope: Vec<_> = env.iter().filter(|(name, _)| !bindings.contains(name)).cloned().collect();
-                arm.body = subst(&arm.body, &scope)?;
-                arm.guard = arm.guard.as_ref().map(|guard| subst(guard, &scope)).transpose()?;
+                arm.body = subst(prog, &arm.body, &scope)?;
+                arm.guard = arm.guard.as_ref().map(|guard| subst(prog, guard, &scope)).transpose()?;
             }
             Expr::Match(r(scrutinee)?, arms)
         }
@@ -1142,7 +1179,7 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
         Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if ident(p).is_some_and(|n| prog.const_fns.contains_key(n))) => {
             let Expr::Path(None, p) = &**f else { unreachable!() };
             let (ps, body) = &prog.const_fns[ident(p).unwrap()];
-            let tail = inline_const_fn(ps, body, args)?;
+            let tail = inline_const_fn(prog, ps, body, args)?;
             eval_float(prog, &tail, depth + 1)?
         }
         Expr::Cast(x, _) => match eval_float(prog, x, depth + 1) {
@@ -1401,7 +1438,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                 let args = args.iter().map(|arg| put(prog, arg, env)).collect::<R<Vec<_>>>()?;
                 let args = static_const_args(prog, name, &args, 0)?;
                 let (parameters, body) = &prog.const_fns[name];
-                let value = put(prog, &inline_const_fn(parameters, body, &args)?, &[])?;
+                let value = put(prog, &inline_const_fn(prog, parameters, body, &args)?, &[])?;
                 let value = match &value {
                     Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if variant_named(p, "Some")) => {
                         let [value] = args.as_slice() else { return Err("invalid Some in array constant".into()) };
@@ -1439,7 +1476,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             }
             let resolve = |expr: &Expr| -> R<Expr> {
                 if let Some(binding) = &binding {
-                    put(prog, &subst(expr, std::slice::from_ref(binding))?, env)
+                    put(prog, &subst(prog, expr, std::slice::from_ref(binding))?, env)
                 } else {
                     put(prog, expr, env)
                 }
