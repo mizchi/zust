@@ -2963,6 +2963,22 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((rv, rt)), &args, None, expected, SP);
             }
+            // An array method taking `self` is also a candidate after
+            // dereferencing &array. Lower the dereference so the usual move
+            // check still rejects consuming a borrowed non-Copy array.
+            if let Ty::Ref(_, array @ Ty::Array(..)) = ft
+                && !prim_own && !Program::std_inherent(*array, method)
+                && let Some(id) = self.prog.prim_method(*array, method)
+                && let sig = &self.prog.sigs[id as usize]
+                && sig.has_self
+                && let Some(&receiver @ Ty::Array(..)) = sig.params.first()
+                && self.prog.match_ty_exact(receiver, *array, &mut vec![None; sig.generics.len()])
+            {
+                let value = Expr::Unary("*".into(), Box::new(paren(recv.clone())), msp);
+                let call = Expr::MethodCall(Box::new(paren(value)), method.to_string(), gargs.clone(), margs.clone(), msp);
+                let call = self.keep_expr(call);
+                return self.expr(call, expected);
+            }
         }
         // (`(*p).m()` with p: `&dyn Tr` / `*const dyn Tr`: the vtable call on the fat pointer itself)
         if let Expr::Unary(op, inner, sp) = strip_paren(recv) {
