@@ -1885,7 +1885,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
                 // or as Formatter's path, `fmt::Formatter::align(f)`)
                 let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member() {
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
                     continue;
                 }
                 // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
