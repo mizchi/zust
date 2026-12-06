@@ -846,11 +846,20 @@ impl Solver<'_> {
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
                 let (name, tr) = crate::ast_types::split_trait_assoc(name);
-                let def = prog.assocs.iter().find(|a| {
+                let Some(def) = prog.assocs.iter().find(|a| {
                     a.name == name
                         && tr.is_none_or(|tr| a.trait_name.is_empty() || a.trait_name == tr)
                         && matches!(a.self_ty, Ty::Struct(sid) if prog.base_of(sid) == b)
-                })?;
+                }) else {
+                    // The prelude's blanket IntoIterator for Iterator has no
+                    // associated type definition specific to this ADT.
+                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") && self.known_in_full(v, 0) {
+                        let receiver = self.resolve(v)?;
+                        let iter = self.prog.assoc_of(receiver, name)?;
+                        return Some(self.known(iter));
+                    }
+                    return None;
+                };
                 let Ty::Struct(ssid) = def.self_ty else { return None };
                 let sargs = prog.structs[ssid as usize].args.clone();
                 let vars = self.adt_vars_of(st, l);
