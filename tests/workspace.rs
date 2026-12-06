@@ -745,6 +745,44 @@ fn exported_macro_uses_defining_crate_with_a_renamed_dependency() {
 }
 
 #[test]
+fn generated_macro_exports_survive_workspace_cache_hits() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_generated_exports_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |name: &str, source: &str| std::fs::write(dir.join(name), source).unwrap();
+    put("provider.rs", r#"
+pub fn base() -> u32 { 40 }
+
+#[macro_export]
+macro_rules! add_base {
+    ($value:expr) => { $crate::base() + $value };
+}
+
+macro_rules! define_macro {
+    ($name:ident) => {
+        #[macro_export]
+        macro_rules! $name {
+            ($value:expr) => { $crate::add_base!($value) };
+        }
+    };
+}
+define_macro!(generated);
+"#);
+    put("ws.txt", "lib provider provider.rs\nbin app app.rs provider\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let out = dir.join("target");
+    let rustc_out = dir.join("rustc");
+    for value in [2, 3] {
+        put("app.rs", &format!("fn main() {{ println!(\"{{}}\", provider::generated!({value})); }}"));
+        let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+        session.build_workspace(&crates, &out).unwrap();
+        rustc_build(&crates, &rustc_out);
+        assert_eq!(run(&out.join("app"), &dir, 0), run(&rustc_out.join("app"), &dir, 0));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nested_standard_crate_reexports_resolve_across_crates() {
     let (got, want) = zustc_and_rustc(
         "nested_standard_crate_reexports",

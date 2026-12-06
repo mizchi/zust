@@ -1664,7 +1664,7 @@ fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
 fn transcribe_h(body: &[Pt], binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>) -> Result<(), String> {
     let mut lets = vec![];
     body_lets(body, &mut lets);
-    transcribe(body, &Binds::Root(binds), out, &lets, editions, true)
+    transcribe(body, &Binds::Root(binds), out, &lets, editions, true, false)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -1683,7 +1683,7 @@ impl<'a> Binds<'a> {
     }
 }
 
-fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool) -> Result<(), String> {
+fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
     let punct = |k: usize, c: char| matches!(body.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
     for (k, p) in body.iter().enumerate() {
         if let Some(editions) = editions.as_deref_mut() {
@@ -1747,6 +1747,9 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                 tt_text(t, out);
             }
             Pt::Group(d, inner) => {
+                // A generated macro resolves `$crate` when its own rules are expanded.
+                let preserve_crate = preserve_crate || k >= 3 && punct(k - 2, '!')
+                    && matches!(&body[k - 3], Pt::Tok(TokenTree::Ident(kw)) if kw == "macro_rules");
                 let (o, c) = match d {
                     Delimiter::Parenthesis => ("(", ")"),
                     Delimiter::Brace => ("{", "}"),
@@ -1785,22 +1788,22 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                         }
                     }
                     if parts.is_empty() {
-                        transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true)?;
+                        transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
                     } else {
                         let mut last = 0;
                         for (j, n) in &parts {
                             fixed.clear();
                             fixed.extend_from_slice(&inner[last..*j]);
-                            transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true)?;
+                            transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
                             out.push_str(&format!("{n}: {n}__mh "));
                             last = j + 1;
                         }
                         fixed.clear();
                         fixed.extend_from_slice(&inner[last..]);
-                        transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true)?;
+                        transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
                     }
                 } else {
-                    transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true)?;
+                    transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
                 }
                 if let Some(editions) = editions.as_deref_mut() {
                     editions.template_token(out.len());
@@ -1849,7 +1852,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                 // (`$crate::m::f` は `crate::m::f`: モジュールは平らにして最後のセグメントで引く)
                 None => {
                     if name == "crate" {
-                        out.push_str("crate");
+                        out.push_str(if preserve_crate { "$crate" } else { "crate" });
                     } else {
                         unbound(name, false);
                         out.push('$');
@@ -1868,7 +1871,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                         unbound(n, true);
                     }
                     out.push_str("$(");
-                    transcribe(inner, binds, out, lets, editions.as_deref_mut(), true)?;
+                    transcribe(inner, binds, out, lets, editions.as_deref_mut(), true, preserve_crate)?;
                     out.push_str(") ");
                     if let Some(s) = sep {
                         sep_text(s, out);
@@ -1900,7 +1903,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                             }
                         }
                     }
-                    transcribe(inner, &Binds::Layer(layer, binds), out, lets, editions.as_deref_mut(), mark_metavariable)?;
+                    transcribe(inner, &Binds::Layer(layer, binds), out, lets, editions.as_deref_mut(), mark_metavariable, preserve_crate)?;
                 }
             }
         }
@@ -2278,7 +2281,7 @@ pub fn recursion_limit(src: &str) -> usize {
 
 /// Expand the declarative macros as source text, retaining source-location builtins.
 pub fn expand(src: &str) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, None, &[], None, false, false, None).map(|(expanded, _)| expanded)
+    expand_with_alias_hint(src, None, &[], None, false, false, None, None).map(|(expanded, _)| expanded)
 }
 
 /// ソースの中の macro_rules! の定義のテキスト (`macro_rules! m { .. }` を改行で並べたもの)。
@@ -2510,6 +2513,7 @@ fn calls_only(body: &str) -> bool {
 fn collect_defs(
     text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>,
     crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool),
+    mut generated_exports: Option<&mut String>,
 ) -> Result<(), String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -2569,6 +2573,10 @@ fn collect_defs(
                 }
                 EXPORTED.with(|c| c.borrow_mut().push(name.clone()));
                 exported_here.push(name.clone());
+                if let Some(defs) = &mut generated_exports {
+                    defs.push_str(&text[toks[i].1..toks[ge].2]);
+                    defs.push('\n');
+                }
             }
             if let Some(f) = first.as_deref_mut() {
                 let exported = st != toks[i].1 && text[st..toks[i].1].contains("macro_export");
@@ -3256,7 +3264,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, cfg, pms, crate_module, false, true, None).map(|(expanded, _)| expanded)
+    expand_with_alias_hint(src, cfg, pms, crate_module, false, true, None, None).map(|(expanded, _)| expanded)
 }
 
 /// Expand a workspace crate and retain the origins of its emitted tokens.
@@ -3264,29 +3272,37 @@ pub fn expand_with_spans(
     src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<(Option<String>, MacroSpans), String> {
     let mut spans = MacroSpans::new(if cfg.edition == 0 { 2021 } else { cfg.edition });
-    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, Some(&mut spans))?;
+    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, Some(&mut spans), None)?;
     Ok((expanded, spans))
+}
+
+/// Expand a workspace crate and retain declarative macros that the expansion exports.
+pub fn expand_workspace(
+    src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
+    spans: Option<&mut MacroSpans>, exports: &mut String,
+) -> Result<Option<String>, String> {
+    expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, spans, Some(exports)).map(|(expanded, _)| expanded)
 }
 
 /// Preprocessing can skip alias lowering when the expansion found no candidate imports.
 pub(crate) fn expand_for_prep_with_spans(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
-    expand_with_alias_hint(src, cfg, &[], None, true, true, spans)
+    expand_with_alias_hint(src, cfg, &[], None, true, true, spans, None)
 }
 
 fn expand_with_alias_hint(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    resolve_columns: bool, spans: Option<&mut MacroSpans>,
+    resolve_columns: bool, spans: Option<&mut MacroSpans>, generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src) {
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
-        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans)
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports)
             .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
-        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans),
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports),
     };
     expanded.map_err(|error| macro_expansion_error(src, error))
 }
@@ -3342,7 +3358,7 @@ fn concat_argument_expansion(body: &str) -> bool {
 
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    resolve_columns: bool, out_spans: Option<&mut MacroSpans>,
+    resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module {
@@ -3385,7 +3401,7 @@ fn expand_joined(
         }
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
-    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
+    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), None)?;
     let exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -3433,7 +3449,7 @@ fn expand_joined(
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
+            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -3443,7 +3459,7 @@ fn expand_joined(
         }
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
-            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at))?;
+            collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?;
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -4131,7 +4147,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false))?;
+            collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false), None)?;
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];

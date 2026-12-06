@@ -2257,7 +2257,7 @@ impl Session {
                 }
             }
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
-            let defs: Vec<String> = (0..crates.len())
+            let mut defs: Vec<String> = (0..crates.len())
                 .map(|i| if need[i] { crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0) } else { String::new() })
                 .collect();
             for &i in &order {
@@ -2346,7 +2346,7 @@ impl Session {
                         }
                     }
                 }
-                // (with the same input as last time, read from out_dir/<name>.prep: `key\nlength of the expansion\nexpansion interface`)
+                // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 kh.add(&self.cid);
                 kh.add(&text);
@@ -2384,25 +2384,28 @@ impl Session {
                 if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
-                            if let Some((nl, body)) = rest.split_once('\n') {
-                                if let Ok(nl) = nl.parse::<usize>() {
-                                    if nl <= body.len() && body.is_char_boundary(nl) {
-                                        // (a cached proc macro's output: as when it expanded here, the hoisting looks
-                                        // for its marked lines)
-                                        if !pms.is_empty() && body.contains(crate::lexer::PM_MARK) {
-                                            crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        }
-                                        dep_v[i] = Some((body[nl..].to_string(), map.clone()));
-                                        own_v[i] = Some((body[..nl].to_string(), map));
-                                        continue;
-                                    }
+                            if let Some((own_len, rest)) = rest.split_once('\n')
+                                && let Some((exports_len, body)) = rest.split_once('\n')
+                                && let (Ok(own_len), Ok(exports_len)) = (own_len.parse::<usize>(), exports_len.parse::<usize>())
+                                && let Some(exports_start) = body.len().checked_sub(exports_len)
+                                && own_len <= exports_start && body.is_char_boundary(own_len) && body.is_char_boundary(exports_start)
+                            {
+                                // (a cached proc macro's output: as when it expanded here, the hoisting looks
+                                // for its marked lines)
+                                if !pms.is_empty() && body.contains(crate::lexer::PM_MARK) {
+                                    crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
+                                dep_v[i] = Some((body[own_len..exports_start].to_string(), map.clone()));
+                                own_v[i] = Some((body[..own_len].to_string(), map));
+                                defs[i].push_str(&body[exports_start..]);
+                                continue;
                             }
                         }
                     }
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
-                let mut spans = None;
+                let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
+                let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
                     && !crate::macros::may_use_pin_module(&text)
                 {
@@ -2420,14 +2423,7 @@ impl Session {
                     }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
-                    let expanded = if track_macro_spans {
-                        crate::macros::expand_with_spans(&full, &cfg, &pms, crate_module).map(|(expanded, origins)| {
-                            spans = Some(origins);
-                            expanded
-                        })
-                    } else {
-                        crate::macros::expand_with_crate_root(&full, Some(&cfg), &pms, crate_module)
-                    }.and_then(|expanded| {
+                    let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {
@@ -2475,8 +2471,9 @@ impl Session {
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
                 if cache_expansion {
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{exp}{stub}", exp.len()));
+                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
                 }
+                defs[i].push_str(&generated_exports);
                 let _ = need_dep[i];
                 dep_v[i] = Some((stub, stub_map));
                 own_v[i] = Some((exp, map));
