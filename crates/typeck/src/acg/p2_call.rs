@@ -6140,6 +6140,53 @@ impl Cx<'_> {
         }
     }
 
+    /// Infer an integer literal's type from an instantiated trait bound such as `B: SampleBorrow<u32>`.
+    #[cold]
+    fn int_literal_type_from_bounds(&self, sig: &FnSig, sol: &[Option<Ty>], param: u8) -> Option<Ty> {
+        use crate::traits::Ans;
+
+        let (_, bounds) = sig.generics.get(param as usize)?;
+        if !bounds.iter().any(|bound| bound.contains('<')) {
+            return None;
+        }
+        let mut inferred = sol.to_vec();
+        self.args_from_bounds(sig, &mut inferred);
+        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let inst: Vec<Ty> = inferred.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
+        let mut typed_bounds = Vec::new();
+        let mut has_parameter = false;
+        for bound in bounds.iter().filter(|bound| bound.contains('<')) {
+            let (tr, args) = crate::ast_summary::bound_args(bound)?;
+            if !self.prog.tdb.user.contains(&tr) {
+                return None;
+            }
+            for arg in &args {
+                let arg = self.prog.resolve_g(arg, &names).ok()?;
+                has_parameter |= self.prog.has_param(arg);
+                let arg = self.prog.partial_subst(arg, &inferred);
+                if self.prog.has_param(arg) || self.prog.names_placeholder(arg, 0) {
+                    return None;
+                }
+            }
+            typed_bounds.push(bound);
+        }
+        if !has_parameter {
+            return None;
+        }
+        let holds = |ty| {
+            typed_bounds.iter().all(|bound| self.prog.tdb.holds_in(self.prog, ty, bound, &names, &inst) == Ans::Yes)
+                && bounds.iter().filter(|b| !b.contains('<') && self.prog.traits.contains_key(b.as_str()))
+                    .all(|bound| self.prog.implements(ty, bound))
+        };
+        if holds(Ty::I32) {
+            return Some(Ty::I32);
+        }
+        let integer_types = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Usize, Ty::I8, Ty::I16, Ty::I64, Ty::Isize, Ty::U128, Ty::I128];
+        let mut candidates = integer_types.into_iter().filter(|&ty| holds(ty));
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    }
+
     /// A type parameter that only a where clause of the fn on another type names (`fn run<S>() where for<'a>
     /// SaveUser<'a>: StorageRequest<S>`), when nothing else gave it: the trait's arguments of the caller's where clause
     /// of that trait on that type, or else of the trait's one impl for it, as rustc selects the goal's only candidate,
@@ -7773,6 +7820,14 @@ impl Cx<'_> {
             // (an argument for a type parameter not known yet (`fn g<T>(x: T)`): no coercion site, so a `&mut` local
             // passed is moved, not reborrowed (E0382 when it is used after))
             let to_param = exp.is_none() && matches!(pt, Ty::Param(_));
+            if exp.is_none()
+                && let Ty::Param(param) = pt
+                && is_unsuffixed_int_lit(a)
+                && let Some(ty) = self.int_literal_type_from_bounds(&sig0, &sol, param)
+            {
+                exp = Some(ty);
+                sol[param as usize] = Some(ty);
+            }
             // (an integer literal for `T: Foo`: the one integer type that implements every bound, as rustc picks it)
             if exp.is_none() {
                 if let (Ty::Param(g), true) = (pt, is_int_lit(a)) {
