@@ -1635,7 +1635,7 @@ impl Inf<'_> {
         let n = b.stmts.len();
         for (i, st) in b.stmts.iter().enumerate() {
             match st {
-                Stmt::Let(pat, ann_ty, init, _, ..) => {
+                Stmt::Let(pat, ann_ty, init, otherwise, ..) => {
                     let ann_len = ann_ty.as_ref().filter(|t| {
                         matches!(t, PTy::Array(_, n) if crate::ast_types::infer_array_len(n))
                     }).map(|t| self.ty_var(t));
@@ -1702,6 +1702,10 @@ impl Inf<'_> {
                                 self.gen_vars.push((v, g));
                             }
                         }
+                    }
+                    // The else block sees the outer bindings and can constrain the function's return type.
+                    if let Some(otherwise) = otherwise {
+                        self.block(otherwise);
                     }
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
