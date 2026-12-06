@@ -7451,12 +7451,34 @@ impl Cx<'_> {
             if (n == 2 || n == 3) && p.segs[n - 1].name == "try_from" {
                 // (`Self::Value::try_from(x)` / `T::A::try_from(x)`: the integer type the associated type is here,
                 // serde's `int_to_int!` visitors)
-                let t = if n == 2 { Ty::from_suffix(&p.segs[0].name) } else { self.assoc_prefix_int(p) };
+                let t = if n == 2 && p.segs[0].name == "Self" && self.callee(func).is_none() {
+                    self.path_self_ty(p)
+                } else if n == 2 {
+                    Ty::from_suffix(&p.segs[0].name)
+                } else {
+                    self.assoc_prefix_int(p)
+                };
+                if t == Some(Ty::Char) && p.segs[0].name == "Self"
+                    && self.peek(x).is_some_and(|ty| matches!(ty, Ty::U8 | Ty::U32))
+                    && self.prog.index.contains_key("__exr_char_try_from")
+                {
+                    let e = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_char_try_from")), vec![x.clone()]));
+                    return self.expr(e, expected);
+                }
                 let own = |t: Ty| {
                     self.trait_candidate(&format!("{}::try_from", self.prog.tn(t)), "TryFrom").is_some()
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
+                    if n == 2 && p.segs[0].name == "Self"
+                        && self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
+                        && let Some(rt) = self.result_of(t, "Infallible")
+                    {
+                        let target = crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)));
+                        let cast = Expr::Cast(Box::new(x.clone()), Box::new(target));
+                        let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
+                        return self.expr(ok, Some(rt));
+                    }
                     if let Some(rt) = self.result_of(t, "TryFromIntError") {
                         let e = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
                         self.try_into_hint = Some(t);
