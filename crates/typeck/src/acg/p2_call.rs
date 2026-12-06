@@ -7017,7 +7017,8 @@ impl Cx<'_> {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
             sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)
-                && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at) && self.prog.impl_sized_args_fit(c, &sol)))
+                && self.prog.impl_sized_args_fit(c, &sol)
+                && (sig.impl_trait.is_some() || self.prog.arg_refs_agree(pt, at)))
         };
         // (impls of two traits of one name, `a::M` and `b::M` for u32: the one whose trait is in scope here)
         let base = |c: u32| self.prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
@@ -7126,7 +7127,8 @@ impl Cx<'_> {
                 // (one for the receiver's own type first: `&[T]`'s impl, not `&mut [T]`'s)
                 let exact = |c: u32| {
                     let sig = &self.prog.sigs[c as usize];
-                    sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
+                    let mut sol = vec![None; sig.generics.len()];
+                    sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut sol) && self.prog.impl_sized_args_fit(c, &sol))
                 };
                 // (and of the trait's impls with other arguments, `impl Tag<u8> for W` / `impl Tag<char> for W`, the one
                 // whose parameters take the arguments and whose bounds hold for them: `Tag::tag(&w, v)` with v's
