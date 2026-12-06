@@ -5960,6 +5960,12 @@ fn renames_std(src: &str) -> bool {
             {
                 return true;
             }
+            if (stmt.contains("IntoKeys") || stmt.contains("IntoValues"))
+                && words().any(|w| matches!(w, "hash_map" | "btree_map"))
+                && words().any(|w| matches!(w, "IntoKeys" | "IntoValues"))
+            {
+                return true;
+            }
             // (the brace-first form too, `use {std::rc::Weak};`: the pass reads the tree exactly)
             if stmt.contains("Iter") && (stmt.contains("btree_set") || stmt.contains("binary_heap"))
                 && words().any(|w| matches!(w, "btree_set" | "binary_heap")) && words().any(|w| w == "Iter")
@@ -6112,6 +6118,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
         (b"rc" | b"sync", b"Weak") => NS_TYPE,
         (b"btree_map", b"Keys" | b"Values") => NS_TYPE,
+        (b"hash_map" | b"btree_map", b"IntoKeys" | b"IntoValues") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"btree_set" | b"binary_heap", b"Iter") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,

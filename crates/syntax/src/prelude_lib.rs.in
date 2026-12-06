@@ -19088,6 +19088,12 @@ impl<K, V> HashMap<K, V> {
     pub fn into_iter(self) -> HmIntoIter<K, V> {
         HmIntoIter { m: self, i: 0 }
     }
+    pub fn into_keys(self) -> HmIntoKeys<K, V> {
+        HmIntoKeys { it: self.into_iter() }
+    }
+    pub fn into_values(self) -> HmIntoValues<K, V> {
+        HmIntoValues { it: self.into_iter() }
+    }
 }
 
 impl<K, V> Drop for HashMap<K, V> {
@@ -19358,6 +19364,52 @@ pub struct HmIntoIter<K, V> {
     m: HashMap<K, V>,
     i: usize,
 }
+
+pub struct HmIntoKeys<K, V> {
+    it: HmIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for HmIntoKeys<K, V> {
+    type Item = K;
+    fn next(&mut self) -> Option<K> {
+        match self.it.next() {
+            Some((key, _)) => Some(key),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.it.m.len, Some(self.it.m.len))
+    }
+}
+
+impl<K, V> ExactSizeIterator for HmIntoKeys<K, V> {
+    fn len(&self) -> usize { self.it.m.len }
+}
+
+impl<K, V> FusedIterator for HmIntoKeys<K, V> {}
+
+pub struct HmIntoValues<K, V> {
+    it: HmIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for HmIntoValues<K, V> {
+    type Item = V;
+    fn next(&mut self) -> Option<V> {
+        match self.it.next() {
+            Some((_, value)) => Some(value),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.it.m.len, Some(self.it.m.len))
+    }
+}
+
+impl<K, V> ExactSizeIterator for HmIntoValues<K, V> {
+    fn len(&self) -> usize { self.it.m.len }
+}
+
+impl<K, V> FusedIterator for HmIntoValues<K, V> {}
 
 impl<K, V> Iterator for HmIntoIter<K, V> {
     type Item = (K, V);

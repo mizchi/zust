@@ -2018,9 +2018,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__BtProjection", "Iterator", "next"]);
         }
     }
+    let hash_map = sc.has("hash_map");
     for (m, tys) in [
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
-        ("hash_map", &["HashMap"][..]),
         ("hash_set", &["HashSet", "HmSetIter", "SetIntoIter", "HashMap"][..]),
     ] {
         if sc.has(m) {
@@ -2049,6 +2049,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 need.insert(own);
             }
         }
+    }
+    if hash_map {
+        need.insert("HashMap");
+        for (std, own) in [("IntoKeys", "HmIntoKeys"), ("IntoValues", "HmIntoValues")] {
+            if need.contains(std) {
+                need.insert(own);
+            }
+        }
+    }
+    if need.contains("len") && ["HmIntoKeys", "HmIntoValues", "into_keys", "into_values"].iter().any(|n| need.contains(n))
+        && need.contains("HashMap")
+    {
+        need.insert("ExactSizeIterator");
     }
     if need.contains("partition_point") {
         need.insert("__exr_slice_partition_point");
