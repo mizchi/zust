@@ -5928,7 +5928,10 @@ impl Program {
                 let sd = &self.structs[sid as usize];
                 let prelude = self.struct_item.get(b as usize).is_some_and(|&i| i >= self.prelude_from);
                 if prelude {
-                    return sd.args.iter().all(|&a| self.auto_trait(a, sync, d + 1));
+                    // (an iterator that holds only its closure, its item type an argument for the inference alone: as
+                    // std's `RepeatWith<F>` / `FromFn<F>`, the closure decides)
+                    let skip = usize::from(matches!(name, "__IterRepeatWith" | "__IterFromFn"));
+                    return sd.args.iter().skip(skip).all(|&a| self.auto_trait(a, sync, d + 1));
                 }
                 // (a closure's capture held by reference is a raw pointer: the reference it stands for. Sync needs
                 // `T: Sync` (as `&T` and `&mut T`); Send needs `T: Send` of a `&mut T`, and of one that may be either
@@ -9570,11 +9573,47 @@ impl Program {
             return Some(s);
         }
         let bs = self.structs[sid as usize].placeholder.as_ref()?;
-        let (b, decl) = bs.iter().find_map(|b| {
+        let short_of = |b: &str| {
             let tr = b.split('<').next().unwrap_or(b).trim();
-            let short = tr.rsplit("::").next().unwrap_or(tr);
-            self.assoc_bounds.get(&(short.to_string(), name.to_string())).map(|d| (b, d))
-        })?;
+            tr.rsplit("::").next().unwrap_or(tr).to_string()
+        };
+        // (or a supertrait's, as the supertrait is written: `L: Item` with `trait Item: Link` and `Link`'s `type
+        // Handle`, so that `L::Handle` is one type wherever it is written, tokio's `ShardedList<L: ShardedListItem>`
+        // popping a `LinkedList<L>`'s `Option<L::Handle>`. Not where a supertrait on the way names it in its
+        // arguments (`trait Case2: Three<B: Copy>`): what those say of it is not kept here)
+        let sup = || {
+            let mut seen: Vec<String> = bs.iter().map(|b| short_of(b)).collect();
+            let mut todo = seen.clone();
+            let mut found = None;
+            // (every edge is looked at, also one to a trait already reached: `trait Both: Fixed + Plain` with `Fixed:
+            // Base<A = u32>` binds `A` whichever way `Base` is reached first)
+            while let Some(t) = todo.pop() {
+                for sup in self.trait_supers.get(&t).into_iter().flatten() {
+                    let short = short_of(sup);
+                    // (the supertrait as the trait writes it: trait_supers keeps the names alone)
+                    let written = [&self.trait_super_args, &self.trait_super_binds, &self.trait_lt_supers]
+                        .into_iter()
+                        .filter_map(|m| m.get(&t))
+                        .flat_map(|(_, ws)| ws.iter())
+                        .chain(std::iter::once(sup));
+                    for w in written.filter(|w| short_of(w) == short) {
+                        if w.contains('<') && w.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == name) {
+                            return None;
+                        }
+                    }
+                    if seen.contains(&short) {
+                        continue;
+                    }
+                    if found.is_none() {
+                        found = self.assoc_bounds.get(&(short.clone(), name.to_string())).map(|d| (sup, d));
+                    }
+                    seen.push(short.clone());
+                    todo.push(short);
+                }
+            }
+            found
+        };
+        let (b, decl) = bs.iter().find_map(|b| self.assoc_bounds.get(&(short_of(b), name.to_string())).map(|d| (b, d))).or_else(sup)?;
         // (a binding of it in the bound: its type is the bound's, not a placeholder)
         if b.split(|c: char| c == '<' || c == ',').any(|a| a.split('=').next().is_some_and(|x| x.trim() == name) && a.contains('=')) {
             return None;

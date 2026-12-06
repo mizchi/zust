@@ -6572,3 +6572,41 @@ fn main() {}
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0373")), "{errors:?}");
     assert!(errors.iter().any(|d| d.line == 15 && d.msg.contains("E0515")), "{errors:?}");
 }
+
+#[test]
+fn placeholder_projection_through_supertrait_is_one_type() {
+    // `L: Item` with `trait Item: Link`: `L::Handle` is `Link`'s, the same type the list's method gives, so the
+    // popped handle holds no borrow of the guard it came through (tokio's ShardedList::pop_back)
+    let src = r#"
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
+pub struct G<'a, T: ?Sized>(std::sync::MutexGuard<'a, T>);
+impl<'a, T: ?Sized> Deref for G<'a, T> { type Target = T; fn deref(&self) -> &T { &*self.0 } }
+impl<'a, T: ?Sized> DerefMut for G<'a, T> { fn deref_mut(&mut self) -> &mut T { &mut *self.0 } }
+pub unsafe trait Link { type Handle; type Target; unsafe fn from_raw(ptr: NonNull<Self::Target>) -> Self::Handle; }
+pub struct LinkedList<L: Link> { tail: Option<NonNull<L::Target>> }
+impl<L: Link> LinkedList<L> {
+    pub fn pop_back(&mut self) -> Option<L::Handle> { unsafe { let last = self.tail?; self.tail = None; Some(L::from_raw(last)) } }
+}
+pub unsafe trait Item: Link {}
+pub struct Sharded<L: Item> { list: std::sync::Mutex<LinkedList<L>> }
+impl<L: Item> Sharded<L> {
+    pub fn pop_back(&self) -> Option<L::Handle> { let mut lock = G(self.list.lock().unwrap()); let node = lock.pop_back(); node }
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn placeholder_projection_bound_on_one_supertrait_path_is_kept() {
+    // `Fixed: Base<A = u32>` binds `A` whichever way `Base` is reached first: `T::A` is a u32, copied, not moved
+    for both in ["Fixed + Plain", "Plain + Fixed"] {
+        let src = format!(
+            "pub trait Base {{ type A; }}\npub trait Plain: Base {{}}\npub trait Fixed: Base<A = u32> {{}}\npub trait Both: {both} {{}}\npub fn duplicate<T: Both>(x: T::A) -> (T::A, T::A) {{ (x, x) }}\nfn main() {{}}\n"
+        );
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&src);
+        assert!(errors.is_empty(), "{both}: {errors:?}");
+    }
+}

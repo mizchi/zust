@@ -1207,11 +1207,19 @@ impl Cx<'_> {
                         Some(GArg::Ty(t)) => self.parse_ty(t)?,
                         _ => return err(SP, "cast needs a type argument"),
                     },
-                    // (no turbofish: the type inference gave the call, `v128_load(data.cast())`)
-                    true => match self.peek(mc) {
-                        Some(Ty::Ptr(_, t)) if !self.prog.has_param(*t) => *t,
-                        _ => return err(SP, "`cast` needs a turbofish: `p.cast::<T>()`"),
-                    },
+                    // (no turbofish: the type inference gave the call, `v128_load(data.cast())`, or else the type the
+                    // call is expected to have, `Box::from_raw(p.cast())` returned as a `Box<[T; N]>`)
+                    true => {
+                        let to = |t: Option<Ty>| match t {
+                            Some(Ty::Ptr(_, t)) if !self.prog.has_param(*t) && !has_hole(self.prog, *t) => Some(*t),
+                            _ => None,
+                        };
+                        let exp = self.cast_expected.take();
+                        match to(self.peek(mc)).or_else(|| to(exp)) {
+                            Some(t) => t,
+                            None => return err(SP, "`cast` needs a turbofish: `p.cast::<T>()`"),
+                        }
+                    }
                 };
                 if self.prog.maybe_unsized(to) {
                     return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(to)));
