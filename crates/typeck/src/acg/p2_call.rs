@@ -8223,6 +8223,11 @@ impl Cx<'_> {
                 }
             }
             let (v, mut t) = r?;
+            if i == 0 && self.user_code && matches!(t, Ty::Ptr(..)) && v.is_some_and(|v| self.iconst_of(v) == Some(0))
+                && self.prog.names[id as usize] == "__core_ptr_replace"
+            {
+                return Err(self.at(span, "calling this function with a null pointer is undefined behavior".to_string()));
+            }
             self.closure_hint = None;
             self.closure_bound = None;
             self.closure_prelude = false;
