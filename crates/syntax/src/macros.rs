@@ -2951,9 +2951,13 @@ struct MacroAliases<'a> {
     root: usize,
     modules: Vec<(usize, usize)>,
     standard_named_modules: Vec<(&'a str, usize, usize, usize)>,
-    module_paths: HashMap<(usize, &'a str), usize>,
-    module_exports: HashMap<usize, HashMap<String, &'a str>>,
-    module_imports: HashMap<String, Vec<ModuleImport>>,
+    module_macros: Option<Box<ModuleMacros<'a>>>,
+}
+
+struct ModuleMacros<'a> {
+    paths: HashMap<(usize, &'a str), usize>,
+    exports: HashMap<usize, HashMap<String, &'a str>>,
+    imports: HashMap<String, Vec<ModuleImport>>,
 }
 
 struct ModuleImport {
@@ -3123,20 +3127,20 @@ impl<'a> MacroAliases<'a> {
             k += 1;
         }
         if let MacroSources::Exported(exported) = sources {
-            aliases.resolve_exported(exported, &exported_imports, &module_paths, &module_parents);
-            aliases.module_paths = module_paths;
+            aliases.resolve_exported(exported, &exported_imports, module_paths, &module_parents);
         }
         aliases
     }
 
     fn resolve_exported(
         &mut self, exported: &'a [String], imports: &[ExportedMacroImport],
-        modules: &HashMap<(usize, &'a str), usize>, parents: &HashMap<usize, usize>,
+        modules: HashMap<(usize, &'a str), usize>, parents: &HashMap<usize, usize>,
     ) {
         let root = self.root;
         // Each pass resolves imports against the previous pass's module exports.
         // Named imports shadow a glob, and different glob targets are ambiguous.
         let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
+        let mut module_imports: HashMap<String, Vec<ModuleImport>> = HashMap::default();
         for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut bindings = Vec::new();
@@ -3168,7 +3172,7 @@ impl<'a> MacroAliases<'a> {
                     continue;
                 };
                 if pass == 0 && !glob && let Some(&target) = modules.get(&(from, name)) {
-                    self.module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
+                    module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
                         start: import.start, end: import.end, owner: import.module, target,
                     });
                 }
@@ -3198,7 +3202,9 @@ impl<'a> MacroAliases<'a> {
                 (m, es.into_iter().filter_map(|(alias, (t, _))| t.map(|t| (alias, t))).collect())
             }).collect();
             if next == prior {
-                self.module_exports = prior;
+                if !prior.is_empty() {
+                    self.module_macros = Some(Box::new(ModuleMacros { paths: modules, exports: prior, imports: module_imports }));
+                }
                 for (alias, target, import, glob) in &bindings {
                     if bindings.iter().any(|(n, t, item, g)| n == alias && item.start == import.start
                         && (*glob && !g || glob == g && t != target))
@@ -3216,8 +3222,7 @@ impl<'a> MacroAliases<'a> {
         }
     }
 
-    fn exported_module_call(&self, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
-        if self.module_exports.is_empty() { return None; }
+    fn exported_module_call(&self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
         let colons = |index| index >= 2 && token(index - 2) == ":" && token(index - 1) == ":";
         if !colons(call) { return None; }
         let mut start = call;
@@ -3242,7 +3247,7 @@ impl<'a> MacroAliases<'a> {
                 }
             }
             name => {
-                if let Some(import) = self.module_imports.get(name).into_iter().flatten()
+                if let Some(import) = macros.imports.get(name).into_iter().flatten()
                     .filter(|entry| entry.owner == current && entry.start <= call && call < entry.end)
                     .max_by_key(|entry| entry.start)
                 {
@@ -3251,8 +3256,8 @@ impl<'a> MacroAliases<'a> {
                 }
             }
         }
-        let module = parts.try_fold(owner, |owner, part| self.module_paths.get(&(owner, part)).copied())?;
-        self.module_exports.get(&module)?.get(token(call)).copied()
+        let module = parts.try_fold(owner, |owner, part| macros.paths.get(&(owner, part)).copied())?;
+        macros.exports.get(&module)?.get(token(call)).copied()
     }
 
     fn binding(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&MacroImport<'a>> {
@@ -3591,8 +3596,8 @@ fn expand_joined(
             let name = text.get(ident_start..ident_end).unwrap_or("");
             let bare_stringify = name == "stringify" && !colons(i);
             let key = if bare_stringify { origins.stringify_name(ident_start) } else { name };
-            let module_target = aliases.exported_module_call(i, tk_str);
-            let mut rules = module_target.and_then(|target| macros.get(target)).or_else(|| macros.get(key)).or_else(|| {
+            let module_target = aliases.module_macros.as_deref().and_then(|paths| aliases.exported_module_call(paths, i, tk_str));
+            let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
                 }
