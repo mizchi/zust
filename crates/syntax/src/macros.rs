@@ -3615,7 +3615,7 @@ fn expand_joined(
             let bare_stringify = name == "stringify" && !colons(i);
             let key = if bare_stringify {
                 origins.builtin_name("stringify", ident_start)
-            } else if name == "file" && origins.track_file && !colons(i) {
+            } else if origins.track_file && name == "file" && !colons(i) {
                 origins.builtin_name("file", ident_start)
             } else {
                 name
@@ -3714,33 +3714,14 @@ fn expand_joined(
                 }
                 _ => None,
             };
-            if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none() {
-                let imported = std_aliases.standard_call(i, tk_str).and_then(|(start, root, target)| {
-                    (target == "file" && matches!(root, "std" | "core") && rules.is_none()).then_some(start)
-                });
-                let explicit = if name != "file" {
-                    None
-                } else if !colons(i) && rules.is_none() {
-                    Some(i)
-                } else if i >= 3 && colons(i) && matches!(tk(i - 3), b"std" | b"core")
-                    && !(colons(i - 3) && i >= 6 && toks[i - 6].0 == 0 && path_seg(tk(i - 6)) && !label(i - 6))
-                {
-                    Some(if colons(i - 3) { i - 5 } else { i - 3 })
-                } else {
-                    None
-                };
-                if let Some(start) = imported.or(explicit) {
-                    let original = origins.source_offset(toks[start].1);
-                    if let Some(prefix) = src.get(..original) {
-                        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
-                        let index = source_files.partition_point(|(first, _)| *first <= line);
-                        if let Some((_, filename)) = index.checked_sub(1).and_then(|index| source_files.get(index)) {
-                            reps.push((toks[start].1, toks[i + 3].2, format!("{filename:?}"), Vec::new(), None));
-                            i += 4;
-                            continue;
-                        }
-                    }
-                }
+            if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
+                && let Some((start, filename)) = file_macro_expansion(
+                    src, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
+                )
+            {
+                reps.push((start, toks[i + 3].2, filename, Vec::new(), None));
+                i += 4;
+                continue;
             }
             if rules.is_none() && pm_bang.is_none() {
                 // A built-in column emitted by the macro template uses the
@@ -4052,11 +4033,55 @@ fn expand_joined(
     Err(too_deep(src, deep, depth_limit))
 }
 
+/// Resolve a built-in file macro and map its expansion to the original invocation's file.
+#[cold]
+fn file_macro_expansion<'a>(
+    source: &str,
+    files: &[(u32, String)],
+    origins: &ExpansionOrigins,
+    aliases: &MacroAliases<'a>,
+    text: &'a [u8],
+    tokens: &[(u8, usize, usize)],
+    call: usize,
+    no_rules: bool,
+) -> Option<(usize, String)> {
+    let bytes = |i: usize| &text[tokens[i].1..tokens[i].2];
+    let name = |i: usize| tokens.get(i).map_or("", |&(_, start, end)| {
+        std::str::from_utf8(&text[start..end]).unwrap_or("")
+    });
+    let colons = |i: usize| i >= 2 && bytes(i - 1) == b":" && bytes(i - 2) == b":";
+    let is_named_qualifier = |i: usize| {
+        tokens[i].0 == 0 && path_seg(bytes(i))
+            && (tokens[i].1 == 0 || text[tokens[i].1 - 1] != b'\'')
+    };
+    let alias = no_rules.then(|| aliases.standard_call(call, name)).flatten()
+        .filter(|&(_, root, target)| target == "file" && matches!(root, "std" | "core"));
+    let start = if let Some((start, _, _)) = alias {
+        start
+    } else if bytes(call) != b"file" {
+        return None;
+    } else if !colons(call) && no_rules {
+        call
+    } else if call >= 3 && colons(call) && matches!(bytes(call - 3), b"std" | b"core")
+        && !(colons(call - 3) && call >= 6 && is_named_qualifier(call - 6))
+    {
+        if colons(call - 3) { call - 5 } else { call - 3 }
+    } else {
+        return None;
+    };
+    let offset = tokens[start].1;
+    let prefix = source.get(..origins.source_offset(offset))?;
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
+    let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
+    let (_, filename) = &files[index];
+    Some((offset, format!("{filename:?}")))
+}
+
 /// Replacements in the order applied. An offset in generated text maps to the beginning of the
 /// call for diagnostics, while a generated macro definition can retain its own edition.
 #[derive(Default)]
 struct ExpansionOrigins {
-    // (edit count when collected, definition start, lexical scope end, unique macro name)
+    // (edit count when collected, definition start, lexical scope end, built-in name, renamed binding)
     builtin_bindings: Vec<(usize, usize, usize, &'static str, String)>,
     track_file: bool,
     edits: Vec<(usize, usize, usize)>,
@@ -4097,7 +4122,8 @@ impl ExpansionOrigins {
     }
 
     fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
-        self.builtin_bindings.iter().any(|(_, _, _, name, _)| text.contains(name)) || macros.keys().any(|name| text.contains(name.as_str()))
+        (!self.builtin_bindings.is_empty() && (text.contains("stringify") || self.track_file && text.contains("file")))
+            || macros.keys().any(|name| text.contains(name.as_str()))
     }
 
     fn record(&mut self, start: usize, old_len: usize, new_len: usize) {
@@ -4787,10 +4813,13 @@ pub fn lower_std_macro_aliases_with_spans(
 }
 
 /// Check for a direct `file!` call or an import that gives it another name.
+#[inline]
 pub fn may_use_file_macro(src: &str) -> bool {
-    if !src.contains("file") {
-        return false;
-    }
+    src.contains("file") && contains_file_macro_token(src)
+}
+
+#[cold]
+fn contains_file_macro_token(src: &str) -> bool {
     src.match_indices("file").any(|(at, name)| {
         if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
