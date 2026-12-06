@@ -808,7 +808,14 @@ impl Inf<'_> {
             return v;
         }
         match id {
-            Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
+            Some(id) if !self.prog.const_index.contains_key(&p.segs.last().unwrap().name)
+                && {
+                    let signature = &self.prog.sigs[id as usize];
+                    !signature.is_generic()
+                        || self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                            && signature.params.iter().chain([&signature.ret]).all(|&ty| !self.prog.has_param(ty))
+                } =>
+            {
                 let s = &self.prog.sigs[id as usize];
                 let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
                 self.known(Ty::Fn(f))
@@ -2483,8 +2490,8 @@ impl Inf<'_> {
                                 let u = self.known(Ty::U8);
                                 self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
                             }
-                            // (not `u32::default` as a value, a fn: below)
-                            Some(t) if segs.len() == 2 && !(segs[1] == "default" && p.segs[1].args.is_empty()) => self.known(t),
+                            // A primitive's function paths fall through to function-item inference.
+                            Some(t) if segs.len() == 2 && crate::program::prim_assoc_const(t, segs[1]).is_some() => self.known(t),
                             // (`f32::consts::PI`: the float)
                             None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
                                 self.known(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 })
@@ -2509,7 +2516,7 @@ impl Inf<'_> {
                             // (a type's associated const of a type of its own, `StateID::ZERO` (regex-automata): that
                             // type, where its declaration names no parameter; a key of the program's Index impls is then
                             // not a usize)
-                            None if self.assoc_const_ty(&segs).is_some() => {
+                            _ if self.assoc_const_ty(&segs).is_some() => {
                                 let t = self.assoc_const_ty(&segs).unwrap();
                                 self.known(t)
                             }
