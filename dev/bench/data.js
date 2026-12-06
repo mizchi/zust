@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796510998746,
+  "lastUpdate": 1796578040214,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -129902,6 +129902,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 40.503,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f36e59b87590a5a1e5cd61de9e6ad10e70af168a",
+          "message": "Type `for` over `&map` by the map's own iter again (fixes the Benchmark workflow) (#1124)\n\n* Type `for` over `&map` by the map's own iter again\n\nSince #930, a `for` over `&coll` whose collection has no\n`IntoIterator for &Coll` (the std HashMap / BTreeMap of the prelude) falls\nback to `iter` / `iter_mut`, but applied them to the reference instead of\nthe collection. Their `self` type did not unify with `&HashMap<K, V>`, so\nthe loop's item was left unknown, and literals assigned from its bindings\ndefaulted to i32: `best = (0, 0); for (&k, &c) in &m { best = (k, c) }`\nfailed with \"expected `i32`, found `u64`\".\n\nThat broke bench/rt/hashmap.rs, and with it every Benchmark workflow run on\nmain since #930.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* CI: check that the benchmark programs build\n\nbench/ci_bench.py builds bench/rt/*.rs only on main, in the Benchmark\nworkflow, so #930 broke it there without any pull request failing. A step\nof the CI job now builds them on every pull request.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T17:12:28Z",
+          "tree_id": "a55ceb4758c4645932aa424b2ff1ea6e3065ee42",
+          "url": "https://github.com/mizchi/zust/commit/f36e59b87590a5a1e5cd61de9e6ad10e70af168a"
+        },
+        "date": 1796578038540,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 168.934,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.992,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 24.759,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 73.762,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 28.035,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.558,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.473,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 801.607,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 748.892,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.945,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 89.461,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 338.726,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 60.633,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.558,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 624.975,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3957.619,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.571,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 108.388,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 46.956,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.301,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.02,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 230.645,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 74.827,
             "unit": "ms"
           }
         ]
