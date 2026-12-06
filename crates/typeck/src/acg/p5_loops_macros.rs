@@ -3539,6 +3539,18 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
+        // A bare type qualification names the same inherent constant as the primitive path.
+        if let (Some(owner), [member]) = (q.as_deref(), p.segs.as_slice())
+            && let Some(t) = written_float(owner)
+        {
+            if let Some(x) = Self::float_inherent_const(t, &member.name) {
+                let v = if t == Ty::F32 { self.b.ins().f32const(x as f32) } else { self.b.ins().f64const(x) };
+                return Ok((Some(v), t));
+            }
+            if let Some(value) = self.float_int_const(t, &member.name) {
+                return Ok(value);
+            }
+        }
         // `f64::MAX` / `f64::consts::PI` / `std::f64::consts::E` and so on
         let fl = segs.iter().position(|s| s == "f64" || s == "f32");
         if let Some(i) = fl {
@@ -3809,11 +3821,17 @@ impl Cx<'_> {
         if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
             if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
                 if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
-                    if crate::program::prim_assoc_const(t, &s1.name).is_some() {
+                    if crate::program::prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
                         return None;
                     }
                 }
             }
+        }
+        if let (Some(owner), [member]) = (qself.as_deref(), p.segs.as_slice())
+            && let Some(t) = written_float(owner)
+            && (Self::float_inherent_const(t, &member.name).is_some() || crate::program::prim_assoc_const(t, &member.name).is_some())
+        {
+            return None;
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
         if qself.is_none() && p.segs.len() >= 2 {
@@ -4191,4 +4209,9 @@ impl Cx<'_> {
         self.data_syms.extend(syms.into_iter().map(|(off, t)| (k, off, t)));
         Ok(k)
     }
+}
+
+fn written_float(owner: &crate::parse::Ty) -> Option<Ty> {
+    let crate::parse::Ty::Path(None, path) = owner else { return None };
+    Ty::prim(ident_of(path)?).filter(|t| t.is_float())
 }
