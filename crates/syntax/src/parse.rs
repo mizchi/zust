@@ -2288,19 +2288,6 @@ impl Parser<'_> {
                     }
                 }
             }
-            // (`impl Future<Output = T>`: futures run at once (see `async`), so the type is T)
-            let out = bs.iter().find_map(|b| match b {
-                Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.name == "Future" || s.name == "IntoFuture") => {
-                    p.segs.last().unwrap().args.iter().find_map(|a| match a {
-                        GArg::Bind(n, t) if n == "Output" => Some(t.clone()),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            });
-            if let Some(t) = out {
-                return Ok(t);
-            }
             return Ok(Ty::Impl(bs));
         }
         if self.is_ident("dyn") {
@@ -2333,8 +2320,8 @@ impl Parser<'_> {
                     return Err(self.err("associated type bounds are not allowed in `dyn` types"));
                 }
             }
-            // (`dyn Future<Output = T>` (+ Send ..): futures run at once, so behind `Box` / `Pin<Box<..>>` the type is T;
-            // a marker type until the Box or Pin around it)
+            // (`dyn Future<Output = T>` (+ Send ..): behind `Box` / `Pin<Box<..>>` the type is `__AsyncFut<T>`, a
+            // future of T behind a pointer already; a marker type until the Box or Pin around it)
             let out = bs.iter().find_map(|b| match b {
                 Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.name == "Future") => p.segs.last().unwrap().args.iter().find_map(|a| match a {
                     GArg::Bind(n, t) if n == "Output" => Some(t.clone()),
@@ -3199,13 +3186,41 @@ impl Parser<'_> {
 
     fn closure(&mut self) -> R<Expr> {
         // (an async closure's body may `.await`; a plain closure's may not, even inside an async block)
+        let async_at = self.pos();
         let is_async = self.eat_ident("async");
         let saved = std::mem::replace(&mut self.in_async, is_async);
         let saved_c = std::mem::replace(&mut self.in_const, false);
         let r = self.closure_inner();
         self.in_async = saved;
         self.in_const = saved_c;
-        r
+        // (`async |x| body`: a closure whose call is a future of its body, `|x| __exr_async(move || body)`)
+        match r {
+            Ok(Expr::Closure(mv, ps, ret, body, start)) if is_async => {
+                let b = match *body {
+                    Expr::Block(None, false, b) => b,
+                    e => Block { stmts: vec![Stmt::Expr(e, false)], spos: Spos::default() },
+                };
+                // (the inner closure at the `async`, a position of its own. Only an `async move` closure's future
+                //  moves what the closure captures; a plain one's uses the captured variables themselves (`n += 1`
+                //  in it changes the caller's `n`), so its future is not `move` and takes the call's arguments as its
+                //  own: `|a, b| __exr_async_args((a, b), |(a, b)| body)`)
+                let (ps, inner) = if mv || ps.is_empty() {
+                    (ps, async_expr(mv, b, async_at))
+                } else {
+                    let arg = |i: usize| format!("__exr_a{i}");
+                    let tuple_ty = ps.iter().map(|(_, t)| t.clone()).collect::<Option<Vec<Ty>>>().map(Ty::Tuple);
+                    let args = Expr::Tuple((0..ps.len()).map(|i| Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: arg(i), args: vec![], fn_args: None, text: String::new() }], pos: async_at })).collect());
+                    let outer = ps.iter().enumerate().map(|(i, (_, t))| (Pat::Ident(false, false, arg(i), None), t.clone())).collect();
+                    let pats = Pat::Tuple(ps.into_iter().map(|(p, _)| p).collect());
+                    let f = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "__exr_async_args".into(), args: vec![], fn_args: None, text: String::new() }], pos: async_at });
+                    let c = Expr::Closure(false, vec![(pats, tuple_ty)], None, Box::new(Expr::Block(None, false, b)), async_at);
+                    (outer, Expr::Call(Box::new(f), vec![args, c]))
+                };
+                let ret = ret.map(|t| Box::new(async_fut_ty(*t, start)));
+                Ok(Expr::Closure(mv, ps, ret, Box::new(inner), start))
+            }
+            r => r,
+        }
     }
 
     /// Keep the first validation error, at token `at` (see `deferred`)
@@ -3310,8 +3325,8 @@ impl Parser<'_> {
             self.i += 1;
             return Ok(Expr::Block(None, false, self.block()?));
         }
-        // `async { .. }` / `async move { .. }`: run at once (no executor: `.await` is the value itself), as a
-        // closure called on the spot so that `return` / `?` leave the block
+        // `async { .. }` / `async move { .. }`: a future of the block (`__exr_async(|| { .. })`, its body kept until
+        // the first poll, a closure so that `return` / `?` leave the block)
         if t.kind == TokKind::Ident && t.text == "async" && (self.peek_is(1, "{") || (self.peek_ident(1, "move") && self.peek_is(2, "{"))) {
             let start = self.pos();
             self.i += 1;
@@ -3320,8 +3335,7 @@ impl Parser<'_> {
             let b = self.block();
             self.in_async = saved;
             let b = b?;
-            let c = Expr::Closure(mv, Vec::new(), None, Box::new(Expr::Block(None, false, b)), start);
-            return Ok(Expr::Call(Box::new(Expr::Paren(Box::new(c))), Vec::new()));
+            return Ok(async_expr(mv, b, start));
         }
         match t.kind {
             TokKind::Lit => {
@@ -4318,6 +4332,15 @@ impl Parser<'_> {
         self.expect_close(")")?;
         let ret_at = self.i;
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
+        // (`-> impl Future<Output = T>` (+ Send ..): the future an `async fn` gives, `__AsyncFut<T>`, so that a trait's
+        // `async fn` and an impl's desugared one agree; acg coerces another future to it, see async_fut_ty)
+        let ret = match ret {
+            Some(Ty::Impl(bs)) => match future_output_bound(&bs) {
+                Some(t) => Some(async_fut_ty(t, self.pos())),
+                None => Some(Ty::Impl(bs)),
+            },
+            r => r,
+        };
         if !self.fragment && (ret.as_ref().is_some_and(ty_has_infer) || recv_ty.as_ref().is_some_and(ty_has_infer)) {
             return Err(self.err_plain(PLACEHOLDER_FN));
         }
@@ -4363,6 +4386,9 @@ impl Parser<'_> {
             }
         }
         self.where_clause(&mut g)?;
+        // (an `async fn`'s result is a future of what it returns (`__AsyncFut<T>`, its body kept until polled: see
+        //  async_body))
+        let ret = if quals.iter().any(|q| q == "async") { Some(async_fut_ty(ret.unwrap_or(Ty::Tuple(vec![])), self.pos())) } else { ret };
         Ok((FnSig { name, generics: g, recv, recv_ty, params, ret, quals }, bodyless_pattern))
     }
 
@@ -4467,7 +4493,7 @@ impl Parser<'_> {
         match kw {
             "fn" => {
                 self.i += 1;
-                let (sig, bodyless_pattern) = self.fn_sig(quals, trait_member)?;
+                let (mut sig, bodyless_pattern) = self.fn_sig(quals, trait_member)?;
                 if self.eat_punct(";") {
                     if let Some((at, simple_pattern)) = bodyless_pattern {
                         let kind = if simple_pattern { "functions" } else { "methods" };
@@ -4484,12 +4510,49 @@ impl Parser<'_> {
                     }
                 }
                 let st = self.i;
-                let saved = std::mem::replace(&mut self.in_async, sig.quals.iter().any(|q| q == "async"));
+                let body_pos = self.pos();
+                let is_async = sig.quals.iter().any(|q| q == "async");
+                let saved = std::mem::replace(&mut self.in_async, is_async);
                 let saved_c = std::mem::replace(&mut self.in_const, false);
                 let b = self.block();
                 self.in_async = saved;
                 self.in_const = saved_c;
                 let b = b?;
+                let b = if is_async {
+                    // (the parameters move into the future, even those the body does not use, and drop with it in
+                    //  rustc's order, the last first and `self` last: the closure captures them in the order of
+                    //  `let _ = (&b, &a, &self);` and drops them so. A `_` / pattern one is kept whole under a name of
+                    //  its own and bound by the body, `let (x, _) = __exr_p1;`, so `async fn f(_: Guard)` keeps the
+                    //  guard. At no position, see async_fn_inner)
+                    let path = |n: &str| Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.into(), args: vec![], fn_args: None, text: String::new() }], pos: Pos::default() });
+                    let mut keep = Vec::new();
+                    let mut lets = Vec::new();
+                    for (i, (p, _)) in sig.params.iter_mut().enumerate() {
+                        match p {
+                            Pat::Ident(false, _, n, None) => keep.push(n.clone()),
+                            _ => {
+                                let n = format!("__exr_p{i}");
+                                let pat = std::mem::replace(p, Pat::Ident(false, binds_ref_mut(p), n.clone(), None));
+                                if !matches!(pat, Pat::Wild) {
+                                    lets.push(Stmt::Let(pat, None, Some(path(&n)), None, Pos::default()));
+                                }
+                                keep.push(n);
+                            }
+                        }
+                    }
+                    keep.reverse();
+                    if sig.recv.is_some() {
+                        keep.push("self".into());
+                    }
+                    let mut pre = Vec::new();
+                    if !keep.is_empty() {
+                        pre.push(Stmt::Let(Pat::Wild, None, Some(Expr::Tuple(keep.iter().map(|n| Expr::Ref(false, Box::new(path(n)))).collect())), None, Pos::default()));
+                    }
+                    pre.extend(lets);
+                    async_body(b, body_pos, pre)
+                } else {
+                    b
+                };
                 // (a `const fn`'s body text: constants may call it)
                 if sig.quals.iter().any(|q| q == "const") {
                     self.init_text = self.tokens_text(st, self.i);
@@ -5220,7 +5283,10 @@ impl Counts {
         }
     }
     fn block(&mut self, b: &Block) {
-        for s in &b.stmts {
+        self.stmts(&b.stmts);
+    }
+    fn stmts(&mut self, ss: &[Stmt]) {
+        for s in ss {
             match s {
                 Stmt::Let(_, _, init, els, ..) => {
                     self.lets += 1;
@@ -5266,6 +5332,15 @@ impl Counts {
                 self.binaries += 1;
                 self.expr(l);
                 self.expr(r);
+            }
+            // (an `async fn` / block's own `__exr_async(|| body)` (async_expr): the body as written)
+            Expr::Call(f, a) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "__exr_async") && matches!(a.as_slice(), [Expr::Closure(..)]) => {
+                if let [Expr::Closure(_, _, _, b, _)] = a.as_slice() {
+                    match &**b {
+                        Expr::Block(None, false, blk) => self.stmts(async_fn_inner(blk)),
+                        b => self.expr(b),
+                    }
+                }
             }
             Expr::Call(f, a) => {
                 self.calls += 1;
@@ -5467,4 +5542,69 @@ fn field_name(n: String) -> String {
         s = t;
     }
     if s.len() == n.len() { n } else { s.to_string() }
+}
+
+/// `__AsyncFut<t>`: the future an `async fn` / block / closure gives (prelude), of output t
+pub(crate) fn async_fut_ty(t: Ty, pos: Pos) -> Ty {
+    Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "__AsyncFut".into(), args: vec![GArg::Ty(t)], fn_args: None, text: String::new() }], pos })
+}
+
+/// `__exr_async(move? || { b })`: an async block's future, its body kept until the first poll
+pub(crate) fn async_expr(mv: bool, b: Block, start: Pos) -> Expr {
+    let f = Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: "__exr_async".into(), args: vec![], fn_args: None, text: String::new() }], pos: start });
+    let c = Expr::Closure(mv, Vec::new(), None, Box::new(Expr::Block(None, false, b)), start);
+    Expr::Call(Box::new(f), vec![c])
+}
+
+/// An `async fn`'s body as its result: `{ __exr_async(move || { pre; body }) }` (the parameters move into the future;
+/// the closure at the body's `{`, a position no other closure has). `pre` keeps the parameters (`let _ = (&b, &a);`),
+/// so they drop with the future in rustc's order even where the body does not use them; the body's own statements
+/// follow, not a block of them (a mismatch of its tail is the tail's). See async_fn_inner
+pub(crate) fn async_body(mut b: Block, at: Pos, pre: Vec<Stmt>) -> Block {
+    if !pre.is_empty() {
+        let mut stmts = pre;
+        stmts.append(&mut b.stmts);
+        b.stmts = stmts;
+    }
+    Block { stmts: vec![Stmt::Expr(async_expr(true, b, at), false)], spos: Spos::default() }
+}
+
+/// Whether a pattern binds by `ref mut` (its value must be in a `mut` place)
+fn binds_ref_mut(p: &Pat) -> bool {
+    match p {
+        Pat::Ident(true, true, _, _) => true,
+        Pat::Ident(_, _, _, Some(i)) | Pat::Ref(_, i) => binds_ref_mut(i),
+        Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Or(ps, _) | Pat::Slice(ps) => ps.iter().any(binds_ref_mut),
+        Pat::Struct(_, fs, _) => fs.iter().any(|(_, p)| binds_ref_mut(p)),
+        _ => false,
+    }
+}
+
+/// The statements as written of an `async fn`'s `__exr_async(|| ..)` closure body (async_body): without the leading
+/// `let _ = (&b, &a, &self);` / `let (x, _) = __exr_p1;` that keep and bind its parameters
+pub fn async_fn_inner(b: &Block) -> &[Stmt] {
+    let hidden = |e: &Expr, name: &dyn Fn(&str) -> bool| matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.pos.line == 0 && name(&p.segs[0].name));
+    let pre = b
+        .stmts
+        .iter()
+        .take_while(|s| match s {
+            Stmt::Let(Pat::Wild, None, Some(Expr::Tuple(refs)), None, at) => {
+                at.line == 0 && !refs.is_empty() && refs.iter().all(|r| matches!(r, Expr::Ref(false, e) if hidden(e, &|_| true)))
+            }
+            Stmt::Let(_, None, Some(e), None, at) => at.line == 0 && hidden(e, &|n| n.starts_with("__exr_p")),
+            _ => false,
+        })
+        .count();
+    &b.stmts[pre..]
+}
+
+/// The `Output = T` of a `Future` / `IntoFuture` bound among an `impl` type's bounds
+fn future_output_bound(bs: &[Bound]) -> Option<Ty> {
+    bs.iter().find_map(|b| match b {
+        Bound::Trait(_, p) if p.segs.last().is_some_and(|s| s.name == "Future") => p.segs.last().unwrap().args.iter().find_map(|a| match a {
+            GArg::Bind(n, t) if n == "Output" => Some(t.clone()),
+            _ => None,
+        }),
+        _ => None,
+    })
 }

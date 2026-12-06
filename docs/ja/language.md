@@ -294,8 +294,14 @@ prelude は、ユーザのコードの識別子から辿れるアイテムだけ
 
 ## 未対応
 
-- async: `async fn` / `async {}` / `.await` は受け付けるが、ただのコードとしてコンパイルする。`async fn` は呼ばれた時に本体を実行してその値を返す（future ではない）。そのため一度も poll されない future も実行され、async ブロックに対する `pin!` / `Future::poll` は動かない
-  - 手書きの `impl Future` とその `poll` 関数はただのコードなので動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>`、`Box::pin` したもの）への `.await` は、no-op waker でその場で ready になるまで poll し（`Pending` のたびにスレッドを譲る）、値は impl の `Output` になる。まだ動かないもの: async fn の値を poll するプログラム自身の executor（`fn block_on<F: Future>(f: F)` での `block_on(run())`）。ここではその値は future ではないため
+- async は、最初の poll で本体を最後まで実行する future になる。`async fn` / `async {}` / `async |x| ..` は future（prelude の `__AsyncFut<T>`。本体をクロージャとして Box に持つ）を返し、poll されるまで何も実行しない。そのため一度も poll されない future は実行されず、プログラム自身の executor が動く（`fn block_on<F: Future>(f: F)` での `block_on(run())`、`Box::pin(fut)`、`Future::poll`）。最初の poll で本体を最後まで実行して `Ready` を返す。中の `.await` は、no-op waker でその場で ready になるまで poll する（`Pending` のたびにスレッドを譲る）。まだ動かないもの: `.await` での中断（状態機械を作らない）。そのため `select!` / `join!` 系の組み合わせは future を順番に実行し、別の future を待ち続けるものは戻らない
+  - `Pin<Box<dyn Future<Output = T>>>`（と `Box<dyn Future<..>>`）は同じ `__AsyncFut<T>` になる。それが求められる所の `Pin<Box<F>>` は、最初の poll で F を poll するものに変わる。その他の `dyn Future`（`NonNull<dyn Future>`、`&mut dyn Future`）と `pin!` は未対応
+  - `-> impl Future<Output = T>` も `__AsyncFut<T>` になる（trait の `async fn` と impl の `fn .. -> impl Future` が一致する）。そこで返す手書きの future は最初の poll で poll される
+  - future は捕捉したものを借用するが、その型はライフタイムを持たない。`async fn` の future は参照引数の借用を保つ（それらの借用を返す fn と同じ）が、借用元より長生きする async ブロックの future は借用チェックで検出しない。また同じ出力の future はすべて同じ型なので、別々の async ブロックを一つの `F` として渡しても通る
+  - future は捕捉するものによらずすべて `Send` / `Sync` になる（`__AsyncFut` は捕捉を消去する）。そのため `Rc` を持つ async ブロックを `F: Send` に渡しても通る
+  - `async fn` の引数は、使われなくても future に move され、本体の後に rustc と同じく後ろから順に drop される。一度も poll されずに drop される future でも後ろから順に drop される（rustc は前から順）
+  - `async fn` の本体はクロージャになるため、シグネチャを見る本体内の検査は行わない: 返す値のライフタイム省略や `'a` の不一致、fn より長く `self` を借用するクロージャ、`unreachable_code`
+  - 手書きの `impl Future` とその `poll` 関数はただのコードとして動く: `std::task::ready!`、`Poll::map` / `map_ok` / `map_err`、`Poll::from`、`Poll<Result<T, E>>` / `Poll<Option<Result<T, E>>>` を返す関数の中での `Result` の `?`。そうした型（またはその `&mut` / `Pin<&mut>` / `Pin<Box<..>>`）への `.await` は、その場で ready になるまで poll し、値は impl の `Output` になる
 - `Box<[T]>`、`Box::into_raw` などの Box の関数（`new` 以外）
 - `String + &str` / `Vec` のスライスメソッドの一部（prelude に書いたもの以外。`&v` を `&[T]` にすれば組み込みのスライスメソッドは使える）
 - イテレータの制限：`DoubleEndedIterator` / `ExactSizeIterator` の trait（`rev` は next_back を持つ prelude の型だけ）、`collect` は Vec / String / HashMap / HashSet / BTreeMap / `Option<Vec<T>>` / `Result<Vec<T>, E>` など prelude にあるもの

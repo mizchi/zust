@@ -1195,6 +1195,20 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
     }
 
+    /// An inherent `into` whose receiver matches the method probe before conversions.
+    fn inherent_into_on(&self, r: Ty) -> bool {
+        match r {
+            Ty::Struct(sid) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
+                self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
+            }),
+            // Only a method taking this reference at this probe step precedes the blanket Into for it.
+            Ty::Ref(m, Ty::Struct(sid)) => self.prog.self_method_of(*sid, "into").is_some_and(|id| {
+                self.self_fits(id, Ty::Struct(*sid)) && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(rm, _)) if *rm == m)
+            }),
+            _ => false,
+        }
+    }
+
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
@@ -1469,6 +1483,25 @@ impl Cx<'_> {
                 }
             }
             return self.expr(ne, expected);
+        }
+        // The blanket `Into` on the receiver can use `From<Receiver>` for an array.
+        // Probe it before looking for methods of the receiver's `Deref` target.
+        if method == "into" && margs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
+            && let Some(target @ Ty::Array(..)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(source) = self.peek(recv)
+        {
+            if !self.inherent_into_on(source) {
+                let selected = self.trait_candidate_where("__array::from", "From", |id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    let mut solved = vec![None; sig.generics.len()];
+                    sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                        && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
+                });
+                if let Some(id) = selected {
+                    return self.call_fn(id, None, &[recv], None, Some(target), SP);
+                }
+            }
         }
         // (`impl Deref<Target = [T; N]>` (or a slice, str) with no method m of its own: `t.m()` is `t.deref().m()`,
         // decided before anything is evaluated, so the user's deref runs once; only for the structs Program found such a
@@ -2371,16 +2404,7 @@ impl Cx<'_> {
         // `x.into()`: 期待型の `T::from(x)` (String は String::from、整数は広げるキャスト)
         if method == "into" && margs.is_empty() {
             let rt = self.peek(recv);
-            let recv_own = match rt {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
-                    self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
-                }),
-                // Only a method taking this reference at this probe step precedes the blanket Into for it.
-                Some(Ty::Ref(m, Ty::Struct(sid))) => self.prog.self_method_of(*sid, "into").is_some_and(|id| {
-                    self.self_fits(id, Ty::Struct(*sid)) && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(rm, _)) if *rm == m)
-                }),
-                _ => false,
-            };
+            let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
             // (into its own type, std's `impl<T> From<T> for T`: the value itself. `true.into()` as the `bool` a
             // `T: Into<u64>` fn returns stays a bool, which the bound below must not make a u64)
@@ -2392,7 +2416,7 @@ impl Cx<'_> {
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
-                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_)) => Some(t),
+                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_) | Ty::Array(..)) => Some(t),
                 (_, Some(r)) => self.into_bound_target(recv, r).or(target),
                 _ => target,
             };
@@ -3455,7 +3479,12 @@ impl Cx<'_> {
                     if recv_temp.is_none() && (!self.bk_ty(p0t).0 || super::p6_match_drop::holds_mut_ref(self.prog, p0t, 0)) {
                         self.bk_acc(recv, borrowck::Acc::Move);
                     }
-                    return self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    let apart = self.recv_apart_begin(id, p0t, recv_mark, false);
+                    let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    if let Some(t0) = apart {
+                        self.bk_call_temps_end(t0);
+                    }
+                    return r;
                 }
             }
         }
@@ -3731,20 +3760,10 @@ impl Cx<'_> {
         let call_pos = if defer_unsafe { msp.start } else { SP };
         // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
         // the call, not in the result)
-        let apart_t0 = self.bk.call_temps.len();
-        let apart = self.bk_on()
-            && !via_deref
-            && !matches!(recv_ty, Ty::Ref(..))
-            && self.bk.frames.len() == recv_mark.0
-            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
-            && self.recv_apart(id, recv_ty);
-        if apart {
-            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
-            self.bk_call_temp_all(&srcs);
-        }
+        let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref);
         let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
-        if apart {
-            self.bk_call_temps_end(apart_t0);
+        if let Some(t0) = apart {
+            self.bk_call_temps_end(t0);
         }
         self.peek_ret = peek0;
         // (the prelude's AsRef / AsMut / Borrow / BorrowMut are declared by name only, `fn as_ref(&self) -> &Self`: of a
@@ -5325,6 +5344,7 @@ impl Cx<'_> {
             }
         }
         // 受け手: 値ならそのまま、&self ならメモリに置いてそのアドレス
+        let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |f| f.len()));
         let (v, vt) = self.expr(recv, lit_int.then_some(t))?;
         let mut v = v.unwrap();
         let mut vt = vt;
@@ -5347,8 +5367,53 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
+        let apart = if recv_is_ref { None } else { self.recv_apart_begin(id, recv_ty, recv_mark, false) };
         let args: Vec<&Expr> = margs.iter().collect();
-        self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some)
+        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, SP).map(Some);
+        if let Some(t0) = apart {
+            self.bk_call_temps_end(t0);
+        }
+        r
+    }
+
+    /// A receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until the
+    /// call (bk_call_temps_end of the result), not in the result
+    fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool) -> Option<usize> {
+        let apart_t0 = self.bk.call_temps.len();
+        let kind = if self.bk_on()
+            && !via_deref
+            && !matches!(recv_ty, Ty::Ref(..))
+            && self.bk.frames.len() == recv_mark.0
+            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+        {
+            self.recv_apart(id, recv_ty)
+        } else {
+            None
+        };
+        let kind = kind?;
+        let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+        self.bk_call_temp_all(&srcs);
+        // (a pinned reference's loans are held until the call; what the borrowed place itself borrows, of the types the
+        //  result shares with it, flows on: `Pin::new_unchecked(&mut fut).poll(cx)`'s `Ready(v)`, v of `F::Output`,
+        //  outlives `fut`)
+        if !kind {
+            let mut keep: Vec<borrowck::Src> = vec![];
+            for s in &srcs {
+                let l = match *s {
+                    borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
+                    borrowck::Src::Local(l) => l,
+                };
+                // (not a temporary of the pin itself, which holds the loan: `unsafe { Pin::new_unchecked(&mut t) }`)
+                let pin_temp = self.bk.locals.get(l as usize).is_some_and(|x| x.name.starts_with('<') && (matches!(x.ty, Ty::Ref(..)) || x.ty == recv_ty));
+                if !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.refs) && !keep.iter().any(|k| matches!(k, borrowck::Src::Local(m) if *m == l)) {
+                    keep.push(borrowck::Src::Local(l));
+                }
+            }
+            if let Some(f) = self.bk.frames.last_mut() {
+                f.extend(keep);
+            }
+        }
+        Some(apart_t0)
     }
 
     /// 型引数を解いて、呼ぶべき関数 (インスタンス / trait 実装) とそのシグネチャを決める
@@ -10097,47 +10162,60 @@ impl Cx<'_> {
     /// its type names is one of the result's (or outlives one of them), and every type parameter both name is
     /// given a type here (recv_ty) that holds no reference. What the receiver holds then cannot reach the result
     /// (anyhow's `Mut::extend<'b>(self) -> Mut<'b, T>`, whose result is of a lifetime of its own)
-    pub(crate) fn recv_apart(&mut self, id: u32, recv_ty: Ty) -> bool {
+    /// Some(true): nothing the receiver holds reaches the result; Some(false): a `self: Pin<&mut Self>` whose loans
+    /// do not, though what the pinned place holds may (of a type parameter the result shares with it)
+    pub(crate) fn recv_apart(&mut self, id: u32, recv_ty: Ty) -> Option<bool> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
         if !sig.has_self || matches!(sig.params.first(), Some(Ty::Ref(..)) | None) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
-            return false;
+            return None;
         }
-        let Some(rs) = sig.regions.as_deref() else { return false };
-        let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return false };
-        if rs.slots.len() != sig.params.len() + 1 {
-            return false;
-        }
-        // (only regions written by name or 'static: an elided or unknown one follows other rules)
-        let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
-        if !named(p0) || !named(ret) {
-            return false;
-        }
-        let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &(a, b) in &rs.outlives {
-                if a < crate::types::R_STATIC && reach.contains(&b) && !reach.contains(&a) {
-                    reach.push(a);
-                    changed = true;
+        let pinned = matches!(sig.params[0], Ty::Struct(p) if prog.structs[prog.base_of(p) as usize].name == "Pin"
+            && prog.struct_item.get(prog.base_of(p) as usize).is_some_and(|&i| i >= prog.prelude_from)
+            && matches!(prog.structs[p as usize].args.first(), Some(Ty::Ref(..))));
+        if let Some(rs) = sig.regions.as_deref() {
+            let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return None };
+            if rs.slots.len() != sig.params.len() + 1 {
+                return None;
+            }
+            // (only regions written by name or 'static: an elided or unknown one follows other rules; but an elided one
+            //  of `self: Pin<&mut Self>` reaches no result that names no elided region)
+            let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
+            if !(named(p0) || pinned) || !named(ret) {
+                return None;
+            }
+            let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(a, b) in &rs.outlives {
+                    if a < crate::types::R_STATIC && reach.contains(&b) && !reach.contains(&a) {
+                        reach.push(a);
+                        changed = true;
+                    }
                 }
             }
-        }
-        if p0.iter().any(|c| reach.contains(c)) {
-            return false;
+            if p0.iter().any(|c| reach.contains(c)) {
+                return None;
+            }
+        } else if !(pinned && sig.ret_from >> 63 & 1 == 1 && sig.ret_from & 1 == 0) {
+            // (no lifetime written: of a pinned self, the elision's own answer (ret_from) that the result borrows none of it)
+            return None;
         }
         let (pt, rt) = (sig.params[0], sig.ret);
         let n = sig.generics.len().min(64);
         let shared: Vec<u8> = (0..n as u8).filter(|&k| names_param(prog, pt, k, 0) && names_param(prog, rt, k, 0)).collect();
         if shared.is_empty() {
-            return true;
+            return Some(true);
         }
         let mut sol = vec![None; n];
         if !prog.match_ty(pt, recv_ty, &mut sol) {
-            return false;
+            return pinned.then_some(false);
         }
-        shared.iter().all(|&k| sol.get(k as usize).copied().flatten().is_some_and(|t| !prog.has_param(t) && !self.bk_ty(t).1))
+        if shared.iter().all(|&k| sol.get(k as usize).copied().flatten().is_some_and(|t| !prog.has_param(t) && !self.bk_ty(t).1)) {
+            return Some(true);
+        }
+        pinned.then_some(false)
     }
 }
 

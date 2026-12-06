@@ -4926,13 +4926,6 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 self.prog.struct_by_p(&PPath::of(p), self.self_sid).map(Ty::Struct)
             }
-            // (`Box::pin(fut)`: the value itself, as the code generator takes it (call_path))
-            Expr::Call(f, a)
-                if a.len() == 1 && !self.prog.struct_index.contains_key("Box")
-                    && matches!(&**f, Expr::Path(None, p) if matches!(&p.segs[..], [b, n] if b.name == "Box" && n.name == "pin")) =>
-            {
-                self.peek(&a[0])
-            }
             Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2) => {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
