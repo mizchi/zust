@@ -419,19 +419,18 @@ fn chunk_range(src: &str, from: usize, to: usize, init: Levels) -> (Vec<(usize, 
         let (kind, a, b) = toks[k];
         let lvl = levels[levels.len() - 1];
         if at_b && prev_ok && pd == 0 && depth == lvl.0 && k > 0 {
-            // (If only whitespace lies from the line start to this token, the line start is a boundary. The line is
-            // followed forward from the last token asked about: a line of many items, as a macro's expansion makes
-            // one, is read once, not back from each of them)
-            let read = line.0;
-            for (i, &c) in s[read..a].iter().enumerate() {
-                if c == b'\n' {
-                    line.1 = read + i + 1;
-                    line.2 = false;
-                } else if c != b' ' && c != b'\t' && c != b'\r' {
-                    line.2 = true;
+            // (If only whitespace lies from the line start to this token, the line start is a boundary. Read back
+            // from the token to its line's start, but not past the last token asked about: what lies before it on
+            // the line is known. A line of many items, as a macro's expansion makes one, is read once, not back from
+            // each of them)
+            let (read, mut i, mut nonblank) = (line.0, a, false);
+            while i > read && s[i - 1] != b'\n' {
+                if s[i - 1] != b' ' && s[i - 1] != b'\t' && s[i - 1] != b'\r' {
+                    nonblank = true;
                 }
+                i -= 1;
             }
-            line.0 = a;
+            line = if i > read { (a, i, nonblank) } else { (a, line.1, line.2 || nonblank) };
             let (ls, blank) = (line.1, !line.2);
             if blank && ls > out[out.len() - 1].0 {
                 out.push((ls, lvl.1, levels.clone()));

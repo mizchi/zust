@@ -870,8 +870,10 @@ mod tests {
             let s = text.as_bytes();
             let toks = tokenize(s);
             let table = angle_scopes(&toks, s);
+            let cell = AngleScopes::default();
             for k in 0..toks.len() {
                 assert_eq!(table[k], in_angle_scope(&toks, s, k), "token {k} of {:?}", &text[..text.len().min(200)]);
+                assert_eq!(assoc_binding_key_in(&toks, s, k, &cell), assoc_binding_key(&toks, s, k), "token {k}");
             }
         }
     }
@@ -3479,10 +3481,31 @@ fn assoc_binding_key(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
     assoc_binding_key_shape(toks, s, k) && in_angle_scope(toks, s, k)
 }
 
-/// `assoc_binding_key` with the scopes of every token made once (`angle_scopes`), for a pass that asks it of many
-/// tokens of one text: the backward scan of `in_angle_scope` is linear in the distance to the enclosing bracket.
-fn assoc_binding_key_in(toks: &[(u8, usize, usize)], s: &[u8], k: usize, scopes: &[bool]) -> bool {
-    assoc_binding_key_shape(toks, s, k) && scopes[k]
+/// `assoc_binding_key` for a pass that asks it of many tokens of one text. The backward scan of `in_angle_scope` is
+/// linear in the distance to the enclosing bracket: once the scans have read as many tokens as the text has, the
+/// scopes of every token are made (`angle_scopes`) and answer from then on. A text whose scans stay short pays for no
+/// table, and one whose scans run long pays for at most twice its length.
+#[derive(Default)]
+struct AngleScopes {
+    table: std::cell::OnceCell<Vec<bool>>,
+    read: std::cell::Cell<usize>,
+}
+
+fn assoc_binding_key_in(toks: &[(u8, usize, usize)], s: &[u8], k: usize, scopes: &AngleScopes) -> bool {
+    if !assoc_binding_key_shape(toks, s, k) {
+        return false;
+    }
+    if let Some(t) = scopes.table.get() {
+        return t[k];
+    }
+    let left = toks.len().saturating_sub(scopes.read.get());
+    match in_angle_scope_within(toks, s, k, left) {
+        Some((answer, read)) => {
+            scopes.read.set(scopes.read.get() + read);
+            answer
+        }
+        None => scopes.table.get_or_init(|| angle_scopes(toks, s))[k],
+    }
 }
 
 /// A one-character punctuation token's byte.
@@ -3520,19 +3543,27 @@ fn assoc_binding_key_shape(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> b
 /// value argument list or struct literal does not start a binding. Brackets of any kind close one another, and a `>`
 /// after `-` closes nothing.
 fn in_angle_scope(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
+    in_angle_scope_within(toks, s, k, usize::MAX).is_some_and(|(answer, _)| answer)
+}
+
+/// `in_angle_scope`, reading back at most `limit` tokens: the answer and how many it read, or None past them.
+fn in_angle_scope_within(toks: &[(u8, usize, usize)], s: &[u8], k: usize, limit: usize) -> Option<(bool, usize)> {
     let sym = |i: usize| sym_at(toks, s, i);
     let mut depth = 0;
     for i in (0..k).rev() {
+        if k - i > limit {
+            return None;
+        }
         match sym(i) {
-            Some(b'<') if depth == 0 => return true,
-            Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return false,
+            Some(b'<') if depth == 0 => return Some((true, k - i)),
+            Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return Some((false, k - i)),
             Some(b'>') if i == 0 || sym(i - 1) != Some(b'-') => depth += 1,
             Some(b')' | b']' | b'}') => depth += 1,
             Some(b'<' | b'(' | b'[' | b'{') => depth -= 1,
             _ => {}
         }
     }
-    false
+    (k <= limit).then_some((false, k))
 }
 
 /// `in_angle_scope` of every token, in one pass forward: a stack of the open brackets, each with whether a `;` came
@@ -6412,9 +6443,8 @@ fn rename_module_collisions_pass(
     };
     let mut toks = tokenize(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
-    // (`assoc_binding_key` of the tokens below, from the scopes of all of them, made at the first question)
-    let angle_scopes_cell = std::cell::OnceCell::new();
-    let angle_scopes_of = || -> &[bool] { angle_scopes_cell.get_or_init(|| angle_scopes(&toks, s)) };
+    // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
+    let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
@@ -8137,7 +8167,7 @@ fn rename_module_collisions_pass(
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
         // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
         // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
-        let binding = assoc_binding_key_in(&toks, s, k, angle_scopes_of());
+        let binding = assoc_binding_key_in(&toks, s, k, &angle_scopes_cell);
         if prev_dot || prev_path || assoc_def || method_def || binding {
             k += 1;
             continue;
