@@ -5173,55 +5173,53 @@ impl Cx<'_> {
                 return Ok(Some(r));
             }
         }
-        // A Vec receiver can call a method of `&[T]` through its dereference and a shared borrow.
         if let Ty::Struct(vs) = self.strip_refs(t)
             && self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec"
-            && gargs.is_empty()
-            && self.prog.method(vs, method).is_none()
         {
-            let name = format!("__slice::__ref_{method}");
-            if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
-                // The slice call resolves overloaded methods using the concrete receiver type.
-                let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
-                return self.expr(&c, expected).map(Some);
-            }
-            let slice_ty = Ty::Slice(&Ty::Unit);
-            if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
-                && let Some(&id) = self.prog.index.get(&name)
-                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
-                && self.vec_fields(vs).is_some()
-            {
-                let mut place = recv.clone();
-                let mut source = t;
-                while let Ty::Ref(_, inner) = source {
-                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
-                    source = *inner;
+            // A Vec can borrow its slice to call a method on `&[T]`.
+            if gargs.is_empty() && self.prog.method(vs, method).is_none() {
+                let name = format!("__slice::__ref_{method}");
+                if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
+                    // The slice call resolves overloaded methods using the concrete receiver type.
+                    let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
+                    return self.expr(&c, expected).map(Some);
                 }
-                let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
-                let mut args = vec![slice];
-                args.extend(margs.iter().cloned());
-                let c = Expr::Call(Box::new(with_targs(&name, gargs, msp.at)), args);
-                return self.expr(&c, expected).map(Some);
+                let slice_ty = Ty::Slice(&Ty::Unit);
+                if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
+                    && let Some(&id) = self.prog.index.get(&name)
+                    && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
+                    && self.vec_fields(vs).is_some()
+                {
+                    let mut place = recv.clone();
+                    let mut source = t;
+                    while let Ty::Ref(_, inner) = source {
+                        place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                        source = *inner;
+                    }
+                    let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
+                    let mut args = vec![slice];
+                    args.extend(margs.iter().cloned());
+                    let c = Expr::Call(Box::new(with_targs(&name, gargs, msp.at)), args);
+                    return self.expr(&c, expected).map(Some);
+                }
             }
-        }
-        // A trait's method on [T] is available after dereferencing Vec<T>.
-        if let Ty::Struct(vs) = self.strip_refs(t)
-            && let Some((_, _, element)) = self.vec_fields(vs)
-            && self.prog.self_method(vs, method).is_none()
-            && self.prog.impl_default_method(vs, method).is_none()
-            && !self.prog.blanket_method(method).is_some_and(|id| {
-                let sig = &self.prog.sigs[id as usize];
-                sig.trait_of.as_deref().or(sig.impl_trait.as_deref())
-                    .is_some_and(|trait_name| self.prog.blanket_bounds.get(trait_name).is_none_or(|bounds| {
-                        blanket_impls_hold(self.prog, Ty::Struct(vs), bounds, &mut vec![], &mut vec![])
-                    }))
-            })
-        {
-            let slice = Ty::Slice(intern(element));
-            if !Program::std_inherent(slice, method)
-                && let Some(id) = self.prog.prim_self_method(slice, method)
+            // Methods defined on [T] can also borrow the slice mutably.
+            if !self.prog.slice_impls.is_empty()
+                && let Some((_, _, element)) = self.vec_fields(vs)
+                && !Program::std_inherent(Ty::Slice(intern(element)), method)
+                && let Some(id) = self.prog.prim_self_method(Ty::Slice(intern(element)), method)
                 && let Some(Ty::Ref(mutable, _)) = self.prog.sigs[id as usize].params.first().copied()
+                && self.prog.self_method(vs, method).is_none()
+                && self.prog.impl_default_method(vs, method).is_none()
+                && !self.prog.blanket_method(method).is_some_and(|id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.trait_of.as_deref().or(sig.impl_trait.as_deref())
+                        .is_some_and(|trait_name| self.prog.blanket_bounds.get(trait_name).is_none_or(|bounds| {
+                            blanket_impls_hold(self.prog, Ty::Struct(vs), bounds, &mut vec![], &mut vec![])
+                        }))
+                })
             {
+                let slice = Ty::Slice(intern(element));
                 let place = Expr::Index(Box::new(paren(recv.clone())), Box::new(full_range()), *msp);
                 let receiver = Expr::Ref(mutable, Box::new(place));
                 let call = self.keep_expr(Expr::MethodCall(Box::new(receiver), method.clone(), gargs.clone(), margs.clone(), *msp));
