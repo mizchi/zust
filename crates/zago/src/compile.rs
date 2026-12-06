@@ -243,6 +243,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     }
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
+    bs.time = o.time;
     let mut bs_out: BTreeMap<Node, build_script::Output> = BTreeMap::new();
     // (a check: a build script that fails is the error of its package's crates (below))
     let mut bs_err: BTreeMap<Node, String> = BTreeMap::new();

@@ -199,6 +199,17 @@ On the same project as above, with the store filled by another project: zustc's 
 place of 1.9 s, as serde_core, serde and thiserror come from the store. With kache in front of rustc as well, the
 whole build takes 2.5–2.9 s in place of 8.9 s.
 
+Then, in the same pull request:
+
+- zago runs rustc through `RUSTC_WRAPPER` (and `RUSTC_WORKSPACE_WRAPPER` for members), as cargo does, so kache or
+  sccache needs no `RUSTC` trick.
+- rustc's host libraries are built side by side: each wave of those whose dependencies are built, up to the jobs.
+- They are in the store too, for registry packages, keyed by the hash they are named by. rustc is given
+  `--remap-path-prefix=<target dir>=/zago-target`, which makes the library the same file in every target
+  directory (a test checks the bytes), so a library from the store fits the dependents built here. With the store
+  alone, no kache, the same project builds cold in 2.8–3.1 s in place of 8.3–9.1 s, when another project filled the
+  store. Of what is left, about 2 s is the build scripts (built and run in each project) before zustc's 1.2 s.
+
 Known limits:
 
 - The project's own crates and path packages are not shared (question 1 (b)).

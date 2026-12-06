@@ -235,6 +235,11 @@ fn host_library_names_do_not_depend_on_the_target_directory() {
     }
     assert_eq!(seen[0].len(), 2, "{:?}", seen[0]);
     assert_eq!(seen[0], seen[1]);
+    // (and the same files: the path of the OUT_DIR file hldep includes is the target directory's, remapped)
+    for n in &seen[0] {
+        let f = |t: &str| std::fs::read(sc.0.join(t).join("zust/debug/build/deps").join(n)).unwrap();
+        assert!(f("t1") == f("t2"), "{n} differs");
+    }
     let mut calls: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
     calls.sort();
     assert_eq!(calls, ["--crate-name hldep", "--crate-name hlpm"]);
@@ -258,12 +263,17 @@ fn registry_crates_come_from_the_store_in_another_project() {
         assert!(ok, "zago run ({p}): {err}");
         let from_store: Vec<&str> = err.lines().filter(|l| l.ends_with("from the store")).filter_map(|l| l.split_whitespace().next()).collect();
         assert_eq!(from_store, if p == "a" { vec![] } else { vec!["thiserror"] }, "{p}:\n{err}");
+        // (and rustc's host libraries: the proc macro and its dependencies)
+        let mut host: Vec<&str> = err.lines().filter(|l| l.ends_with("from the store (rustc)")).filter_map(|l| l.split_whitespace().next()).collect();
+        host.sort();
+        assert_eq!(host, if p == "a" { vec![] } else { vec!["proc_macro2", "quote", "syn", "thiserror_impl", "unicode_ident"] }, "{p}:\n{err}");
         outs.push(out);
     }
     assert_eq!(outs[0], outs[1]);
     let (ok, out, err) = run(Command::new(ZAGO).args(["store", "stats"]).env("ZUST_STORE", &store));
     assert!(ok, "{err}");
-    assert!(out.contains(": 1 entries"), "{out}");
+    // (thiserror's object, and rustc's five host libraries)
+    assert!(out.contains(": 6 entries"), "{out}");
 }
 
 /// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`

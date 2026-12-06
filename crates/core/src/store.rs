@@ -54,6 +54,15 @@ pub fn parse_size(s: &str) -> Option<u64> {
     n.trim().parse::<u64>().ok()?.checked_mul(k)
 }
 
+/// A key of the store from its parts (32 hex digits)
+pub fn key_of(parts: &[&str]) -> String {
+    let mut h = KeyHasher::new();
+    for p in parts {
+        h.add(*p);
+    }
+    format!("{:032x}", h.finish())
+}
+
 fn hash_hex(b: &[u8]) -> String {
     let mut h = KeyHasher::new();
     h.add(b);
@@ -105,30 +114,59 @@ impl Store {
         self.entry(key).join("sums").is_file()
     }
 
-    /// Writes the entry's files as `out_dir/<name>.<ext>`. False when there is none, or a file of it does not match
-    /// its hash (the entry is then removed); nothing is written then
+    /// Writes the entry's files as `out_dir/<name>.<ext>` (`o`, and `prep` if it has one). False when there is
+    /// none, or a file of it does not match its hash (the entry is then removed); nothing is written then
     pub fn restore(&self, key: &str, out_dir: &Path, name: &str) -> bool {
+        let paths: Vec<PathBuf> = FILES.iter().map(|f| out_dir.join(format!("{name}.{f}"))).collect();
+        self.restore_files(key, &[("o", &paths[0], true), ("prep", &paths[1], false)])
+    }
+
+    /// Puts `out_dir/<name>.o` (and `.prep`, if there is one) under key, if it has no entry yet. True when it added
+    /// one
+    pub fn put(&self, key: &str, out_dir: &Path, name: &str) -> bool {
+        let paths: Vec<PathBuf> = FILES.iter().map(|f| out_dir.join(format!("{name}.{f}"))).collect();
+        self.put_files(key, &[("o", &paths[0], true), ("prep", &paths[1], false)])
+    }
+
+    /// Writes the entry's files to their paths: (label, path, required). False when there is no entry, it lacks a
+    /// required file, or a file of it does not match its hash (the entry is then removed); nothing is written then.
+    /// A label is a short name of letters (the file's name in the entry)
+    pub fn restore_files(&self, key: &str, files: &[(&str, &Path, bool)]) -> bool {
+        if key.len() < 3 {
+            return false;
+        }
         let e = self.entry(key);
         let Ok(sums) = std::fs::read_to_string(e.join("sums")) else { return false };
-        let mut files: Vec<(&str, Vec<u8>)> = vec![];
-        for l in sums.lines() {
-            let mut it = l.split(' ');
-            let (Some(f), Some(n), Some(h)) = (it.next(), it.next(), it.next()) else { continue };
-            let ok = FILES.contains(&f)
-                && std::fs::read(e.join(f)).ok().filter(|b| n.parse::<usize>().is_ok_and(|n| n == b.len()) && hash_hex(b) == h).map(|b| files.push((f, b))).is_some();
-            if !ok {
-                let _ = std::fs::remove_dir_all(&e);
-                return false;
+        let mut got: Vec<(&Path, Vec<u8>)> = vec![];
+        let mut bad = false;
+        for &(label, path, required) in files {
+            let line = sums.lines().find(|l| l.split(' ').next() == Some(label));
+            let Some(line) = line else {
+                bad |= required;
+                continue;
+            };
+            let mut it = line.split(' ').skip(1);
+            let (Some(n), Some(h)) = (it.next(), it.next()) else {
+                bad = true;
+                break;
+            };
+            match std::fs::read(e.join(label)).ok().filter(|b| n.parse::<usize>().is_ok_and(|n| n == b.len()) && hash_hex(b) == h) {
+                Some(b) => got.push((path, b)),
+                None => {
+                    bad = true;
+                    break;
+                }
             }
         }
-        if !files.iter().any(|(f, _)| *f == "o") {
+        if bad {
             let _ = std::fs::remove_dir_all(&e);
             return false;
         }
-        for (f, b) in &files {
-            let p = out_dir.join(format!("{name}.{f}"));
-            let tmp = out_dir.join(format!("{name}.{f}.store-tmp"));
-            if std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
+        for (p, b) in &got {
+            let mut tmp = p.as_os_str().to_owned();
+            tmp.push(".store-tmp");
+            let tmp = PathBuf::from(tmp);
+            if std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, p)).is_err() {
                 let _ = std::fs::remove_file(&tmp);
                 return false;
             }
@@ -140,26 +178,25 @@ impl Store {
         true
     }
 
-    /// Puts `out_dir/<name>.o` (and `.prep`, if there is one) under key, if it has no entry yet. True
-    /// when it added one
-    pub fn put(&self, key: &str, out_dir: &Path, name: &str) -> bool {
-        if key.len() < 3 || self.has(key) {
+    /// Puts files under key, if it has no entry yet: (label, path, required). True when it added one (not when a
+    /// required file cannot be read)
+    pub fn put_files(&self, key: &str, files: &[(&str, &Path, bool)]) -> bool {
+        if key.len() < 3 || self.has(key) || files.iter().any(|(l, _, _)| l.is_empty() || !l.bytes().all(|c| c.is_ascii_alphanumeric()) || *l == "sums") {
             return false;
         }
-        let tmp_root = self.dir.join("v1").join("tmp");
-        let tmp = tmp_root.join(format!("{key}.{}.{}", std::process::id(), now_ns()));
+        let tmp = self.dir.join("v1").join("tmp").join(format!("{key}.{}.{}", std::process::id(), now_ns()));
         let res = (|| -> std::io::Result<bool> {
             mkdir_private(&tmp)?;
             let mut sums = String::new();
-            for f in FILES {
-                let Ok(b) = std::fs::read(out_dir.join(format!("{name}.{f}"))) else {
-                    if f == "o" {
+            for &(label, path, required) in files {
+                let Ok(b) = std::fs::read(path) else {
+                    if required {
                         return Ok(false);
                     }
                     continue;
                 };
-                std::fs::write(tmp.join(f), &b)?;
-                sums.push_str(&format!("{f} {} {}\n", b.len(), hash_hex(&b)));
+                std::fs::write(tmp.join(label), &b)?;
+                sums.push_str(&format!("{label} {} {}\n", b.len(), hash_hex(&b)));
             }
             std::fs::write(tmp.join("sums"), sums)?;
             let e = self.entry(key);

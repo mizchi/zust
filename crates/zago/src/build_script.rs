@@ -77,6 +77,11 @@ pub struct Runner<'a> {
     contents: std::cell::RefCell<Contents>,
     /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
     ids: std::cell::RefCell<BTreeMap<PathBuf, String>>,
+    /// the store shared by projects (`ZUST_STORE`): rustc's host libraries of registry packages, by their names
+    pub store: Option<zust_core::store::Store>,
+    /// `--time`: says which host libraries came from the store
+    pub time: bool,
+    stored: std::cell::Cell<bool>,
 }
 
 impl<'a> Runner<'a> {
@@ -84,7 +89,7 @@ impl<'a> Runner<'a> {
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
         let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), contents, ids: Default::default() }
+        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
@@ -480,6 +485,12 @@ impl<'a> Runner<'a> {
                 for (i, r) in results {
                     r?;
                     plans[i].built = true;
+                    // (a registry package's library, for the other projects: its name says all it was built from)
+                    if let (Some(st), true) = (&self.store, self.g.pkgs[plans[i].m.0].source.is_some()) {
+                        if st.put_files(&host_key(&plans[i].h), &[("lib", &plans[i].file, true)]) {
+                            self.stored.set(true);
+                        }
+                    }
                 }
             }
             for b in plans {
@@ -503,6 +514,9 @@ impl<'a> Runner<'a> {
             }
         }
         self.contents.borrow_mut().save();
+        if let (Some(st), true) = (&self.store, self.stored.take()) {
+            st.gc(st.max);
+        }
         Ok(art)
     }
 
@@ -535,13 +549,27 @@ impl<'a> Runner<'a> {
         // (rustc's dep-info: the files it read outside the package, `include_str!("../../shared.txt")`, count too)
         let dep_info = deps_dir.join(format!("{}-{h}.d", lib.name));
         let local_fp = || format!("{}|{}", src_fp(&p.dir, &self.skip), outside_fp(&dep_info, &p.dir).0);
-        let fresh = file.is_file() && (self.g.pkgs[m.0].source.is_some() || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
+        let registry = self.g.pkgs[m.0].source.is_some();
+        let mut fresh = file.is_file() && (registry || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
+        // (a registry package's library another project built: the same name is the same file, as the path of the
+        //  target directory is remapped)
+        if !fresh && registry {
+            if let Some(st) = &self.store {
+                fresh = st.restore_files(&host_key(&h), &[("lib", &file, true)]);
+                if fresh && self.time {
+                    eprintln!("  {:<12} from the store (rustc)", lib.name);
+                }
+            }
+        }
         let mut b = HostBuild { m, h, file, dep_info, cmd: None, what: format!("`{} v{}`", p.name, p.version), before: String::new(), started: 0, built: false };
         if !fresh {
             let mut c = rustc_command(self.g.pkgs[m.0].member);
             c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
             c.args(["-C", "opt-level=0", "-C", da, "-C", &format!("metadata={}", b.h), "-C", &format!("extra-filename=-{}", b.h), "--out-dir"]).arg(deps_dir);
             c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
+            // (the target directory's path, under which are the OUT_DIR files it includes, as one name: the library
+            //  is then the same file in every project, and one from the store fits the dependents built here)
+            c.arg(format!("--remap-path-prefix={}=/zago-target", self.out.display()));
             for f in &feats {
                 c.args(["--cfg", &format!("feature=\"{f}\"")]);
             }
@@ -567,6 +595,11 @@ impl<'a> Runner<'a> {
         }
         Ok(b)
     }
+}
+
+/// The key of a host library of rustc in the store, from the hash it is named by
+fn host_key(h: &str) -> String {
+    zust_core::store::key_of(&["zago-host-1", h])
 }
 
 /// A host library to build (host_libs_rustc)

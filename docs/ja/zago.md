@@ -133,7 +133,9 @@ zago run
   - ホスト向けのライブラリには、何からビルドしたかのハッシュで名前を付ける: パッケージ、features、依存を何から
     ビルドしたか、ビルドスクリプトが返したもの、`OUT_DIR` の中身。target ディレクトリのものは何も入れない: 新しい
     target ディレクトリでも、別のプロジェクトでも、registry のパッケージは同じ名前に、rustc は同じコマンドになる。
-    だから rustc の前に置いたコンパイラキャッシュが効く。zago は cargo と同じく `RUSTC_WRAPPER` (ワークスペースの
+    rustc には `--remap-path-prefix=<target ディレクトリ>=/zago-target` を渡すので、ライブラリのファイルも同じになる
+    (でなければ、`OUT_DIR` のファイルの `include!` が target ディレクトリのパスを埋め込む)。だからストア (下) と
+    rustc の前に置いたコンパイラキャッシュが効く。zago は cargo と同じく `RUSTC_WRAPPER` (ワークスペースの
     メンバーには `RUSTC_WORKSPACE_WRAPPER` も) を通して rustc を実行する: `RUSTC_WRAPPER=kache`
     ([kache](https://github.com/kunobi-ninja/kache)) か `sccache` にすると、serde (derive) と thiserror を使うプロジェクトのコールドビルドは
     8.9 秒から 3.1 秒になる ([測定](reports/2026-12-06-02-shared-store-design.md))。
@@ -194,7 +196,8 @@ proc macro を使うと、何もビルドする前にエラーになる:
 `ZUST_STORE=1` (か `ZUST_STORE=<ディレクトリ>`) にすると、registry のパッケージのクレートをプロジェクトと target
 ディレクトリの間で共有する: ビルドはそれぞれのオブジェクトと展開を `$XDG_CACHE_HOME/zust/store`
 (`~/.cache/zust/store`) に置き、同じクレートが要る別のプロジェクトのビルドは、展開とコンパイルの代わりにそこから
-取る (`--time` は `from the store` と出す)。既定では使わない。
+取る (`--time` は `from the store` と出す)。registry のパッケージの rustc のホスト向けライブラリ (proc macro、
+ビルドスクリプトの依存) も、名前のハッシュでそこに置く (`--time` は `from the store (rustc)`)。既定では使わない。
 
 - キーはクレートの指紋: zustc (バイナリの大きさと時刻)、設定、クレートのテキスト、features、cfg、環境、proc macro
   (rustc が何からビルドしたかで)、依存のインタフェース。プロジェクトのものは何も入れない: `OUT_DIR` と
@@ -206,9 +209,9 @@ proc macro を使うと、何もビルドする前にエラーになる:
   ものを消す。`zago store stats` は大きさを出し、`zago store gc [--max <大きさ>]` は削る。
 - 共有しないもの: ワークスペース自身のクレートと path のパッケージ (panic のメッセージがそのファイルを名指す)、
   proc macro のスタブ、関数ごとの編集用キャッシュ (`<crate>.cache`)。
-- rustc のホスト向けライブラリはストアに入らない: それには rustc の前にコンパイラキャッシュを置く (上の
-  ビルドスクリプトの節)。両方使うと、別のプロジェクトがビルドした serde (derive) と thiserror を使うプロジェクトの
-  コールドビルドは、8.9 秒から 2.5 秒になる ([設計と測定](reports/2026-12-06-02-shared-store-design.md))。
+- 別のプロジェクトがビルドした serde (derive) と thiserror を使うプロジェクトのコールドビルドは、ストアだけで
+  8.3–9.1 秒から 2.8–3.1 秒になる。残りはおもにビルドスクリプトで、これはプロジェクトごとにビルドして実行する
+  ([設計と測定](reports/2026-12-06-02-shared-store-design.md))。
 
 ## 検査
 

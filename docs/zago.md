@@ -134,7 +134,9 @@ A package's `build.rs` runs before its crates are built, as under cargo:
   - A host library is named by a hash of what it is built from: its package, its features, what its dependencies
     were built from, what its build script gave, and the contents of its `OUT_DIR`. Nothing of the target directory
     goes in: a new target directory, or another project, gives a registry package the same name and rustc the same
-    command. So a compiler cache in front of rustc serves them. zago runs rustc as cargo does, through
+    command. rustc is given `--remap-path-prefix=<target dir>=/zago-target`, so the library is the same file too
+    (an `include!` of a file in `OUT_DIR` would otherwise put the target directory's path in it). So the store
+    (below) and a compiler cache in front of rustc serve them. zago runs rustc as cargo does, through
     `RUSTC_WRAPPER` (and for the workspace's members `RUSTC_WORKSPACE_WRAPPER`): with
     `RUSTC_WRAPPER=kache` ([kache](https://github.com/kunobi-ninja/kache)) or `sccache`, a cold build of a project with serde
     (derive) and thiserror takes 3.1 s in place of 8.9 s
@@ -195,7 +197,8 @@ anything is built:
 With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are shared between projects and target
 directories: a build puts each one's object and expansion in `$XDG_CACHE_HOME/zust/store` (`~/.cache/zust/store`),
 and a build of another project that needs the same crate takes them from there in place of expanding and compiling it
-(`--time` says `from the store`). Off by default.
+(`--time` says `from the store`). rustc's host libraries of registry packages (proc macros, the dependencies of
+build scripts) go there too, by the hash they are named by (`--time`: `from the store (rustc)`). Off by default.
 
 - The key is the crate's fingerprint: zustc (the binary's size and time), the settings, the crate's text, its
   features, cfgs and environment, its proc macros (by what rustc built them from), and its dependencies'
@@ -208,10 +211,9 @@ and a build of another project that needs the same crate takes them from there i
   recently used ones until it fits. `zago store stats` shows its size, `zago store gc [--max <size>]` trims it.
 - Not shared: the workspace's own crates and path packages (their panic messages name their files), proc-macro
   stubs, and the per-function edit caches (`<crate>.cache`).
-- rustc's host libraries are not in the store: put a compiler cache in front of rustc for them (above, Build
-  scripts). With both, a cold build of a project with serde (derive) and thiserror that another project built
-  takes 2.5 s in place of 8.9 s
-  ([the design and the measurements](reports/2026-12-06-02-shared-store-design.md)).
+- A cold build of a project with serde (derive) and thiserror that another project built takes 2.8–3.1 s in place
+  of 8.3–9.1 s with the store alone; what is left is mostly the build scripts, which are built and run in each
+  project ([the design and the measurements](reports/2026-12-06-02-shared-store-design.md)).
 
 ## Checking
 
