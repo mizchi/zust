@@ -58,10 +58,11 @@ jobs:
       env: ${{ steps.keys.outputs.env }}
       installer: ${{ steps.keys.outputs.installer }}
     steps:
-      # (a pull request: its merge commit, github.sha; a push: main's commit)
+      # (a pull request: its merge commit, github.sha; a push: main's commit. Its parents too, for the base's key: the
+      # whole history is ~370 MB and took ~50s)
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       # (valgrind as the measuring jobs install it, from the packages ci.yml keeps or else from the mirror: the key
       # names the version installed, which each measuring job checks it has too)
@@ -106,10 +107,10 @@ jobs:
           path: ~/kpi/base.txt
           key: ${{ steps.keys.outputs.base }}
           lookup-only: true
-      # (each part on a runner of its own: gen5000; traits, crates and patterns side by side; the LSP session alone,
-      # as its count moves with how often the client polls. With two parts, the second (the three, then the LSP
-      # session) took 1:54 on a runner where gen5000 took 0:44. A part's runner builds the workspace (1:40), so the
-      # wall time is the build and the longest part)
+      # (each part on a runner of its own: gen5000, traits, crates, and patterns then the LSP session (alone after it,
+      # as its count moves with how often the client polls). traits, crates and patterns side by side on one runner
+      # took 2:14, each alone ~1:00. A part's runner builds the workspace (~2:00), so the wall time is the build and
+      # the longest part)
       - name: List the parts to measure
         id: parts
         env:
@@ -119,11 +120,11 @@ jobs:
         run: |
           parts=""
           add() { parts="$parts${parts:+,}{\"side\":\"$1\",\"sha\":\"$2\",\"part\":\"$3\"}"; }
-          for p in gen5000 traits,crates,patterns lsp; do add head "$HEAD_SHA" "$p"; done
+          for p in gen5000 traits crates patterns,lsp; do add head "$HEAD_SHA" "$p"; done
           if [ "$MEASURE_BASE" = true ]; then
             # (grep without -q reads all of it: git show is not cut off, which pipefail would take for a failure)
             if git show "$BASE_SHA:bench/kpi_track.py" | grep -- '"--only"' >/dev/null; then
-              for p in gen5000 traits,crates,patterns lsp; do add base "$BASE_SHA" "$p"; done
+              for p in gen5000 traits crates patterns,lsp; do add base "$BASE_SHA" "$p"; done
             else
               add base "$BASE_SHA" all
             fi
@@ -150,8 +151,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ (matrix.side == 'head' && github.event_name == 'pull_request') && github.ref || matrix.sha }}
-          # (the LSP session reads a snapshot of an older commit: git archive)
-          fetch-depth: 0
       - name: Check out the planned commit
         env:
           SHA: ${{ matrix.sha }}
@@ -163,6 +162,17 @@ jobs:
           fi
           [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not the planned $SHA"; exit 1; }
           git log -1 --format='measuring %H (%s)'
+      # (the LSP session reads zustc's sources as of an older commit, REF_COMMIT in bench/kpi_track.py, by git archive:
+      # that commit alone, not the whole history. Its full id from the API, as a fetch takes no abbreviated one)
+      - name: Fetch the LSP session's snapshot
+        if: contains(matrix.part, 'lsp') || matrix.part == 'all'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(sed -n 's/^REF_COMMIT = "\([0-9a-f]*\)"$/\1/p' bench/kpi_track.py)
+          [ -n "$ref" ] || { echo "::error::no REF_COMMIT in bench/kpi_track.py"; exit 1; }
+          git fetch -q --depth 1 origin "$(gh api "repos/${{ github.repository }}/commits/$ref" --jq .sha)"
+          git cat-file -e "$ref^{commit}"
       - name: Fetch cratebench's crates
         if: contains(matrix.part, 'crates') || matrix.part == 'all'
         run: git submodule update --init --depth 1 cratebench/vendor

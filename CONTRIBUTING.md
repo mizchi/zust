@@ -310,14 +310,16 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
 
 ## CI and the benchmark dashboard
 
-- `.github/workflows/ci.yml` runs a release build, the tests (`cargo nextest run --release --workspace --profile ci`
-  and the doc tests), `tests/compare.sh` and the tests/ui baseline check on every push and pull request. Its test job
-  builds without the crate-local ThinLTO (`CARGO_PROFILE_RELEASE_LTO=off`: the workspace builds in ~2/3 of the time)
-  and installs valgrind from cached packages while it builds. The size budget depends on the linker, so CI installs wild 0.11.0 and measures with
+- `.github/workflows/ci.yml` runs the tests (what `cargo nextest run --release --workspace` runs, and the doc tests),
+  `tests/compare.sh` and the tests/ui baseline check on every push and pull request, each job within 5 minutes. The
+  `build` job builds the zustc package's tests into a nextest archive, which four `test` jobs run side by side
+  (`--partition slice:k/4`; a test of a few hundred programs is split into shards of its own with
+  `tests/common/par.rs`'s `shard_tests!`); the `rest` job builds and tests the other crates beside them. Every job
+  builds without the crate-local ThinLTO (`CARGO_PROFILE_RELEASE_LTO=off`: the workspace builds in ~2/3 of the time). The size budget depends on the linker, so CI installs wild 0.11.0 and measures with
   `ZUSTC_BENCH_LINKER=wild` (`bench/budget.txt` also holds wild sizes).
 - `.github/workflows/kpi.yml` runs on every push to a pull request. It measures the head and the merge base with
-  `bench/kpi_track.py --dry-run --only <sections>` (a zust-analyzer session included), in three parts on runners side
-  by side, the base's beside the head's: gen5000; traits, crates and patterns; the LSP session. The base's KPIs are
+  `bench/kpi_track.py --dry-run --only <sections>` (a zust-analyzer session included), in four parts on runners side
+  by side, the base's beside the head's: gen5000; traits; crates; patterns, then the LSP session. The base's KPIs are
   kept by the environment they are measured in (toolchain, valgrind, OS, C library), which every part checks it has.
   Only the job that comments may write to the pull request. An instruction count is the same on any runner of the
   image. The base's numbers are cached, so a base measured before is not measured again.
@@ -327,7 +329,8 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   and on every push to main the `ratchet` job lowers the ceilings that main measures below, in a commit of its own that
   skips CI. The ceilings hold in the environment they were measured in: in another one nothing is checked, and the
   next push to main measures them anew.
-- `.github/workflows/bench.yml` runs `bench/ci_bench.py` on every push to main and stores the results in `dev/bench/`
+- `.github/workflows/bench.yml` runs `bench/ci_bench.py` on every push to main (the generated programs, zust-analyzer,
+  rust-analyzer and tests/ui on runners side by side, put together by `ci_bench.py merge`) and stores the results in `dev/bench/`
   on the gh-pages branch with
   [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark). The dashboard is at
   https://mizchi.github.io/zust/dev/bench/ (publish the gh-pages branch in the repository's Settings → Pages).

@@ -18,23 +18,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  ratio:
+  # (each group on a runner of its own: rustc's side and zustc's measured one after the other there, so each ratio is
+  # of one machine. `ratio` puts the groups together)
+  measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: write
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [gen1000, deps, base64, hashbrown, rand, syn]
+    name: measure (${{ matrix.group }})
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rustc-ratio
+          save-if: ${{ matrix.group == 'gen1000' }}
       - name: Install wild
         run: command -v wild || cargo install --locked wild-linker@0.11.0
       - name: Build zustc and zago
         run: cargo build --release -p zustc -p zago
       - name: Measure
-        run: python3 bench/rustc_ratio.py measure --out out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 bench/rustc_ratio.py measure --only ${{ matrix.group }} --out out/rustc_ratio-${{ matrix.group }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustc-ratio-${{ matrix.group }}
+          path: out/rustc_ratio-${{ matrix.group }}.json
+          retention-days: 7
+
+  ratio:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rustc-ratio-*
+          path: out/parts
+          merge-multiple: true
+      - name: Put the groups together
+        run: python3 bench/rustc_ratio.py merge out/parts/*.json --out out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check the floors
         run: |
           echo >> "$GITHUB_STEP_SUMMARY"

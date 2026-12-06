@@ -13,6 +13,9 @@ python3 cratebench/survey/survey.py run --tests         # also the own tests of 
 python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md again from results.json
 ```
 
+The Crate survey workflow runs the crates in six shards on runners side by side (`run --shard K/6 --out FILE`: the
+largest graphs of the last run spread first), then puts their files together (`merge FILE..`), as one `run` would.
+
 ## Files
 
 | file | what | written by |

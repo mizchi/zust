@@ -18,29 +18,116 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  bench:
+  # (the measurements in four parts on runners side by side, each building what it measures (the release profile as
+  # it is), then `publish` puts them together: one job that measured everything took 9 minutes. The times of a part
+  # are measured on one runner, as before; parts on different runners are not compared with each other)
+  gen:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-src, rust-analyzer
       - uses: Swatinem/rust-cache@v2
+      # (valgrind's packages, as ci.yml keeps them)
+      - name: Restore valgrind's packages
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-debs
+          key: apt-valgrind-ubuntu-24.04-v1
+      # (zustc links with wild when it is on PATH: the times and sizes are measured so)
       - name: Install wild and valgrind
         run: |
           command -v wild || cargo install --locked wild-linker@0.11.0
-          sudo apt-get update && sudo apt-get install -y valgrind
+          scripts/ci_install_valgrind.sh
       - name: Build
-        run: cargo build --release --workspace
-      - name: Run benchmarks
-        run: python3 bench/ci_bench.py --out-dir out/ci
+        run: cargo build --release -p zustc --bin zustc
+      - name: Generated programs and bench/rt
+        run: python3 bench/ci_bench.py --only gen1000,gen5000,rt --out-dir out/ci-gen
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-gen
+          path: out/ci-gen/*.json
+          retention-days: 7
+
+  # (zust-analyzer's answers and times on zustc's sources; rust-analyzer's on the runner beside it, which needs no
+  # build of ours: `publish` compares the two (bench/ci_bench.py merge --lsp))
+  lsp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p zust-analyzer --bin zust-analyzer
+      - name: zust-analyzer
+        run: python3 bench/ci_bench.py --only lsp-zustc --out-dir out/ci-lsp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-lsp
+          path: out/ci-lsp/lsp-zustc.pickle
+          retention-days: 7
+
+  rust-analyzer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src, rust-analyzer
+      # (rust-analyzer builds the workspace's build scripts and proc macros: kept in target/)
+      - uses: Swatinem/rust-cache@v2
+      - name: rust-analyzer
+        run: python3 bench/ci_bench.py --only lsp-ra --out-dir out/ci-ra
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-ra
+          path: out/ci-ra/lsp-ra.pickle
+          retention-days: 7
+
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wild
+        run: command -v wild || cargo install --locked wild-linker@0.11.0
+      - name: Build
+        run: cargo build --release -p zustc --bin zustc
       - name: Run rustc's tests/ui
         run: |
           python3 bench/rust_ui.py --fetch
-          python3 bench/rust_ui.py --bench-json out/ci/rust_ui.json --json out/ci/rust_ui_summary.json --results out/ci/rust_ui.tsv --reasons out/ci/rust_ui_reasons.tsv
+          mkdir -p out/ci-ui
+          python3 bench/rust_ui.py --bench-json out/ci-ui/rust_ui.json --json out/ci-ui/rust_ui_summary.json --results out/ci-ui/rust_ui.tsv --reasons out/ci-ui/rust_ui_reasons.tsv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-ui
+          path: out/ci-ui/
+          retention-days: 7
+
+  # (no build here: the parts' files put together, the numbers written into the documents, the dashboard updated)
+  publish:
+    needs: [gen, lsp, rust-analyzer, ui]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          path: out/parts
+      # (the LSP answers are compared here: the positions queried come from this checkout's files, as on the runners
+      # that answered)
+      - name: Put the parts together
+        run: |
+          python3 bench/ci_bench.py merge out/parts/bench-gen --out-dir out/ci \
+            --lsp out/parts/bench-lsp/lsp-zustc.pickle out/parts/bench-ra/lsp-ra.pickle
+          cp out/parts/bench-ui/* out/ci/
       # (the measured numbers in README.md, PERFORMANCE.md and SUPPORT.md come from this run; the commit skips CI, so
       # it does not measure itself)
       - name: Update the numbers in README.md, PERFORMANCE.md and SUPPORT.md
@@ -116,4 +203,4 @@ jobs:
           path: |
             out/ci/*.json
             out/ci/work/lsp_parity_result.md
-            out/rust_ui_results.txt
+            out/ci/rust_ui.tsv

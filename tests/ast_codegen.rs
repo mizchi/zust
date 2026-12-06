@@ -41,16 +41,19 @@ fn private_dir(prefix: &str) -> PrivateDir {
 }
 
 #[path = "common/par.rs"]
+#[macro_use]
 mod par;
 
-#[test]
-fn acg_like_rustc() {
+shard_tests!(acg_like_rustc, 4, acg_like_rustc_0, acg_like_rustc_1, acg_like_rustc_2, acg_like_rustc_3);
+
+fn acg_like_rustc(shard: usize, shards: usize) {
     let dir = private_dir("acg");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("tests/acg").unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
-    // (ACG_FILE=path tries just one file)
+    let mut files = par::shard(files, shard, shards);
+    // (ACG_FILE=path tries just one file, in the first shard)
     if let Ok(f) = std::env::var("ACG_FILE") {
-        files = vec![std::path::PathBuf::from(f)];
+        files = if shard == 0 { vec![std::path::PathBuf::from(f)] } else { vec![] };
     }
     let bad: Vec<String> = par::par_map(&files, |p| -> Result<(), String> {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();

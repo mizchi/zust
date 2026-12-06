@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 #[path = "common/par.rs"]
+#[macro_use]
 mod par;
 
 #[test]
@@ -35,9 +36,13 @@ fn main() {
     assert_eq!(output.stdout, b"ok\n");
 }
 
-#[test]
-fn inline_keeps_behavior() {
-    let dir = std::env::temp_dir().join(format!("drv2inl_{}", std::process::id()));
+shard_tests!(
+    inline_keeps_behavior, 4,
+    inline_keeps_behavior_0, inline_keeps_behavior_1, inline_keeps_behavior_2, inline_keeps_behavior_3,
+);
+
+fn inline_keeps_behavior(shard: usize, shards: usize) {
+    let dir = std::env::temp_dir().join(format!("drv2inl_{}_{shard}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut files: Vec<PathBuf> = vec![];
     for d in ["tests/probe", "examples", "tests/acg"] {
@@ -49,6 +54,7 @@ fn inline_keeps_behavior() {
         }
     }
     files.sort();
+    let files = par::shard(files, shard, shards);
     let results = par::par_map(&files, |p| -> Option<Result<(), String>> {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(p).unwrap();
@@ -74,5 +80,5 @@ fn inline_keeps_behavior() {
     let bad: Vec<String> = results.into_iter().filter_map(|r| r?.err()).collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(ok >= 130, "{ok}");
+    assert!(par::enough(ok, 130, shards), "{ok}");
 }

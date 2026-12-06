@@ -6,6 +6,10 @@ usage (at the repository root, after `cargo build --release -p zustc -p zago`; n
   python3 cratebench/survey/survey.py lock               resolve Cargo.lock: one lock for every probe
   python3 cratebench/survey/survey.py run [NAME ..] [-j P] [--tests] [--work DIR] [--commit SHA] [--history]
                                                          survey, then write results.json and CRATES_SUPPORT.md
+  python3 cratebench/survey/survey.py run --shard K/N --out FILE [..]
+                                                         one shard of the crates; its results to FILE, nothing else
+  python3 cratebench/survey/survey.py merge FILE.. [--commit SHA] [--history]
+                                                         results.json and CRATES_SUPPORT.md from the shards' files
   python3 cratebench/survey/survey.py report [--commit SHA] [--history]
                                                          CRATES_SUPPORT.md (and a history.tsv row) from results.json
 
@@ -533,6 +537,8 @@ def cmd_run(a):
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
     last = json.load(open(RESULTS))["crates"] if os.path.exists(RESULTS) else {}
     todo.sort(key=lambda r: -(last.get(r["id"], {}).get("seconds") or 0))
+    if a.shard:
+        todo = shard_of(todo, last, *a.shard)
     with concurrent.futures.ThreadPoolExecutor(a.parallel) as ex:
         futs = {ex.submit(probe, r, work, jobs, a.tests): r for r in todo}
         for f in concurrent.futures.as_completed(futs):
@@ -546,6 +552,10 @@ def cmd_run(a):
                 merge_package(packages, k, v)
             print(f'{c["rank"]:4} {c["id"][:28]:28} {c["status"]:10} {c["errors"]:3} {c.get("tests", "")[:11]:11} '
                   f'{c["first_error"][:90]}', flush=True)
+    if a.out:
+        json.dump(dict(crates=crates, packages=packages, seconds=round(time.time() - t0), tests=a.tests,
+                       defined=defined_names(crates, packages)), open(a.out, "w"))
+        return
     if old:
         old["crates"].update(crates)
         old["packages"].update(packages)
@@ -554,6 +564,63 @@ def cmd_run(a):
                seconds=round(time.time() - t0), top=n_top(), categories=CATEGORIES,
                crates=dict(sorted(crates.items(), key=lambda kv: kv[1]["rank"])),
                packages=dict(sorted(packages.items())), tests=a.tests or bool(old and old.get("tests")))
+    save(res, write_report(res, a.history))
+
+
+def shard_of(todo, last, k, n):
+    """The crates of shard k of n (from 1): each, the largest graphs first (as the last run knows them), to the shard
+    with the least so far. Every shard reads the same results.json, so together they take each crate once"""
+    loads, mine = [0.0] * n, []
+    for r in todo:
+        i = loads.index(min(loads))
+        loads[i] += last.get(r["id"], {}).get("seconds") or 1.0
+        if i == k - 1:
+            mine.append(r)
+    return mine
+
+
+def defined_names(crates, packages):
+    """`defines` of each package and name zustc cannot find there, while the sources are here (for `merge`)"""
+    out = {}
+    for k, v in packages.items():
+        for e in v.get("errors") or []:
+            m = MISSING.search(e)
+            if m:
+                out[f"{k}\t{m.group(2)}"] = defines(k, m.group(2))
+    for c in crates.values():
+        if c["status"] in ("graph-fail", "build-fail", "timeout"):
+            m = BUILD_ENVELOPE.match(c["first_error"])
+            pkg = m.group("pkg") or f'{c["name"]} {c["version"]}'
+            mm = MISSING.search(c["first_error"][m.end():])
+            if mm:
+                out[f"{pkg}\t{mm.group(2)}"] = defines(pkg, mm.group(2))
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def cmd_merge(a):
+    """results.json and the report from the shards' files (`run --shard K/N --out FILE`)"""
+    crates, packages, seconds, tests = {}, {}, 0, False
+    rows = read_list()
+    for r in rows:
+        if r["kind"] == "other-platform":
+            crates[r["id"]] = base(r)
+    for f in a.files:
+        d = json.load(open(f))
+        crates.update(d["crates"])
+        for k, v in sorted(d["packages"].items()):
+            merge_package(packages, k, v)
+        seconds, tests = max(seconds, d["seconds"]), tests or d["tests"]
+        DEFINED.update(d.get("defined") or {})
+    missing = [r["id"] for r in rows if r["id"] not in crates]
+    if missing:
+        sys.exit(f"no shard surveyed {', '.join(missing[:10])}{' ...' if len(missing) > 10 else ''}")
+    res = dict(date=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), commit=a.commit or git_head(),
+               seconds=seconds, top=n_top(), categories=CATEGORIES,
+               crates=dict(sorted(crates.items(), key=lambda kv: kv[1]["rank"])),
+               packages=dict(sorted(packages.items())), tests=tests)
+    # (a name in a package no shard had the sources of keeps the class the last run gave it, as `report` does)
+    if os.path.exists(RESULTS):
+        res["missing"] = json.load(open(RESULTS)).get("missing")
     save(res, write_report(res, a.history))
 
 
@@ -625,12 +692,18 @@ def package_dir(key):
     return None
 
 
+# (what the shards found in the packages' sources, `merge` has no sources of: {"name version\tname": bool})
+DEFINED = {}
+
+
 @functools.lru_cache(maxsize=None)
 def defines(key, name):
     """whether the package's own code defines the name (zustc's mangled `a__b` names are its own items); None: its
     sources are not there"""
     if "__" in name.strip("_"):
         return True
+    if f"{key}\t{name}" in DEFINED:
+        return DEFINED[f"{key}\t{name}"]
     d = package_dir(key)
     if d is None:
         return None
@@ -1014,11 +1087,18 @@ def main():
     p.add_argument("--work")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
+    # (the Crate survey workflow runs the shards on runners side by side, then `merge`s what they wrote)
+    p.add_argument("--shard", type=lambda v: tuple(int(x) for x in v.split("/")), help="K/N: the crates of shard K of N")
+    p.add_argument("--out", help="write the probes' results to this file, not results.json and the report")
+    p = sub.add_parser("merge")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--commit")
+    p.add_argument("--history", action="store_true")
     p = sub.add_parser("report")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
     a = ap.parse_args()
-    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "report": cmd_report}[a.cmd](a)
+    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "merge": cmd_merge, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

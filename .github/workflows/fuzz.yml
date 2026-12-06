@@ -10,9 +10,9 @@ on:
     - cron: "41 17 * * *"
   workflow_dispatch:
     inputs:
-      minutes:
-        description: "minutes per target group"
-        default: "10"
+      seconds:
+        description: "seconds of fuzzing per job"
+        default: "150"
 
 concurrency:
   group: fuzz
@@ -23,11 +23,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # (zust-fuzz runs ~15% slower without zustc's crate-local ThinLTO, and builds in ~2/3 of the time)
+  CARGO_PROFILE_RELEASE_LTO: "off"
 
+# (each job fuzzes for 150 seconds: the 4 cores of a runner run 4 `fuzz` supervisors side by side (each runs one
+# worker), and `diff` runs on all of them, in 4 jobs with seeds of their own. As much fuzzing as one runner per group
+# for 10 minutes was, and each job within 5)
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -47,24 +52,37 @@ jobs:
         run: python3 bench/rust_ui.py --fetch
       - name: Fuzz
         run: |
-          secs=$(( ${{ github.event.inputs.minutes || '10' }} * 60 ))
-          target/release/zust-fuzz fuzz --target ${{ matrix.targets }} --time "$secs" --seed ${{ github.run_id }} \
-            --corpus examples --corpus tests/probe --corpus tests/fuzz --corpus out/rust-tests/tests/ui \
-            --out out/fuzz-${{ matrix.name }}
+          secs=${{ github.event.inputs.seconds || '150' }}
+          for k in 0 1 2 3; do
+            target/release/zust-fuzz fuzz --target ${{ matrix.targets }} --time "$secs" --seed $(( ${{ github.run_id }} * 4 + k )) \
+              --corpus examples --corpus tests/probe --corpus tests/fuzz --corpus out/rust-tests/tests/ui \
+              --out out/fuzz-${{ matrix.name }}/$k > out-fuzz-$k.log 2>&1 &
+          done
+          status=0
+          for k in 0 1 2 3; do
+            wait -n || status=1
+          done
+          for k in 0 1 2 3; do echo "::group::supervisor $k"; cat out-fuzz-$k.log; echo "::endgroup::"; done
+          exit $status
       # (also when the run passes: a mismatch of the two expanders is saved without failing it)
       - name: Upload the findings
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-findings-${{ matrix.name }}
-          path: out/fuzz-${{ matrix.name }}/findings/
+          path: out/fuzz-${{ matrix.name }}/*/findings/
           if-no-files-found: ignore
 
   # (generated programs built by rustc and by zustc, their outputs compared: crates/fuzz/README.md's `diff`. A wrong
   # output or a crash fails the job; programs zustc rejects are uploaded without failing it)
   diff:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: diff (${{ matrix.part }})
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -73,13 +91,13 @@ jobs:
         run: cargo build --release -p zust-fuzz -p zustc
       - name: Differential testing against rustc
         run: |
-          secs=$(( ${{ github.event.inputs.minutes || '10' }} * 60 ))
-          target/release/zust-fuzz diff --time "$secs" --seed ${{ github.run_id }} --out out/diff
+          secs=${{ github.event.inputs.seconds || '150' }}
+          target/release/zust-fuzz diff --time "$secs" --seed $(( ${{ github.run_id }} * 4 + ${{ matrix.part }} )) --out out/diff
       - name: Upload the findings
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: diff-findings
+          name: diff-findings-${{ matrix.part }}
           path: |
             out/diff/wrong/
             out/diff/crash/

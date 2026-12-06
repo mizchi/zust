@@ -6,9 +6,9 @@ name: Crate survey
 # cratebench/survey/history.tsv. The Pages workflow then
 # rebuilds /crates/ from them. It reports; it does not fail on a crate that does not build yet.
 #
-# Two jobs: the survey runs the crates' build scripts (code from crates.io), so it has a read-only token and keeps no
-# credentials in its checkout; the publish job, which may push, runs none of that code and takes the survey's files
-# as data.
+# Two jobs: the survey (in shards) runs the crates' build scripts (code from crates.io), so it has a read-only token and
+# keeps no credentials in its checkout; the publish job, which may push, runs none of that code and takes the shards'
+# files as data.
 on:
   push:
     branches: [main]
@@ -34,11 +34,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # (the crates in six shards on runners side by side, the largest graphs spread first (survey.py run --shard): one
+  # runner that surveyed them all took 12 minutes)
   survey:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    name: survey (${{ matrix.shard }}/6)
+    env:
+      # (whether a crate builds does not depend on zustc's own LTO, which takes a third of the build)
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,12 +57,41 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crate-survey
+          save-if: ${{ matrix.shard == 1 }}
       - name: Build zustc and zago
         run: cargo build --release -p zustc -p zago
       - name: Survey the crates
-        run: python3 cratebench/survey/survey.py run --work "$RUNNER_TEMP/crate-survey" --commit "${GITHUB_SHA::7}" --history
+        run: |
+          python3 cratebench/survey/survey.py run --work "$RUNNER_TEMP/crate-survey" --commit "${GITHUB_SHA::7}" \
+            --shard ${{ matrix.shard }}/6 --out "$RUNNER_TEMP/shard-${{ matrix.shard }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crate-survey-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # (the shards' results put together: results.json, CRATES_SUPPORT.md, TODO.md and a history row (survey.py merge,
+  # which reads the shards' files as data). No cargo, zago or crate code runs here. On main, committed as bench.yml
+  # commits the README's numbers: retried when main moves on)
+  publish:
+    needs: survey
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: crate-survey-*
+          path: ${{ runner.temp }}/crate-survey
+          merge-multiple: true
+      - name: Put the shards together
+        run: python3 cratebench/survey/survey.py merge "$RUNNER_TEMP"/crate-survey/shard-*.json --commit "${GITHUB_SHA::7}" --history
       - name: Summary
-        if: always()
         run: sed -n '/^## Summary/,/^## By category/p' CRATES_SUPPORT.md | head -n -1 >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         with:
@@ -63,29 +102,11 @@ jobs:
             cratebench/survey/results.json
             cratebench/survey/history.tsv
           if-no-files-found: error
-
-  # (as bench.yml commits the README's numbers: on main only, retried when main moves on. No cargo, zago or crate
-  #  code runs here)
-  publish:
-    needs: survey
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: crate-survey
-          path: ${{ runner.temp }}/crate-survey
       - name: Commit the results
-        env:
-          FROM: ${{ runner.temp }}/crate-survey
+        if: github.ref == 'refs/heads/main'
         run: |
           # (TODO.md: only its crate-priorities block differs from this commit's, so the rebase below keeps others' edits)
           files="CRATES_SUPPORT.md TODO.md cratebench/survey/results.json cratebench/survey/history.tsv"
-          for f in $files; do cp "$FROM/$f" "$f"; done
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add $files

@@ -2,7 +2,9 @@
 """Continuous benchmarks (for the CI dashboard). Writes JSON in github-action-benchmark's `customSmallerIsBetter` /
 `customBiggerIsBetter` format.
 
-usage: python3 bench/ci_bench.py [--out-dir out/ci] [--reps 5] [--no-lsp] [--no-valgrind]
+usage: python3 bench/ci_bench.py [--out-dir out/ci] [--reps 5] [--no-lsp] [--no-valgrind] [--only PARTS]
+       python3 bench/ci_bench.py merge DIR.. --out-dir out/ci [--lsp lsp-zustc.pickle lsp-ra.pickle]
+       (the files of runs with --only, in the order given; the answers of the two LSP servers, compared)
 (at the repository root, after cargo build --release --workspace)
 
 What it writes:
@@ -120,18 +122,27 @@ def bench_runtime(reps, work, out):
         out.append((f"rt/{name} run (-O)", statistics.median(ts), "ms"))
 
 
-def bench_lsp(work, out_small, out_big):
-    """The zust-analyzer numbers of bench/lsp_parity.py (on zustc's own source)"""
-    servers = "zustc,rust-analyzer" if shutil.which("rust-analyzer") else "zustc"
+def bench_lsp(work, out_small, out_big, servers=None, save=None, load=()):
+    """The zust-analyzer numbers of bench/lsp_parity.py (on zustc's own source). With `save`, only the servers'
+    answers are kept, for a run with `load` (bench.yml runs the two servers on runners side by side)"""
+    if servers is None:
+        servers = "zustc,rust-analyzer" if shutil.which("rust-analyzer") else "zustc"
     j = os.path.join(work, "lsp_parity.json")
-    subprocess.run([sys.executable, os.path.join(ROOT, "bench/lsp_parity.py"), "--servers", servers, "--targets", "zustc",
-                    "--json", j, "--out", os.path.join(work, "lsp_parity_result.md")], check=True, cwd=ROOT)
+    cmd = [sys.executable, os.path.join(ROOT, "bench/lsp_parity.py"), "--servers", servers, "--targets", "zustc",
+           "--json", j, "--out", os.path.join(work, "lsp_parity_result.md")]
+    cmd += ["--save", save] if save else []
+    for f in load:
+        cmd += ["--load", f]
+    subprocess.run(cmd, check=True, cwd=ROOT)
+    if save:
+        return
     t = json.load(open(j))["zustc"]
     for op, (p50, _p90) in t["timing"].items():
         out_small.append((f"lsp {op} p50", p50, "ms"))
     out_small.append(("lsp ready (startup to indexed)", t["ready_ms"], "ms"))
     out_small.append(("lsp peak RSS", t["rss_mb"], "MiB"))
-    if "rust-analyzer" in servers:
+    # (agreement numbers only where rust-analyzer answered: they are measured against it)
+    if "rust-analyzer" in t["servers"]:
         for k, v in t["metrics"].items():
             if v is not None:
                 out_big.append((f"parity {k}", 100 * v, "%"))
@@ -143,23 +154,68 @@ def write(path, rows):
         print(f"{n:45} {v:10.2f} {u}")
 
 
+# (lsp-zustc and lsp-ra: one server each, its answers saved in the out dir (lsp-*.pickle) for `merge --lsp`, which
+# compares them as `lsp` does)
+PARTS = ("gen1000", "gen5000", "rt", "lsp", "lsp-zustc", "lsp-ra")
+
+
+def merge(dirs, out_dir, lsp):
+    """The JSON files of runs with --only, one directory each, put together in the order given (the dashboard's
+    order); with `lsp`, the answers lsp-zustc and lsp-ra saved, compared (analyzer.json, parity.json)"""
+    os.makedirs(out_dir, exist_ok=True)
+    for name in ("zustc.json", "analyzer.json", "parity.json"):
+        rows = [r for d in dirs if os.path.exists(os.path.join(d, name)) for r in json.load(open(os.path.join(d, name)))]
+        if rows:
+            json.dump(rows, open(os.path.join(out_dir, name), "w"), ensure_ascii=False, indent=1)
+    if lsp:
+        work = os.path.join(out_dir, "work")
+        os.makedirs(work, exist_ok=True)
+        small, big = [], []
+        bench_lsp(work, small, big, servers="", load=lsp)
+        write(os.path.join(out_dir, "analyzer.json"), small)
+        if big:
+            write(os.path.join(out_dir, "parity.json"), big)
+
+
 def main():
+    if sys.argv[1:2] == ["merge"]:
+        ap = argparse.ArgumentParser(prog="ci_bench.py merge")
+        ap.add_argument("dirs", nargs="+")
+        ap.add_argument("--out-dir", required=True)
+        ap.add_argument("--lsp", nargs="+", default=[], help="the lsp-*.pickle files of lsp-zustc and lsp-ra")
+        a = ap.parse_args(sys.argv[2:])
+        merge(a.dirs, a.out_dir, a.lsp)
+        return
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", default=os.path.join(ROOT, "out/ci"))
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--no-lsp", action="store_true")
     ap.add_argument("--no-valgrind", action="store_true")
+    # (bench.yml measures the parts on runners side by side, then `merge`s what they wrote)
+    ap.add_argument("--only", help=f"comma-separated parts: {','.join(PARTS)}")
     a = ap.parse_args()
+    only = [p for p in ("gen1000", "gen5000", "rt", "lsp") if p != "lsp" or not a.no_lsp] if a.only is None else a.only.split(",")
+    if any(p not in PARTS for p in only):
+        ap.error(f"--only takes {','.join(PARTS)}")
     os.makedirs(a.out_dir, exist_ok=True)
     work = os.path.join(a.out_dir, "work")
     os.makedirs(work, exist_ok=True)
     vg = not a.no_valgrind and shutil.which("valgrind") is not None
     build = []
     for n in (1000, 5000):
-        bench_build(n, a.reps, work, vg, build)
-    bench_runtime(a.reps, work, build)
-    write(os.path.join(a.out_dir, "zustc.json"), build)
-    if not a.no_lsp:
+        if f"gen{n}" in only:
+            bench_build(n, a.reps, work, vg, build)
+    if "rt" in only:
+        bench_runtime(a.reps, work, build)
+    if build:
+        write(os.path.join(a.out_dir, "zustc.json"), build)
+    if "lsp-zustc" in only:
+        bench_lsp(work, [], [], servers="zustc", save=os.path.join(a.out_dir, "lsp-zustc.pickle"))
+    if "lsp-ra" in only:
+        if not shutil.which("rust-analyzer"):
+            sys.exit("lsp-ra: no rust-analyzer on PATH")
+        bench_lsp(work, [], [], servers="rust-analyzer", save=os.path.join(a.out_dir, "lsp-ra.pickle"))
+    if "lsp" in only:
         small, big = [], []
         bench_lsp(work, small, big)
         write(os.path.join(a.out_dir, "analyzer.json"), small)

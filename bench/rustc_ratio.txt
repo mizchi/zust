@@ -4,7 +4,7 @@
 # goes down. Lower one only on purpose, in a pull request that says why. The floors hold in the `env` they were
 # measured in: in another one nothing is checked, and the next run on main sets them anew.
 # metric	floor (rustc / zustc)	commit measured
-env	rustc 1.100.1 (20ddd0171 2026-11-25) | 4 CPUs Intel(R) Xeon(R) Processor @ 2.30GHz
+env	rustc 1.100.1 (20ddd0171 2026-11-25) | 4 CPUs
 base64 app	1.77	local
 base64 body	2.23	local
 base64 cold	2.70	local

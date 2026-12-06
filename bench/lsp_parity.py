@@ -6,6 +6,7 @@ The speed comparison (lsp_compare.py) does not look at "what is returned", so mi
 usage: python3 bench/lsp_parity.py [--servers zustc,rust-analyzer,rust-glancer] [--targets synth,fixture,zustc,ide]
                                    [--points 40] [--out bench/lsp_parity_result.md] [--json bench/lsp_parity.json]
                                    [--compare bench/lsp_parity.json] [--detail [--detail-out FILE]]
+                                   [--save FILE] [--load FILE ..]
 
 What is checked (per target / per server):
 - caps: the capabilities initialize returned (documentSymbol / workspaceSymbol / definition / hover / completion / references / ...)
@@ -21,7 +22,7 @@ Also reports the p50 / p90 of the time of each query, the time from startup unti
 --json saves zustc's numbers, and next time --compare adds columns with the difference from the previous run (points for agreement, ms for time).
 """
 
-import argparse, json, os, re, shutil, statistics, sys, tempfile, time
+import argparse, json, os, pickle, re, shutil, statistics, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lsp_compare import HERE, Lsp, make_synth, zustc_target, uri  # noqa: E402
@@ -384,7 +385,8 @@ def summary(res):
     r = res.get("zustc")
     if not r:
         return {}
-    return {"metrics": {k: v[0] for k, v in metrics(res).get("zustc", {}).items()}, "timing": timing(r), "ready_ms": r["ready_ms"], "rss_mb": r["rss_mb"]}
+    return {"metrics": {k: v[0] for k, v in metrics(res).get("zustc", {}).items()}, "timing": timing(r), "ready_ms": r["ready_ms"], "rss_mb": r["rss_mb"],
+            "servers": [k for k in res if res[k]]}
 
 
 def main():
@@ -398,10 +400,16 @@ def main():
     ap.add_argument("--detail-out", default=None, help="--detail の出力を (stderr の代わりに) このファイルに書く")
     ap.add_argument("--json", default=None, help="zustc の一致・時間・起動・メモリを JSON に書く (次の --compare に使う)")
     ap.add_argument("--compare", default=None, help="前の --json と比べて差の列を足す")
+    # (the servers on runners side by side: each saves its answers, and a run with --servers "" loads them all and
+    # compares, as if they had run here. The positions queried come from the checkout's files, the same on each)
+    ap.add_argument("--save", default=None, help="the servers' answers, per target, to this file (pickle)")
+    ap.add_argument("--load", action="append", default=[], help="answers that --save wrote, as if those servers had run here")
     a = ap.parse_args()
     glancer = os.environ.get("RUST_GLANCER") or shutil.which("rust-glancer") or "/home/user/rust-glancer/target/release/rust-glancer"
     allsv = {"zustc": [os.path.join(HERE, "target/release/zust-analyzer")], "rust-analyzer": [os.environ.get("RUST_ANALYZER") or "rust-analyzer"], "rust-glancer": [glancer, "lsp"]}
-    servers = {k: allsv[k] for k in a.servers.split(",") if os.path.exists(allsv[k][0]) or shutil.which(allsv[k][0])}
+    servers = {k: allsv[k] for k in filter(None, a.servers.split(",")) if os.path.exists(allsv[k][0]) or shutil.which(allsv[k][0])}
+    loaded = [pickle.load(open(f, "rb")) for f in a.load]
+    saved = {}
     tmp = tempfile.mkdtemp(prefix="lsp_parity_")
     prev = json.load(open(a.compare)) if a.compare and os.path.exists(a.compare) else None
     if a.detail and a.detail_out:
@@ -410,6 +418,10 @@ def main():
     for tn in a.targets.split(","):
         t = target(tn, tmp)
         res, n, nd, pts = run(servers, t, a.points, a.timeout)
+        for got in loaded:
+            res.update(got.get(tn, {}))
+        res = {k: res[k] for k in allsv if k in res}
+        saved[tn] = res
         if a.detail:
             detail(tn, res, pts)
         parts.append(report(tn, res, n, nd, prev))
@@ -420,6 +432,8 @@ def main():
         open(a.out, "w").write(text)
     if a.json:
         json.dump(js, open(a.json, "w"), ensure_ascii=False, indent=1)
+    if a.save:
+        pickle.dump(saved, open(a.save, "wb"))
     shutil.rmtree(tmp, ignore_errors=True)
 
 

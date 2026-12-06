@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 #[path = "common/par.rs"]
+#[macro_use]
 mod par;
 
 fn build(src: &str, out: &PathBuf, opt: bool, cl: bool) -> Result<zustc::session::BuildReport, String> {
@@ -15,9 +16,15 @@ fn build(src: &str, out: &PathBuf, opt: bool, cl: bool) -> Result<zustc::session
     zustc::session::Session::new(o).build(src, out)
 }
 
-#[test]
-fn cranelift_backend_matches_minclif() {
-    let dir = std::env::temp_dir().join(format!("drv2cl_{}", std::process::id()));
+shard_tests!(
+    cranelift_backend_matches_minclif, 8,
+    cranelift_backend_matches_minclif_0, cranelift_backend_matches_minclif_1, cranelift_backend_matches_minclif_2,
+    cranelift_backend_matches_minclif_3, cranelift_backend_matches_minclif_4, cranelift_backend_matches_minclif_5,
+    cranelift_backend_matches_minclif_6, cranelift_backend_matches_minclif_7,
+);
+
+fn cranelift_backend_matches_minclif(shard: usize, shards: usize) {
+    let dir = std::env::temp_dir().join(format!("drv2cl_{}_{shard}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut files: Vec<PathBuf> = vec![];
     for d in ["tests/probe", "examples", "tests/acg"] {
@@ -29,6 +36,7 @@ fn cranelift_backend_matches_minclif() {
         }
     }
     files.sort();
+    let files = par::shard(files, shard, shards);
     // (one case per file and -O setting, on every core: a case builds with both backends and runs the two)
     let cases: Vec<(&PathBuf, bool)> = files.iter().flat_map(|p| [(p, false), (p, true)]).collect();
     let results = par::par_map(&cases, |&(p, opt)| -> Option<Result<(), String>> {
@@ -59,5 +67,5 @@ fn cranelift_backend_matches_minclif() {
     let bad: Vec<String> = results.into_iter().filter_map(|r| r?.err()).collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(ok >= 260, "{ok}");
+    assert!(par::enough(ok, 260, shards), "{ok}");
 }

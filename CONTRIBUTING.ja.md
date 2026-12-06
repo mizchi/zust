@@ -301,14 +301,16 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
 
 ## CI とベンチマークのダッシュボード
 
-- `.github/workflows/ci.yml`: push と pull request ごとに、release ビルド、テスト
-  (`cargo nextest run --release --workspace --profile ci` と doc テスト)、`tests/compare.sh`、tests/ui の一覧との比較を
-  走らせる。test ジョブはクレート内の ThinLTO なしでビルドし (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが
-  2/3 ほどの時間になる)、ビルドの間に、キャッシュしたパッケージから valgrind を入れる。サイズ予算はリンカで変わるので、CI は wild 0.11.0 を入れて `ZUSTC_BENCH_LINKER=wild` で測る
+- `.github/workflows/ci.yml`: push と pull request ごとに、テスト (`cargo nextest run --release --workspace` が走らせるものと
+  doc テスト)、`tests/compare.sh`、tests/ui の一覧との比較を走らせる。どのジョブも 5 分以内に終わる。`build` ジョブが
+  zustc パッケージのテストを nextest のアーカイブにビルドし、4 つの `test` ジョブがそれを並べて走らせる
+  (`--partition slice:k/4`。数百のプログラムを扱うテストは、`tests/common/par.rs` の `shard_tests!` で、それぞれの
+  テストに分けてある)。`rest` ジョブは、その横でほかのクレートをビルドしてテストする。どのジョブもクレート内の ThinLTO
+  なしでビルドする (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが 2/3 ほどの時間になる)。サイズ予算はリンカで変わるので、CI は wild 0.11.0 を入れて `ZUSTC_BENCH_LINKER=wild` で測る
   (`bench/budget.txt` も wild の大きさ)。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
-  `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 3 つに分けて、並んだ
-  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション。
+  `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 4 つに分けて、並んだ
+  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits、crates、patterns とその後の LSP セッション。
   ベースの値は、測った環境 (ツールチェーン・valgrind・OS・C ライブラリ) をキーにして保存する。どの部分も、自分の環境が
   そのキーの環境と同じかを確かめる。pull request に書き込めるのは、コメントするジョブだけ。命令数は、同じイメージならどのランナーでも
   同じになる。ベースの値はキャッシュするので、一度測ったベースは測り直さない。`bench/kpi_pr.py` が
@@ -316,7 +318,8 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   警告を出す。head が `bench/kpi_ratchet.txt` の上限を許容幅より超えると、ジョブは失敗する (`bench/kpi_ratchet.py`)。
   main への push ごとに、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
   測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。
-- `.github/workflows/bench.yml`: main への push ごとに `bench/ci_bench.py` を走らせ、
+- `.github/workflows/bench.yml`: main への push ごとに `bench/ci_bench.py` を走らせ (生成したプログラム、zust-analyzer、
+  rust-analyzer、tests/ui を別々のランナーで並べて測り、`ci_bench.py merge` でまとめる)、
   [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark) で gh-pages ブランチの `dev/bench/` に
   結果を積む。ダッシュボードは https://mizchi.github.io/zust/dev/bench/ (リポジトリの Settings → Pages で gh-pages ブランチを
   公開しておく)。

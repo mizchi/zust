@@ -2,7 +2,8 @@
 """How many times faster (or smaller) zustc is than rustc, on the same machine, and the floors those ratios must stay
 above (bench/rustc_ratio.txt).
 
-usage: python3 bench/rustc_ratio.py measure [--out PATH] [--reps N] [--quick]
+usage: python3 bench/rustc_ratio.py measure [--out PATH] [--reps N] [--quick] [--only GROUPS]
+       python3 bench/rustc_ratio.py merge FILE.. [--out PATH]   (the files of `measure --only` runs, as one)
        python3 bench/rustc_ratio.py check FLOORS --head PATH [--env ENV]
        python3 bench/rustc_ratio.py raise FLOORS --head PATH [--env ENV] [--sha SHA]
        (from the repository root, after `cargo build --release -p zustc -p zago`; the scenarios need the network)
@@ -20,7 +21,7 @@ counts as 10 ms (a no-op build takes 2: there the runner's noise would be most o
 `check` fails when a ratio is below its floor. `raise` lifts each floor to 80% of what was measured when that is
 higher (the 20% is room for the noise of wall-clock times on a shared runner); a floor never goes down. A ratio below
 1 has a floor too: it is a place where zustc is behind, and the floor keeps it from falling further while it is fixed.
-The floors hold in the `env` they were measured in (rustc's version and the machine's CPUs): in another one, `check`
+The floors hold in the `env` they were measured in (rustc's version and the number of CPUs): in another one, `check`
 passes and `raise` sets every floor anew.
 """
 import argparse
@@ -46,13 +47,10 @@ SCENARIO_METRICS = ["cold", "no-op", "body", "generic", "app"]
 
 
 def environment():
+    """rustc's version and the number of CPUs. Not the CPU's model: the workflow measures each group on a runner of its
+    own, and GitHub's runners of one run have different models; each ratio is of two compilers on one runner"""
     rustc = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
-    model = ""
-    try:
-        model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
-    except OSError:
-        pass
-    return f"{rustc} | {os.cpu_count()} CPUs {model}".strip()
+    return f"{rustc} | {os.cpu_count()} CPUs"
 
 
 def timed(cmd, cwd=None, env=None):
@@ -152,14 +150,40 @@ def ratios_of(raw):
     return {k: round(v, 3) for k, v in out.items()}
 
 
+GROUPS = ["gen1000", "deps"] + SCENARIO_PROJECTS
+
+
 def measure(a):
-    raw = {"gen1000": gen1000(a.reps)}
-    if not a.quick:
+    only = ["gen1000"] if a.quick else GROUPS if a.only is None else a.only.split(",")
+    if any(g not in GROUPS for g in only):
+        sys.exit(f"--only takes {','.join(GROUPS)}")
+    raw = {}
+    if "gen1000" in only:
+        raw["gen1000"] = gen1000(a.reps)
+    if "deps" in only:
         raw["deps"] = deps(a.reps)
-        raw["scenarios"] = scenarios(a.reps, SCENARIO_PROJECTS)
-    res = {"env": environment(), "ratios": ratios_of(raw), "raw": raw}
-    if a.out:
-        json.dump(res, open(a.out, "w"), indent=1)
+    projects = [p for p in SCENARIO_PROJECTS if p in only]
+    if projects:
+        raw["scenarios"] = scenarios(a.reps, projects)
+    report({"env": environment(), "ratios": ratios_of(raw), "raw": raw}, a.out)
+
+
+def merge(a):
+    """The files of `measure --only` runs (on runners side by side) as one: each group's ratios come from one runner"""
+    parts = [json.load(open(f)) for f in a.files]
+    envs = sorted(set(p["env"] for p in parts))
+    if len(envs) > 1:
+        sys.exit(f"measured in different environments: {envs}")
+    raw = {}
+    for p in parts:
+        for k, v in p["raw"].items():
+            raw[k] = dict(raw.get(k, {}), **v) if k == "scenarios" else v
+    report({"env": envs[0], "ratios": ratios_of(raw), "raw": raw}, a.out)
+
+
+def report(res, out):
+    if out:
+        json.dump(res, open(out, "w"), indent=1)
     print(f"env: {res['env']}")
     print("| metric | rustc / zustc |")
     print("|---|---:|")
@@ -244,6 +268,11 @@ def main():
     m.add_argument("--out")
     m.add_argument("--reps", type=int, default=3)
     m.add_argument("--quick", action="store_true", help="gen1000 only")
+    # (the rustc ratio workflow measures each group on a runner of its own, then `merge`s what they wrote)
+    m.add_argument("--only", help=f"comma-separated groups: {','.join(GROUPS)}")
+    g = sub.add_parser("merge")
+    g.add_argument("files", nargs="+")
+    g.add_argument("--out")
     for name in ("check", "raise"):
         c = sub.add_parser(name)
         c.add_argument("floors")
@@ -251,8 +280,8 @@ def main():
         c.add_argument("--env")
         c.add_argument("--sha")
     a = ap.parse_args()
-    if a.cmd == "measure":
-        measure(a)
+    if a.cmd in ("measure", "merge"):
+        (measure if a.cmd == "measure" else merge)(a)
         return 0
     return check(a) if a.cmd == "check" else raise_floors(a)
 

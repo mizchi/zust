@@ -12,23 +12,22 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # (the workspace's crates are built again on every run: without the crate-local ThinLTO they build in ~2/3 of the
+  # time, and zustc runs ~15% slower, which the tests spend less on. bench.yml measures the release profile as it is.
+  # Every job here builds so, which lets kache share what one compiled with the others)
+  CARGO_PROFILE_RELEASE_LTO: "off"
   # (サイズ予算 bench/budget.txt は wild で測った大きさ。リンカで変わるので固定する)
   ZUSTC_BENCH_LINKER: wild
 
 jobs:
-  test:
+  # (the tests of the zustc package, the long ones, built once into a nextest archive, which the `test` jobs run in
+  # four parts side by side: one job that built and ran everything took 8 minutes, of which ~4 ran the tests)
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      # (the workspace's crates are built again on every run: without the crate-local ThinLTO they build in ~2/3 of
-      # the time, and zustc runs ~15% slower, which the tests spend less on. bench.yml measures the release profile
-      # as it is)
-      CARGO_PROFILE_RELEASE_LTO: "off"
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-src
       # (kache, a rustc wrapper, keeps what each compiler run makes, in the GitHub Actions cache, by its inputs with the
       # checkout's paths left out: a crate this run compiles as an earlier run did (main, the pull request's last push)
       # is copied, the test binaries too. rust-cache keeps the registry and the installed tools, not target/)
@@ -39,38 +38,98 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "false"
-          workspaces: |
-            . -> target
-            formal/connect -> target
-      # (valgrind's packages, kept between runs: a slow mirror once took 5 minutes to download them)
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # (the test binaries and target/release/zustc, which the tests run (CARGO_BIN_EXE_zustc))
+      - name: Build the tests of zustc
+        run: cargo nextest archive --release -p zustc --archive-file zustc-tests.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zustc-tests
+          path: zustc-tests.tar.zst
+          # (zstd already)
+          compression-level: 0
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # (nextest's `slice:k/4`: every 4th test from the k-th, of all the binaries' tests in order. The tests that
+        # build a few hundred programs are split into shards of their own (tests/common/par.rs's `shard_tests!`), so
+        # no part waits on one of them: ~70s each on 4 cores)
+        part: [1, 2, 3, 4]
+    name: test (${{ matrix.part }}/4)
+    steps:
+      # (the sources the tests read: tests/acg, examples, ..., at the path the build job had)
+      - uses: actions/checkout@v4
+      # (the tests compare with rustc's programs)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # (valgrind's packages, kept between runs: a slow mirror once took 5 minutes to download them. wild, which
+      # tests/budget.rs links with)
       - name: Restore valgrind's packages
         uses: actions/cache@v4
         with:
           path: ~/apt-debs
           key: apt-valgrind-ubuntu-24.04-v1
-      - name: Install wild, and valgrind in the background
+      - name: Restore wild
+        id: wild
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wild
+          key: wild-0.11.0-ubuntu-24.04
+      - name: Install wild and valgrind
         run: |
-          command -v wild || cargo install --locked wild-linker@0.11.0
-          # (the "Wait for valgrind" step waits for it: the build does not need valgrind. Nothing of the step's stdout or
-          # stderr stays open in the background, or the runner waits for it before the next step)
-          { scripts/ci_install_valgrind.sh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
-      - name: Build
-        run: cargo build --release --workspace
-      - name: Wait for valgrind
-        run: |
-          while [ ! -s ~/valgrind-install.done ]; do sleep 1; done
-          cat ~/valgrind-install.log
-          [ "$(cat ~/valgrind-install.done)" = 0 ] || { echo "valgrind's install failed"; exit 1; }
+          [ -x ~/.cargo/bin/wild ] || cargo install --locked wild-linker@0.11.0
+          scripts/ci_install_valgrind.sh
           valgrind --version
-      # (nextest runs the test binaries side by side too, where cargo test runs them one after another: 71s -> 50s
-      # on 4 cores. `cargo test` runs the same tests. .config/nextest.toml has the ci profile)
+      - uses: actions/download-artifact@v4
+        with:
+          name: zustc-tests
+      # (.config/nextest.toml has the ci profile)
       - name: Test
-        run: |
-          cargo nextest run --release --workspace --profile ci
-          cargo test --release --workspace --doc
+        run: cargo nextest run --archive-file zustc-tests.tar.zst --workspace-remap . --profile ci --partition slice:${{ matrix.part }}/4
+
+  # (the other crates' tests, the doc tests, and the checks that run zustc or zago on their own: side by side with
+  # build and test, building what they need)
+  rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      # (as in the build job)
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: v2.3.1
+          cache-executables: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+          workspaces: |
+            . -> target
+            formal/connect -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Install wild
+        run: command -v wild || cargo install --locked wild-linker@0.11.0
+      - name: Test the other crates
+        run: cargo nextest run --release --workspace --exclude zustc --profile ci
+      # (the libraries are the ones just built: this compiles and links zustc's own crate)
+      - name: Build zustc and zago
+        run: cargo build --release -p zustc --bin zustc -p zago
+      - name: Doc tests
+        run: cargo test --release --workspace --doc
       - name: Compare with rustc (examples)
         run: tests/compare.sh
       # (bench.yml's programs: one that stops building stops the Benchmark workflow on main, as #930 did for a day)
