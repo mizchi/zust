@@ -1365,15 +1365,15 @@ impl Cx<'_> {
             matches!(g, Some(Ty::Param(_)))
                 || matches!(strip_paren(recv), Expr::Path(None, rp) if ident_of(rp).is_some_and(|rn| self.generic_args.iter().any(|a| a.0 == rn) && self.scopes.iter().rposition(|s| s.iter().any(|b| b.0 == rn)) == Some(0)))
         };
-        // (nor where two scopes define traits of one name (trait_scopes): which is in scope at the call is the lookup's,
-        // pick_overload's (#371))
-        if self.user_code && self.prog.trait_scopes.is_empty() && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
-            if let Some(rt) = self.peek(recv) {
+        // The ordinary lookup selects among scoped traits. A builtin can still win the receiver probe in those scopes.
+        let scoped_traits = !self.prog.trait_scopes.is_empty();
+        if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
+            if let Some(rt) = self.peek(recv).filter(|&ty| !scoped_traits || Program::std_inherent(ty, method)) {
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.clone());
                 match self.prog.prim_probe(rt, method, named.as_deref()) {
-                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
+                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) if !scoped_traits => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
                     Some(crate::program::PrimPick::Own) => prim_own = true,
-                    None => {}
+                    _ => {}
                 }
             }
         }

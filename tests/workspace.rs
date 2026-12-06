@@ -546,6 +546,35 @@ fn changing_a_raw_extern_crate_alias_rebuilds_its_users() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn builtin_string_parse_preserved_with_workspace_trait_scopes() {
+    let (got, want) = zustc_and_rustc(
+        "string_parse_with_trait_scopes",
+        &[
+            ("lib.rs", r#"mod first { pub trait Other {} }
+mod second { pub trait Other {} }
+
+pub trait Parser {
+    fn parse(self, value: u8) -> u8;
+}
+impl<F: FnOnce(u8) -> u8> Parser for F {
+    fn parse(self, value: u8) -> u8 { self(value) }
+}
+pub fn read(text: &str) -> u8 {
+    let number: u8 = text.parse().unwrap();
+    let parse = |byte: u8| byte + 1;
+    number + parse.parse(2)
+}
+"#),
+            ("app.rs", r#"fn main() { println!("{}", parser::read("42")); }
+"#),
+            ("ws.txt", "lib parser lib.rs\nbin app app.rs parser\n"),
+        ],
+    );
+    assert_eq!(want, "45\n");
+    assert_eq!(got, want);
+}
+
 /// A workspace's crates built by rustc into rs, as zustc builds them: `--extern` for each dependency, a renamed one
 /// under its name (`--extern common=libcrypto_common.rlib`)
 fn rustc_build(crates: &[zustc::session::CrateSpec], rs: &Path) {
