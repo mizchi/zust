@@ -133,8 +133,9 @@ zago run
   - ホスト向けのライブラリには、何からビルドしたかのハッシュで名前を付ける: パッケージ、features、依存を何から
     ビルドしたか、ビルドスクリプトが返したもの、`OUT_DIR` の中身。target ディレクトリのものは何も入れない: 新しい
     target ディレクトリでも、別のプロジェクトでも、registry のパッケージは同じ名前に、rustc は同じコマンドになる。
-    だから rustc の前に置いたコンパイラキャッシュが効く: `RUSTC` を `kache rustc "$@"` を実行するスクリプトにすると
-    ([kache](https://github.com/kunobi-ninja/kache))、serde (derive) と thiserror を使うプロジェクトのコールドビルドは
+    だから rustc の前に置いたコンパイラキャッシュが効く。zago は cargo と同じく `RUSTC_WRAPPER` (ワークスペースの
+    メンバーには `RUSTC_WORKSPACE_WRAPPER` も) を通して rustc を実行する: `RUSTC_WRAPPER=kache`
+    ([kache](https://github.com/kunobi-ninja/kache)) か `sccache` にすると、serde (derive) と thiserror を使うプロジェクトのコールドビルドは
     8.9 秒から 3.1 秒になる ([測定](reports/2026-12-06-02-shared-store-design.md))。
 
 どのクレートも、`env!` / `option_env!` のために cargo の変数を受け取る: `CARGO_PKG_*`、`CARGO_MANIFEST_DIR`、

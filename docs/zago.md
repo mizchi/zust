@@ -134,8 +134,9 @@ A package's `build.rs` runs before its crates are built, as under cargo:
   - A host library is named by a hash of what it is built from: its package, its features, what its dependencies
     were built from, what its build script gave, and the contents of its `OUT_DIR`. Nothing of the target directory
     goes in: a new target directory, or another project, gives a registry package the same name and rustc the same
-    command. So a compiler cache in front of rustc serves them: with `RUSTC` set to a script that runs
-    `kache rustc "$@"` ([kache](https://github.com/kunobi-ninja/kache)), a cold build of a project with serde
+    command. So a compiler cache in front of rustc serves them. zago runs rustc as cargo does, through
+    `RUSTC_WRAPPER` (and for the workspace's members `RUSTC_WORKSPACE_WRAPPER`): with
+    `RUSTC_WRAPPER=kache` ([kache](https://github.com/kunobi-ninja/kache)) or `sccache`, a cold build of a project with serde
     (derive) and thiserror takes 3.1 s in place of 8.9 s
     ([the measurement](reports/2026-12-06-02-shared-store-design.md)).
 

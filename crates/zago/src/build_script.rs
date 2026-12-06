@@ -393,7 +393,7 @@ impl<'a> Runner<'a> {
         let rd = dir.join("rustc");
         mkdir(&rd)?;
         let exe = rd.join("build-script-build");
-        let mut c = Command::new(rustc());
+        let mut c = rustc_command(self.g.pkgs[n.0].member);
         c.args(["--crate-name", "build_script_build", "--edition", &pk.edition, "--crate-type", "bin", "--emit=link", "--cap-lints", "allow", "-C", "opt-level=0", "-o"]).arg(&exe);
         c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
         for f in &self.r.nodes[&n].features {
@@ -456,7 +456,7 @@ impl<'a> Runner<'a> {
             let local_fp = || format!("{}|{}", src_fp(&p.dir, &self.skip), outside_fp(&dep_info, &p.dir).0);
             let fresh = file.is_file() && (self.g.pkgs[m.0].source.is_some() || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
             if !fresh {
-                let mut c = Command::new(rustc());
+                let mut c = rustc_command(self.g.pkgs[m.0].member);
                 c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
                 c.args(["-C", "opt-level=0", "-C", da, "-C", &format!("metadata={h}"), "-C", &format!("extra-filename=-{h}"), "--out-dir"]).arg(&deps_dir);
                 c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
@@ -929,6 +929,21 @@ pub fn hash(parts: &[&str]) -> String {
         }
     }
     format!("{h:016x}")
+}
+
+/// rustc as cargo runs it: through `RUSTC_WRAPPER` (sccache, kache: `wrapper rustc args`), and for a member of the
+/// workspace also through `RUSTC_WORKSPACE_WRAPPER`, inside `RUSTC_WRAPPER` when both are set
+fn rustc_command(member: bool) -> Command {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let mut chain: Vec<std::ffi::OsString> = vec![];
+    chain.extend(var("RUSTC_WRAPPER"));
+    if member {
+        chain.extend(var("RUSTC_WORKSPACE_WRAPPER"));
+    }
+    chain.push(rustc().into());
+    let mut c = Command::new(&chain[0]);
+    c.args(&chain[1..]);
+    c
 }
 
 fn rustc() -> String {

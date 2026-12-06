@@ -211,16 +211,33 @@ fn host_library_names_do_not_depend_on_the_target_directory() {
         v.sort();
         v
     };
+    // (the second through a `RUSTC_WRAPPER`, as cargo runs it: `wrapper rustc args`. The build script is zustc's)
+    let log = sc.0.join("wrapper.log");
+    let wrapper = sc.0.join("wrapper.sh");
+    std::fs::write(&wrapper, format!("#!/bin/sh\necho \"$2 $3\" >> '{}'\nexec \"$@\"\n", log.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut seen = vec![];
     for t in ["t1", "t2"] {
-        let t = sc.0.join(t);
-        let (ok, out, err) = zago(&["run"], &m, &t);
+        let td = sc.0.join(t);
+        let mut cmd = Command::new(ZAGO);
+        cmd.arg("run").arg("--manifest-path").arg(&m).env("CARGO_TARGET_DIR", &td);
+        if t == "t2" {
+            cmd.env("RUSTC_WRAPPER", &wrapper);
+        }
+        let (ok, out, err) = run(&mut cmd);
         assert!(ok, "zago run: {err}");
         assert_eq!(out, "42\n");
-        seen.push(names(&t));
+        seen.push(names(&td));
     }
     assert_eq!(seen[0].len(), 2, "{:?}", seen[0]);
     assert_eq!(seen[0], seen[1]);
+    let mut calls: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+    calls.sort();
+    assert_eq!(calls, ["--crate-name hldep", "--crate-name hlpm"]);
 }
 
 /// The store shared by projects (`ZUST_STORE`): a registry crate one project built (thiserror, whose build script
