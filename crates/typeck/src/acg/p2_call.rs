@@ -1968,6 +1968,13 @@ impl Cx<'_> {
         }
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
         if method == "as_ref" && margs.is_empty() {
+            if gargs.is_empty()
+                && matches!(strip_paren(recv), Expr::Array(elements) if elements.is_empty())
+                && let Some(target @ Ty::Ref(false, Ty::Slice(_))) = expected.or_else(|| self.peek(e))
+            {
+                let empty = self.keep_expr(Expr::Ref(false, Box::new(recv.clone())));
+                return self.expr(empty, Some(target));
+            }
             if let Some(ne) = self.as_ref_rewrite(recv, expected) {
                 let ne = self.keep_expr(ne);
                 return self.expr(ne, expected);
