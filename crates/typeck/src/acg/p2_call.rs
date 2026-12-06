@@ -2680,10 +2680,29 @@ impl Cx<'_> {
                 target => self.prog.prim_self_method(target, method).is_none(),
             }
         {
-            let arg = match ty {
-                Ty::Ref(_, inner) if self.prog.implements(*inner, "Clone") => Some(recv.clone()),
-                _ if self.prog.implements(ty, "Clone") => Some(Expr::Ref(false, Box::new(recv.clone()))),
-                _ => None,
+            // (a type parameter's stand-in, or a reference to one, only by the parameter's own `Clone` / `Copy`
+            // bound: the receiver's guessed type of `p.as_ref()` with `p: impl AsRef<Path>` is the parameter itself,
+            // whose stand-in claims every trait, and a reference to it is Clone)
+            let ph_clone = |s: u32| {
+                self.prog.placeholder_of(s).is_some_and(|(id, k)| {
+                    self.prog.sigs[id as usize].generics.get(k as usize).is_some_and(|g| {
+                        g.1.iter().any(|b| matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next(), Some("Clone" | "Copy")))
+                    })
+                })
+            };
+            let target = match ty {
+                Ty::Ref(_, inner) => *inner,
+                t => t,
+            };
+            let arg = match target {
+                Ty::Struct(s) if self.prog.is_placeholder(s) => {
+                    ph_clone(s).then(|| if target == ty { Expr::Ref(false, Box::new(recv.clone())) } else { recv.clone() })
+                }
+                _ => match ty {
+                    Ty::Ref(_, inner) if self.prog.implements(*inner, "Clone") => Some(recv.clone()),
+                    _ if self.prog.implements(ty, "Clone") => Some(Expr::Ref(false, Box::new(recv.clone()))),
+                    _ => None,
+                },
             };
             if let Some(arg) = arg {
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_to_owned_clone")), vec![arg]));
