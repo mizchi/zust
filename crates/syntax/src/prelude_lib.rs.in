@@ -16945,6 +16945,13 @@ impl<T> Deref for MutexGuard<T> {
     }
 }
 
+// (as RwLockWriteGuard's: `g.drain(..)` / `g.sort()` of a guard's Vec through `&mut *g`)
+impl<T> MutexGuard<T> {
+    pub fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.p }
+    }
+}
+
 impl<T: Debug> Debug for MutexGuard<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(self.deref(), f);

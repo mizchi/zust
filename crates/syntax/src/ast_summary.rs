@@ -3304,13 +3304,22 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             self_ty: sig.self_ty.clone(),
             ..Default::default()
         };
+        // (a capture that is the fn's parameter: its place, where the body binds the name nowhere else)
+        let rebound = |n: &str| {
+            body.stmts.iter().any(|s| match s {
+                Stmt::Let(p, _, init, _, ..) => ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|x| ast_closure::binds_name(x, n, 0)),
+                Stmt::Expr(x, _) => ast_closure::binds_name(x, n, 0),
+                _ => false,
+            })
+        };
         let assigns = ast_closure::assigns_capture(c, &caps);
         let mut moved: Vec<bool> = Vec::new();
         let mut consumed_params = Vec::new();
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
-            let capture = if *mv { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            // (not a parameter the body binds again, `let mut f = Some(f);`: the closure captures that binding)
+            let capture = if *mv || rebound(n) { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
             moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
             if capture == FnOnceCapture::ByValue {
                 consumed_params.push(i as u64);
@@ -3328,14 +3337,6 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             }));
         }
         let by_move = *mv || (!moved.is_empty() && moved.iter().all(|&m| m));
-        // (a capture that is the fn's parameter: its place, where the body binds the name nowhere else)
-        let rebound = |n: &str| {
-            body.stmts.iter().any(|s| match s {
-                Stmt::Let(p, _, init, _, ..) => ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|x| ast_closure::binds_name(x, n, 0)),
-                Stmt::Expr(x, _) => ast_closure::binds_name(x, n, 0),
-                _ => false,
-            })
-        };
         let has_self = sig_ast.recv_ty.is_some() as u64;
         let param_caps: Vec<u64> = caps
             .iter()

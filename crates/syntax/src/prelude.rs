@@ -3244,7 +3244,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__io_from_kind", "from"]);
     }
     if need.contains("Mutex") {
-        need.extend(["MutexGuard", "Deref", "deref", "Result"]);
+        need.extend(["MutexGuard", "Deref", "deref", "deref_mut", "Result"]);
     }
     if need.contains("RwLock") {
         need.extend(["RwLockReadGuard", "RwLockWriteGuard", "Deref", "deref", "deref_mut", "Drop", "drop", "Result"]);
