@@ -843,6 +843,12 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
+        let mc_recv = if self.is_string_deref(mc_recv) {
+            self.keep_expr(Expr::Ref(mutable, Box::new(mc_recv.clone())))
+        } else {
+            mc_recv
+        };
         let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
             // Keep loans created by the string view on which char_indices is called.
             let mark = self.bk.direct.len();
@@ -857,7 +863,6 @@ impl Cx<'_> {
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
-        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
         // `&&&str` etc.: follow down to the fat reference (the address of where it is stored)
         while let Ty::Ref(m, i) = t {
             if mutable && !m {

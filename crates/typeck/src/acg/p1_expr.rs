@@ -631,6 +631,10 @@ impl Cx<'_> {
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
+                } else if self.peek(x).is_some_and(|t| self.builtin_string(t)) {
+                    let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
+                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    Some(Expr::Unary("*".into(), call, Default::default()))
                 } else {
                     self.user_deref(x)
                 };
