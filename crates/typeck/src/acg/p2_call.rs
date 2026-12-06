@@ -3089,14 +3089,13 @@ impl Cx<'_> {
         // on the Pin wrapper does not make `Pin<&mut Pin<P>>` a candidate for `Pin<&mut Vec<u8>>`.
         // (and a receiver that is no Pin takes no `self: Pin<&mut Self>` method: rustc's probe makes no pin of it, so
         // `r.consume(2)` of an `R: AsyncBufRead + Unpin` is AsyncBufReadExt's `consume(&mut self)`, through autoref)
-        let user_code = self.user_code;
+        let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
+            && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
+        let no_pin_self = self.user_code && pin_base.is_none() && !matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
         let fits_pin = |id: u32| {
             let sig = &prog.sigs[id as usize];
             let Some(pin) = pin_base else {
-                let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
-                    && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
-                let pin_recv = matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
-                return !(user_code && sig.has_self && !pin_recv && sig.params.first().is_some_and(|&t| pin_self(t)));
+                return !(no_pin_self && sig.has_self && sig.params.first().is_some_and(|&t| matches!(t, Ty::Struct(_)) && pin_self(t)));
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut vec![None; sig.generics.len()]),
