@@ -12137,6 +12137,24 @@ impl Program {
         if let Some(v) = self.dyn_binding(t, None, name) {
             return Some(v);
         }
+        // An abstract receiver's bounds identify the trait that declares this projection. An unrelated
+        // blanket impl can match its self type while requiring a bound the receiver does not have.
+        let declared = if let Ty::Struct(sid) = t && self.is_placeholder(sid) {
+            if let Some(value) = self.placeholder_binding(sid, name) {
+                return Some(value);
+            }
+            if self.assoc_placeholder_of(sid).is_none() {
+                self.assoc_placeholder(sid, name).and_then(|projection| {
+                    let (_, bound, _) = self.assoc_placeholder_of(projection)?;
+                    let tr = bound.split('<').next()?.trim().rsplit("::").next()?.to_string();
+                    Some((projection, tr))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // (an impl for the type itself before a blanket one, `impl WasmAbi for WasmSlice` before `impl<T: WasmPrimitive>
         // WasmAbi for T`: when both are written, the blanket impl's bounds leave the type out, or they would overlap)
         // (and first one whose self type is the type with no coercion: `impl Tr for &J` before `impl<T> Tr for *const T`)
@@ -12152,7 +12170,9 @@ impl Program {
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
-            if a.name != name || (a.ngat != 0 && self.uses_params_from(a.value, a.ngen as u8)) {
+            if a.name != name || declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
+                || (a.ngat != 0 && self.uses_params_from(a.value, a.ngen as u8))
+            {
                 continue;
             }
             if let Ty::Assoc(v) = a.value {
@@ -12211,18 +12231,8 @@ impl Program {
         if unresolved.is_some() {
             return unresolved;
         }
-        // (a placeholder's associated type its bounds' traits declare: a placeholder of its own)
-        // (or one a bound binds, `I: Iterator<Item = u8>`, `type EdgesIter: Iterator<Item = Self::Edge>`: the binding's
-        // type, of the generics the bound is written in (placeholder_binding))
-        if let Ty::Struct(sid) = t {
-            if self.is_placeholder(sid) {
-                if let Some(v) = self.placeholder_binding(sid, name) {
-                    return Some(v);
-                }
-                if self.assoc_placeholder_of(sid).is_none() {
-                    return self.assoc_placeholder(sid, name).map(Ty::Struct);
-                }
-            }
+        if let Some((projection, _)) = declared {
+            return Some(Ty::Struct(projection));
         }
         // (std's impls the prelude does not write out: `<i32 as Add<T>>::Output` is i32 (the operators of a number or
         // bool are Self's, through a reference too: `&i32 + i32`), `<&i32 as Deref>::Target` is i32)
