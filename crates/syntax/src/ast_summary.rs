@@ -2148,6 +2148,19 @@ fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
     if bounded != FnOnceCapture::None && calls(body, n, 0) { bounded } else { FnOnceCapture::None }
 }
 
+/// Whether e holds the closure at pos
+fn has_closure_at(e: &Expr, pos: crate::parse::Pos, depth: u32) -> bool {
+    if depth > 256 {
+        return false;
+    }
+    if matches!(e, Expr::Closure(.., p) if *p == pos) {
+        return true;
+    }
+    let mut found = false;
+    ast_closure::each_child_pub(e, &mut |x| found = found || has_closure_at(x, pos, depth + 1));
+    found
+}
+
 /// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
 /// or None when it writes none. Not one behind a reference (`-> &Self::Output` of an `Index` impl): its regions are
 /// elided from `&self` as before, so that the reference itself is still checked (E0515 of `&Test { .. }`)
@@ -3312,6 +3325,17 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 _ => false,
             })
         };
+        // (a parameter that a top-level `let` before the closure binds again, `let mut f = Some(f);`: the closure
+        // captures that binding, not the parameter. Not a later `let`, nor a binding inside a statement's pattern)
+        let at = |p: crate::parse::Pos| (p.line, p.col);
+        let rebound_before = |n: &str| {
+            body.stmts.iter().any(|s| match s {
+                Stmt::Let(p, _, init, _, lp) => {
+                    ast_closure::pat_binds_name_pub(p, n) && at(*lp) < at(*pos) && !init.as_ref().is_some_and(|x| has_closure_at(x, *pos, 0))
+                }
+                _ => false,
+            })
+        };
         let assigns = ast_closure::assigns_capture(c, &caps);
         let mut moved: Vec<bool> = Vec::new();
         let mut consumed_params = Vec::new();
@@ -3319,7 +3343,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
             // (not a parameter the body binds again, `let mut f = Some(f);`: the closure captures that binding)
-            let capture = if *mv || rebound(n) { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            let capture = if *mv || rebound_before(n) { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
             moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
             if capture == FnOnceCapture::ByValue {
                 consumed_params.push(i as u64);

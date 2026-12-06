@@ -1816,8 +1816,7 @@ impl Cx<'_> {
                         if let Some(id) = ident_of(rp) {
                             // (the capture's binding, the first of its name: not a later `let` that shadows it, `let f =
                             // f.take().unwrap(); c.with(f)` of tokio's with_scheduler)
-                            let first = || self.scopes.iter().flat_map(|s| s.iter()).find(|b| b.0 == id).map(|b| b.1);
-                            let shadowed = || self.lookup(id).map(|b| b.0) != first();
+                            let shadowed = || self.lookup(id).map(|b| b.0) != self.first_binding(id);
                             if let Some(c) = self.caps.iter().find(|c| c.0 == id).filter(|_| !shadowed()) {
                                 // Taking out of a capture held by value (FnOnce): save it and make the environment's side "empty" (0)
                                 // (the environment is still dropped, but a 0 Vec / String / Box frees nothing). Also a field of it
