@@ -99,6 +99,7 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "overflowing_div_euclid"
             | "overflowing_rem_euclid"
             | "next_multiple_of"
+            | "is_multiple_of"
             | "div_ceil"
             | "wrapping_add_signed"
             | "checked_add_signed"
@@ -4770,6 +4771,7 @@ impl Inf<'_> {
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
         // method the program implements for it, `true.saturating_mul(3)`, as any other method)
         let not_scalar = match self.shape[root as usize] {
+            Some(Shape::Known(t)) if n == "is_multiple_of" => !t.is_int() || t.signed(),
             Some(Shape::Known(Ty::Bool | Ty::Unit)) => true,
             Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
             _ => false,
@@ -5868,6 +5870,12 @@ impl Inf<'_> {
                     self.unify(a, rv);
                 }
                 rv
+            }
+            "is_multiple_of" => {
+                for a in avs {
+                    self.unify(a, rv);
+                }
+                self.known(Ty::Bool)
             }
             // (the argument is the signed type of the receiver's width)
             "wrapping_add_signed" | "checked_add_signed" => {
