@@ -2977,11 +2977,8 @@ impl Session {
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, &items[..user]);
-            if prog.fmt_imports & 3 == 3 && has_mod_word {
+            if prog.fmt_imports & 3 == 3 {
                 prog.fmt_scopes = lexer::fmt_trait_scopes(src0, src0_toks.as_deref());
-                if prog.item_lines.is_empty() {
-                    prog.item_lines = items.iter().map(|it| it.line as u32).collect();
-                }
             }
         }
         if src[..user_end].contains("_assign") {
@@ -11947,7 +11944,11 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
-        let fmt_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains(".fmt")).then(|| a.prog.fmt_imports_at(ii));
+        let fmt_imports_at = |item: usize| {
+            a.prog.fmt_imports_at((a.items[item].line as u32, a.item_cols.get(item).copied().unwrap_or(0)))
+        };
+        let fmt_mask = |item: usize| a.src.get(a.items[item].start..a.items[item].end)
+            .is_some_and(|t| t.contains(".fmt")).then(|| fmt_imports_at(item));
         // (and whether std's Borrow is imported, only when its body calls a `borrow` (borrow_rewrite, which the prelude's
         // bodies do not ask))
         let borrow_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("borrow")).then_some(a.prog.borrow_imported);
@@ -12048,7 +12049,7 @@ impl Session {
                 }
             }
             h.add(&ak);
-            if let Some(m) = fmt_mask() {
+            if let Some(m) = fmt_mask(ii) {
                 h.add(&m);
             }
             if let Some(m) = borrow_mask() {
@@ -12076,7 +12077,7 @@ impl Session {
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
-            if let Some(m) = fmt_mask() {
+            if let Some(m) = fmt_mask(ii) {
                 h.add(&m);
             }
             match a.prog.panic_handler {
@@ -12104,7 +12105,7 @@ impl Session {
         }
         // (and the fmt traits the program imports, which `x.fmt(f)` takes its trait from (#256): a `use std::fmt::Debug;`
         // changed elsewhere changes the call, the body the same; also an inlined body's)
-        h.add(&a.prog.fmt_imports_at(ii));
+        h.add(&fmt_imports_at(ii));
         // (and whether std's Borrow is imported, which `x.borrow()` takes std's impls by)
         h.add(&a.prog.borrow_imported);
         if let Some(m) = op_assign_mask() {
@@ -12125,15 +12126,21 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
+                    if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
+                        h.add(&mask);
+                    }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() {
+                    if !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
+                                if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
+                                    h.add(&mask);
+                                }
                                 if let Some(vis) = a.prog.traits_at_item(ri2) {
                                     h.add(&vis.join(","));
                                 }

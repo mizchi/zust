@@ -5666,8 +5666,10 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
     out
 }
 
-/// The directly imported Display and Debug traits in each module.
-pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<(u32, u32, u8)> {
+/// Source range and visible formatting traits in a lexical scope.
+pub type FmtScope = ((u32, u32), (u32, u32), u8);
+
+pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<FmtScope> {
     let bytes = src.as_bytes();
     let own;
     let tokens = match tokens {
@@ -5679,45 +5681,43 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
     };
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
     let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
-    let line = |i: usize| 1 + newlines.partition_point(|&at| at < tokens[i].1) as u32;
-    let mut scopes = vec![(1, u32::MAX, 0u8)];
-    let mut modules = vec![(0usize, 0usize)];
-    let mut depth = 0usize;
+    let position = |i: usize| {
+        let offset = tokens[i].1;
+        let before = newlines.partition_point(|&at| at < offset);
+        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
+        (1 + before as u32, src[start..offset].chars().count() as u32)
+    };
+    let end_of_source = (1 + newlines.len() as u32, u32::MAX);
+    let mut scopes: Vec<FmtScope> = vec![((1, 0), end_of_source, 0)];
+    let mut parents = vec![None];
+    let mut stack = vec![0usize];
     let mut i = 0;
     while i < tokens.len() {
         match text(i) {
-            b"mod" if text(i + 2) == b"{" => {
-                depth += 1;
-                modules.push((scopes.len(), depth));
-                scopes.push((line(i + 2), u32::MAX, 0));
-                i += 3;
-                continue;
+            b"{" => {
+                let module = i >= 2 && text(i - 2) == b"mod";
+                parents.push(if module { None } else { stack.last().copied() });
+                stack.push(scopes.len());
+                scopes.push((position(i), end_of_source, 0));
             }
-            b"{" => depth += 1,
-            b"}" => {
-                if modules.last().is_some_and(|&(scope, d)| scope > 0 && d == depth) {
-                    let (scope, _) = modules.pop().unwrap();
-                    scopes[scope].1 = line(i);
-                }
-                depth = depth.saturating_sub(1);
+            b"}" if stack.len() > 1 => {
+                let scope = stack.pop().unwrap();
+                scopes[scope].1 = position(i);
             }
             b"use" if text(i + 1) != b"<" => {
-                let (scope, module_depth) = *modules.last().unwrap();
+                let scope = *stack.last().unwrap();
                 let end = (i + 1..tokens.len()).find(|&at| text(at) == b";").unwrap_or(tokens.len());
-                if depth == module_depth {
-                    let mut imports = vec![];
-                    use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
-                    for (path, _) in imports {
-                        if let [.., module, name] = path.as_slice()
-                            && module == b"fmt"
-                        {
-                            scopes[scope].2 |= match name.as_slice() {
-                                b"Display" => 1,
-                                b"Debug" => 2,
-                                b"*" => 3,
-                                _ => 0,
-                            };
-                        }
+                let mut imports = vec![];
+                use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
+                for (path, binding) in imports {
+                    if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
+                        scopes[scope].2 |= 3;
+                    } else if let [.., module, name] = path.as_slice() && module == b"fmt" {
+                        scopes[scope].2 |= match name.as_slice() {
+                            b"Display" => 1,
+                            b"Debug" => 2,
+                            _ => 0,
+                        };
                     }
                 }
                 i = end;
@@ -5726,7 +5726,15 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
         }
         i += 1;
     }
-    scopes
+    let mut out = vec![];
+    for (i, parent) in parents.into_iter().enumerate() {
+        let inherited = parent.map_or(0, |parent| scopes[parent].2);
+        if parent.is_none() || scopes[i].2 & !inherited != 0 {
+            out.push((scopes[i].0, scopes[i].1, scopes[i].2 | inherited));
+        }
+        scopes[i].2 |= inherited;
+    }
+    out
 }
 
 /// The qualifier and partial name at the cursor in an unfinished `use` tree.

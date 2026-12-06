@@ -769,7 +769,7 @@ impl Cx<'_> {
     /// None: the ordinary lookup (a fmt of the type's own, a trait object, a type parameter)
     #[cold]
     #[inline(never)]
-    fn fmt_method(&mut self, recv: &Expr, f: &Expr, expected: Option<Ty>) -> R<Option<V>> {
+    fn fmt_method(&mut self, recv: &Expr, f: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(t) = self.peek(recv) else { return Ok(None) };
         if let Some(r) = self.radix_fmt_method(recv, t, f, expected)? {
             return Ok(Some(r));
@@ -790,7 +790,7 @@ impl Cx<'_> {
         if self.explicit_trait.is_none() && (base.is_int() || base.is_float()) && !self.param_has_fmt_bound(recv) {
             let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref()).map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
             const TRS: [&str; 8] = ["Display", "Debug", "LowerHex", "UpperHex", "Binary", "Octal", "LowerExp", "UpperExp"];
-            let imp = self.prog.fmt_imports;
+            let imp = self.fmt_imports_at(pos);
             let applies = |k: usize| k < 2 || k >= 6 || base.is_int();
             let scope: Vec<usize> = (0..8).filter(|&k| applies(k) && (imp & (1 << k) != 0 || inside == Some(TRS[k]))).collect();
             let pick = match inside.and_then(|t| scope.iter().copied().find(|&k| TRS[k] == t)) {
@@ -855,7 +855,7 @@ impl Cx<'_> {
             // (a value of a type parameter with a Display or Debug bound, `x: T` with `T: Debug`, in its instance: the
             // bound's, as rustc's lookup takes it, whatever is imported (bound_method_call's choice for other methods))
             None if self.param_fmt_bound(recv).is_some() => self.param_fmt_bound(recv).unwrap_or("Display").to_string(),
-            None => match self.fmt_trait_for_type(base) {
+            None => match self.fmt_trait_for_type(base, pos)? {
                 Some(tr) => tr.to_string(),
                 None => return Ok(None),
             },
@@ -876,18 +876,22 @@ impl Cx<'_> {
         self.expr(call, expected).map(Some)
     }
 
-    fn fmt_trait_for_type(&self, ty: Ty) -> Option<&'static str> {
+    fn fmt_imports_at(&self, pos: Sp) -> u8 {
+        let (line, column) = self.origin.diagnostic_pos(pos);
+        self.prog.fmt_imports_at((line, column - 1))
+    }
+
+    fn fmt_trait_for_type(&self, ty: Ty, pos: Sp) -> R<Option<&'static str>> {
         let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
             .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
         let (display, debug) = (self.prog.implements(ty, "Display"), self.prog.implements(ty, "Debug"));
-        let imports = self.prog.item_of[self.root as usize]
-            .map_or(self.prog.fmt_imports, |item| self.prog.fmt_imports_at(item as usize));
+        let imports = self.fmt_imports_at(pos);
         let visible_display = display && (imports & 1 != 0 || inside == Some("Display"));
         let visible_debug = debug && (imports & 2 != 0 || inside == Some("Debug"));
         // Both traits may have been imported by different modules. In an
         // impl the trait itself is known to be in the current scope.
         if visible_display && visible_debug && !matches!(inside, Some("Display" | "Debug")) {
-            return None;
+            return err(pos, "multiple applicable items in scope (E0034)");
         }
         let pick = |d, g| match (d, g) {
             (true, false) => Some("Display"),
@@ -896,7 +900,7 @@ impl Cx<'_> {
             (true, true) => Some("Display"),
             _ => None,
         };
-        pick(visible_display, visible_debug).or_else(|| pick(display, debug))
+        Ok(pick(visible_display, visible_debug).or_else(|| pick(display, debug)))
     }
 
     /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
@@ -1441,7 +1445,7 @@ impl Cx<'_> {
             }
         }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
-            if let Some(r) = self.fmt_method(recv, &margs[0], expected)? {
+            if let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at)? {
                 return Ok(r);
             }
         }
@@ -3400,8 +3404,8 @@ impl Cx<'_> {
             }
             // The receiver's concrete type can become available only after
             // lowering an inferred aggregate. It is already evaluated here.
-            if name == "fmt" && margs.len() == 1 && self.explicit_trait.is_none()
-                && let Some(tr) = self.fmt_trait_for_type(Ty::Struct(sid))
+            if name == "fmt" && margs.len() == 1 && gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(tr) = self.fmt_trait_for_type(Ty::Struct(sid), SP)?
                 && let Some(&id) = self.prog.index.get(&format!("{}::<{tr}>::fmt", self.prog.structs[self.prog.base_of(sid) as usize].name))
                 && self.prog.impl_bounds_hold(id, Ty::Struct(sid))
             {

@@ -853,7 +853,7 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
-    pub fmt_scopes: Vec<(u32, u32, u8)>,
+    pub fmt_scopes: Vec<crate::lexer::FmtScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
@@ -2059,19 +2059,10 @@ impl Program {
             .or(Some(first))
     }
 
-    pub fn fmt_imports_at(&self, item: usize) -> u8 {
-        let Some(&line) = self.item_lines.get(item) else { return self.fmt_imports };
-        for (scope, &(lo, hi, bits)) in self.fmt_scopes.iter().enumerate().rev() {
-            if lo <= line && line <= hi {
-                // A module boundary can share a line with an item from
-                // another scope. Keep the fallback if the line is ambiguous.
-                if bits == 0 || scope > 0 && (line == lo || line == hi) {
-                    break;
-                }
-                return self.fmt_imports & !3 | bits;
-            }
-        }
-        self.fmt_imports
+    pub fn fmt_imports_at(&self, position: (u32, u32)) -> u8 {
+        self.fmt_scopes.iter().rev().find_map(|&(lo, hi, bits)| {
+            (lo <= position && position <= hi).then_some(self.fmt_imports & !3 | bits)
+        }).unwrap_or(self.fmt_imports)
     }
 
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
