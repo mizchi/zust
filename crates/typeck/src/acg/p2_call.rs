@@ -1283,7 +1283,7 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
-        if method == "strip_prefix" && self.explicit_trait.is_none()
+        if self.prog.path_strip_prefix.is_some() && method == "strip_prefix" && self.explicit_trait.is_none()
             && let [prefix] = margs.as_slice()
             && self.peek(recv).is_some_and(|ty| self.strip_refs(ty) == Ty::Str)
             && let Some(Ty::Struct(result)) = self.peek(e)

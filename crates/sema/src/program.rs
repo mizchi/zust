@@ -740,6 +740,8 @@ pub struct Program {
     /// All fns (user-defined + extern). The index is the u32 fn ID
     pub names: Vec<String>,
     pub index: FxMap<String, u32>,
+    /// The prelude helper for path prefix queries, when selected for this program.
+    pub path_strip_prefix: Option<u32>,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -2352,6 +2354,7 @@ impl Program {
         let mut p = Program {
             names: vec![],
             index: FxMap::default(),
+            path_strip_prefix: None,
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -4875,6 +4878,7 @@ impl Program {
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         p.edition = edition;
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
+        p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         Ok(p)
     }
 

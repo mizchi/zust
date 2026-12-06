@@ -570,21 +570,22 @@ fn infer_block(
             _ => None,
         });
     }
-    for (index, (name, &t)) in names.into_iter().zip(param_types).enumerate() {
+    for (name, &t) in names.into_iter().zip(param_types) {
         let Some(name) = name else {
             let v = s.var();
             pvars.push(v);
             continue;
         };
         let v = if prog.has_param(t) { s.var() } else { s.known(t) };
-        if prog.index.contains_key("__exr_path_strip_prefix")
-            && let Some((_, ty)) = index.checked_sub(usize::from(recv)).and_then(|i| params.get(i))
-            && s.written_path_type(ty)
-        {
-            s.path_vars.insert(v);
-        }
         pvars.push(v);
         s.scopes[0].push((name, v));
+    }
+    if prog.path_strip_prefix.is_some() {
+        for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
+            if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_type(ty) {
+                s.path_vars.insert(variable);
+            }
+        }
     }
     for (n, t) in gen_params {
         if let Some(v) = s.lookup(n) {
@@ -1774,7 +1775,7 @@ impl Inf<'_> {
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
-                            if self.prog.index.contains_key("__exr_path_strip_prefix")
+                            if self.prog.path_strip_prefix.is_some()
                                 && ann_ty.as_ref().map_or_else(|| init.as_ref().is_some_and(|e| self.path_value(e)), |ty| self.written_path_type(ty))
                             {
                                 self.path_vars.insert(v);
@@ -4358,9 +4359,9 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
-        if n == "strip_prefix" && named.is_none()
+        if let Some(id) = self.prog.path_strip_prefix
+            && n == "strip_prefix" && named.is_none()
             && let [prefix] = args
-            && let Some(&id) = self.prog.index.get("__exr_path_strip_prefix")
             && self.path_value(recv)
         {
             self.expr(recv);
