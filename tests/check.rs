@@ -639,8 +639,9 @@ fn main() {}
         "struct Id<const N: usize>;\nfn take<const N: usize>(_: Id<{{N}}>) {}\nfn main() {}",
         "fn take<const N: usize>() { let _: [u8; (N)]; }\nfn main() {}",
         "fn call<const N: usize>() {}\nfn take<const N: usize>() { call::<{N + 1}>(); }\nfn main() {}",
+        "trait Dim { fn dim() -> usize; }\nstruct Vector<T, D: Dim> {\n    entries: [T; D::dim()],\n    dim: D,\n}\nfn main() {}",
     ];
-    for (source, line) in invalid.into_iter().zip([2, 1, 2]) {
+    for (source, line) in invalid.into_iter().zip([2, 1, 2, 3]) {
         let errors = check(source);
         assert!(errors.iter().any(|d| d.line == line && d.msg == "generic parameters may not be used in const operations"), "{errors:?}");
     }
