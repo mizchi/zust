@@ -2027,6 +2027,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(tys.iter().copied());
         }
     }
+    if need.contains("Iter") && (sc.has("btree_set::Iter") || sc.has("binary_heap::Iter")) {
+        need.extend(["__SetHeapIter", "Iterator", "next"]);
+    }
     // (`btree_map::IntoKeys<K, V>` / `IntoValues`, named as types: the map's `into_keys()` / `into_values()` iterators)
     if btree_map {
         for (std, own) in [("IntoKeys", "__BtIntoKeys"), ("IntoValues", "__BtIntoValues")] {

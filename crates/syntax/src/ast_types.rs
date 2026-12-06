@@ -648,6 +648,15 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             return Ok(TySyn::App(nm.into(), tys()?));
         }
         match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
+            ("btree_set" | "binary_heap", "Iter") => {
+                let mut args = tys()?;
+                if args.len() != 1 {
+                    return Err(format!("`{}::Iter` needs one type argument", p.segs[n - 2].name));
+                }
+                let heap = p.segs[n - 2].name == "binary_heap";
+                args.push(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(heap as u64)));
+                return Ok(TySyn::App("__SetHeapIter".into(), args));
+            }
             // (a HashSet's `iter()` is its map's keys)
             ("hash_set", "Iter") => {
                 let a = tys()?;
