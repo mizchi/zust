@@ -7691,7 +7691,15 @@ impl Cx<'_> {
         }
         // 期待型が戻り値と同じ型の (具体的な) インスタンスなら、そこから型パラメータを解いておく
         // (`let r: RefCell<Vec<String>> = RefCell::new(vec![]);` の空の vec![] の要素型)
-        if let (Some(Ty::Struct(es)), Ty::Struct(rs)) = (expected, sig0.ret) {
+        let result_hint = expected.or_else(|| {
+            // The type solved for a standard map's result can determine the type of a generic function item.
+            self.peek_ret.and_then(|(callee, ty)| {
+                (callee == id && matches!(self.prog.names[id as usize].as_str(), "Option::map" | "Result::map")
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                    && !has_hole(self.prog, ty)).then_some(ty)
+            })
+        });
+        if let (Some(Ty::Struct(es)), Ty::Struct(rs)) = (result_hint, sig0.ret) {
             if !self.prog.has_param(Ty::Struct(es)) && self.prog.has_param(sig0.ret) && self.prog.base_of(es) == self.prog.base_of(rs) {
                 // (not an unsized type for a parameter that is Sized: `W(ManuallyDrop::new(5u8))` where a `W<dyn Tr>` is
                 // wanted (syn's `NoDrop<dyn IterTrait>`) is a ManuallyDrop<u8>, unsized after)
