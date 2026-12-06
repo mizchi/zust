@@ -10783,6 +10783,14 @@ impl Cx<'_> {
         if cargs.is_empty() || qself.is_some() {
             return None;
         }
+        if !self.const_fn && let [receiver, subscript] = cargs.as_slice()
+            && let Some(mutable) = self.prog.std_index_call(p)
+            && matches!(self.peek(receiver), Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) if m || !mutable)
+        {
+            let span = crate::parse::Span { start: p.pos, at: p.pos };
+            let index = Expr::Index(Box::new(receiver.clone()), Box::new(subscript.clone()), span);
+            return Some(Expr::Ref(mutable, Box::new(index)));
+        }
         // (`std::fmt::Write::write_str(&mut s, ..)`: as `Write::write_str(&mut s, ..)`, the trait's last two segments,
         // as the type inference reads it)
         if let Some(k) = self.prog.std_trait_path_skip(p) {
