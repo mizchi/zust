@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796598696158,
+  "lastUpdate": 1796598701572,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -314739,6 +314739,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/91e5920794a7db2e83b40d455f247d4058ea61ab"
         },
         "date": 1796597677682,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a68765f08129ffa1992ea6dfabed6f581390f881",
+          "message": "Infer element outlives bounds from slice iterator fields (#1210)",
+          "timestamp": "2026-12-07T08:02:19+09:00",
+          "tree_id": "4633851d44217541ce370ff3a7896077190511fb",
+          "url": "https://github.com/mizchi/zust/commit/a68765f08129ffa1992ea6dfabed6f581390f881"
+        },
+        "date": 1796598700588,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
