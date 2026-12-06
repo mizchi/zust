@@ -1185,6 +1185,25 @@ mod tests {
     }
 
     #[test]
+    fn an_exported_macro_does_not_import_a_same_named_private_module() {
+        for visibility in ["", "pub(crate) "] {
+            let src = format!(
+                "mod dep {{
+                    {visibility}mod dep {{ pub struct Hidden; }}
+                    pub mod api {{ pub struct Value; }}
+                    #[macro_export] macro_rules! dep {{ () => {{}} }}
+                }}
+                mod user {{
+                    use dep::{{dep}};
+                    pub fn item(value: dep::api::Value) {{ dep!(); }}
+                }}"
+            );
+            let out = flatten_modules_in(&src, &["dep".into(), "user".into()]).unwrap();
+            assert!(out.contains("fn user__item(value: dep__api__Value)"), "{out}");
+        }
+    }
+
+    #[test]
     fn a_module_reexport_named_like_its_crate_can_be_imported_under_an_alias() {
         let src = "pub mod other { pub struct Item; } mod dep { pub use other as dep; }\
                    mod user { use dep::dep as d; pub fn item() -> d::Item { d::Item } }";
@@ -6626,6 +6645,13 @@ fn rename_module_collisions_pass(
     };
     // (whether the `use` at token k starts from `::`, `use ::common::make;`)
     let use_lead = |k: usize| k + 2 < toks.len() && is_sym(k + 1, b':') && is_sym(k + 2, b':');
+    // The extern crate's root is visible. Its private modules cannot supply a type-namespace
+    // import, even when the same import succeeds because the crate exports a macro by that name.
+    let importable_module = |from: usize, target: usize| {
+        target != usize::MAX
+            && (!in_crate(target) || crate_root(from) == crate_root(target) || mods[target].0.len() == 1
+                || mods[target].1.checked_sub(3).is_some_and(|at| is_id(at, b"pub")))
+    };
     // (a module imported by `use`, under its own name or another: `use util as u;` with the crate `util`, or
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
@@ -6701,7 +6727,7 @@ fn rename_module_collisions_pass(
             }
             if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
-                if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| m != usize::MAX) {
+                if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| importable_module(sc, m)) {
                     match close_at.get(&block) {
                         // (and its module: a `mod` declared in the block does not see it)
                         Some(&close) if block != own => {
@@ -7018,7 +7044,7 @@ fn rename_module_collisions_pass(
             // can refer to a module imported under an alias at the crate root.
             deferred_module_imports.retain(|(at, path, local)| {
                 let sc = scope_of(*at);
-                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| m != usize::MAX) else {
+                let Some(target) = resolve_path(sc, path, *at, &names, use_lead(*at)).filter(|&m| importable_module(sc, m)) else {
                     return true;
                 };
                 aliases.push((*at, sc, local.clone(), target));
