@@ -4789,6 +4789,17 @@ impl Inf<'_> {
         }
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
+        let recv_root = self.find(r);
+        if matches!(self.shape[recv_root as usize], Some(Shape::Bx(_) | Shape::Known(Ty::Box(_))))
+            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(r)
+            && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
+        {
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+            let result = self.apply_recv(Some(id), avs, r);
+            self.turbofish = None;
+            return result;
+        }
         let mut root = self.find(rv);
         if n == "replace" && let [value] = args
             && let Some(Shape::Ptr(true, elem)) = self.shape[root as usize]

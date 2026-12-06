@@ -5450,6 +5450,22 @@ impl Cx<'_> {
         r
     }
 
+    fn consume_dyn_box(&mut self, recv: &Expr, fat: Value, ty: Ty, recv_temp: Option<StackSlot>) -> R<Value> {
+        if let Some(flag) = recv_temp {
+            self.clear_flag(flag);
+        } else {
+            if matches!(self.peek(recv), Some(Ty::Ref(..))) {
+                return err(expr_start(recv), "cannot move a boxed trait object out of a reference (E0507)");
+            }
+            self.drop_move_check(recv)?;
+            self.mark_moved(recv);
+            self.bk_acc(recv, borrowck::Acc::Move);
+        }
+        let tmp = self.temp_fresh(ty);
+        self.copy(tmp, fat, ty);
+        Ok(tmp)
+    }
+
     /// `x.m(..)` (x: `&dyn Trait`)
     /// `recv.m(..)` through the vtable of `dyn tr`. `recv_ty` is the receiver's type as evaluated, when the caller has
     /// it: a `&mut self` method through a shared `&dyn` / `*const dyn` is E0596
@@ -5458,7 +5474,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn dyn_method_call_on(&mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, recv_temp: Option<StackSlot>, expected: Option<Ty>) -> R<V> {
-        let Expr::MethodCall(_, name, _, margs, span) = mc else { return err(SP, "internal: expected a method call") };
+        let Expr::MethodCall(recv, name, gargs, margs, span) = mc else { return err(SP, "internal: expected a method call") };
         let tr_full = tr;
         let (trn, targs) = self.dyn_trait_args(tr);
         let binds = if tr.contains('=') { self.dyn_bindings(tr) } else { vec![] };
@@ -5466,6 +5482,15 @@ impl Cx<'_> {
         let decls = self.prog.dyn_methods(tr);
         // (the trait `Tr::m(x)` names: not a method of the object's own trait of the same name)
         let named = self.explicit_traits.get(&(mc as *const Expr as usize)).cloned();
+        if let Some(ty) = recv_ty
+            && named.as_deref().is_none_or(|trait_name| trait_name == "Iterator")
+            && let Some(id) = self.prog.boxed_dyn_iterator_method(ty, name)
+        {
+            let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
+            let args: Vec<&Expr> = margs.iter().collect();
+            let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
+        }
         let of_named = |d: u32| named.as_ref().is_none_or(|n| self.prog.names[d as usize].rsplit_once("::").is_some_and(|(t, _)| t == n));
         let Some(idx) = decls.iter().position(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name.as_str()) && of_named(d)) else {
             // (not in the vtable: an inherent method of `impl dyn Tr { .. }`, or one of another trait's impl for the
@@ -5501,19 +5526,8 @@ impl Cx<'_> {
             if let Some(id) = pick {
                 let s = &self.prog.sigs[id as usize];
                 // `self: Box<Self>` consumes the boxed object, including a temporary from a method chain.
-                if let (true, Some(Ty::Box(Ty::Dyn(_))), Some(bt @ Ty::Box(Ty::Dyn(_))), Expr::MethodCall(recv_e, _, gargs, ..)) = (s.has_self, s.params.first(), recv_ty, mc) {
-                    if let Some(flag) = recv_temp {
-                        self.clear_flag(flag);
-                    } else {
-                        if matches!(self.peek(recv_e), Some(Ty::Ref(..))) {
-                            return err(expr_start(recv_e), "cannot move a boxed trait object out of a reference (E0507)");
-                        }
-                        self.drop_move_check(recv_e)?;
-                        self.mark_moved(recv_e);
-                        self.bk_acc(recv_e, borrowck::Acc::Move);
-                    }
-                    let tmp = self.temp_fresh(bt);
-                    self.copy(tmp, fat, bt);
+                if let (true, Some(Ty::Box(Ty::Dyn(_))), Some(bt @ Ty::Box(Ty::Dyn(_)))) = (s.has_self, s.params.first(), recv_ty) {
+                    let tmp = self.consume_dyn_box(recv, fat, bt, recv_temp)?;
                     let args: Vec<&Expr> = margs.iter().collect();
                     let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
                     return self.call_fn(id, Some((tmp, bt)), &args, tf, expected, SP);

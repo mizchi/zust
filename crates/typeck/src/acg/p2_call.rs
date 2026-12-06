@@ -5684,6 +5684,14 @@ impl Cx<'_> {
         }) else {
             return Ok(None);
         };
+        // The prelude's borrowed Box iterator methods forward to the target's methods.
+        // Use normal autoderef for these calls, including objects and wrappers that have their own `next`.
+        if matches!(t, Ty::Box(_))
+            && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator")
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
+        {
+            return Ok(None);
+        }
         // (an `unsafe fn` of the impl: E0133 outside `unsafe`, as for any method. For a vector's overload group that mixes
         // safe and unsafe methods, only when every overload is unsafe: a safe one the overload choice may take is checked there)
         let group = self.prog.overloads.get(&self.prog.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);

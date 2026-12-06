@@ -4322,6 +4322,18 @@ impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> {
     }
 }
 
+impl<I: Iterator + ?Sized> Iterator for Box<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        (**self).next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (**self).size_hint()
+    }
+}
+
 // flat_map / flatten: 中身 (Vec / Option / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
     type Item;
