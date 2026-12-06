@@ -132,6 +132,12 @@ impl Known {
         }
     }
 
+    fn imply_outlives(&mut self, ty: &PTy, region: &str) {
+        let (mut lifetimes, mut params, mut vague) = (vec![], vec![], false);
+        self.components(ty, &mut lifetimes, &mut params, &mut vague, 0);
+        self.pairs.extend(lifetimes.into_iter().chain(params).map(|component| (component, region.to_string())));
+    }
+
     /// What the well-formedness of a type the scope's callers provide (a parameter's, the self type) implies
     pub fn implied(&mut self, t: &PTy, depth: u32) {
         if depth > 12 {
@@ -140,11 +146,7 @@ impl Known {
         match t {
             PTy::Ref(l, _, i) => {
                 if let Some(x) = l {
-                    let (mut ls, mut ts, mut vague) = (vec![], vec![], false);
-                    self.components(i, &mut ls, &mut ts, &mut vague, 0);
-                    for c in ls.into_iter().chain(ts) {
-                        self.pairs.push((c, x.clone()));
-                    }
+                    self.imply_outlives(i, x);
                 }
                 self.implied(i, depth + 1);
             }
@@ -152,6 +154,16 @@ impl Known {
             PTy::Tuple(ts) => ts.iter().for_each(|t| self.implied(t, depth + 1)),
             PTy::Path(None, p) => {
                 let last = p.segs.last();
+                let slice_owner = match p.segs.as_slice() {
+                    [module, owner] if !p.global && module.name == "slice" => Some(owner),
+                    [root, module, owner] if matches!(root.name.as_str(), "core" | "std") && module.name == "slice" => Some(owner),
+                    _ => None,
+                };
+                if let Some(owner) = slice_owner.filter(|owner| matches!(owner.name.as_str(), "Iter" | "IterMut"))
+                    && let [GArg::Lifetime(region), GArg::Ty(elem)] = owner.args.as_slice()
+                {
+                    self.imply_outlives(elem, region);
+                }
                 let tparam = p.segs.len() == 1 && last.is_some_and(|s| s.args.is_empty() && self.tparams.contains(&s.name));
                 if !tparam && !last.is_some_and(|s| PLAIN_ADTS.contains(&s.name.as_str())) {
                     // (a struct's requirements on its arguments, which its fields imply: among its lifetime
