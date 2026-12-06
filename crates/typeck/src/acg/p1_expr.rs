@@ -1497,6 +1497,15 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
+        if let (Some(want @ Ty::Ref(m, target @ (Ty::Str | Ty::Slice(_)))), Some(v0), Ty::Ref(m1, Ty::Box(inner @ Ty::Struct(sid)))) = (expected, dv, dt)
+            && (m1 || !m)
+            && self.unsized_deref_of(**inner, m).is_some_and(|(_, _, ty)| ty == want)
+        {
+            let data = self.b.ins().load(PTR, mf(), v0, 0);
+            if let Some(r) = self.deref_coerce_user(data, *sid, *target, m, expr_start(e))? {
+                return Ok((Some(r), want));
+            }
+        }
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, dv, dt) {
             // (a program's type's Deref, and the prelude's Rc / Arc (`f(&rc)` with `fn f(v: &Vec<i32>)`,
             // `Vec::clone(&self.inner)` of proc-macro2's RcVec): not the prelude's others (`PathBuf` → `Path`), as
@@ -1573,7 +1582,12 @@ impl Cx<'_> {
                 non_const = Some((s, did));
             }
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
-            let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
+            // A wrapper may dereference to a reference itself (e.g. ScopeGuard<&mut [u8]>).
+            let (r, rt) = self.deref_refs(r, rt, Ty::Ref(m, intern(want)));
+            let (Some(r), Ty::Ref(rm, inner)) = (r, rt) else { return Ok(None) };
+            if m && !rm {
+                return Ok(None);
+            }
             let matched = if *inner == want {
                 Some(r)
             } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
@@ -7089,6 +7103,26 @@ impl Cx<'_> {
                         let e = self.keep_expr(mcall(x.clone(), "into", vec![]));
                         self.explicit_traits.insert(e as *const Expr as usize, "Into".to_string());
                         return self.expr(e, expected);
+                    }
+                    ("TryFrom", "try_from") if !self.prog.tdb.user.contains("TryFrom") => {
+                        // Resolve the trait call using the result's success type and the argument's actual type.
+                        if let Some(result @ Ty::Struct(rs)) = expected.or_else(|| self.peek(c))
+                            && self.std_struct_name(rs) == "Result"
+                            && let [target, _] = self.prog.structs[rs as usize].args.as_slice()
+                            && !self.prog.has_param(*target)
+                            && let Some(source) = self.peek(x).filter(|&t| !self.prog.has_param(t))
+                        {
+                            let key = format!("{}::try_from", self.ty_key(*target));
+                            let selected = self.trait_candidate_where(&key, "TryFrom", |id| {
+                                let sig = &self.prog.sigs[id as usize];
+                                let mut solved = vec![None; sig.generics.len()];
+                                sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, *target, &mut solved))
+                                    && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
+                            });
+                            if let Some(id) = selected {
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true);
+                            }
+                        }
                     }
                     ("From", "from") => {
                         let simple = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none());

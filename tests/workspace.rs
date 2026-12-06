@@ -33,6 +33,32 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn dependency_deny_warnings_does_not_deny_consumer_imports() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_dependency_import_lint_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    let app = dir.join("app.rs");
+    let target = dir.join("target");
+    std::fs::write(&workspace, "lib helper helper.rs\nbin app app.rs helper\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), "#![deny(warnings)]\npub fn answer() -> u32 { 42 }\n").unwrap();
+    let body = "use std::cmp::Ordering;\nfn main() { println!(\"{}\", helper::answer()); }\n";
+    std::fs::write(&app, body).unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!((run(&target.join("app"), &dir, 0).0).trim(), "42");
+
+    std::fs::write(&app, format!("#![deny(unused_imports)]\n{body}")).unwrap();
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[1].errors.iter().any(|error| error.contains("app.rs:2:1: unused import: `std::cmp::Ordering`")), "{check:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -103,6 +129,42 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let (b, _, _) = run(&rs2.join("app"), &dir, 1);
     assert_eq!(a, b);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_named_reference_traits_resolve_in_library_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "reference_trait_scope",
+        &[
+            ("ws.txt", "lib views views.rs edition=2021\nbin app app.rs views edition=2021\n"),
+            ("views.rs", r#"
+mod first {
+    pub trait Sealed { fn view(self) -> u8; }
+    impl Sealed for &str { fn view(self) -> u8 { 1 } }
+    pub fn run(text: &str) -> u8 { text.view() }
+}
+
+mod second {
+    pub trait Sealed { fn view(self) -> u16; }
+    impl Sealed for &str { fn view(self) -> u16 { 2 } }
+    impl Sealed for String { fn view(self) -> u16 { self.as_str().view() } }
+    pub fn run(text: String) -> u16 { text.view() }
+}
+
+mod imported {
+    use crate::second::Sealed;
+    pub fn run(text: &str) -> u16 { text.view() }
+}
+
+pub fn run() -> (u8, u16, u16) {
+    (first::run("one"), second::run(String::from("two")), imported::run("three"))
+}
+"#),
+            ("app.rs", "fn main() { println!(\"{:?}\", views::run()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "(1, 2, 2)\n");
 }
 
 #[test]
@@ -484,6 +546,35 @@ fn changing_a_raw_extern_crate_alias_rebuilds_its_users() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn builtin_string_parse_preserved_with_workspace_trait_scopes() {
+    let (got, want) = zustc_and_rustc(
+        "string_parse_with_trait_scopes",
+        &[
+            ("lib.rs", r#"mod first { pub trait Other {} }
+mod second { pub trait Other {} }
+
+pub trait Parser {
+    fn parse(self, value: u8) -> u8;
+}
+impl<F: FnOnce(u8) -> u8> Parser for F {
+    fn parse(self, value: u8) -> u8 { self(value) }
+}
+pub fn read(text: &str) -> u8 {
+    let number: u8 = text.parse().unwrap();
+    let parse = |byte: u8| byte + 1;
+    number + parse.parse(2)
+}
+"#),
+            ("app.rs", r#"fn main() { println!("{}", parser::read("42")); }
+"#),
+            ("ws.txt", "lib parser lib.rs\nbin app app.rs parser\n"),
+        ],
+    );
+    assert_eq!(want, "45\n");
+    assert_eq!(got, want);
+}
+
 /// A workspace's crates built by rustc into rs, as zustc builds them: `--extern` for each dependency, a renamed one
 /// under its name (`--extern common=libcrypto_common.rlib`)
 fn rustc_build(crates: &[zustc::session::CrateSpec], rs: &Path) {
@@ -529,6 +620,62 @@ fn zustc_and_rustc(name: &str, files: &[(&str, &str)]) -> (String, String) {
     };
     let _ = std::fs::remove_dir_all(&dir);
     (got, want)
+}
+
+#[test]
+fn reference_type_argument_uses_supertrait_method() {
+    let (got, want) = zustc_and_rustc(
+        "reference_supertrait_method",
+        &[
+            ("lib.rs", r#"pub struct Table<T>(pub T);
+
+mod keys {
+    use crate::Table;
+
+    pub trait Key: Lookup {}
+
+    pub trait Lookup {
+        fn find<T>(&self, table: &Table<T>) -> Option<(usize, usize)>;
+    }
+
+    impl Key for &str {}
+
+    impl Lookup for &str {
+        fn find<T>(&self, table: &Table<T>) -> Option<(usize, usize)> {
+            let _ = table;
+            (!self.is_empty()).then_some((0, 0))
+        }
+    }
+}
+
+impl<T> Table<T> {
+    pub fn get_mut<K>(&mut self, key: K) -> Option<&mut T>
+    where
+        K: keys::Key,
+    {
+        match key.find(self) {
+            Some((_, _)) => Some(&mut self.0),
+            None => None,
+        }
+    }
+
+    pub fn find(&self, offset: u32) -> u32 {
+        offset
+    }
+}
+"#),
+            ("app.rs", r#"fn main() {
+    let mut table = store::Table(String::from("value"));
+    table.get_mut("key").unwrap().push('!');
+    let offset = "word".find("or").unwrap();
+    println!("{} {} {}", table.0, table.find(8), offset);
+}
+"#),
+            ("ws.txt", "lib store lib.rs\nbin app app.rs store\n"),
+        ],
+    );
+    assert_eq!(want, "value! 8 1\n");
+    assert_eq!(got, want);
 }
 
 /// `::common::..` is the renamed dependency past a module `common` of the crate's own (edition 2018 on): in a `use` of an
@@ -594,6 +741,96 @@ fn exported_macro_uses_defining_crate_with_a_renamed_dependency() {
         ],
     );
     assert_eq!(want, "(7, 11) 7 19\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn nested_standard_crate_reexports_resolve_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "nested_standard_crate_reexports",
+        &[
+            ("shim.rs", r#"#[doc(hidden)]
+pub mod __private {
+    pub use core;
+}
+
+#[macro_export]
+macro_rules! forward_fmt {
+    ($value:expr, $formatter:expr) => {{
+        $crate::__private::core::fmt::Display::fmt($value, $formatter)
+    }};
+}
+
+pub mod aliases {
+    pub mod core {
+        pub fn local_value() -> u8 { 9 }
+    }
+
+    pub use ::core as external;
+    pub use core as local;
+}
+"#),
+            ("app.rs", r#"use std::fmt::{Debug, Display, Formatter};
+
+struct Word;
+
+impl Display for Word {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("word")
+    }
+}
+
+impl Debug for Word {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        shim::forward_fmt!(self, f)
+    }
+}
+
+fn main() {
+    let size = ::shim::__private::core::mem::size_of::<u32>();
+    let external = shim::aliases::external::mem::size_of::<u64>();
+    let local = shim::aliases::local::local_value();
+    println!("{:?} {} {} {}", Word, size, external, local);
+}
+"#),
+            ("ws.txt", "lib shim shim.rs\nbin app app.rs shim\n"),
+        ],
+    );
+    assert_eq!(want, "word 4 8 9\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn reexports_of_modules_through_dependency_aliases() {
+    let (got, want) = zustc_and_rustc(
+        "modules_through_dependency_aliases",
+        &[
+            ("numbers.rs", r#"mod generated {
+    pub mod constants { pub type Small = u16; }
+}
+pub use crate::generated::constants;
+"#),
+            ("wrapper.rs", r#"pub use numbers;
+"#),
+            ("common.rs", r#"pub use wrapper::numbers;
+"#),
+            ("consumer.rs", r#"pub use common::{numbers, numbers::constants};
+"#),
+            ("app.rs", r#"use consumer::constants::Small;
+fn main() {
+    let number: Small = 513;
+    println!("{}", number);
+}
+"#),
+            ("ws.txt", r#"lib numbers numbers.rs
+lib wrapper wrapper.rs numbers
+lib common common.rs wrapper
+lib consumer consumer.rs common
+bin app app.rs consumer
+"#),
+        ],
+    );
+    assert_eq!(want, "513\n");
     assert_eq!(got, want);
 }
 
@@ -1447,5 +1684,41 @@ fn main() {
         ],
     );
     assert_eq!(want, "Ok(3) 103\nentry\nentry\n2\nmask\n0\n0\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn workspace_blanket_method_prefers_crate_when_scope_has_no_candidate() {
+    let (got, want) = zustc_and_rustc(
+        "blanket_scope_crate_fallback",
+        &[
+            ("peer.rs", r#"pub(crate) trait Pull: Iterator + Sized {
+    fn pull(self) -> u8 { 9 }
+}
+impl<I: Iterator> Pull for I {}
+pub fn peer_answer<I: Iterator>(values: I) -> u8 { values.pull() }
+"#),
+            ("library.rs", r#"mod odd { pub(crate) trait Marker {} }
+mod even { pub(crate) trait Marker {} }
+
+pub(crate) trait Pull: Iterator + Sized {
+    fn pull(self) -> u8 { 17 }
+}
+impl<I: Iterator> Pull for I {}
+pub fn library_answer<I: Iterator>(values: I) -> u8 { values.pull() }
+pub fn through_peer<I: Iterator>(values: I) -> u8 { peer::peer_answer(values) }
+"#),
+            ("app.rs", r#"mod upper { pub trait Marker {} }
+mod lower { pub trait Marker {} }
+
+fn main() {
+    let data = [1u8, 2];
+    println!("{} {}", library::library_answer(data.iter()), library::through_peer(data.iter()));
+}
+"#),
+            ("ws.txt", "lib peer peer.rs\nlib library library.rs peer\nbin app app.rs library\n"),
+        ],
+    );
+    assert_eq!(want, "17 9\n");
     assert_eq!(got, want);
 }

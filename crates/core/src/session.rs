@@ -2320,9 +2320,12 @@ impl Session {
         // (ws_source), on lines of its own)
         let lib_wrap = self.ctx.lib.as_ref().map(|n| format!("pub mod {n} {{ "));
         let own_src0 = lib_wrap.as_deref().and_then(|w| src0.strip_prefix(w)).unwrap_or(src0);
-        let end = src.floor_char_boundary(src.len().min(4096));
-        let lib_attr = if src[..end].contains('#') {
-            let c: String = src[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let head = &src[..src.floor_char_boundary(src.len().min(4096))];
+        // A workspace dependency's inner attributes belong to its own crate.
+        let own_lines = self.ctx.own_lines as usize;
+        let head = if own_lines == 0 { head } else { head.match_indices('\n').nth(own_lines - 1).map_or(head, |(end, _)| &head[..end]) };
+        let lib_attr = if head.contains('#') {
+            let c: String = head.chars().filter(|c| !c.is_whitespace()).collect();
             // (`#![deny(unreachable_patterns)]`: inner attributes come first in the file, so the head is enough)
             deny_unreachable = (c.contains("#![deny(") || c.contains("#![forbid(")) && c.contains("unreachable_patterns");
             // (`#![deny(unused_variables)]` / `deny(unused)` / `deny(warnings)`)
@@ -2431,7 +2434,7 @@ impl Session {
             // (read from the tokens, so a string or a comment that holds such an attribute is not one; only when the
             // head names the lint at all)
             let item_deny = c.contains("bare_trait_objects") && {
-                let h = &src.as_bytes()[..end];
+                let h = head.as_bytes();
                 let t = crate::lexer::tokenize(h);
                 let tx = |k: usize| t.get(k).map(|&(_, a, b)| &h[a..b]);
                 (0..t.len()).any(|k| {
@@ -2482,7 +2485,7 @@ impl Session {
         }
         // (unused_imports: a top-level `use` whose name nothing else mentions)
         if deny_unused_imports && self.ctx.lib.is_none() {
-            if let Some((line, col, msg)) = first_unused_import(&src, &items[..user_src], imports_denied, warn_denied) {
+            if let Some((line, col, msg)) = first_unused_import(&src, &items[..user_src], own_lines, imports_denied, warn_denied) {
                 return Err(format!("{line}:{col}: {msg}"));
             }
         }
@@ -2695,9 +2698,7 @@ impl Session {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: cannot access extern static `{n}` (E0080)"));
         }
-        // (traits of one name in two modules: which one a method call means depends on where it is. Read from the
-        // crate's source (its files joined, as the items' lines count); a build with dependency crates keeps the earlier
-        // choice, the first impl)
+        // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
         let has_mod_word = src0.contains("mod") && {
@@ -2706,12 +2707,16 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
-        if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
-            // (src0's tokens when they were read for the module scans: tokenizing a large text again was ~2% of an edit)
-            prog.trait_scopes = lexer::trait_scopes_in(src0, has_mod_word, src0_toks.as_deref());
-            if !prog.trait_scopes.is_empty() {
-                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
-            }
+        let own = if own_lines == 0 {
+            src0
+        } else {
+            src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end])
+        };
+        // Reuse the tokens from the module scan when available.
+        let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
+        prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        if !prog.trait_scopes.is_empty() {
+            prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
         // (`impl Ping for () {`, or with a where clause after the self type, `impl Ping for () where (): Copy {`)
@@ -5822,7 +5827,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
 /// `#![deny(unused_imports)]`: the first name a top-level `use` brings in that no other item mentions. Traits
 /// (std's usual ones and the program's) are left alone: their methods use them without naming them. `lint_denied`:
 /// the crate denies the lint (or its group) itself; `warn_denied`: it denies `warnings`, which turns a warn into an error
-fn first_unused_import(src: &str, items: &[SrcItem], lint_denied: bool, warn_denied: bool) -> Option<(usize, usize, String)> {
+fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_denied: bool, warn_denied: bool) -> Option<(usize, usize, String)> {
     const TRAITS: &[&str] = &[
         "Read", "Write", "BufRead", "Seek", "Hash", "Hasher", "BuildHasher", "FromStr", "Display", "Debug", "Iterator", "IntoIterator",
         "DoubleEndedIterator", "ExactSizeIterator", "FromIterator", "Extend", "Deref", "DerefMut", "Borrow", "BorrowMut", "AsRef", "AsMut",
@@ -5833,7 +5838,18 @@ fn first_unused_import(src: &str, items: &[SrcItem], lint_denied: bool, warn_den
         "OsStringExt", "PermissionsExt", "MetadataExt", "FileExt", "CommandExt", "ExitStatusExt", "AsRawFd", "FromRawFd", "IntoRawFd",
     ];
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
-    let region = &src[first.start..last.end];
+    let marks = if own_lines == 0 { Vec::new() } else { crate::prep::hoist_marks(src) };
+    let is_own = |it: &SrcItem| own_lines == 0 || own_line(&marks, own_lines, it.line);
+    let mut owned = String::new();
+    let region = if own_lines == 0 {
+        &src[first.start..last.end]
+    } else {
+        for it in items.iter().filter(|it| is_own(it)) {
+            owned.push_str(&src[it.start..it.end]);
+            owned.push('\n');
+        }
+        &owned
+    };
     let b = region.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let word = |k: usize| -> &str { if toks[k].0 == 0 { &region[toks[k].1..toks[k].2] } else { "" } };
@@ -5864,7 +5880,7 @@ fn first_unused_import(src: &str, items: &[SrcItem], lint_denied: bool, warn_den
             used.insert(w);
         }
     }
-    for it in items {
+    for it in items.iter().filter(|it| is_own(it)) {
         if !matches!(it.kind, crate::lexer::ItemKind::Normal) {
             continue;
         }

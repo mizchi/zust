@@ -2373,6 +2373,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Owned") && need.contains("ToOwned") {
         need.insert("String");
     }
+    if need.contains("to_owned") {
+        need.extend(["ToOwned", "Clone", "clone", "__exr_to_owned_clone"]);
+    }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
         need.extend(["add", "add_assign"]);
@@ -2659,7 +2662,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`s.split_first()` / `s.split_last()`, and a slice's `to_owned()`, its to_vec: no iterator (#256))
     for (m, f) in [
         ("split_first", "__exr_slice_split_first"),
+        ("split_first_mut", "__exr_slice_split_first_mut"),
         ("split_last", "__exr_slice_split_last"),
+        ("as_chunks", "__exr_slice_as_chunks"),
+        ("as_chunks_mut", "__exr_slice_as_chunks_mut"),
         ("split_at_checked", "__exr_slice_split_at_checked"),
         ("split_at_mut_checked", "__exr_slice_split_at_mut_checked"),
         ("split_at_unchecked", "__exr_slice_split_at_unchecked"),
@@ -3113,6 +3119,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert(m);
         }
     }
+    if need.contains("reduce") {
+        need.insert("fold");
+    }
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);
@@ -3177,6 +3186,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
+    }
+    if need.contains("as_deref") {
+        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
     }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");

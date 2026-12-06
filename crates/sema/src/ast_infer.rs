@@ -3312,6 +3312,21 @@ impl Inf<'_> {
                     None => 0,
                 };
                 let rest = &p.segs[k..];
+                // `Store::default()` is a value expression, so omitted type arguments can be inferred.
+                if q.is_none()
+                    && let [owner, method] = rest
+                    && owner.args.is_empty() && method.args.is_empty()
+                    && self.prog.bare_by_defaults(&owner.name)
+                    && self.fn_by(p).is_none_or(|id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default")
+                    })
+                {
+                    let base = self.prog.struct_index[&owner.name];
+                    let count = self.prog.structs[base as usize].generics.len();
+                    let args = (0..count).map(|_| self.var()).collect();
+                    return self.adt(base, args);
+                }
                 let ty: Option<PTy> = match q {
                     Some(t) => Some((**t).clone()),
                     None if rest.len() == 2 && rest[0].name != "Default" => {
@@ -5062,6 +5077,14 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            "binary_search" | "binary_search_by" | "binary_search_by_key" => {
+                let suffix = &n["binary_search".len()..];
+                let id = self.prog.index.get(&format!("__exr_slice_bsearch{suffix}")).copied();
+                match id {
+                    Some(id) => self.apply_seq_helper(id, el, avs),
+                    None => self.var(),
+                }
+            }
             // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
             "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
                 let root = self.find(r);
@@ -5071,7 +5094,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_first_mut" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -5116,18 +5139,18 @@ impl Inf<'_> {
                 let e = self.known(Ty::Struct(eb));
                 self.adt(rb, vec![t, e])
             }
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) => {
-                let sl = self.with(Shape::Slc(el));
-                let rr = self.with(Shape::Ref(n == "get_mut", sl));
-                self.option_of(rr)
-            }
-            "get" | "get_mut" | "first" | "last" | "first_mut" | "last_mut" => {
-                for a in avs {
-                    let k = self.known(Ty::Usize);
-                    self.unify(a, k);
-                }
-                let rr = self.with(Shape::Ref(n.ends_with("_mut"), el));
-                self.option_of(rr)
+            "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "first" | "last" | "first_mut" | "last_mut" => {
+                let target = if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) {
+                    self.with(Shape::Slc(el))
+                } else {
+                    for a in avs {
+                        let k = self.known(Ty::Usize);
+                        self.unify(a, k);
+                    }
+                    el
+                };
+                let reference = self.with(Shape::Ref(n.ends_with("_mut"), target));
+                if matches!(n, "get_unchecked" | "get_unchecked_mut") { reference } else { self.option_of(reference) }
             }
             "swap" | "truncate" | "rotate_left" | "rotate_right" => {
                 for a in avs {

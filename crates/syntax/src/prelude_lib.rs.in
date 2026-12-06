@@ -282,6 +282,13 @@ impl Option<String> {
     }
 }
 
+pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target> {
+    match option {
+        Some(value) => Some(Deref::deref(value)),
+        None => None,
+    }
+}
+
 // (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
 // (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
 // kind of Ok value, as an Option's above)
@@ -1808,6 +1815,15 @@ fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     unsafe { Some((&*s.as_ptr(), core::slice::from_raw_parts(s.as_ptr().add(1), s.len() - 1))) }
 }
 
+fn __exr_slice_split_first_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let first = s.as_mut_ptr();
+    unsafe { Some((&mut *first, core::slice::from_raw_parts_mut(first.add(1), len - 1))) }
+}
+
 fn __exr_slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     let n = s.len();
     if n == 0 {
@@ -1966,6 +1982,32 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let chunks = len / N;
+    let split = chunks * N;
+    let ptr = s.as_ptr();
+    unsafe {
+        (core::slice::from_raw_parts(ptr as *const [T; N], chunks), core::slice::from_raw_parts(ptr.add(split), len - split))
+    }
+}
+
+fn __exr_slice_as_chunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [[T; N]], &mut [T]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let chunks = len / N;
+    let split = chunks * N;
+    let ptr = s.as_mut_ptr();
+    unsafe {
+        (core::slice::from_raw_parts_mut(ptr as *mut [T; N], chunks), core::slice::from_raw_parts_mut(ptr.add(split), len - split))
+    }
 }
 
 pub struct ChunksMut<T> {
@@ -3433,6 +3475,11 @@ pub trait Iterator {
         }
         acc
     }
+    fn reduce<F: FnMut(Self::Item, Self::Item) -> Self::Item>(self, f: F) -> Option<Self::Item> {
+        let mut it = self;
+        let first = it.next()?;
+        Some(it.fold(first, f))
+    }
     // (as fold, until the closure's result says stop (`None`, `Err(e)`, `Break(b)`): that result then, else the last
     // value in the kind of result the closure gives. The iterator keeps what is left)
     fn try_fold<B, R: __TryStep<B>, F: FnMut(B, Self::Item) -> R>(&mut self, init: B, f: F) -> R {
@@ -3535,6 +3582,40 @@ pub trait Iterator {
             b.push(y);
         }
         (a, b)
+    }
+    fn cmp<I: IntoIterator<Item = Self::Item>>(mut self, other: I) -> Ordering
+    where Self::Item: Ord,
+    {
+        let mut other = other.into_iter();
+        loop {
+            match (self.next(), other.next()) {
+                (Some(left), Some(right)) => {
+                    let ordering = Ord::cmp(&left, &right);
+                    if ordering != Ordering::Equal {
+                        return ordering;
+                    }
+                }
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+            }
+        }
+    }
+    fn partial_cmp<I: IntoIterator>(mut self, other: I) -> Option<Ordering>
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        let mut other = other.into_iter();
+        loop {
+            match (self.next(), other.next()) {
+                (Some(left), Some(right)) => match PartialOrd::partial_cmp(&left, &right) {
+                    Some(Ordering::Equal) => {}
+                    ordering => return ordering,
+                },
+                (None, None) => return Some(Ordering::Equal),
+                (None, Some(_)) => return Some(Ordering::Less),
+                (Some(_), None) => return Some(Ordering::Greater),
+            }
+        }
     }
     // 2 つの列が同じ要素を同じ順に持つか
     fn eq<I: Iterator>(self, other: I) -> bool {
@@ -17465,10 +17546,13 @@ pub trait Borrow {
 pub trait BorrowMut {
     fn borrow_mut(&mut self) -> &mut Self;
 }
-// (`impl ToOwned for BStr` (winnow): a program's own; `to_owned` of a str, a slice and a Clone type is the compiler's)
+// A program can implement ToOwned for its own borrowed types, such as winnow's BStr.
 pub trait ToOwned {
     type Owned;
     fn to_owned(&self) -> Self::Owned;
+}
+pub fn __exr_to_owned_clone<T: Clone>(value: &T) -> T {
+    Clone::clone(value)
 }
 pub trait FromIterator {
     fn from_iter<I>(iter: I) -> Self;
@@ -27177,4 +27261,34 @@ fn __exr_has_nul<G>(p: &[u8]) -> bool {
         k += 1;
     }
     false
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuidResult {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+extern "C" {
+    fn __exr_x86_cpuid_count(leaf: u32, sub_leaf: u32, result: *mut CpuidResult);
+    fn __exr_x86_xgetbv(register: u32) -> u64;
+}
+
+pub fn __core___cpuid_count(leaf: u32, sub_leaf: u32) -> CpuidResult {
+    let mut result = CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    unsafe { __exr_x86_cpuid_count(leaf, sub_leaf, &mut result); }
+    result
+}
+
+pub fn __core___cpuid(leaf: u32) -> CpuidResult {
+    __core___cpuid_count(leaf, 0)
+}
+
+pub const _XCR_XFEATURE_ENABLED_MASK: u32 = 0;
+
+pub unsafe fn __core__xgetbv(register: u32) -> u64 {
+    unsafe { __exr_x86_xgetbv(register) }
 }
