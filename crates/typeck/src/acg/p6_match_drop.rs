@@ -391,6 +391,7 @@ impl Cx<'_> {
             }
         }
         let bk_ss = self.bk.scrut.clone();
+        let bk_storage_loan = self.bk.scrut_storage_loan;
         let bk_error = self.bk_result_error_sources(scrut);
         let bk_sp = self.bk.scrut_place.clone();
         let rg_ss = self.rg.scrut.clone();
@@ -452,6 +453,13 @@ impl Cx<'_> {
                         && fields.iter().all(|field| !borrowck::pat_binds_ref(field))) => sources.clone(),
                 _ => bk_ss.clone(),
             };
+            // A by-value arm takes the references held in the value. The storage
+            // borrow needed by another arm's `ref` pattern ends with the temporary.
+            if let Some(loan) = bk_storage_loan
+                && !borrowck::pat_binds_ref(pat)
+            {
+                self.bk.scrut.retain(|source| *source != borrowck::Src::Loan(loan));
+            }
             self.bk.scrut_place = bk_sp.clone();
             self.rg.scrut = rg_ss.clone();
             self.bk_bind_begin();

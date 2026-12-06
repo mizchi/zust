@@ -9383,3 +9383,17 @@ fn part113_closure_stores_a_parameter_in_a_capture() {
     errors_at(&format!("{f}fn main() {{\n    let mut r: &i32 = &0;\n    for a in [1] {{\n        some_fn(&a, |c| r = c);\n    }}\n    println!(\"{{}}\", r);\n}}\n"), &[(5, "does not live long enough")], "an assignment to a capture");
     errors_at(&format!("{f}fn main() {{\n    for a in [1] {{\n        let mut v: Vec<&i32> = vec![];\n        some_fn(&a, |c| v.push(c));\n        println!(\"{{}}\", v.len());\n    }}\n    let mut w: Vec<i32> = vec![];\n    for a in [1] {{\n        some_fn(&a, |c| w.push(*c));\n    }}\n    println!(\"{{}}\", w.len());\n    let mut s: Vec<&i32> = vec![];\n    for a in [1] {{\n        some_fn(&a, |c| {{ let mut s: Vec<&i32> = vec![]; s.push(c); }});\n    }}\n    s.push(&0);\n}}\n"), &[], "no error");
 }
+
+#[test]
+fn a_reference_pattern_still_borrows_the_match_temporary() {
+    let src = r#"fn make() -> Result<&'static str, String> { Err(String::from("owned")) }
+fn main() {
+    let value = match make() {
+        Ok(item) => item,
+        Err(ref error) => error.as_str(),
+    };
+    println!("{value}");
+}
+"#;
+    errors_at(src, &[(3, "temporary value dropped while borrowed")], "reference pattern");
+}
