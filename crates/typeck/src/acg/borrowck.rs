@@ -4396,7 +4396,7 @@ impl Cx<'_> {
             // capture is of `*x`, which borrowing mutably needs no `mut x`)
             if !move_kw && *mode == CapMode::Use && !by_move {
                 if let Some(q) = muts.iter().find(|q| unique(q) && q.local == p.local && q.proj.len() == p.proj.len() + 1 && q.proj.starts_with(&p.proj)) {
-                    if !muts.iter().any(|r| r.local == p.local && r.proj.len() <= p.proj.len() && overlap(r, p)) && !calls.iter().any(|r| overlap(r, p)) {
+                    if !muts.iter().chain(&calls).any(|r| r.local == p.local && r.proj.len() <= p.proj.len() && overlap(r, p)) {
                         *pt = match *pt {
                             Some(Ty::Ref(_, i)) => Some(*i),
                             _ => None,
@@ -4776,13 +4776,21 @@ impl Cx<'_> {
             }
             // (a `&mut self` method of the place (`v.push(4)`): captured by `&mut`)
             Expr::MethodCall(r, m, ..) => {
-                if let Some((p, Some(Ty::Struct(sid)))) = self.bk_rooted_at(r, n) {
-                    let mut_self = self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(|id| {
-                        let sg = &self.prog.sigs[id as usize];
-                        sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(true, _)))
-                    });
-                    if mut_self {
+                if let Some((mut p, Some(t))) = self.bk_rooted_at(r, n) {
+                    let mut_self = |id: u32| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
+                    };
+                    if let Ty::Struct(sid) = t
+                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(mut_self)
+                    {
                         calls.push(p);
+                    } else if let Ty::Ref(true, Ty::Struct(sid)) = t
+                        && self.prog.self_method_of(*sid, m).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none() && mut_self(id))
+                    {
+                        // The implicit mutable reborrow is of the referent, including when another call uses a field.
+                        p.proj.push(Proj::Deref(false));
+                        out.push(p);
                     }
                 }
             }
