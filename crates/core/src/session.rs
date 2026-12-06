@@ -2698,9 +2698,7 @@ impl Session {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
             return Err(format!("{line}:1: cannot access extern static `{n}` (E0080)"));
         }
-        // (traits of one name in two modules: which one a method call means depends on where it is. Read from the
-        // crate's source (its files joined, as the items' lines count); a build with dependency crates keeps the earlier
-        // choice, the first impl)
+        // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
         let has_mod_word = src0.contains("mod") && {
@@ -2709,12 +2707,16 @@ impl Session {
                 (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && b.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
             })
         };
-        if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
-            // (src0's tokens when they were read for the module scans: tokenizing a large text again was ~2% of an edit)
-            prog.trait_scopes = lexer::trait_scopes_in(src0, has_mod_word, src0_toks.as_deref());
-            if !prog.trait_scopes.is_empty() {
-                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
-            }
+        let own = if own_lines == 0 {
+            src0
+        } else {
+            src0.match_indices('\n').nth(own_lines - 1).map_or(src0, |(end, _)| &src0[..end])
+        };
+        // Reuse the tokens from the module scan when available.
+        let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
+        prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        if !prog.trait_scopes.is_empty() {
+            prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
         // (`impl Ping for () {`, or with a where clause after the self type, `impl Ping for () where (): Copy {`)

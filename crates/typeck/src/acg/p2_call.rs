@@ -5006,6 +5006,16 @@ impl Cx<'_> {
                     };
                     let id = match &self.explicit_trait {
                         Some((m, tr)) if m == method => self.trait_candidate_where(&f, tr, fits).or_else(|| self.trait_candidate(&f, tr)).unwrap_or(id0),
+                        _ if let Some(visible) = self.traits_in_scope()
+                            && let Some(group) = self.prog.overloads.get(&f) => {
+                            let mut applicable = group.iter().copied().filter(|&id| {
+                                fits(id) && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| visible.iter().any(|t| t == tr))
+                            });
+                            match (applicable.next(), applicable.next()) {
+                                (Some(id), None) => id,
+                                _ => id0,
+                            }
+                        }
                         _ => id0,
                     };
                     // (a `&self` method, which takes the receiver by the autoref: X's own method of the name whose
