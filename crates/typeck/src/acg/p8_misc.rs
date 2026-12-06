@@ -913,6 +913,15 @@ impl Cx<'_> {
 
     /// Writes the default value of t to dst
     pub(crate) fn default_into(&mut self, dst: Value, t: Ty) -> R<()> {
+        if let Ty::Ref(_, Ty::Slice(element)) = t {
+            // An empty slice still has a non-null pointer aligned for its element.
+            let (_, align) = self.prog.size_align(**element);
+            let data = self.b.ins().iconst(PTR, i64::from(align));
+            let len = self.b.ins().iconst(PTR, 0);
+            self.b.ins().store(mf(), data, dst, 0);
+            self.b.ins().store(mf(), len, dst, 8);
+            return Ok(());
+        }
         // A hand-written `impl Default for S`
         if let Ty::Struct(sid) = t {
             let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
@@ -959,7 +968,7 @@ impl Cx<'_> {
             Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum => {
                 let fields = self.prog.structs[sid as usize].fields.clone();
                 for (_, ft, off) in fields {
-                    if matches!(ft, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
+                    if matches!(ft, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..) | Ty::Ref(_, Ty::Slice(_))) {
                         let d = self.addr_plus(dst, off as i32);
                         self.default_into(d, ft)?;
                     }
@@ -972,7 +981,7 @@ impl Cx<'_> {
             }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
-                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
+                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..) | Ty::Ref(_, Ty::Slice(_))) {
                     for i in 0..n {
                         let d = self.addr_plus(dst, (i * es) as i32);
                         self.default_into(d, *e)?;
