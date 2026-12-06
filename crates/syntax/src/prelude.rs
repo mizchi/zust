@@ -2409,6 +2409,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if need.contains("collect") && sc.has("PathBuf") {
+            need.insert("__pathbuf_from_iter");
+        }
+        if sc.has("components") || sc.has("Component") || sc.has("Components")
+            || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
+        {
+            need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
+                         "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
+        }
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)
     for (m, f) in [
