@@ -7105,7 +7105,7 @@ impl Program {
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
                 zust_syntax::prelude::str_method_name(name),
-                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes"
+                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes" | "encode_utf16"
                     | "split_whitespace" | "split_ascii_whitespace" | "lines" | "contains" | "starts_with" | "ends_with" | "find"
                     | "rfind" | "split" | "split_inclusive" | "rsplit" | "split_terminator" | "splitn" | "rsplitn" | "split_once"
                     | "rsplit_once" | "matches" | "match_indices" | "trim" | "trim_start" | "trim_end" | "trim_matches"

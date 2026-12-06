@@ -396,11 +396,11 @@ impl Cx<'_> {
                     || self.prog.prim_method(Ty::Str, &name).is_some_and(|id| self.prog.sigs[id as usize].has_self))
             {
                 let r = &*mc_recv;
-                if str_method != name || matches!(name.as_str(), "char_indices" | "escape_debug") {
+                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
-                // A CharIndices keeps the loan of the String, including an explicitly borrowed temporary.
-                if name == "char_indices" && self.bk_on() {
+                // These iterators retain the loan of the String and of an explicitly borrowed temporary.
+                if matches!(name.as_str(), "char_indices" | "encode_utf16") && self.bk_on() {
                     let source = match strip_paren(r) {
                         Expr::Ref(_, source) => &**source,
                         _ => r,
@@ -865,8 +865,8 @@ impl Cx<'_> {
         } else {
             mc_recv
         };
-        let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
-            // Keep loans created by the string view on which char_indices is called.
+        let (v, mut t) = if matches!(mc_name.as_str(), "char_indices" | "encode_utf16") && self.bk_on() {
+            // Keep loans created by the string view that the iterator borrows.
             let mark = self.bk.direct.len();
             super::borrowck::direct_temps(self.prog, mc_recv, &mut self.bk.direct);
             super::borrowck::direct_ref(self.prog, mc_recv, &mut self.bk.direct);

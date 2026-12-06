@@ -238,6 +238,22 @@ fn main() {
 }
 
 #[test]
+fn utf16_iterator_cannot_outlive_its_string() {
+    let source = r#"
+fn main() {
+    let iter;
+    {
+        let text = String::from("😀");
+        iter = text.encode_utf16();
+    }
+    for unit in iter { println!("{unit}"); }
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`text` does not live long enough")), "{diagnostics:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
