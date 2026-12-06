@@ -102,13 +102,13 @@ impl Cx<'_> {
 
     /// The key type K of `r`, a prelude `HashMap<K, _>` / `BTreeMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
-    /// (#304). Only where m is a lookup of that collection: a map's `get` / `get_mut` / `contains_key` / `remove`, a
-    /// set's `contains` / `remove`
+    /// (#304). Only where m is a lookup or removal method of that collection.
     fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
         let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
         let base = self.prog.base_of(ms);
         let lookup = match self.prog.structs[base as usize].name.as_str() {
-            "HashMap" | "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "HashMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove" | "remove_entry"),
             "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
             _ => false,
         };
@@ -206,7 +206,7 @@ impl Cx<'_> {
         // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
         // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove" | "remove_entry") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r, m) {
                     // (a place through an index is taken before the argument, as the receiver is: a reference the
                     // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
@@ -215,7 +215,7 @@ impl Cx<'_> {
                     // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
                     // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
@@ -255,7 +255,7 @@ impl Cx<'_> {
                         let x = if let Expr::Ref(_, i) = &a[0] { &**i } else { &a[0] };
                         !(matches!(x, Expr::Lit(..)) || self.pure_place(x))
                     }) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
                         if mutable && !rm {
                             r.clone()
                         } else {
@@ -8658,7 +8658,7 @@ impl Cx<'_> {
                 let n = self.prog.names[id as usize].as_str();
                 let (ty, m) = n.split_once("::").unwrap_or(("", n));
                 matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    && matches!(m, "get" | "get_mut" | "contains_key" | "contains" | "remove" | "get_key_value" | "take")
+                    && matches!(m, "get" | "get_mut" | "contains_key" | "contains" | "remove" | "remove_entry" | "get_key_value" | "take")
                     && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
             };
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
