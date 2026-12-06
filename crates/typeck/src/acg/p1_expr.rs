@@ -7541,6 +7541,32 @@ impl Cx<'_> {
                 }
             }
         }
+        // A formatting method named through its generic type can get its type arguments
+        // from the receiver after dereferencing it, as in `Slice::fmt(self, formatter)`.
+        if let (Expr::Path(None, path), [first, formatter]) = (&**func, cargs.as_slice())
+            && let [owner, method] = path.segs.as_slice()
+            && !path.global && owner.args.is_empty() && method.args.is_empty() && method.name == "fmt"
+            && let Some(&base) = self.prog.struct_index.get(&owner.name)
+            && self.callee(func).is_none()
+            && let Some(Ty::Ref(_, receiver)) = self.peek(first)
+        {
+            let mut target = *receiver;
+            for _ in 0..8 {
+                let Ty::Struct(sid) = target else { break };
+                if self.prog.base_of(sid) == base {
+                    if let Some(trait_name) = self.fmt_trait_for_type(target, path.pos)?
+                        && let Some(id) = self.trait_candidate_where(&format!("{}::<{trait_name}>::fmt", owner.name),
+                            trait_name, |id| self.self_fits(id, target) && self.prog.impl_bounds_hold(id, target))
+                    {
+                        self.seg_self = Some(target);
+                        return self.call_fn(id, None, &[first, formatter], None, expected, path.pos);
+                    }
+                    break;
+                }
+                let Some(dereferenced) = self.deref_target(sid) else { break };
+                target = dereferenced;
+            }
+        }
         if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first()) {
             if let Some(e) = self.derived_ufcs(func, p, first, &cargs[1..]) {
                 let e = self.keep_expr(e);

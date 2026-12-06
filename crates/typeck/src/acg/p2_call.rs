@@ -904,7 +904,7 @@ impl Cx<'_> {
         self.prog.fmt_imports_at((line, column - 1))
     }
 
-    fn fmt_trait_for_type(&self, ty: Ty, pos: Sp) -> R<Option<&'static str>> {
+    pub(crate) fn fmt_trait_for_type(&self, ty: Ty, pos: Sp) -> R<Option<&'static str>> {
         let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
             .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
         let (display, debug) = (self.prog.implements(ty, "Display"), self.prog.implements(ty, "Debug"));
