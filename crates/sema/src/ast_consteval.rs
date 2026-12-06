@@ -298,7 +298,13 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
     }
     match e {
         Expr::Lit(text, _) => str_lit(text).map(|(byte, contents)| (if byte { ByteArray } else { Str }, contents)),
+        Expr::Macro(path, group, _) => crate::macro_text::lit_macro_text(path.literal_macro_name()?, group)
+            .ok().map(|text| (Str, text.into_bytes())),
         Expr::Paren(e) => const_string_bytes(prog, e, depth + 1),
+        Expr::Block(None, _, block) | Expr::Const(block) => {
+            let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return None };
+            const_string_bytes(prog, tail, depth + 1)
+        }
         Expr::Ref(false, e) => {
             let mut initializer = e.as_ref();
             while let Expr::Paren(inner) = initializer {
@@ -535,6 +541,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             // A reference: make the pointee anonymous data. &[T] / &str are (pointer, length)
             let lit = match e {
                 Expr::Lit(t, _) => str_lit(t),
+                Expr::Macro(path, group, _) if let Some(name) = path.literal_macro_name() => {
+                    Some((false, crate::macro_text::lit_macro_text(name, group)?.into_bytes()))
+                }
                 Expr::MethodCall(_, name, _, _, _) if name == "as_bytes" && !mutable && matches!(inner, Ty::Slice(Ty::U8)) => {
                     const_string_bytes(prog, e, depth + 1).map(|(_, contents)| (true, contents))
                 }
@@ -1049,6 +1058,7 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
             None => e.clone(),
         },
         Expr::Path(..) | Expr::Lit(..) => e.clone(),
+        Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
         Expr::Paren(x) => Expr::Paren(r(x)?),
         Expr::Ref(false, x) => Expr::Ref(false, r(x)?),
         Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),

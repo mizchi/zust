@@ -33,28 +33,37 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
-fn reexported_location_macros_use_the_consumer_location() {
+fn reexported_builtin_macros_in_static_data() {
     use zustc::session::{Options, Session, read_workspace};
 
-    let dir = std::env::temp_dir().join(format!("zustc_location_reexports_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("zustc_builtin_reexports_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let workspace = dir.join("workspace.txt");
     std::fs::write(&workspace, "lib location_defs helper.rs\nbin app app.rs location_defs\n").unwrap();
     std::fs::write(dir.join("helper.rs"), r#"
 pub mod location {
-    pub use core::{file, line as source_line, module_path};
+    pub use core::{file, line as source_line, module_path, concat as join_text, stringify as describe_text};
 }
 
 #[macro_export]
 macro_rules! describe {
     () => { ($crate::location::file!(), $crate::location::source_line!(), $crate::location::module_path!()) };
 }
+
+#[macro_export]
+macro_rules! describe_text {
+    () => { $crate::location::join_text!("call ", $crate::location::describe_text!(unexpanded!()), ":", 31u32) };
+}
 "#).unwrap();
     std::fs::write(dir.join("app.rs"), "mod inner;\nfn main() { inner::print(); }\n").unwrap();
     std::fs::write(dir.join("inner.rs"), r#"
 static LOCATION: (&str, u32, &str) = location_defs::describe!();
+const LABEL: &str = location_defs::describe_text!();
+static SIZE: usize = LABEL.len();
+static LABEL_BYTES: &[u8] = LABEL.as_bytes();
 pub fn print() {
     println!("{} {} {}", LOCATION.0, LOCATION.1, LOCATION.2);
+    println!("{} {} {}", LABEL, SIZE, LABEL_BYTES[0]);
 }
 "#).unwrap();
 

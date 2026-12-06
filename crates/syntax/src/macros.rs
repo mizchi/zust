@@ -3470,11 +3470,11 @@ fn expand_joined(
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
-    let location_reexports = cfg.map_or(&[][..], |cfg| &cfg.location_reexports);
+    let builtin_reexports = cfg.map_or(&[][..], |cfg| &cfg.builtin_reexports);
     let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
     let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
-        || location_reexports.iter().any(|(_, builtin)| *builtin == LocationMacro::ModulePath));
+        || builtin_reexports.iter().any(|(_, builtin)| *builtin == ReexportedBuiltinMacro::ModulePath));
     if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
         return Ok((None, true));
     }
@@ -3736,22 +3736,29 @@ fn expand_joined(
                 }
                 _ => None,
             };
-            let location_reexport = if !location_reexports.is_empty() && close[i + 2] == i + 3 && pm_bang.is_none() {
-                location_reexport_call(&toks, i, tk_str, location_reexports)
+            let builtin_reexport = if !builtin_reexports.is_empty() && pm_bang.is_none() {
+                builtin_reexport_call(&toks, i, tk_str, builtin_reexports)
             } else {
                 None
             };
+            if let Some((start, builtin @ (ReexportedBuiltinMacro::Concat | ReexportedBuiltinMacro::Stringify))) = builtin_reexport {
+                let end = close[i + 2];
+                let name = if builtin == ReexportedBuiltinMacro::Concat { "concat" } else { "stringify" };
+                reps.push((toks[start].1, ident_end, format!("::core::{name}"), Vec::new(), None));
+                i = end + 1;
+                continue;
+            }
             if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some((start, filename)) = file_macro_expansion(
                     src, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
-                    location_reexport.filter(|&(_, macro_)| macro_ == LocationMacro::File).map(|(start, _)| start),
+                    builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::File).map(|(start, _)| start),
                 )
             {
                 reps.push((start, toks[i + 3].2, filename, Vec::new(), None));
                 i += 4;
                 continue;
             }
-            if let Some((start, LocationMacro::Line)) = location_reexport {
+            if close[i + 2] == i + 3 && let Some((start, ReexportedBuiltinMacro::Line)) = builtin_reexport {
                 let line = location_source_line(src, &origins, toks[start].1);
                 if let Some(index) = source_lines.partition_point(|&(first, _)| first <= line).checked_sub(1) {
                     let (first, original) = source_lines[index];
@@ -3761,7 +3768,7 @@ fn expand_joined(
                 }
             }
             if track_module_path && close[i + 2] == i + 3 && pm_bang.is_none()
-                && let Some(start) = location_reexport.filter(|&(_, macro_)| macro_ == LocationMacro::ModulePath).map(|(start, _)| start)
+                && let Some(start) = builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::ModulePath).map(|(start, _)| start)
                     .or_else(|| location_macro_start("module_path", &std_aliases, b, &toks, i, rules.is_none()))
             {
                 let mut path = crate_name.unwrap().to_owned();
@@ -4010,7 +4017,8 @@ fn expand_joined(
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
                 || track_module_path && r.2.contains("module_path")
-                || location_reexports.iter().any(|(path, _)| path.last().is_some_and(|leaf| r.2.contains(leaf.as_str())))
+                || builtin_reexports.iter().any(|(path, _)| path.last().is_some_and(|leaf| r.2.contains(leaf.as_str())))
+                || matches!(r.2.as_str(), "::core::concat" | "::core::stringify")
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
@@ -4087,15 +4095,17 @@ fn expand_joined(
 
 /// Built-in macros that use the location of their invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LocationMacro {
+pub enum ReexportedBuiltinMacro {
     File,
     Line,
     ModulePath,
+    Concat,
+    Stringify,
 }
 
-/// Direct public imports of standard location macros through public modules.
-pub fn exported_location_macros(source: &str, crate_name: &str) -> Vec<(Vec<String>, LocationMacro)> {
-    if !source.contains("use") || !["file", "line", "module_path"].iter().any(|name| source.contains(name)) {
+/// Direct public imports of supported built-in macros through public modules.
+pub fn exported_builtin_macros(source: &str, crate_name: &str) -> Vec<(Vec<String>, ReexportedBuiltinMacro)> {
+    if !source.contains("use") || !["file", "line", "module_path", "concat", "stringify"].iter().any(|name| source.contains(name)) {
         return Vec::new();
     }
     let bytes = source.as_bytes();
@@ -4132,9 +4142,11 @@ pub fn exported_location_macros(source: &str, crate_name: &str) -> Vec<(Vec<Stri
                         continue;
                     }
                     let builtin = match name.as_slice() {
-                        b"file" => LocationMacro::File,
-                        b"line" => LocationMacro::Line,
-                        b"module_path" => LocationMacro::ModulePath,
+                        b"file" => ReexportedBuiltinMacro::File,
+                        b"line" => ReexportedBuiltinMacro::Line,
+                        b"module_path" => ReexportedBuiltinMacro::ModulePath,
+                        b"concat" => ReexportedBuiltinMacro::Concat,
+                        b"stringify" => ReexportedBuiltinMacro::Stringify,
                         _ => continue,
                     };
                     let Ok(alias) = String::from_utf8(alias) else { continue };
@@ -4151,13 +4163,13 @@ pub fn exported_location_macros(source: &str, crate_name: &str) -> Vec<(Vec<Stri
     exported
 }
 
-/// Look up a fully qualified invocation among the location macros exported by dependencies.
-fn location_reexport_call<'a>(
+/// Look up a fully qualified invocation among the built-in macros exported by dependencies.
+fn builtin_reexport_call<'a>(
     tokens: &[(u8, usize, usize)],
     call: usize,
     token: impl Fn(usize) -> &'a str,
-    reexports: &[(Vec<String>, LocationMacro)],
-) -> Option<(usize, LocationMacro)> {
+    reexports: &[(Vec<String>, ReexportedBuiltinMacro)],
+) -> Option<(usize, ReexportedBuiltinMacro)> {
     let colons = |i: usize| i >= 2 && token(i - 2) == ":" && token(i - 1) == ":";
     if !colons(call) {
         return None;
