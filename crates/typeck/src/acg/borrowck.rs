@@ -4833,7 +4833,17 @@ impl Cx<'_> {
             }
             _ => {}
         }
-        crate::ast_closure::each_child_pub(e, &mut |c| self.bk_cap_muts(c, n, out, calls));
+        crate::ast_closure::each_capture_child(e, n, &mut |child, pat| {
+            if matches!(e, Expr::Match(..)) && pat.is_some() {
+                return;
+            }
+            if let Some(pat) = pat.filter(|pat| crate::ast_closure::binds_ref_mut(pat))
+                && let Some((place, ty)) = self.bk_rooted_at(child, n)
+            {
+                self.bk_ref_mut_parts(pat, &place, ty, out);
+            }
+            self.bk_cap_muts(child, n, out, calls);
+        });
     }
 
     /// The parts of the place p (of type t) that the pattern binds by `ref mut` (`p.0` of `let (ref mut x, _) = p;`):
@@ -4905,6 +4915,9 @@ impl Cx<'_> {
                     out.push((seen, None, CapMode::Use, super::SP));
                     for a in arms {
                         self.bk_pat_cap(&a.pat, &p, t, err_pos(x), out);
+                        if crate::ast_closure::pat_binds_name_pub(&a.pat, n) {
+                            continue;
+                        }
                         if let Some(g) = &a.guard {
                             self.bk_cap_paths(g, n, out);
                         }
@@ -5007,7 +5020,11 @@ impl Cx<'_> {
             }
             return;
         }
-        crate::ast_closure::each_child_pub(e, &mut |c| self.bk_cap_paths(c, n, out));
+        crate::ast_closure::each_capture_child(e, n, &mut |child, pat| {
+            if !matches!(e, Expr::Match(..)) || pat.is_none() {
+                self.bk_cap_paths(child, n, out);
+            }
+        });
     }
 
     /// A hidden local holds the loans of an argument until the call is made (only mutable ones matter: a shared

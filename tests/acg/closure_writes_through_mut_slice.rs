@@ -43,9 +43,13 @@ fn main() {
 
     let total = std::sync::Mutex::new(5u32);
     let update = || {
-        let mut total = total.lock().unwrap();
-        *total += 1;
-        *total
+        if !total.is_poisoned() {
+            let mut total = total.lock().unwrap();
+            *total += 1;
+            *total
+        } else {
+            0
+        }
     };
     println!("{} {}", update(), total.lock().unwrap());
 }
