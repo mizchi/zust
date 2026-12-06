@@ -384,6 +384,12 @@ impl<T> Option<T> {
             None => panic!("unreachable"),
         }
     }
+    pub fn get_or_insert(&mut self, value: T) -> &mut T {
+        self.get_or_insert_with(|| value)
+    }
+    pub fn get_or_insert_default(&mut self) -> &mut T where T: Default {
+        self.get_or_insert_with(T::default)
+    }
     pub fn insert(&mut self, v: T) -> &mut T {
         *self = Some(v);
         match self {
