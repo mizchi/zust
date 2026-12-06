@@ -689,12 +689,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             _ => {}
         }
     }
-    // `thread::Result<T>` (a join's result: Err is the panic's payload, the prelude's __ThreadPanic)
+    // `thread::Result<T>` uses the same boxed panic payload as `catch_unwind`.
     if n >= 2 && p.segs[n - 2].name == "thread" && last.name == "Result" {
         let Some(GArg::Ty(a)) = last.args.first() else {
             return Err("`thread::Result` needs a type argument".to_string());
         };
-        return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, TySyn::Named("__ThreadPanic".into())]));
+        let payload = TySyn::App("Box".into(), vec![TySyn::Dyn("Any + Send".into())]);
+        return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, payload]));
     }
     // (`Result<T>` with one argument stays so: the program's own `type Result<T> = ..` at the crate root, or else
     // `std::io::Result` imported by name (`use std::io::{self, Result};`), which the resolution tells apart)

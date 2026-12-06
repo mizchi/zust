@@ -2935,9 +2935,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
-    // (`thread::Result<T>` is a join's result: the prelude's __ThreadPanic is its Err)
-    if sc.has("thread::Result") {
-        need.extend(["__ThreadPanic", "Result", "Debug"]);
+    // `thread::Result<T>`'s boxed payload is implicit in the source.
+    if need.contains("Result") && sc.has("thread") {
+        need.extend(["Box", "Any"]);
     }
     // (a FusedIterator impl comes with an Iterator impl: the source is scanned only then)
     if (need.contains("Iterator") || need.contains("next")) && sc.has("FusedIterator") {

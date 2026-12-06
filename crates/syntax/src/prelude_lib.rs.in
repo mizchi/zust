@@ -14703,20 +14703,8 @@ pub struct JoinHandle<T> {
     th: Thread,
 }
 
-// The Err of a join whose thread panicked (std's is the panic's payload, a `Box<dyn Any + Send>`, which prints so)
-pub struct __ThreadPanic {
-    __tp_n: u8,
-}
-
-impl Debug for __ThreadPanic {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.buf.push_str("Any { .. }");
-        Ok(())
-    }
-}
-
 impl<T> JoinHandle<T> {
-    pub fn join(self) -> Result<T, __ThreadPanic> {
+    pub fn join(self) -> Result<T, Box<dyn Any + Send>> {
         let pk = self.pk;
         let th = self.th.__th;
         unsafe {
@@ -14730,7 +14718,8 @@ impl<T> JoinHandle<T> {
         __exr_packet_release(pk);
         match v {
             Some(x) => Ok(x),
-            None => Err(__ThreadPanic { __tp_n: 0 }),
+            // The thread runtime records that a panic occurred without retaining its payload.
+            None => Err(Box::new(())),
         }
     }
     pub fn is_finished(&self) -> bool {
@@ -14882,8 +14871,7 @@ pub fn __core_panicking() -> bool { false }
 
 /// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
 /// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
-/// (std's runs no panic hook either). The payload is any value: a `Box<dyn Any + Send>`, or the Err of a
-/// `thread::Result` (the prelude's __ThreadPanic), which std's is the same type as
+/// (std's runs no panic hook either).
 pub fn __core_resume_unwind<P>(payload: P) -> ! {
     core::mem::forget(payload);
     __core_process_exit(101)
