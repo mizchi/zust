@@ -3509,19 +3509,18 @@ impl Program {
                 }
                 // Preserve Self::Output of a positional Index supertrait.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
-                    && !p.user_traits.contains("Index")
-                    && ss.trait_of.as_ref().is_none_or(|tr| !p.assoc_bounds.contains_key(&(tr.clone(), "Output".into())))
-                    && !own.iter().any(|(name, _, _)| name == "Output")
+                    && let Some((_, bounds)) = sums[header as usize].trait_generics.iter().find(|(name, _)| name == "#supers_args")
                 {
-                    let mut indices = sums[header as usize].trait_generics.iter()
-                        .filter(|(name, _)| name == "#supers_args")
-                        .flat_map(|(_, bounds)| bounds.iter().skip(1))
-                        .filter_map(|bound| {
-                            let (name, args) = crate::ast_summary::bound_args(bound)?;
-                            let [index] = args.as_slice() else { return None };
-                            (name == "Index").then(|| index.clone())
-                        });
-                    if let (Some(index @ TySyn::Prim(Ty::Usize)), None) = (indices.next(), indices.next()) {
+                    let mut indices = bounds.iter().skip(1).filter(|bound| bound.contains("Index")).filter_map(|bound| {
+                        let (name, args) = crate::ast_summary::bound_args(bound)?;
+                        let [index] = args.as_slice() else { return None };
+                        (name == "Index").then(|| index.clone())
+                    });
+                    if let (Some(index @ TySyn::Prim(Ty::Usize)), None) = (indices.next(), indices.next())
+                        && !p.user_traits.contains("Index")
+                        && ss.trait_of.as_ref().is_none_or(|tr| !p.assoc_bounds.contains_key(&(tr.clone(), "Output".into())))
+                        && !own.iter().any(|(name, _, _)| name == "Output")
+                    {
                         let ty = TySyn::Assoc(Box::new(TySyn::Tuple(vec![trait_self.clone(), index])), format!("{}Index#Output", crate::ast_types::TARGS_PREFIX));
                         own.push(("Output".into(), vec![], ty));
                     }
