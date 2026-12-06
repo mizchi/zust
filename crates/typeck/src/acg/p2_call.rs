@@ -10433,6 +10433,30 @@ impl Cx<'_> {
                 return None;
             }
         } else if !self_prim && !crate::acg::p8_misc::prim_builtin(t, ms) {
+            // A blanket impl can provide an associated function on a primitive.
+            // Resolve its trait arguments from the call, as for an explicit qualified path.
+            let scope = self.traits_in_scope();
+            let mut candidates = self.prog.blanket_bounds.iter().filter_map(|(trait_name, bounds)| {
+                if !self.prog.tdb.user.contains(trait_name) || scope.is_some_and(|scope| !scope.contains(trait_name)) {
+                    return None;
+                }
+                let matches = self.prog.traits.get(trait_name)?.iter().any(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    !sig.has_self && sig.params.len() == cargs.len() && self.prog.names[id as usize].rsplit("::").next() == Some(ms)
+                });
+                if !matches || !blanket_impls_hold(self.prog, t, bounds, &mut vec![], &mut vec![]) {
+                    return None;
+                }
+                Some((trait_name, *self.prog.trait_ngen.get(trait_name)?))
+            });
+            if let (Some((trait_name, parameters)), None) = (candidates.next(), candidates.next()) {
+                let args = if parameters > 1 { format!("<{}>", vec!["_"; parameters - 1].join(", ")) } else { String::new() };
+                let path = format!("<{ty} as {trait_name}{args}>::{ms}");
+                if let Ok(Expr::Path(q, mut path)) = crate::parse::parse_expr(&path) {
+                    path.pos = p.pos;
+                    return Some(Expr::Call(Box::new(Expr::Path(q, path)), cargs.clone()));
+                }
+            }
             // (a default fn of a program's trait t implements, the impl not overriding it: the path call reaches it as it
             // is (`f64::int_pow_fast_path(e, 5)`, minimal-lexical), not as a method of its first argument; never one of
             // std's builtin names, which `i32::abs(x)` names first whatever trait has an `abs`)
