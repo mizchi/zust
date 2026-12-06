@@ -1,0 +1,21 @@
+fmt err
+m::U
+bare
+ok
+W { s: "hello" }
+W { s: "k" }
+W { s: "hello" }
+x y z w v
+y y
+Ok(12) Err(MyErr("invalid digit found in string")) Err(MyErr("invalid digit found in string"))
+Ok(12) Err(MyErr("invalid digit found in string"))
+Ok(8)
+Ok("\"abc\" Some(true)")
+Ok("\"abc\" Some(true)")
+Ok("\"xy\" Some(true)")
+Ok("\"zz\" Some(true)")
+Ok("\"abc\" Some(true)")
+Ok("\"xy\" Some(true)")
+Ok("\"zz\" Some(true)")
+} ]
+}]

@@ -7135,6 +7135,11 @@ impl Cx<'_> {
                 }
             }
             if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_none() {
+                // (x of that struct already: std's `impl<T> From<T> for T`, the value itself (`.map(From::from)` of a
+                // Cow into R = Cow<str>, serde's borrow_cow_str), not one of the struct's other `from`s)
+                if self.peek(arg) == Some(want) {
+                    return self.expr(arg, Some(want));
+                }
                 if let Some(id) = self.prog.method(sid, "from") {
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
@@ -7250,11 +7255,6 @@ impl Cx<'_> {
             && tr.name == "From" && method.name == "from" && method.args.is_empty()
             && !self.prog.tdb.user.contains("From")
             && let [GArg::Ty(source)] = tr.args.as_slice()
-            && let (crate::parse::Ty::Path(None, target), crate::parse::Ty::Path(None, written_source)) = (&**q, source)
-            && let ([target_seg], [source_seg]) = (target.segs.as_slice(), written_source.segs.as_slice())
-            && !target.global && !written_source.global
-            && target_seg.args.is_empty() && target_seg.fn_args.is_none()
-            && source_seg.args.is_empty() && source_seg.fn_args.is_none()
             && let Ok(ty) = self.parse_ty(q)
             && self.parse_ty(source).ok() == Some(ty)
         {
@@ -7453,6 +7453,28 @@ impl Cx<'_> {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        // (`Cow::from(c)` with c a Cow, a prelude type written without its arguments: std's `impl<T> From<T> for T`, the
+        // value itself, not one of the type's other `From` impls)
+        if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
+            if let [ty, m] = p.segs.as_slice() {
+                if m.name == "from" && ty.args.is_empty() && m.args.is_empty() {
+                    let xt = self.peek(x).filter(|&t| !self.prog.has_param(t));
+                    let prelude_named = |t: Ty| match t {
+                        Ty::Struct(sid) => {
+                            let b = self.prog.base_of(sid);
+                            let n = self.prog.structs[b as usize].name.as_str();
+                            self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                                && (n == ty.name || (n == "__CowStr" && ty.name == "Cow"))
+                                && self.lookup(&ty.name).is_none()
+                        }
+                        _ => false,
+                    };
+                    if let Some(t) = xt.filter(|&t| prelude_named(t)) {
+                        return self.expr(x, Some(t));
                     }
                 }
             }

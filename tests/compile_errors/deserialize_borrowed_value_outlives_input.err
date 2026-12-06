@@ -1,0 +1,1 @@
+35:10: cannot move out of `raw` because it is borrowed (at 34:26)
