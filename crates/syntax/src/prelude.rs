@@ -3011,8 +3011,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") {
         need.extend(["Deref", "deref", "deref_mut"]);
     }
-    if sc.has("Pin") {
+    if sc.has("Pin") || need.contains("Pin") {
         need.extend(["Deref", "deref", "deref_mut"]);
+        if sc.has("from") || sc.has("into") || sc.has("From") || sc.has("Into") || sc.has("?") {
+            need.extend(["__pin_from_box", "from"]);
+        }
     }
     // (the one-thread mpsc channel is a shared queue; one scan: a program using the channel imports or names
     // `mpsc`)
@@ -3297,6 +3300,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("as_deref") {
         need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+    }
+    if need.contains("__pin_from_box") {
+        op_impls.push("From");
     }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
