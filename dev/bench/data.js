@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796596467451,
+  "lastUpdate": 1796596472551,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -259898,6 +259898,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/46e462f18efa3eb9af004eee43fd2e66be47fd8b"
         },
         "date": 1796595902747,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.818,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.712,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e480135d0ae6813c68169896da1083f6f0533909",
+          "message": "Use concrete TryFrom implementations for generic TryInto bounds (#1204)",
+          "timestamp": "2026-12-07T07:19:50+09:00",
+          "tree_id": "a4ca087d66cdb3833e0050c152d31a7dd0a33521",
+          "url": "https://github.com/mizchi/zust/commit/e480135d0ae6813c68169896da1083f6f0533909"
+        },
+        "date": 1796596471688,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
