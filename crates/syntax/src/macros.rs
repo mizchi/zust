@@ -1724,6 +1724,9 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                     // (nor a path's segment, `ptr::read(ptr)` beside `let ptr` (yoke): a module's or a type's name)
                     && !(matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == ':' && q.spacing() == Spacing::Joint)
                         && punct(k + 2, ':'))
+                    // A qualified value such as `log::logger()` also keeps its last segment.
+                    && !(k >= 2 && punct(k - 1, ':')
+                        && matches!(&body[k - 2], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ':' && q.spacing() == Spacing::Joint))
                     // (nor a method's name, `fn hash(&self)` of an impl beside `let mut hash` (simd-adler32): a method is
                     // no hygienic name, and its calls, `.hash()`, keep the name too. A free fn's name and its calls are
                     // renamed alike)
@@ -5405,6 +5408,14 @@ mod env_tests {
         assert!(norm.contains("ptr::read(ptr__mh)"), "{norm}");
         assert!(norm.contains("as(u32)<<1") && norm.contains("Vec<u32>") && norm.contains("->u32{"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    #[test]
+    fn hygiene_preserves_qualified_values_named_like_bindings() {
+        let src = "macro_rules! local { () => {{ let current = module::current(); current }}; } fn main() { let _ = local!(); }";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let norm: String = out.split_whitespace().collect();
+        assert!(norm.contains("letcurrent__mh=module::current();current__mh"), "{norm}");
     }
 
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
