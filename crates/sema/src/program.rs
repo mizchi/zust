@@ -6216,7 +6216,16 @@ impl Program {
         if rest.is_empty() {
             return self.const_fns.contains_key(first.name.as_str()).then_some(first.name.as_str());
         }
-        let id = self.fn_by_p(&PPath::of(p), None)?;
+        let Some(id) = self.fn_by_p(&PPath::of(p), None) else {
+            // Const parameters can need the body before method signatures have been registered.
+            let [last] = rest else { return None };
+            if p.global || !first.args.is_empty() || !last.args.is_empty() {
+                return None;
+            }
+            let key = format!("{}::{}", first.name, last.name);
+            let (name, (params, _)) = self.const_fns.get_key_value(&key)?;
+            return (params.first().is_none_or(|parameter| parameter != "self")).then_some(name);
+        };
         let name = self.names[id as usize].as_str();
         let user = self.item_of[id as usize].is_some_and(|item| item < self.prelude_from);
         (user && !self.sigs[id as usize].has_self && self.const_fns.contains_key(name)).then_some(name)
@@ -8048,6 +8057,12 @@ impl Program {
             format!("index out of bounds: the length is {len} but the index is {index} (E0080)"),
             sp.start,
         );
+        if matches!(strip_parens(b), Expr::MethodCall(_, name, _, _, _) if name == "as_bytes")
+            && let Some((crate::ast_consteval::ConstStringKind::ByteSlice, contents)) = crate::ast_consteval::const_string_bytes(self, b, depth + 1)
+        {
+            let byte = contents.get(index).ok_or_else(|| out_of_bounds(contents.len()))?;
+            return Ok((Expr::Lit(format!("{byte}u8"), sp.start), false, Some(Ty::Slice(intern(Ty::U8)))));
+        }
         let ty = self.const_ty_of(b);
         if matches!(strip_parens(b), Expr::Field(..)) && let Some(Ty::Array(_, n)) = ty && index >= n as usize {
             return Err(out_of_bounds(n as usize));
@@ -8910,7 +8925,7 @@ impl Program {
                 }
                 Ok((to.wrap(value), Some(to)))
             }
-            // (a call of a `const fn` with integer arguments: its body with the parameters bound)
+            // A scalar const function's body with its parameters bound.
             Expr::Call(f, args) if let Expr::Path(None, p) = &**f
                 && let Some(name) = self.const_fn_name(p)
             => {
@@ -8929,6 +8944,14 @@ impl Program {
                 for (k, (n, a)) in ps.iter().zip(args).enumerate() {
                     let param = pts.get(k);
                     let pt = param.and_then(|t| int_of(t));
+                    if param.is_some_and(|t| t == "&str") {
+                        let Some((crate::ast_consteval::ConstStringKind::Str, bytes)) = crate::ast_consteval::const_string_bytes(self, a, depth + 1) else {
+                            return Err("unsupported string argument in a constant call".into());
+                        };
+                        let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8 in a string constant")?;
+                        env.push((n.clone(), 0, None, Some(Expr::Lit(format!("{text:?}"), p.pos))));
+                        continue;
+                    }
                     // Keep unit variants as paths so a match compares the variant's enum and identity.
                     if pt.is_none() && let Some(param) = param
                         && let Expr::Path(None, path) = strip_parens(a)

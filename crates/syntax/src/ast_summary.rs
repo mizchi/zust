@@ -2426,34 +2426,38 @@ fn static_fields(g: &Generics, tys: &[&PTy]) -> Option<String> {
     None
 }
 
-/// Whether an array length in t uses one of the type parameters ps (`[u8; size_of::<T>()]`): rustc rejects it
-/// ("generic parameters may not be used in const operations") unless generic_const_exprs is on
-fn type_param_in_array_len(t: &PTy, ps: &[&str]) -> bool {
-    fn names_param(t: &PTy, ps: &[&str]) -> bool {
-        matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && ps.contains(&p.segs[0].name.as_str()))
+/// Locate a type parameter used in an array length, such as `size_of::<T>()` or `T::len()`.
+fn type_param_in_array_len(t: &PTy, ps: &[&str]) -> Option<crate::parse::Pos> {
+    fn names_param(t: &PTy, ps: &[&str]) -> Option<crate::parse::Pos> {
+        match t {
+            PTy::Path(None, p) if !p.global && p.segs.len() == 1 && ps.contains(&p.segs[0].name.as_str()) => Some(p.pos),
+            _ => None,
+        }
     }
-    fn in_expr(e: &crate::parse::Expr, ps: &[&str]) -> bool {
-        use crate::parse::Expr;
+    fn in_expr(e: &crate::parse::Expr, ps: &[&str]) -> Option<crate::parse::Pos> {
+        use crate::parse::{Expr, GArg};
         match e {
-            Expr::Path(None, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) if names_param(t, ps)))),
-            Expr::Call(f, args) => in_expr(f, ps) || args.iter().any(|a| in_expr(a, ps)),
-            Expr::Binary(_, l, r, _) => in_expr(l, ps) || in_expr(r, ps),
+            Expr::Path(None, p) if !p.global && p.segs.len() > 1 && ps.contains(&p.segs[0].name.as_str()) => Some(p.pos),
+            Expr::Path(None, p) => p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+                GArg::Ty(t) => names_param(t, ps),
+                _ => None,
+            }),
+            Expr::Call(f, args) => in_expr(f, ps).or_else(|| args.iter().find_map(|a| in_expr(a, ps))),
+            Expr::Binary(_, l, r, _) => in_expr(l, ps).or_else(|| in_expr(r, ps)),
             Expr::Unary(_, x, _) | Expr::Paren(x) | Expr::Cast(x, _) => in_expr(x, ps),
-            _ => false,
+            _ => None,
         }
     }
     match t {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) => type_param_in_array_len(i, ps),
-        PTy::Array(i, n) => type_param_in_array_len(i, ps) || in_expr(n, ps),
-        PTy::Tuple(ts) => ts.iter().any(|t| type_param_in_array_len(t, ps)),
-        PTy::Path(q, p) => {
-            q.as_deref().is_some_and(|q| type_param_in_array_len(q, ps))
-                || p.segs.iter().flat_map(|s| s.args.iter()).any(|a| match a {
-                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => type_param_in_array_len(t, ps),
-                    _ => false,
-                })
-        }
-        _ => false,
+        PTy::Array(i, n) => type_param_in_array_len(i, ps).or_else(|| in_expr(n, ps)),
+        PTy::Tuple(ts) => ts.iter().find_map(|t| type_param_in_array_len(t, ps)),
+        PTy::Path(q, p) => q.as_deref().and_then(|q| type_param_in_array_len(q, ps))
+            .or_else(|| p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+                crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => type_param_in_array_len(t, ps),
+                _ => None,
+            })),
+        _ => None,
     }
 }
 
@@ -2463,8 +2467,8 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
     {
         let tps: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
         let defaults = g.params.iter().filter_map(|p| if let GParam::Ty(_, _, Some(d)) = p { Some(d) } else { None });
-        if !tps.is_empty() && (tys.iter().any(|t| type_param_in_array_len(t, &tps)) || defaults.into_iter().any(|d| type_param_in_array_len(d, &tps))) {
-            return Err("generic parameters may not be used in const operations".to_string());
+        if !tps.is_empty() && let Some(at) = tys.iter().copied().chain(defaults).find_map(|t| type_param_in_array_len(t, &tps)) {
+            return Err(format!("\u{3}{}\u{3}generic parameters may not be used in const operations", at.line));
         }
     }
     // (E0261: the fields name only the lifetimes the type declares)
@@ -4613,7 +4617,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
         _ => None,
     }).collect();
     let Some(mut ps) = ps else { return };
-    // (`u8`, an alias, or a primitive by its path: `core::primitive::u8`)
+    // (`u8`, an alias, a primitive by its path, or a shared string argument)
     let tn = |t: &crate::parse::Ty| match t {
         crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name.clone(),
         crate::parse::Ty::Path(None, p)
@@ -4624,6 +4628,9 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
         {
             p.segs[2].name.clone()
         }
+        crate::parse::Ty::Ref(_, false, inner)
+            if matches!(inner.as_ref(), crate::parse::Ty::Path(None, p)
+                if p.segs.len() == 1 && p.segs[0].name == "str" && p.segs[0].args.is_empty()) => "&str".to_string(),
         _ => String::new(),
     };
     if receiver {

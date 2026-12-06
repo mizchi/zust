@@ -81,6 +81,9 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
 pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Lit(t, _) => t.clone(),
+        Expr::Macro(path, tokens, _) if let Some(name) = path.literal_macro_name() => {
+            format!("::core::{name}!{tokens}")
+        }
         Expr::Path(None, p) if !p.global && p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
             p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<&str>>().join("::")
         }
@@ -188,11 +191,10 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         Expr::Ref(false, x) => const_expr_text(x)?,
         Expr::Unary(op, x, _) if op == "*" => format!("(*{})", const_expr_text(x)?),
         Expr::Index(b, i, _) => format!("{}[{}]", const_expr_text(b)?, const_expr_text(i)?),
-        // (a `const fn` call: `[i32; add(1, 2)]`)
-        Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if single(p).is_some()) => {
-            let Expr::Path(None, p) = &**f else { unreachable!() };
+        // A free or associated const function used in an array length or const argument.
+        Expr::Call(f, args) if matches!(&**f, Expr::Path(None, _)) => {
             let a: Option<Vec<String>> = args.iter().map(const_expr_text).collect();
-            format!("{}({})", single(p)?, a?.join(", "))
+            format!("{}({})", const_expr_text(f)?, a?.join(", "))
         }
         Expr::Field(b, f, _) => format!("{}.{f}", const_expr_text(b)?),
         Expr::If(c, t, Some(e)) => {
