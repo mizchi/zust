@@ -4726,8 +4726,55 @@ fn summarize_static(item: &Item, sm: &mut Summary, m: &bool, n: &String, t: &PTy
     if let Some(u) = unsized_value(t) {
         return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
     }
-    sm.statics.push((n.clone(), tysyn(t, None)?, item.init_text.clone(), *m));
+    let initializer = static_callbacks(n, &item.init_text, sm);
+    sm.statics.push((n.clone(), tysyn(t, None)?, initializer, *m));
     Ok(())
+}
+
+pub const STATIC_CALLBACK_PREFIX: &str = "$static_callback$";
+pub const STATIC_CALLBACK_MACRO: &str = "__zust_static_callback";
+
+/// Give a captureless closure a callable body when its static initializer needs a fn pointer.
+fn static_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
+    if !source.contains('|') { return source.to_string(); }
+    let Ok((expression, ranges)) = crate::parse::parse_expr_with_closure_ranges(source) else { return source.to_string() };
+    if ranges.is_empty() { return source.to_string(); }
+    let block = Block { stmts: vec![Stmt::Expr(expression, false)], spos: Default::default() };
+    let captures = ast_closure::local_closure_captures(&block, vec![]);
+    let mut replacements = Vec::new();
+    for (index, expression) in ast_closure::closures_of(&block).into_iter().enumerate() {
+        let Expr::Closure(_, params, None, _, position) = expression else { continue };
+        if params.iter().any(|(_, annotation)| annotation.is_some())
+            || captures.get(&position).is_none_or(|captures| !captures.vars.is_empty() || !captures.fake_reads.is_empty())
+        {
+            continue;
+        }
+        let Some((_, range)) = ranges.iter().find(|(at, _)| *at == position) else { continue };
+        if ranges.iter().any(|(_, other)| (other.start != range.start || other.end != range.end)
+            && (other.start <= range.start && other.end >= range.end || range.start <= other.start && range.end >= other.end))
+        {
+            continue;
+        }
+        let callback = format!("{STATIC_CALLBACK_PREFIX}{index}${name}");
+        let parameters: Vec<_> = (0..params.len()).map(|i| format!("__CallbackParam{i}")).collect();
+        let result = "__CallbackResult".to_string();
+        let sig = SigSyn {
+            params: parameters.iter().cloned().map(TySyn::Named).collect(),
+            ret: TySyn::Named(result.clone()),
+            generics: parameters.into_iter().chain([result]).map(|name| (name, vec![])).collect(),
+            symbol: format!("_x{name}.callback{index}"),
+            has_body: true,
+            ..Default::default()
+        };
+        sm.fns.push((callback.clone(), sig));
+        replacements.push((range.clone(), format!("{STATIC_CALLBACK_MACRO}!({callback:?})")));
+    }
+    let mut initializer = source.to_string();
+    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, replacement) in replacements {
+        initializer.replace_range(range, &replacement);
+    }
+    initializer
 }
 
 /// [`summarize`] of an `extern` block's fns and statics
