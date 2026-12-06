@@ -6860,6 +6860,63 @@ fn main() {}
 }
 
 #[test]
+fn future_poll_callbacks_preserve_returned_borrows() {
+    let common = r#"
+use std::{pin::Pin, task::{Context, Poll, Waker}};
+fn call<R>(f: impl FnOnce() -> R) -> R { f() }
+fn main() {}
+"#;
+    let inherent = r#"
+struct Task;
+impl Task {
+    fn poll<'a>(self: Pin<&mut Self>, context: &mut Context<'a>) -> Poll<&'a Waker> {
+        Poll::Ready(context.waker())
+    }
+}
+impl std::future::Future for Task {
+    type Output = &'static Waker;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Waker::noop())
+    }
+}
+fn escape() -> &'static Waker {
+    let waker = Waker::noop().clone();
+    let mut context = Context::from_waker(&waker);
+    let mut task = Task;
+    let mut task = Pin::new(&mut task);
+    if let Poll::Ready(value) = call(|| task.as_mut().poll(&mut context)) {
+        return value;
+    }
+    panic!("pending")
+}
+"#;
+    let recursive = r#"
+use std::future::Future;
+struct Task<'a>(Option<&'a Task<'a>>);
+impl<'a> Future for Task<'a> {
+    type Output = Option<&'a Task<'a>>;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(self.0)
+    }
+}
+fn escape() -> Option<&'static Task<'static>> {
+    let local = Task(None);
+    let mut task = Task(Some(&local));
+    let mut task = Pin::new(&mut task);
+    let mut context = Context::from_waker(Waker::noop());
+    if let Poll::Ready(value) = call(|| task.as_mut().poll(&mut context)) {
+        return value;
+    }
+    None
+}
+"#;
+    for (fixture, local) in [(inherent, "waker"), (recursive, "local")] {
+        let errors = Session::new(Options::default()).check(&format!("{common}{fixture}"));
+        assert!(errors.iter().any(|error| error.msg.contains("E0515") && error.msg.contains(local)), "{errors:?}");
+    }
+}
+
+#[test]
 fn result_error_conversion_keeps_real_error_borrows() {
     let src = r#"
 struct Error<'a>(&'a str);

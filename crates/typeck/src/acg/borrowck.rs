@@ -79,6 +79,12 @@ pub enum Src {
     Local(u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BorrowedContents {
+    Dereference,
+    Pin,
+}
+
 #[derive(Clone, Debug)]
 pub enum Ev {
     /// The local comes into scope (initialized or not)
@@ -345,7 +351,7 @@ pub struct Bk {
     /// Hidden locals that hold a value copied out of what a local points to (`*r` of `r: &&String`, bk_copy_out_of),
     /// with the copied type: they hold what r holds, with each loan of a place that holds such values replaced by
     /// what that place's local holds (copy_masks, made by bk_check)
-    pub copy_out: Vec<(u32, Ty)>,
+    copy_out: Vec<(u32, Ty, BorrowedContents)>,
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
@@ -359,7 +365,7 @@ pub struct Bk {
     /// For each of copy_out's locals, its mask in masks: whether each loan is of a place that holds the copied type
     pub copy_masks: HashMap<u32, usize>,
     /// copy_masks' masks, one for each copied type
-    pub masks: Vec<Vec<bool>>,
+    masks: Vec<(BorrowedContents, Vec<bool>)>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
     /// The capture loans of closures whose result holds no reference, by the loan: the closure's type (its instance).
@@ -2164,7 +2170,19 @@ impl Bk {
                     // (through references too: what the place a reborrow `*r` of the scrutinee holds stands for is
                     // what r holds, the loan of the place r borrows, which holds U values itself (`match r { Linked
                     // { next } => *next }` of `r = &mut self.state`))
-                    if let Some(mask) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
+                    if let Some((BorrowedContents::Pin, mask)) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
+                        let mut contents = Vec::new();
+                        ls.retain(|&loan| {
+                            if !mask[loan as usize] {
+                                return true;
+                            }
+                            // A returned loan may point to another value of the future's type.
+                            // Keep the loans held by the pointee without unwrapping them again.
+                            contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            false
+                        });
+                        ls.extend(contents);
+                    } else if let Some((_, mask)) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut out = Vec::with_capacity(ls.len());
                         let mut todo: Vec<u32> = ls;
                         let mut seen: Vec<u32> = vec![];
@@ -3651,11 +3669,20 @@ impl Cx<'_> {
     /// each loan of a place that holds U values replaced by what that place's local holds (copy_masks). `let r = &a;
     /// let t = *r;` holds what a holds, not a's loan
     pub(crate) fn bk_copy_out_of(&mut self, x: u32, u: Ty) -> u32 {
+        self.bk_borrowed_contents(x, u, BorrowedContents::Dereference)
+    }
+
+    /// The loans held by a pinned future's value, as seen by its poll result.
+    pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
+        self.bk_borrowed_contents(pin, future, BorrowedContents::Pin)
+    }
+
+    fn bk_borrowed_contents(&mut self, x: u32, u: Ty, kind: BorrowedContents) -> u32 {
         let id = self.bk.locals.len() as u32;
         self.bk.locals.push(Local { name: "<copy>".into(), ty: u, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
         self.bk_ev(Ev::Bind(id, true));
         self.bk_ev(Ev::Def(id, vec![Src::Local(x)]));
-        self.bk.copy_out.push((id, u));
+        self.bk.copy_out.push((id, u, kind));
         id
     }
 
@@ -5301,6 +5328,56 @@ impl Cx<'_> {
         }
     }
 
+    /// The context local, the pin local and its pointee of a closure returning `Future::poll`.
+    pub(crate) fn bk_future_poll_captures(&self, closure: &Expr) -> Option<(u32, u32, Ty)> {
+        let Expr::Closure(_, _, _, body, _) = closure else { return None };
+        let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(body) else { return None };
+        let [arg] = args.as_slice() else { return None };
+        if method != "poll" || !generics.is_empty() {
+            return None;
+        }
+        let Expr::Ref(true, context) = strip_paren(arg) else { return None };
+        let local = |expression: &Expr| {
+            let Expr::Path(None, path) = strip_paren(expression) else { return None };
+            self.bk_local_of(super::ident_of(path)?)
+        };
+        let context = local(context)?;
+        if !matches!(self.bk.locals[context as usize].ty, Ty::Struct(sid) if self.std_struct_name(sid) == "Context") {
+            return None;
+        }
+        let (receiver, reborrow) = match strip_paren(receiver) {
+            Expr::MethodCall(place, name, types, args, _) if name == "as_mut" && types.is_empty() && args.is_empty() => (place.as_ref(), true),
+            place => (place, false),
+        };
+        let pin_local = local(receiver)?;
+        let Ty::Struct(pin) = self.bk.locals[pin_local as usize].ty else { return None };
+        let [Ty::Ref(true, future)] = self.prog.structs[pin as usize].args.as_slice() else { return None };
+        if !self.prog.is_prelude_pin(pin) || !self.prog.implements(**future, "Future") {
+            return None;
+        }
+        let Ty::Struct(future_sid) = **future else { return None };
+        let future_base = self.prog.base_of(future_sid);
+        let key = format!("{}::poll", self.prog.structs[future_base as usize].name);
+        let inherent = self.prog.index.get(&key).into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten()).any(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.has_self && sig.impl_trait.is_none()
+        });
+        if inherent || self.prog.implements_concrete(Ty::Struct(future_sid), "Deref") {
+            return None;
+        }
+        // A user-defined `poll` can have a different lifetime relationship.
+        if self.prog.user_traits.iter().any(|name| self.prog.traits.get(name).is_some_and(|methods| {
+            methods.iter().any(|&id| match self.prog.names[id as usize].rsplit("::").next() {
+                Some("poll") => true,
+                Some("as_mut") => reborrow,
+                _ => false,
+            })
+        })) {
+            return None;
+        }
+        Some((context, pin_local, **future))
+    }
+
     /// The local named n (just bound from init) holds what the frame collected
     pub(crate) fn bk_def_named(&mut self, n: &str, srcs: &[Src], init: &Expr) {
         if !self.bk_on() || srcs.is_empty() {
@@ -5867,17 +5944,20 @@ impl Cx<'_> {
         let mut bk = std::mem::take(&mut self.bk);
         bk.edges = self.b.cfg_edges();
         // (one mask for each copied type: it depends on the type and the loans only)
-        let mut by_ty: Vec<Ty> = Vec::new();
-        for &(c, u) in &bk.copy_out {
-            let i = match by_ty.iter().position(|&t| t == u) {
+        let mut by_ty = Vec::new();
+        for &(c, u, kind) in &bk.copy_out {
+            let i = match by_ty.iter().position(|&key| key == (u, kind)) {
                 Some(i) => i,
                 None => {
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
                         let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
-                        t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| self.ty_holds(t, u, 0))
+                        t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| match kind {
+                            BorrowedContents::Dereference => self.ty_holds(t, u, 0),
+                            BorrowedContents::Pin => lo.mutable && t == u,
+                        })
                     }).collect();
-                    by_ty.push(u);
-                    bk.masks.push(m);
+                    by_ty.push((u, kind));
+                    bk.masks.push((kind, m));
                     bk.masks.len() - 1
                 }
             };
