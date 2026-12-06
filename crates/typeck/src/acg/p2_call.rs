@@ -5432,6 +5432,12 @@ impl Cx<'_> {
             if !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))) {
                 return Ok(None);
             }
+            let recv = if t == Ty::Str && self.is_string_deref(recv) {
+                let mutable = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
+                self.keep_expr(Expr::Ref(mutable, Box::new(recv.clone())))
+            } else {
+                recv
+            };
             // (an array the method borrows (`&self` / `&mut self`): its place, not a move out of it (`a.touch()` of
             // `a: [String; 1]`))
             let (v, vt) = if is_place_expr(recv) && matches!(self.peek(recv), Some(Ty::Array(..))) { self.read_no_move(recv)? } else { self.expr(recv, None)? };

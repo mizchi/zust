@@ -2760,6 +2760,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("String") && (need.contains("escape_debug") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
     }
+    // Explicit dereference of an owned String can yield a str place without an `&*` expression.
+    if need.contains("String") && sc.has("*") {
+        need.extend(["as_str", "as_mut_str"]);
+    }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
     // to_string_lossy: acg calls it on `s.as_str()` (#256))
     if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str")) {

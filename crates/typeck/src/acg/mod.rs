@@ -5080,6 +5080,7 @@ impl Cx<'_> {
             Expr::Macro(p, _, _) if is_ident(p, "format") => self.prog.struct_index.get("String").map(|&s| Ty::Struct(s)),
             Expr::Unary(op, x, _) if op == "*" => match self.peek(x)? {
                 Ty::Ref(_, i) => Some(*i),
+                t if self.builtin_string(t) => Some(Ty::Str),
                 _ => None,
             },
             Expr::Unary(op, x, _) if op == "await" => match self.peek(x)? {

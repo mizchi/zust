@@ -2075,6 +2075,15 @@ impl Cx<'_> {
         Some(d)
     }
 
+    pub(crate) fn builtin_string(&self, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if self.std_struct_name(sid) == "String")
+    }
+
+    pub(crate) fn is_string_deref(&self, e: &Expr) -> bool {
+        matches!(strip_paren(e), Expr::Unary(op, inner, _) if op == "*"
+            && self.peek(inner).is_some_and(|t| self.builtin_string(t)))
+    }
+
     /// The trait method that takes `*x` to an unsized place, with its return type.
     pub(crate) fn unsized_deref_method(&self, e: &Expr, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
         self.unsized_deref_of(self.peek(e)?, mutable)
