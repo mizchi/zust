@@ -2173,6 +2173,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
     }
+    if need.contains("replace") && sc.has("ptr") {
+        need.insert("ptr_replace");
+    }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
     // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
     // whole source on every build)
