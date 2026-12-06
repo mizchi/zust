@@ -1497,6 +1497,15 @@ impl Cx<'_> {
             }
             _ => (v, t),
         };
+        if let (Some(want @ Ty::Ref(m, target @ (Ty::Str | Ty::Slice(_)))), Some(v0), Ty::Ref(m1, Ty::Box(inner @ Ty::Struct(sid)))) = (expected, dv, dt)
+            && (m1 || !m)
+            && self.unsized_deref_of(**inner, m).is_some_and(|(_, _, ty)| ty == want)
+        {
+            let data = self.b.ins().load(PTR, mf(), v0, 0);
+            if let Some(r) = self.deref_coerce_user(data, *sid, *target, m, expr_start(e))? {
+                return Ok((Some(r), want));
+            }
+        }
         if let (Some(want @ Ty::Ref(m2, wi)), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, dv, dt) {
             // (a program's type's Deref, and the prelude's Rc / Arc (`f(&rc)` with `fn f(v: &Vec<i32>)`,
             // `Vec::clone(&self.inner)` of proc-macro2's RcVec): not the prelude's others (`PathBuf` → `Path`), as
