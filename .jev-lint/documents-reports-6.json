@@ -80,6 +80,14 @@
     "docs_reports_2026-12-06-02-shared-store-design.ja": {
       "path": "docs/ja/reports/2026-12-06-02-shared-store-design.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-06-03-rmeta-design.en": {
+      "path": "docs/reports/2026-12-06-03-rmeta-design.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-06-03-rmeta-design.ja": {
+      "path": "docs/ja/reports/2026-12-06-03-rmeta-design.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -191,6 +199,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-06-02-shared-store-design.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-06-03-rmeta-design",
+      "topic": "The Japanese file docs/ja/reports/2026-12-06-03-rmeta-design.md is a faithful translation of docs/reports/2026-12-06-03-rmeta-design.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-06-03-rmeta-design.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-06-03-rmeta-design.ja"
       }
     }
   ]
