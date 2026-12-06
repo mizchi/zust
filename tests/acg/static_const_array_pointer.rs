@@ -8,6 +8,13 @@ static DIRECT: u64 = unsafe { *FLAGS.as_ptr() as u64 };
 static FIELD: u16 = unsafe { (*PAIRS.as_ptr().add(1)).low };
 static PAIR: Pair = unsafe { *PAIRS.as_ptr().add(1) };
 
+const fn read(index: usize) -> u16 {
+    let pair = unsafe { *PAIRS.as_ptr().add(index) };
+    pair.low + pair.high as u16
+}
+
+static COMPUTED: u16 = read(1);
+
 fn main() {
-    println!("{} {} {} {}", DIRECT, FIELD, PAIR.high, PAIR.low);
+    println!("{} {} {} {} {}", DIRECT, FIELD, PAIR.high, PAIR.low, COMPUTED);
 }

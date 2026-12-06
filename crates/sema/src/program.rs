@@ -7992,6 +7992,23 @@ impl Program {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
                     self.note_refs(&x);
+                    // A record read from a constant array can be kept as a value for later field projection.
+                    let value = match strip_parens(&x) {
+                        crate::parse::Expr::Block(None, _, block) => match block.stmts.as_slice() {
+                            [Stmt::Expr(value, false)] => strip_parens(value),
+                            _ => &x,
+                        },
+                        value => value,
+                    };
+                    if let crate::parse::Expr::Unary(op, pointer, span) = value
+                        && op == "*"
+                        && self.const_array_pointer(pointer).is_some_and(|(_, _, element)| matches!(element, Ty::Struct(_)))
+                        && let Some(pointee) = self.const_array_pointee(pointer, *span, depth + 1)
+                    {
+                        let (element, _, _) = pointee?;
+                        env.push((name.clone(), 0, None, Some(element)));
+                        continue;
+                    }
                     let lt = ty.as_ref().and_then(|t| It::of_name(&self.cast_prim(t))).or_else(|| self.static_ty(&x));
                     // (with no type yet, its failing untyped value is not an error: `let x = 1 / ((!0 >> 7) + 1);` is
                     // 0 as a u8, whose use evaluates it again at that type)
@@ -9123,6 +9140,10 @@ impl Program {
         match e {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
             Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer(x).map(|(_, _, element)| element),
+            Expr::Struct(path, _, _) => {
+                let sid = self.struct_by_p(&PPath::of(path), None)?;
+                (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
+            }
             Expr::Field(x, f, _) => match self.const_ty_of(x)? {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
                 _ => None,
