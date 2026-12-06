@@ -8716,6 +8716,10 @@ impl Program {
                 }
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => self.const_int_t(&p.segs[0].name, depth),
+            Expr::Path(Some(owner), p) if p.segs.len() == 1
+                && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
+                    .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
+                && let Some(value) = self.eval_assoc_int(ty, &p.segs[0].name, depth) => value,
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
