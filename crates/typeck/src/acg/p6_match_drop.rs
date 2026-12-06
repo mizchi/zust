@@ -629,7 +629,15 @@ impl Cx<'_> {
             if let Some(f) = track_f {
                 self.known_var.push((f, MARK.0, MARK.1));
             }
-            let (v, t) = self.expr(&arm.body, result_ty.or(expected))?;
+            self.bk_frame();
+            let body = self.expr(&arm.body, result_ty.or(expected));
+            let sources = self.bk_frame_end_quiet();
+            let (v, t) = body?;
+            if t != Ty::Never {
+                for source in sources {
+                    self.bk.src(source);
+                }
+            }
             let kept = track_f.and_then(|f| self.known_var.iter().position(|k| *k == (f, MARK.0, MARK.1)));
             if let Some(i) = kept {
                 self.known_var.remove(i);
