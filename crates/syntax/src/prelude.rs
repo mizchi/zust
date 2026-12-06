@@ -1117,10 +1117,20 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
         if it.kind != ItemKind::Normal {
             continue;
         }
-        // (most items are fns: only one whose first word is `const` / `static` / `pub`, or that starts with an
-        // attribute or a comment, is read)
-        let first = it.idents.first().map_or("", |&(a, z)| &user_src[a as usize..z as usize]);
-        if !matches!(first, "const" | "static" | "pub") && !matches!(b.get(it.start), Some(b'#' | b'/')) {
+        // (most items are fns: only one whose first word is `const` / `static`, or `pub` and then one of those or a
+        // restricted visibility's, is read, and one that starts with an attribute when its words come to `const` /
+        // `static` before another item's keyword. A comment has no words)
+        let word = |k: usize| it.idents.get(k).map_or("", |&(a, z)| &user_src[a as usize..z as usize]);
+        let constant = match word(0) {
+            "const" | "static" => true,
+            "pub" => matches!(word(1), "const" | "static" | "crate" | "super" | "self" | "in"),
+            _ => b.get(it.start) == Some(&b'#') && it.idents.iter().take(16).find_map(|&(a, z)| match &user_src[a as usize..z as usize] {
+                "const" | "static" => Some(true),
+                "fn" | "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "union" | "macro_rules" | "extern" => Some(false),
+                _ => None,
+            }) == Some(true),
+        };
+        if !constant {
             continue;
         }
         if let Some(w) = item_constant(&user_src[it.start..it.end]) {
