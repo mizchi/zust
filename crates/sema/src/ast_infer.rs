@@ -3909,7 +3909,6 @@ impl Inf<'_> {
 
     fn closure(&mut self, c: &Expr) -> u32 {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
-        let st = self.adt_args.len() as u32;
         let n = ps.len() as u32;
         let expected = match self.aggregate_type(c) {
             Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
@@ -3919,7 +3918,8 @@ impl Inf<'_> {
         for (i, (_, t)) in ps.iter().enumerate() {
             let v = match t {
                 Some(t) => match self.parse_ty(t) {
-                    Some(t) => self.known(t),
+                    Some(ty) if crate::ast_summary::has_infer(t) => self.known_g(ty, &mut vec![]),
+                    Some(ty) => self.known(ty),
                     None => self.var(),
                 },
                 None => match expected { Some(ft) => self.known(ft.params[i]), None => self.var() },
@@ -3934,6 +3934,7 @@ impl Inf<'_> {
             None => match expected { Some(ft) => self.known(ft.ret), None => self.var() },
         };
         let all: Vec<u32> = vs.iter().copied().chain([rv]).collect();
+        let st = self.adt_args.len() as u32;
         self.adt_args.extend(all);
         // (クロージャの struct を後で解けるように、キャプチャの型変数を覚えておく)
         if self.clo_ctx.is_none() {
@@ -3958,7 +3959,7 @@ impl Inf<'_> {
             if let Some(&fid) = self.prog.closure_by.get(&(*root, k)) {
                 if let Some(cd) = self.prog.closures.get(&fid) {
                     let caps: Option<Vec<u32>> = cd.captures.iter().map(|n| self.lookup(n)).collect();
-                    let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.is_none()).map(|(i, _)| i).collect();
+                    let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
                     }

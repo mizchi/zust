@@ -4290,7 +4290,7 @@ impl Cx<'_> {
         let mut g = cd.n_parent + cd.captures.len();
         let mut pslots = vec![];
         for (i, p) in inputs.iter().enumerate() {
-            if p.1.is_some() {
+            if p.1.as_ref().is_some_and(|ty| !crate::ast_summary::has_infer(ty)) {
                 continue;
             }
             pslots.push((i, g));
@@ -4354,6 +4354,13 @@ impl Cx<'_> {
             }
             if let Some(&(_i, _)) = pslots.iter().find(|(_, g)| sol[*g].is_none()) {
                 return err(SP, "cannot infer the type of this closure parameter; add a type annotation");
+            }
+        }
+        for &(i, g) in &pslots {
+            let (Some(written), Some(resolved)) = (&inputs[i].1, sol[g]) else { continue };
+            let written = self.parse_ty(written)?;
+            if !prog.fits_holes(written, resolved, 0) {
+                return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", prog.tn(written), prog.tn(resolved))));
             }
         }
         // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
