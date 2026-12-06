@@ -29,4 +29,10 @@ fn main() {
     println!("{}", b.hash_one(7u32) == BuildHasherDefault::<FxHasher>::default().hash_one(7u32));
     let w: FMap<u8, u8> = HashMap::with_hasher(BuildHasherDefault::default());
     println!("{}", w.is_empty());
+    // (collect into a map / set of the hasher: built with `S::default()`)
+    let c = (0u8..4).map(|i| (i, i * 2)).collect::<FMap<u8, u8>>();
+    let mut cv: Vec<_> = c.iter().map(|(k, v)| (*k, *v)).collect();
+    cv.sort();
+    let cs: FSet<u8> = (0u8..5).chain(0u8..3).collect();
+    println!("{:?} {}", cv, cs.len());
 }

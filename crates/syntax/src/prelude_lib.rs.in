@@ -19862,10 +19862,11 @@ impl<K, V, S> Debug for HashMap<K, V, S> {
         Ok(())
     }
 }
-impl<K, V> __FromIter for HashMap<K, V> {
-    fn __from_iter<I: Iterator>(it: I) -> HashMap<K, V> {
+// (of any hasher, built as `S::default()`: `collect::<HashMap<K, V, BuildHasherDefault<H>>>()`)
+impl<K, V, S> __FromIter for HashMap<K, V, S> {
+    fn __from_iter<I: Iterator>(it: I) -> HashMap<K, V, S> {
         let mut it = it;
-        let mut m = HashMap::new();
+        let mut m: HashMap<K, V, S> = HashMap::with_hasher(__exr_default::<S>());
         while let Some((k, v)) = it.next() {
             m.insert(k, v);
         }
@@ -20036,10 +20037,10 @@ impl<T> Iterator for SetIntoIter<T> {
     }
 }
 
-impl<T> __FromIter for HashSet<T> {
-    fn __from_iter<I: Iterator>(it: I) -> HashSet<T> {
+impl<T, S> __FromIter for HashSet<T, S> {
+    fn __from_iter<I: Iterator>(it: I) -> HashSet<T, S> {
         let mut it = it;
-        let mut s = HashSet::new();
+        let mut s: HashSet<T, S> = HashSet::with_hasher(__exr_default::<S>());
         while let Some(x) = it.next() {
             s.insert(x);
         }
