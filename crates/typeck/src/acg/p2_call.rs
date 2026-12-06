@@ -7117,6 +7117,25 @@ impl Cx<'_> {
                         let sig = &self.prog.sigs[c as usize];
                         sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
                     };
+                    // An unsuffixed literal must take an integer RHS even if inference
+                    // recorded the receiver's struct type for the entire compound assignment.
+                    if let [arg] = rest
+                        && is_unsuffixed_int_lit(arg)
+                        && self.peek(arg).is_none_or(|t| !t.is_int())
+                        && let Some(tr) = base(first)
+                        && crate::program::op_assign_trait_bit(tr) != 0
+                        && all.iter().all(|&c| base(c) == Some(tr))
+                    {
+                        let rhs = |c: u32| self.prog.sigs[c as usize].params.get(1).copied();
+                        let mut numeric = all.iter().copied().filter(|&c| rhs(c).is_some_and(|t| t.is_int()) && bounds_hold(c, at, false));
+                        let one = numeric.next();
+                        if let (Some(c), None) = (one, numeric.next()) {
+                            return Some(c);
+                        }
+                        if let Some(c) = all.iter().copied().find(|&c| rhs(c) == Some(Ty::I32) && bounds_hold(c, at, false)) {
+                            return Some(c);
+                        }
+                    }
                     // Prefer an impl whose projected predicates actually hold when both receivers
                     // fit. An unresolved predicate can still be used when no better impl is known.
                     by(&|c| exact(c) && args_fit(c) && bounds_hold(c, at, true))
