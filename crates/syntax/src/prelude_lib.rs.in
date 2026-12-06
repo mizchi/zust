@@ -4191,6 +4191,10 @@ pub struct Zip<A, B> {
     b: B,
 }
 
+pub fn __core_zip<A: IntoIterator, B: IntoIterator>(a: A, b: B) -> Zip<A::IntoIter, B::IntoIter> {
+    Zip { a: a.into_iter(), b: b.into_iter() }
+}
+
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
     fn size_hint(&self) -> (usize, Option<usize>) {
