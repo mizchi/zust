@@ -197,7 +197,9 @@ proc macro を使うと、何もビルドする前にエラーになる:
 ディレクトリの間で共有する: ビルドはそれぞれのオブジェクトと展開を `$XDG_CACHE_HOME/zust/store`
 (`~/.cache/zust/store`) に置き、同じクレートが要る別のプロジェクトのビルドは、展開とコンパイルの代わりにそこから
 取る (`--time` は `from the store` と出す)。registry のパッケージの rustc のホスト向けライブラリ (proc macro、
-ビルドスクリプトの依存) も、名前のハッシュでそこに置く (`--time` は `from the store (rustc)`)。既定では使わない。
+ビルドスクリプトの依存) も、名前のハッシュでそこに置く (`--time` は `from the store (rustc)`)。ただし、target
+ディレクトリのパスを値として持ちうるものは置かない: ソースが同じ文の `include!` の外で `OUT_DIR` を書くもの、
+ビルドスクリプトが target ディレクトリを含む `rustc-env` を返すもの。既定では使わない。
 
 - キーはクレートの指紋: zustc (バイナリの大きさと時刻)、設定、クレートのテキスト、features、cfg、環境、proc macro
   (rustc が何からビルドしたかで)、依存のインタフェース。プロジェクトのものは何も入れない: `OUT_DIR` と

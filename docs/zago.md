@@ -198,7 +198,9 @@ With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are
 directories: a build puts each one's object and expansion in `$XDG_CACHE_HOME/zust/store` (`~/.cache/zust/store`),
 and a build of another project that needs the same crate takes them from there in place of expanding and compiling it
 (`--time` says `from the store`). rustc's host libraries of registry packages (proc macros, the dependencies of
-build scripts) go there too, by the hash they are named by (`--time`: `from the store (rustc)`). Off by default.
+build scripts) go there too, by the hash they are named by (`--time`: `from the store (rustc)`), except one that may
+keep a path of the target directory as a value: its sources name `OUT_DIR` outside an `include!` of the same
+statement, or its build script gives a `rustc-env` that names the target directory. Off by default.
 
 - The key is the crate's fingerprint: zustc (the binary's size and time), the settings, the crate's text, its
   features, cfgs and environment, its proc macros (by what rustc built them from), and its dependencies'

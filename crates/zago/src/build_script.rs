@@ -486,7 +486,7 @@ impl<'a> Runner<'a> {
                     r?;
                     plans[i].built = true;
                     // (a registry package's library, for the other projects: its name says all it was built from)
-                    if let (Some(st), true) = (&self.store, self.g.pkgs[plans[i].m.0].source.is_some()) {
+                    if let (Some(st), true) = (&self.store, plans[i].shared) {
                         if st.put_files(&host_key(&plans[i].h), &[("lib", &plans[i].file, true)]) {
                             self.stored.set(true);
                         }
@@ -552,8 +552,15 @@ impl<'a> Runner<'a> {
         let registry = self.g.pkgs[m.0].source.is_some();
         let mut fresh = file.is_file() && (registry || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
         // (a registry package's library another project built: the same name is the same file, as the path of the
-        //  target directory is remapped)
-        if !fresh && registry {
+        //  target directory is remapped. The remapping is of source names, not of values: a library that may keep a
+        //  path under the target directory as a string (`env!("OUT_DIR")` outside an `include!`, a `rustc-env` of
+        //  its build script naming it) is not shared, as the name leaves that path out)
+        let shared = || {
+            let target = self.out.to_string_lossy();
+            registry && !o.as_ref().is_some_and(|o| o.env.iter().any(|(_, v)| v.contains(&*target))) && !out_dir.as_ref().is_some_and(|_| out_dir_as_value(&p.dir, p.build.as_deref()))
+        };
+        let shared = self.store.is_some() && !fresh && shared();
+        if shared {
             if let Some(st) = &self.store {
                 fresh = st.restore_files(&host_key(&h), &[("lib", &file, true)]);
                 if fresh && self.time {
@@ -561,7 +568,7 @@ impl<'a> Runner<'a> {
                 }
             }
         }
-        let mut b = HostBuild { m, h, file, dep_info, cmd: None, what: format!("`{} v{}`", p.name, p.version), before: String::new(), started: 0, built: false };
+        let mut b = HostBuild { m, h, file, dep_info, cmd: None, what: format!("`{} v{}`", p.name, p.version), before: String::new(), started: 0, built: false, shared };
         if !fresh {
             let mut c = rustc_command(self.g.pkgs[m.0].member);
             c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
@@ -616,6 +623,27 @@ struct HostBuild {
     before: String,
     started: u128,
     built: bool,
+    /// it is put in the store when built (a registry package that keeps no path of the target directory)
+    shared: bool,
+}
+
+/// Whether a package's sources may keep the path of `OUT_DIR` as a value: they name `OUT_DIR` other than in an
+/// `include!`, `include_str!` or `include_bytes!` of the same statement (a comment that names it counts too). Not
+/// the build script, which is compiled on its own (nor, when it is in a directory of its own, `build/main.rs`, that
+/// directory)
+fn out_dir_as_value(dir: &Path, script: Option<&Path>) -> bool {
+    let mut files = vec![];
+    list_files(dir, &mut files, 0);
+    let script_dir = script.and_then(Path::parent).filter(|d| *d != dir);
+    let of_script = |f: &Path| Some(f) == script || script_dir.is_some_and(|d| f.starts_with(d));
+    files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs") && !of_script(f)).any(|f| {
+        let Ok(t) = std::fs::read_to_string(f) else { return true };
+        t.match_indices("OUT_DIR").any(|(i, _)| {
+            let before = &t[..i];
+            let inc = ["include!", "include_str!", "include_bytes!"].iter().filter_map(|m| before.rfind(m)).max();
+            !inc.is_some_and(|j| !before[j..].contains([';', '}']))
+        })
+    })
 }
 
 /// `CARGO_PKG_*` of a package (what cargo gives rustc and build scripts)
@@ -1099,6 +1127,26 @@ fn tail(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_dir_kept_as_a_value() {
+        let d = std::env::temp_dir().join(format!("zago-outdir-{}", std::process::id()));
+        let case = |src: &str| {
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("src/lib.rs"), src).unwrap();
+            // (the build script names it, as it reads it)
+            std::fs::write(d.join("build.rs"), "fn main() { let _ = std::env::var(\"OUT_DIR\"); }\n").unwrap();
+            out_dir_as_value(&d, Some(&d.join("build.rs")))
+        };
+        assert!(!case("pub fn f() {}\n"));
+        assert!(!case("include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));\n"));
+        assert!(!case("include!(concat!(\n    env!(\"OUT_DIR\"),\n    \"/a.rs\"\n));\nstatic S: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/b\"));\n"));
+        assert!(case("pub const DIR: &str = env!(\"OUT_DIR\");\n"));
+        assert!(case("include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));\npub fn dir() -> &'static str { env!(\"OUT_DIR\") }\n"));
+        assert!(case("fn f() { let _ = include_str!(\"x\"); }\nfn g() -> Option<&'static str> { option_env!(\"OUT_DIR\") }\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn cfg_values_and_watched_variables() {
