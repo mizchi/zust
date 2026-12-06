@@ -17,6 +17,12 @@ macro_rules! invoke {
 static RAW: Raw = invoke!(Raw::make, 32);
 static NEXT: u8 = invoke!(next, 36);
 
+mod nested {
+    pub struct Tuple(pub u8);
+}
+
+static TUPLE: nested::Tuple = (nested::Tuple)(41);
+
 fn main() {
-    println!("{:?} {}", RAW.0, NEXT);
+    println!("{:?} {} {}", RAW.0, NEXT, TUPLE.0);
 }
