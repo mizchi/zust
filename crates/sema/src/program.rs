@@ -7631,13 +7631,17 @@ impl Program {
             }
         }
         // (a const generic argument's expression `{ A - 16 }` comes as the expression's text)
+        let associated_alias = name.split_once("::").is_some_and(|(owner, _)| self.aliases.contains_key(owner));
         let v = if !self.const_index.contains_key(name) && (
-            name.split_once("::").is_some_and(|(owner, _)| self.aliases.contains_key(owner))
-            || name.starts_with(|c: char| c.is_ascii_digit())
+            associated_alias || name.starts_with(|c: char| c.is_ascii_digit())
             || name.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b':'))
         ) {
             let e = crate::parse::parse_expr(name)?;
-            self.eval_const(&e, 1)?
+            let (value, ty) = self.eval_t(&e, 1, None).map_err(unplaced)?;
+            if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
+                return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
+            }
+            value
         } else {
             self.const_int(name, 0)?
         };
@@ -8893,6 +8897,9 @@ impl Program {
 
     /// Evaluate an associated integer constant with the type arguments of its owner.
     fn eval_assoc_int(&self, ty: Ty, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+        if self.has_param(ty) {
+            return None;
+        }
         if depth > 64 {
             return Some(Err(format!("cycle while evaluating constant `{member}`")));
         }
