@@ -3361,6 +3361,24 @@ impl Cx<'_> {
         if q.is_none() && let Some(ci) = self.prog.root_const(p) {
             return self.const_value(e, ci, _expected);
         }
+        // Treat `Self::Assoc::VALUE` and `T::Assoc::VALUE` as constants of the projected type.
+        // The qualified path keeps the type arguments needed to instantiate a constant's initializer.
+        if let (None, [owner, assoc, member]) = (q, p.segs.as_slice())
+            && (owner.name == "Self" || self.env.params.iter().any(|(name, _)| name == &owner.name))
+            && member.args.is_empty() && member.fn_args.is_none()
+            && self.prog.const_by_last.contains_key(&member.name)
+        {
+            let ty = crate::parse::Ty::Path(None, Path {
+                segs: vec![owner.clone(), assoc.clone()],
+                ..p.clone()
+            });
+            let qualified = self.keep_expr(Expr::Path(Some(Box::new(ty)), Path {
+                segs: vec![member.clone()],
+                global: false,
+                ..p.clone()
+            }));
+            return self.path_value(qualified, _expected);
+        }
         // (`<fn(&u8) as Foo>::ASSOC`: the type must implement the trait, with its regions)
         if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
             self.rg_qpath_obligation(e);
@@ -3402,7 +3420,9 @@ impl Cx<'_> {
                     }
                 }
                 // (`<W<u8>>::C` / `<&S>::C` of a const of more impls: the one of t's)
-                if let Some(&ci) = self.prog.const_index.get(&format!("{tn}::{}", last.name)).filter(|ci| self.prog.const_group.contains_key(ci)) {
+                if let Some(&ci) = self.prog.const_index.get(&format!("{tn}::{}", last.name))
+                    .filter(|ci| self.prog.const_group.contains_key(ci) || self.prog.const_generics.contains_key(ci))
+                {
                     let ci = self.pick_const_qualified(ci, t, p, _expected);
                     return self.const_value(e, ci, _expected);
                 }
