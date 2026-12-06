@@ -93,9 +93,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: zustc-tests
-      # (.config/nextest.toml has the ci profile)
+      # (.config/nextest.toml has the ci profile. Extracted into the checkout, not a temporary directory: the tests
+      # run target/release/zustc at the absolute path the build job compiled into them (CARGO_BIN_EXE_zustc), which is
+      # the same here)
       - name: Test
-        run: cargo nextest run --archive-file zustc-tests.tar.zst --workspace-remap . --profile ci --partition slice:${{ matrix.part }}/4
+        run: cargo nextest run --archive-file zustc-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --partition slice:${{ matrix.part }}/4
 
   # (the other crates' tests, the doc tests, and the checks that run zustc or zago on their own: side by side with
   # build and test, building what they need)
