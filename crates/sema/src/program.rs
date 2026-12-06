@@ -12662,7 +12662,9 @@ impl Program {
                     if let Some(&sid) = self.struct_index.get(&n) {
                         let bg = sdefs[sid as usize].3.clone();
                         let fs = fields_of(&sdefs[sid as usize].2);
-                        if bg.len() == args.len() {
+                        // (fewer arguments than parameters: the rest are defaults, `HashMap<K, V>` of
+                        // `HashMap<K, V, S = RandomState>`)
+                        if args.len() <= bg.len() {
                             // (a struct of the build and its number of parameters by its name; its parameters and field
                             // types by its index: for what its fields hold by value)
                             let index = &self.struct_index;
@@ -15159,7 +15161,7 @@ fn syn_holds_by_value(t: &TySyn, g: &str, defs: &HeldDefs, depth: u32, held: &mu
     match t {
         TySyn::Named(n) => n == g,
         TySyn::App(n, _) if n == "Box" => false,
-        TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| np == args.len() && depth < 8) {
+        TySyn::App(n, args) => match (defs.sid_of)(n).filter(|&(_, np)| args.len() <= np && depth < 8) {
             Some((sid, _)) => args.iter().enumerate().any(|(k, a)| syn_holds_by_value(a, g, defs, depth + 1, held) && struct_holds_param(sid, k, defs, depth + 1, held)),
             // (`map: MapImpl<K, V>` with `type MapImpl<K, V> = BTreeMap<K, V>;`: what the alias stands for)
             None => match (defs.alias_of)(n).filter(|a| a.0.len() == args.len() && depth < 8 && (defs.sid_of)(n).is_none()) {

@@ -29,6 +29,11 @@ impl<S: BuildHasher> Index<S> {
     fn get(&self, id: u32) -> Option<&String> { self.by_id.get(&id) }
 }
 
+// (a type holding itself through a map is finite: the map holds its keys and values behind a pointer, with the
+// hasher left to its default)
+struct Room { name: &'static str, exits: HashMap<u8, Room> }
+struct Tree { kids: Option<HashMap<u8, Tree>> }
+
 fn sorted<S: BuildHasher>(m: &HashMap<u32, String, S>) -> Vec<(u32, String)> {
     let mut v: Vec<(u32, String)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
     v.sort();
@@ -65,6 +70,11 @@ fn main() {
     let mut both: Vec<&&str> = s.intersection(&t).collect();
     both.sort();
     println!("{} {:?} {}", s.len(), both, t.is_subset(&s));
+
+    let mut hall = Room { name: "hall", exits: HashMap::new() };
+    hall.exits.insert(1, Room { name: "kitchen", exits: HashMap::new() });
+    let t = Tree { kids: Some(HashMap::new()) };
+    println!("{} {} {}", hall.name, hall.exits[&1].name, t.kids.map_or(0, |k| k.len()));
 
     let d: HashMap<u8, u8> = HashMap::new();
     let _: &RandomState = d.hasher();
