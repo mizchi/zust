@@ -225,6 +225,36 @@ fn main() {
 }
 
 #[test]
+fn panic_function_imports_resolve_in_dependencies() {
+    let (actual, expected) = zustc_and_rustc(
+        "panic_function_imports",
+        &[
+            ("ws.txt", "lib worker worker.rs edition=2021\nbin app app.rs worker edition=2021\n"),
+            ("worker.rs", r#"
+mod first {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    pub fn run() -> u32 {
+        match catch_unwind(AssertUnwindSafe(|| 31)) { Ok(value) => value, Err(_) => 0 }
+    }
+}
+mod second {
+    use std::panic::catch_unwind as attempt;
+    pub fn run() -> u32 {
+        match attempt(|| 32) { Ok(value) => value, Err(_) => 0 }
+    }
+}
+pub fn results() -> (u32, u32) { (first::run(), second::run()) }
+"#),
+            ("app.rs", r#"
+fn main() { println!("{:?}", worker::results()); }
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "(31, 32)\n");
+}
+
+#[test]
 fn same_named_reference_traits_resolve_in_library_scope() {
     let (actual, expected) = zustc_and_rustc(
         "reference_trait_scope",
