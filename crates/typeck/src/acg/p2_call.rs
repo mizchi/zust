@@ -1127,7 +1127,7 @@ impl Cx<'_> {
     /// In a generic fn's instance, the U of its bound `T: Into<U>` whose T is t there (foldhash's `x.into() << n` with
     /// `T: Into<u128>`): what `x.into()` of a `x: T` converts to when nothing is expected of it (#256). None without
     /// such a bound, or with two that disagree
-    fn into_bound_target(&self, recv: &Expr, t: Ty) -> Option<Ty> {
+    fn conversion_bound_target(&self, recv: &Expr, t: Ty, trait_name: &str) -> Option<Ty> {
         if self.env.params.is_empty() {
             return None;
         }
@@ -1146,7 +1146,7 @@ impl Cx<'_> {
             }
             for b in bs {
                 let n = b.split('<').next().unwrap_or(b).trim();
-                if n.rsplit("::").next() != Some("Into") || !b.contains('<') {
+                if n.rsplit("::").next() != Some(trait_name) || !b.contains('<') {
                     continue;
                 }
                 let f = crate::parse::parse_file(&format!("type __B = dyn {b};")).ok()?;
@@ -2631,7 +2631,7 @@ impl Cx<'_> {
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
                 (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_) | Ty::Array(..)) => Some(t),
-                (_, Some(r)) => self.into_bound_target(recv, r).or(target),
+                (_, Some(r)) => self.conversion_bound_target(recv, r, "Into").or(target),
                 _ => target,
             };
             // (a fn pointer with nothing expected of it, `foo().into()(&())` of an `impl Into<for<'a> fn(&'a ())>`:
@@ -2711,6 +2711,16 @@ impl Cx<'_> {
                 _ => false,
             };
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+            if !recv_own && gargs.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+                && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
+                && let Some(source) = self.peek(recv)
+                && self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
+                && let Some(result) = self.result_of(source, "Infallible")
+                && (target == Some(result) || self.conversion_bound_target(recv, source, "TryInto") == Some(source))
+            {
+                let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
+                return self.expr(ok, Some(result));
+            }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)
             if !recv_own && target.is_none() {
                 if let Some(Ty::Struct(uid)) = self.try_into_hint {
