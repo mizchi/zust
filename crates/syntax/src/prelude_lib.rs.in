@@ -13031,6 +13031,8 @@ pub struct AtomicUsize {
     v: usize,
 }
 
+pub const ATOMIC_USIZE_INIT: AtomicUsize = AtomicUsize::new(0);
+
 impl AtomicUsize {
     pub const fn new(v: usize) -> AtomicUsize {
         AtomicUsize { v }

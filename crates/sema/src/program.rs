@@ -6813,6 +6813,17 @@ impl Program {
         self.const_index.get(&item.name).copied().filter(|&i| self.consts[i as usize].stat.is_none())
     }
 
+    /// A constant provided by the prelude at its standard-library path.
+    pub fn std_const(&self, p: &crate::parse::Path) -> Option<u32> {
+        let [root, sync, atomic, name] = p.segs.as_slice() else { return None };
+        if !matches!(root.name.as_str(), "std" | "core") || sync.name != "sync" || atomic.name != "atomic"
+            || name.name != "ATOMIC_USIZE_INIT" || !p.segs.iter().all(|seg| seg.args.is_empty() && seg.fn_args.is_none())
+        {
+            return None;
+        }
+        self.const_index.get(&name.name).copied().filter(|&i| self.consts[i as usize].item >= self.prelude_from)
+    }
+
     /// The const a module path names (`ffi::MZ_NO_FLUSH`, `crate::ffi::MZ_NO_FLUSH`): its flattened name in
     /// const_index (`ffi__MZ_NO_FLUSH`), a key that ends with it (a module nested in another), or its own name (a
     /// module of the same file). None unless the modules are lowercase names, as a type's path is not
