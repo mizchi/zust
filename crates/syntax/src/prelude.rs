@@ -2665,7 +2665,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
     }
     if need.contains("drain") {
-        need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
+        need.extend(["__drain", "__drain_incl", "__drain_to_end", "IntoIter", "Iterator"]);
     }
     // (VecDeque::drain takes any range of usize, as a value: a Vec's or a String's is lowered by its bounds)
     if need.contains("drain") && need.contains("VecDeque") {
@@ -3269,7 +3269,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__io_from_kind", "from"]);
     }
     if need.contains("Mutex") {
-        need.extend(["MutexGuard", "Deref", "deref", "Result"]);
+        need.extend(["MutexGuard", "Deref", "deref", "deref_mut", "Result"]);
     }
     if need.contains("RwLock") {
         need.extend(["RwLockReadGuard", "RwLockWriteGuard", "Deref", "deref", "deref_mut", "Drop", "drop", "Result"]);

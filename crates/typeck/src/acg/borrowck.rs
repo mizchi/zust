@@ -470,9 +470,10 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
             return;
         }
         Expr::Call(_, a) => a,
-        Expr::MethodCall(r, _, _, a, _) => {
+        Expr::MethodCall(r, method, _, a, _) => {
             // (the receiver made by a call (`mk(1).get()`): borrowed by a `&self` method, it is a temporary too)
-            if made_temp(prog, r) {
+            // A drain can borrow a place inside a temporary, through an explicit dereference or field projection.
+            if made_temp(prog, r) || method == "drain" {
                 out.push(&**r as *const Expr as usize);
             }
             a
@@ -903,7 +904,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn", "EscapeDebug",
-    "__LinkedListIter",
+    "__LinkedListIter", "__VecDrain", "StrDrain",
 ];
 
 /// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each
@@ -3332,7 +3333,7 @@ impl Cx<'_> {
                 let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
                 // (a guard of the prelude (`c.borrow()`'s `Ref`, a `MutexGuard`): its `Drop` releases what it borrows, so
                 // that must still be there, as std's guards (no `#[may_dangle]`))
-                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard") {
+                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
                     return true;
                 }
                 if prelude || prog.closure_of_struct.contains_key(&base) {

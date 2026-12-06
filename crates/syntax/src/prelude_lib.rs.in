@@ -1422,6 +1422,9 @@ impl<T> Vec<T> {
     }
     // Codegen lowers `v.drain(a..b)` to the two range bounds.
     // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_to_end(&mut self, lo: usize) -> __VecDrain<'_, T> {
+        self.__drain(lo, self.len())
+    }
     pub fn __drain_incl(&mut self, lo: usize, e: usize) -> __VecDrain<'_, T> {
         if e == usize::MAX {
             panic!("range end index {} out of range for slice of length {}", e, self.len);
@@ -3326,6 +3329,9 @@ impl String {
         self.__drain(lo, hi)
     }
     // (`s.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_to_end(&mut self, lo: usize) -> StrDrain {
+        self.__drain(lo, self.len())
+    }
     pub fn __drain_incl(&mut self, lo: usize, e: usize) -> StrDrain {
         if e == usize::MAX {
             panic!("range end index {} out of range for slice of length {}", e, self.vec.len);
@@ -16990,6 +16996,12 @@ impl<T> Deref for MutexGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
         unsafe { &*self.p }
+    }
+}
+
+impl<T> MutexGuard<T> {
+    pub fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.p }
     }
 }
 
