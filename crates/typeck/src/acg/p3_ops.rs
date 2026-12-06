@@ -2309,8 +2309,11 @@ impl Cx<'_> {
         } else {
             None
         };
-        if let Some((fv, _)) = str_fat {
+        if let Some((fv, ty)) = str_fat {
             let Some(fat) = fv else { return Ok((None, Ty::Never)) };
+            if m && ty != sref {
+                return Err(self.at(expr_start(base), MUT_THROUGH_SHARED.to_string()));
+            }
             let ptr = self.b.ins().load(PTR, mf(), fat, 0);
             let len = self.b.ins().load(types::I64, mf(), fat, 8);
             let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };

@@ -1785,7 +1785,8 @@ impl Cx<'_> {
         // (`v[1..].iter()`: 範囲の添字の受け手は参照にする (自動参照)。文字列は str のメソッドが受ける)
         if let Expr::Index(b, ix, _) = strip_paren(recv) {
             let bt = self.peek(b).map(|t| self.strip_refs(t));
-            let is_text = bt.is_some_and(|t| t == Ty::Str || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].name == "String"));
+            let is_text = bt.is_some_and(|t| matches!(t, Ty::Str | Ty::Box(Ty::Str))
+                || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].name == "String"));
             if matches!(&**ix, Expr::Range(..)) && !is_text && method != "try_into" {
                 // (`&mut` for a `&mut self` method of the slice: `v[1..].first_mut()`, `v.get_mut(a..b)` as `v[..].get_mut(a..b)`)
                 // (not when a trait the program implements for the slice has a `&self` method of the name, which the
@@ -2081,14 +2082,20 @@ impl Cx<'_> {
             return r;
         }
         // `v[a..b].iter()` / `s[1..].len()`: 範囲の添字の受け手は自動で借用する (書き換えるメソッドは &mut)
-        if let Expr::Index(_, ix, _) = strip_paren(recv) {
-            if matches!(&**ix, Expr::Range(..))
+        if let Expr::Index(base, ix, _) = strip_paren(recv) {
+            let mutating_str = matches!(method, "make_ascii_lowercase" | "make_ascii_uppercase" | "as_bytes_mut")
+                && self.peek(base).is_some_and(|t| match self.strip_refs(t) {
+                    Ty::Str | Ty::Box(Ty::Str) => true,
+                    Ty::Struct(sid) => self.std_struct_name(sid) == "String",
+                    _ => false,
+                });
+            if (matches!(&**ix, Expr::Range(..)) || (mutating_str && self.builtin_bound_pair_index(base, ix)))
                 && !matches!(
                     method,
                     "sort" | "sort_unstable" | "sort_by" | "sort_unstable_by" | "sort_by_key" | "sort_unstable_by_key" | "sort_by_cached_key"
                 )
             {
-                let mutating = matches!(
+                let mutating = mutating_str || matches!(
                     method,
                     "reverse" | "swap" | "fill" | "rotate_left" | "rotate_right" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "split_at_mut"
                 );
@@ -2109,7 +2116,7 @@ impl Cx<'_> {
                         self.bk_builtin_temp_borrow(e, source, ty);
                     }
                 }
-                let nr = paren(Expr::Ref(mutating, Box::new(recv.clone())));
+                let nr = paren(Expr::Ref(mutating, Box::new(strip_paren(recv).clone())));
                 let ne = Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 // (型推論が元の呼び出しに記録した型を、作り直したノードにも写す: `s[..4].try_into()`)
                 let t0 = self.lets.get(&(e as *const Expr as usize)).copied();

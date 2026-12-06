@@ -5094,7 +5094,8 @@ impl Cx<'_> {
                 t => Some(t),
             },
             // `&v[a..b]`: スライス (文字列なら &str)
-            Expr::Ref(m, x) if matches!(strip_paren(x), Expr::Index(_, ix, _) if matches!(&**ix, Expr::Range(..))) => {
+            Expr::Ref(m, x) if matches!(strip_paren(x), Expr::Index(b, ix, _)
+                if matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(b, ix)) => {
                 let Expr::Index(b, ix, _) = strip_paren(x) else { unreachable!() };
                 let mut t = self.peek(b)?;
                 while let Ty::Ref(_, i) = t {
@@ -5119,7 +5120,7 @@ impl Cx<'_> {
                     Ty::Ref(_, Ty::Str) => Some(Ty::Ref(m, intern(Ty::Str))),
                     // (a range of a range, `v[a..][..n]`: the inner one is the slice)
                     Ty::Slice(e) => Some(Ty::Ref(m, intern(Ty::Slice(e)))),
-                    Ty::Str => Some(Ty::Ref(m, intern(Ty::Str))),
+                    Ty::Str | Ty::Box(Ty::Str) => Some(Ty::Ref(m, intern(Ty::Str))),
                     Ty::Struct(sid) => match self.vec_fields(sid) {
                         Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
                         None if self.prog.structs[sid as usize].name == "String" => Some(Ty::Ref(m, intern(Ty::Str))),
