@@ -15513,14 +15513,17 @@ impl Program {
             return None;
         }
         for s in sups {
-            let mut out: Vec<&str> = vec![];
-            for tok in s.split(' ') {
-                match tps.iter().position(|p| p == tok) {
-                    Some(i) => out.push(args.get(i)?.as_str()),
-                    None => out.push(tok),
-                }
+            let mut missing = false;
+            let rewritten = crate::parse::rewrite_tokens(s, &mut |index, tokens| {
+                let param = tps.iter().position(|param| param == &tokens[index].text)?;
+                let arg = args.get(param);
+                missing |= arg.is_none();
+                arg.cloned()
+            });
+            if missing {
+                return None;
             }
-            let text = out.join(" ");
+            let text = rewritten.as_deref().unwrap_or(s);
             let inner = text.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
             let a: Vec<String> = written_type_args(inner).iter().map(|x| x.to_string()).collect();
             let n = name_of(s);
