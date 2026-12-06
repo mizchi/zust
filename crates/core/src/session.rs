@@ -948,6 +948,7 @@ impl Options {
             edition: self.edition,
             macro_editions: Vec::new(),
             source_files: None,
+            crate_name: None,
         }
     }
 }
@@ -1300,6 +1301,11 @@ impl Session {
         cfg.test_harness |= self.ctx.test_harness;
         if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
             cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
+        }
+        if src0.contains("module_path") && self.ctx.own_lines == 0 {
+            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
