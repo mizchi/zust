@@ -1271,6 +1271,9 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                 }
                 Stmt::Expr(Expr::Break(None, None, _), _) => return Ok(ArrayFlow::Break),
                 Stmt::Expr(Expr::Continue(None, _), _) => return Ok(ArrayFlow::Continue),
+                Stmt::Expr(e @ Expr::Macro(..), _) if let Some(result) = prog.const_assert_statement(e, |condition| eval(prog, condition, env, None)) => {
+                    result?;
+                }
                 Stmt::Expr(Expr::Macro(p, _, _), _) if p.segs.last().is_some_and(|s| s.name == "panic") => {
                     return Err("evaluation of constant value failed: panicked (E0080)".to_string());
                 }
