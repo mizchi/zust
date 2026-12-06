@@ -7773,6 +7773,22 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         let mut sol = explicit_types.clone();
+        // `Box::pin(future::pending())` first pins the concrete pending future, then unsizes it to the expected object.
+        if self.prog.names[id as usize] == "__exr_box_pin" && sol == [None]
+            && let [arg] = args && let Expr::Call(function, arguments) = strip_paren(arg)
+            && arguments.is_empty() && let Expr::Path(_, path) = &**function
+            && path.segs.last().is_some_and(|segment| segment.args.is_empty())
+            && let Some(pending) = self.fn_item(function)
+            && self.prog.names[pending as usize] == "__exr_future_pending"
+            && let Some(Ty::Struct(pin)) = expected && self.prog.is_prelude_pin(pin)
+            && let [Ty::Box(Ty::Dyn(object))] = self.prog.structs[pin as usize].args.as_slice()
+            && self.dyn_trait_args(object).0 == "Future"
+            && let Some((_, output)) = self.dyn_bindings(object).into_iter().find(|(name, _)| name == "Output")
+            && !self.prog.has_param(output) && !has_hole(self.prog, output)
+            && let Ty::Struct(pending_result) = self.prog.sigs[pending as usize].ret
+        {
+            sol[0] = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(pending_result), vec![output])?));
+        }
         // (a callee's where clause that a binder's lifetime outlives, `for<'a> &'a T: 'a` (SigSyn::hr_outlives, marked
         // `?`): it holds of a type that outlives every region, and rustc proves it from no where clause of the caller's,
         // its own included: of one of the caller's type parameters not bounded by 'static, "`T` does not live long

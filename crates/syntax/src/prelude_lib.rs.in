@@ -16630,7 +16630,7 @@ pub fn __exr_future_ready<T>(t: T) -> __FutReady<T> {
 }
 // (`std::future::Pending<T>` / `pending()`: a future that is never ready)
 pub struct __FutPending<T> {
-    _t: Option<T>,
+    _t: PhantomData<fn() -> T>,
 }
 impl<T> Future for __FutPending<T> {
     type Output = T;
@@ -16639,7 +16639,7 @@ impl<T> Future for __FutPending<T> {
     }
 }
 pub fn __exr_future_pending<T>() -> __FutPending<T> {
-    __FutPending { _t: None }
+    __FutPending { _t: PhantomData }
 }
 // (`std::future::poll_fn(f)`: a future whose poll is f's call)
 pub struct __PollFn<F, T> {

@@ -27,4 +27,7 @@ fn main() {
     let direct = unsafe { Pin::new_unchecked(&mut *raw).poll(&mut cx) };
     drop(unsafe { Box::from_raw(raw) });
     println!("{:?} {:?} {direct:?}", poll(local.as_mut(), &mut cx), poll(restored.as_mut(), &mut cx));
+    let mut replaced = std::mem::replace(&mut local, Box::pin(std::future::pending()));
+    println!("{} {:?} {:?}", std::mem::size_of::<std::future::Pending<u32>>(),
+        poll(replaced.as_mut(), &mut cx), poll(local.as_mut(), &mut cx));
 }
