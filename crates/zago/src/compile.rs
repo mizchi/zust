@@ -304,6 +304,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         let run_pm = zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
+        // (all their host libraries first, as one graph, so that rustc builds those of different proc macros side by
+        //  side. A failure is left for each proc macro's own build below to report)
+        if run_pm && pms.len() > 1 {
+            let _ = bs.prebuild_proc_macros(&pms);
+        }
         for &pn in &pms {
             let p = pn.0;
             let pk = &g.pkgs[p].m;
