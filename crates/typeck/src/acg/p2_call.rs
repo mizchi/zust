@@ -1195,6 +1195,30 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
     }
 
+    /// The type expected from `MaybeUninit::uninit().assume_init()` also fixes the receiver's type.
+    fn uninit_receiver_hint(&self, recv: &Expr, method: &str, expected: Option<Ty>) -> Option<Ty> {
+        if method != "assume_init" {
+            return None;
+        }
+        let expected = expected.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))?;
+        let Expr::Call(function, args) = strip_paren(recv) else { return None };
+        let Expr::Path(None, path) = strip_paren(function) else { return None };
+        let [.., owner, method] = path.segs.as_slice() else { return None };
+        if !args.is_empty() || method.name != "uninit" || !owner.args.is_empty() || !method.args.is_empty() {
+            return None;
+        }
+        let id = *self.prog.struct_index.get(&owner.name)?;
+        if !matches!(owner.name.as_str(), "MaybeUninit" | "__p_MaybeUninit") || !self.prog.is_prelude_ty(Ty::Struct(id)) {
+            return None;
+        }
+        match path.segs.as_slice() {
+            [_, _] if !path.global => {}
+            [root, module, _, _] if matches!(root.name.as_str(), "std" | "core") && module.name == "mem" => {}
+            _ => return None,
+        }
+        self.prog.instantiate(id, vec![expected]).ok().map(Ty::Struct)
+    }
+
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
@@ -2861,7 +2885,8 @@ impl Cx<'_> {
             if watch {
                 self.bk_frame();
             }
-            let r = self.expr(recv, None);
+            let hint = self.uninit_receiver_hint(recv, method, expected);
+            let r = self.expr(recv, hint);
             let srcs = if watch { self.bk_frame_end() } else { vec![] };
             let r = r?;
             if !srcs.is_empty() && self.dropck(r.1, 0) {
