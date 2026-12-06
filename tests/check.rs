@@ -39,6 +39,14 @@ fn main() {
         .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u8>)");
     let diagnostics = check(&ambiguous);
     assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `T`")), "{diagnostics:?}");
+
+    let literal = source
+        .replace("struct Shared<T>(MaybeUninit<T>);", "struct Shared<T>(T);")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u32>)")
+        .replace("Shared(MaybeUninit::uninit())", "Shared(9)")
+        .replace("Slot::<u8>(PhantomData)", "Slot::<u32>(PhantomData)");
+    let diagnostics = check(&literal);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

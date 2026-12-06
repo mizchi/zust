@@ -1960,11 +1960,8 @@ impl Solver<'_> {
 
     /// Infer a partially known nominal type from the only impl that can satisfy a bound with type arguments.
     fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32]) -> bool {
-        if self.resolve(v).is_some() {
-            return false;
-        }
         let root = self.find(v);
-        if !matches!(self.shape[root as usize], Some(Shape::Adt(..))) {
+        if !matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0) {
             return false;
         }
         let mut candidates = self.prog.impl_targs[tr].iter().filter(|(st, params, _)| {
