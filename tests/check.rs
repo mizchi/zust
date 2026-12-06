@@ -9,6 +9,39 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn trait_arguments_constrain_an_inferred_impl_type() {
+    let source = r#"
+use std::{marker::PhantomData, mem::MaybeUninit};
+
+trait PointsTo<T> {}
+struct Shared<T>(MaybeUninit<T>);
+impl<T> PointsTo<T> for Shared<T> {}
+
+struct Slot<T>(PhantomData<T>);
+impl<T> Slot<T> {
+    fn store<P: PointsTo<T>>(&self, _: P) {}
+}
+
+fn populate<T>(slot: &Slot<T>) {
+    let value = Shared(MaybeUninit::uninit());
+    slot.store(value);
+}
+
+fn main() {
+    populate(&Slot::<u8>(PhantomData));
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ambiguous = source
+        .replace("impl<T> PointsTo<T> for Shared<T> {}", "impl<T> PointsTo<T> for Shared<T> {}\nimpl PointsTo<u8> for Shared<u16> {}")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u8>)");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `T`")), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"

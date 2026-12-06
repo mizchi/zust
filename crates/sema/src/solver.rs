@@ -1923,13 +1923,24 @@ impl Solver<'_> {
         // (each bound on a type not known yet, retried while a pass picks some impl: one bound's pick can make
         // another's type fit one impl alone, whichever comes first)
         let prog = self.prog;
-        let mut pending: Vec<(u32, &str)> = vec![];
-        for (id, pv) in std::mem::take(&mut self.bound_hints) {
-            for (g, (_, bounds)) in prog.sigs[id as usize].generics.iter().enumerate() {
+        let mut pending: Vec<(u32, &str, Option<Vec<u32>>)> = vec![];
+        for (id, mut pv) in std::mem::take(&mut self.bound_hints) {
+            let generics = &prog.sigs[id as usize].generics;
+            for (g, (_, bounds)) in generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
                     if !self.hint_as_ref_slice(v, b) {
-                        pending.push((v, b.split('<').next().unwrap_or(b).trim()));
+                        let tr = b.split('<').next().unwrap_or(b).trim();
+                        let args = if b.contains('<') && prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
+                            && let Some((_, args)) = crate::ast_summary::bound_args(b)
+                            && !args.is_empty()
+                        {
+                            let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+                            args.iter().map(|arg| prog.resolve_g(arg, &names).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
+                        } else {
+                            None
+                        };
+                        pending.push((v, tr, args));
                     }
                 }
             }
@@ -1937,11 +1948,40 @@ impl Solver<'_> {
         // (until a pass picks none: each pass that picks one drops it, so at most as many passes as bounds)
         loop {
             let before = pending.len();
-            pending.retain(|&(v, tr)| !self.hint_impl(v, tr, 0));
+            pending.retain(|(v, tr, args)| match args {
+                Some(args) => !self.hint_impl_args(*v, tr, args),
+                None => !self.hint_impl(*v, tr, 0),
+            });
             if pending.len() == before {
                 break;
             }
         }
+    }
+
+    /// Infer a partially known nominal type from the only impl that can satisfy a bound with type arguments.
+    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32]) -> bool {
+        if self.resolve(v).is_some() {
+            return false;
+        }
+        let root = self.find(v);
+        if !matches!(self.shape[root as usize], Some(Shape::Adt(..))) {
+            return false;
+        }
+        let mut candidates = self.prog.impl_targs[tr].iter().filter(|(st, params, _)| {
+            let mut bound = vec![];
+            args.len() == params.len() && self.fits_in(root, *st, 0, &mut bound)
+                && args.iter().zip(params).all(|(&arg, &param)| self.fits_in(arg, param, 0, &mut bound))
+        });
+        let Some((st @ Ty::Struct(_), params, n)) = candidates.next() else { return false };
+        if candidates.next().is_some() {
+            return false;
+        }
+        let mut vars = vec![None; *n];
+        self.unify_pat(root, *st, &mut vars, 0);
+        for (&arg, &param) in args.iter().zip(params) {
+            self.unify_pat(arg, param, &mut vars, 0);
+        }
+        true
     }
 
     /// Whether it picked an impl (and unified v with its self type)
