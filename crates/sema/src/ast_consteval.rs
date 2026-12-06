@@ -1491,6 +1491,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             }
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
+            Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
             Expr::Macro(p, text, sp) if ident(p) == Some("matches") => {
                 let (scrutinee, pattern, guard) = crate::ast_closure::matches_parts(text, sp.start).ok_or("invalid matches! in array constant")?;
                 let (value, ty) = eval(prog, &scrutinee, env, pattern_int_type(prog, &pattern))?;
@@ -1779,7 +1780,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             step(steps)?;
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
-                    if matches!(strip_parens(init), Expr::Lit(..) | Expr::MethodCall(..))
+                    if matches!(strip_parens(init), Expr::Lit(..) | Expr::Macro(..) | Expr::MethodCall(..))
                         && let Ok(value) = put(prog, init, env)
                         && let Some((kind, contents)) = const_string_bytes(prog, &value, 0)
                     {

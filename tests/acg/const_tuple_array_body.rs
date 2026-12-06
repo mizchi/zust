@@ -20,7 +20,7 @@ impl<const N: usize> Text<N> {
 }
 
 static SHORT: Text<3> = Text::new("r#abc");
-static LONG: Text<5> = Text::new("a.r#bcd");
+static LONG: Text<5> = Text::new(::core::stringify!(a.r#bcd));
 
 fn main() {
     println!("{:?} {:?}", SHORT.0, LONG.0);
