@@ -1195,6 +1195,20 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
     }
 
+    /// An inherent `into` whose receiver matches the method probe before conversions.
+    fn inherent_into_on(&self, r: Ty) -> bool {
+        match r {
+            Ty::Struct(sid) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
+                self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
+            }),
+            // Only a method taking this reference at this probe step precedes the blanket Into for it.
+            Ty::Ref(m, Ty::Struct(sid)) => self.prog.self_method_of(*sid, "into").is_some_and(|id| {
+                self.self_fits(id, Ty::Struct(*sid)) && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(rm, _)) if *rm == m)
+            }),
+            _ => false,
+        }
+    }
+
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
@@ -1469,6 +1483,25 @@ impl Cx<'_> {
                 }
             }
             return self.expr(ne, expected);
+        }
+        // The blanket `Into` on the receiver can use `From<Receiver>` for an array.
+        // Probe it before looking for methods of the receiver's `Deref` target.
+        if method == "into" && margs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
+            && let Some(target @ Ty::Array(..)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(source) = self.peek(recv)
+        {
+            if !self.inherent_into_on(source) {
+                let selected = self.trait_candidate_where("__array::from", "From", |id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    let mut solved = vec![None; sig.generics.len()];
+                    sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                        && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
+                });
+                if let Some(id) = selected {
+                    return self.call_fn(id, None, &[recv], None, Some(target), SP);
+                }
+            }
         }
         // (`impl Deref<Target = [T; N]>` (or a slice, str) with no method m of its own: `t.m()` is `t.deref().m()`,
         // decided before anything is evaluated, so the user's deref runs once; only for the structs Program found such a
@@ -2364,16 +2397,7 @@ impl Cx<'_> {
         // `x.into()`: 期待型の `T::from(x)` (String は String::from、整数は広げるキャスト)
         if method == "into" && margs.is_empty() {
             let rt = self.peek(recv);
-            let recv_own = match rt {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, "into").is_some_and(|id| {
-                    self.self_fits(id, Ty::Struct(sid)) && !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
-                }),
-                // Only a method taking this reference at this probe step precedes the blanket Into for it.
-                Some(Ty::Ref(m, Ty::Struct(sid))) => self.prog.self_method_of(*sid, "into").is_some_and(|id| {
-                    self.self_fits(id, Ty::Struct(*sid)) && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(rm, _)) if *rm == m)
-                }),
-                _ => false,
-            };
+            let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
             // (into its own type, std's `impl<T> From<T> for T`: the value itself. `true.into()` as the `bool` a
             // `T: Into<u64>` fn returns stays a bool, which the bound below must not make a u64)
@@ -2385,7 +2409,7 @@ impl Cx<'_> {
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
-                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_)) => Some(t),
+                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_) | Ty::Array(..)) => Some(t),
                 (_, Some(r)) => self.into_bound_target(recv, r).or(target),
                 _ => target,
             };
