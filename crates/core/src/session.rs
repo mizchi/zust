@@ -3937,8 +3937,14 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             if no_value && !matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_))) {
                 return Err(format!("{}:1: type annotations needed (the return type of `{}` is not known from its body)", items[ii as usize].line, f.sig.name));
             }
-            let r = r.map(|t| merge_declared(prog, sig.ret, t));
-            if let Some(t) = r.filter(|&t| (t != Ty::Unit || no_value) && !prog.has_param(t) && !has_hole_ty(t)) {
+            let complete = |r: Option<Ty>| r.map(|t| merge_declared(prog, sig.ret, t))
+                .filter(|&t| (t != Ty::Unit || no_value) && !prog.has_param(t) && !has_hole_ty(t));
+            // An associated type equality on the opaque result may be the only
+            // constraint on a generic function item's result, such as in `Option::map`.
+            let resolved = complete(r).or_else(|| {
+                complete(crate::ast_infer::infer_opaque_return(prog, &f.sig, &f.block, &sig, &env, decl, id))
+            });
+            if let Some(t) = resolved {
                 prog.sigs[id as usize].ret = t;
                 done[k] = true;
                 progress = true;
