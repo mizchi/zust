@@ -4241,7 +4241,14 @@ impl Cx<'_> {
             }
             if let Ty::Struct(v) = r {
                 if is_view(self.prog, v) {
-                    return true;
+                    // A direct guard result can name a lifetime held inside the receiver, independent of the
+                    // receiver's own borrow. Use the signature in this case, as for ordinary reference results.
+                    let independent = sig.ret == r && sig.ret_from == 1 << 63
+                        && sig.regions.as_deref().and_then(|rs| rs.slots.last()).and_then(|slots| slots.first())
+                            .is_some_and(|&code| code <= crate::types::R_STATIC);
+                    if !independent {
+                        return true;
+                    }
                 }
             }
         }
