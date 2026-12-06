@@ -53,3 +53,17 @@ its cache of C objects for build scripts (few crates zago builds need it).
 
 A and E first: small, with clear effects and no design decisions. B after a prototype measured with the KPIs. F
 would be designed together before any work. C, D and G later.
+
+## Results of A and E
+
+- **A, done.** `<output>.o` is written for the linker and removed after it (`--keep-obj` keeps it). The cache keeps
+  the hash of the object the output was linked from and the output's stat stamp right after the link
+  (`Session::build` in `crates/core/src/session/build.rs`), so an unchanged object still skips the link. gen1000
+  leaves `g`, `g.cache`, `g.link` and `g.stamp`, 379 KiB less than before. Two behaviours change: a link is no
+  longer skipped when the output was touched or replaced since (the old check only asked that the output be no older
+  than the object), and `--no-cache` always links. Workspace builds (`zustc build`, zago) keep their per-crate `.o`:
+  they are the link's inputs and the next build's fingerprint.
+- **E, not needed.** Cranelift 0.137 already lays out a block that ends in `trap` as cold
+  (`Function::is_effectively_cold`, used by `BlockLoweringOrder`), and every block acg marks cold (its
+  `set_cold_block` is a stub) ends in a trap. Marking them explicitly changed no byte of the `-O` binaries of
+  `examples/` and `tests/acg/` (about 830 programs), so the change was dropped.
