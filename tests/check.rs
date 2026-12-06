@@ -4898,10 +4898,9 @@ fn associated_type_bounds_in_generics_and_trait_arguments_they_do_not_give() {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
         s.check(src).into_iter().map(|d| (d.line, d.msg)).collect::<Vec<_>>()
     };
-    // (`A: Iterator<Item: Copy>` in a trait's or a type alias's generics is an associated type bound, not a written
-    // `impl Trait`, which stays an error there)
+    // Traits accept associated type bounds, but still reject nested `impl Trait` in their generics.
     assert!(errs("trait Case<A: Iterator<Item: Copy>> {}\nfn main() {}\n").is_empty());
-    assert_eq!(errs("trait Foo {}\nfn f<T: Iterator<Item = impl Foo>>() {}\nfn main() {}\n").first().map(|e| e.0), Some(2));
+    assert_eq!(errs("trait Foo {}\ntrait Case<A: Iterator<Item = impl Foo>> {}\nfn main() {}\n").first().map(|e| e.0), Some(2));
     // (a bound that gives one of the program's traits too few or too many generic arguments: E0107 at the trait's
     // name; an associated type's bound or binding is no argument, a default lets one out)
     let e = errs("trait Trait<Type> {\n    type Type;\n    fn one(&self, val: impl Trait<Type: Default>);\n}\nfn main() {}\n");
