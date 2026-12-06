@@ -4857,12 +4857,6 @@ impl Program {
             (Ty::Ref(true, i), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash") => Some(self.implements(*i, tr)),
             // (`&mut I` is an iterator when I is)
             (Ty::Ref(true, i), "Iterator") => Some(self.implements(*i, "Iterator")),
-            // (`&dyn Fn(..)` / `&mut dyn FnMut(..)` / `Box<dyn Fn(..) + Send>` call as the trait object does, std's impls
-            // for references and `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>`)
-            (Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)), _) if parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce") => Some(self.implements(match t {
-                Ty::Ref(_, i) | Ty::Box(i) => *i,
-                _ => t,
-            }, tr)),
             // (Rc / Arc compare, format and hash as their contents)
             (Ty::Struct(sid), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash")
                 if matches!(base_name(t), Some("Rc" | "Arc")) =>
@@ -4871,14 +4865,14 @@ impl Program {
             }
             // (`Box<F>` of a closure, a fn or another such Box: std's same impls, `impl<Args, F: FnOnce<Args>>
             // FnOnce<Args> for Box<F>` and the two others (tokio's `spawn_blocking_inner(Box::new(func), ..)`))
-            (Ty::Box(i), _) if tr.starts_with("Fn") && !matches!(i, Ty::Dyn(_)) && (parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce")) => Some(self.implements(*i, tr)),
-            // (a reference to such a Box: `&F` is every Fn trait where F is `Fn`, `&mut F` is FnMut and FnOnce where F
-            // is `FnMut`)
-            (Ty::Ref(m, b @ Ty::Box(i)), _) if tr.starts_with("Fn") && !matches!(i, Ty::Dyn(_)) && parse_fn_bound(tr).is_some() => {
+            (Ty::Box(i), _) if tr.starts_with("Fn") && (parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce")) => Some(self.implements(*i, tr)),
+            // A shared reference is callable if its referent is Fn. A mutable reference needs FnMut and can implement
+            // FnMut or FnOnce. Applying the rule at each layer keeps nested references callable under the same bounds.
+            (Ty::Ref(m, inner), _) if tr.starts_with("Fn") && (parse_fn_bound(tr).is_some() || matches!(tr, "Fn" | "FnMut" | "FnOnce")) => {
                 let (kind, rest) = tr.split_at(tr.find('(').unwrap_or(tr.len()));
                 let kind = kind.trim();
                 let needs = if m { "FnMut" } else { "Fn" };
-                Some((kind != "Fn" || !m) && matches!(kind, "Fn" | "FnMut" | "FnOnce") && self.implements(*b, &format!("{needs}{rest}")))
+                Some((kind != "Fn" || !m) && matches!(kind, "Fn" | "FnMut" | "FnOnce") && self.implements(*inner, &format!("{needs}{rest}")))
             }
             // (`AssertUnwindSafe<F>` is `FnOnce() -> R` where F is: std's one impl, of that trait without arguments)
             (Ty::Struct(_), _) if self.unwind_safe.is_some() && tr.starts_with("FnOnce") && self.unwind_safe_inner(t).is_some() => {
