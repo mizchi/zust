@@ -348,8 +348,60 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
             let (kind, contents) = const_string_bytes(prog, receiver, depth + 1)?;
             (kind == Str).then_some((ByteSlice, contents))
         }
+        Expr::MethodCall(receiver, name, types, args, _) if name == "as_slice" && types.is_empty() && args.is_empty() => {
+            let array = prog.const_ty_of(receiver)?;
+            if !matches!(array, Ty::Array(Ty::U8, _)) || !const_array_field_source(prog, receiver) {
+                return None;
+            }
+            let data = eval_at(prog, receiver, array, depth + 1).ok()?;
+            data.relocs.is_empty().then_some((ByteSlice, data.bytes))
+        }
+        Expr::MethodCall(receiver, name, types, args, _) if types.is_empty() && args.is_empty() => {
+            let Expr::Path(None, path) = strip_parens(receiver) else { return None };
+            let constant = &prog.consts[*prog.const_index.get(ident(path)?)? as usize];
+            let Ty::Struct(sid) = constant.ty else { return None };
+            if constant.stat.is_some() { return None; }
+            let method = prog.method(sid, name)?;
+            let signature = &prog.sigs[method as usize];
+            if !signature.has_self || !matches!(signature.params.as_slice(), [Ty::Ref(false, _)])
+                || !matches!(signature.ret, Ty::Ref(false, Ty::Str))
+            {
+                return None;
+            }
+            let (parameters, body) = prog.const_fns.get(&prog.names[method as usize])?;
+            let tail = inline_const_fn(prog, parameters, body, std::slice::from_ref(receiver.as_ref())).ok()?;
+            let (kind, contents) = const_string_bytes(prog, &tail, depth + 1)?;
+            (kind == Str).then_some((kind, contents))
+        }
+        Expr::Call(function, args) if let (Expr::Path(None, path), [bytes]) = (strip_parens(function), args.as_slice()) => {
+            let [.., owner, function] = path.segs.as_slice() else { return None };
+            if owner.name != "str" || function.name != "from_utf8_unchecked"
+                || path.segs.iter().any(|part| !part.args.is_empty())
+                || !matches!(path.segs.len(), 2) && !(path.segs.len() == 3 && matches!(path.segs[0].name.as_str(), "core" | "std"))
+                || prog.fn_by_p(&crate::program::PPath::of(path), None).is_some_and(|id| {
+                    prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+                })
+            {
+                return None;
+            }
+            let (kind, contents) = const_string_bytes(prog, bytes, depth + 1)?;
+            (kind != Str && std::str::from_utf8(&contents).is_ok()).then_some((Str, contents))
+        }
         _ => None,
     }
+}
+
+/// A value whose array bytes can be copied into the anonymous data of a string constant.
+fn const_array_field_source(prog: &Program, e: &Expr) -> bool {
+    let mut base = strip_parens(e);
+    while let Expr::Field(value, _, _) = base {
+        base = strip_parens(value);
+    }
+    let Expr::Path(None, path) = base else { return false };
+    ident(path).and_then(|name| prog.const_index.get(name)).is_some_and(|&index| {
+        let constant = &prog.consts[index as usize];
+        constant.stat.is_none() && !matches!(constant.ty, Ty::Ref(..))
+    })
 }
 
 /// Resolve the type of a standard `needs_drop::<T>()` call in a data initializer.
@@ -565,6 +617,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
                 Expr::MethodCall(_, name, _, _, _) if name == "as_bytes" && !mutable && matches!(inner, Ty::Slice(Ty::U8)) => {
                     const_string_bytes(prog, e, depth + 1).map(|(_, contents)| (true, contents))
+                }
+                Expr::MethodCall(..) | Expr::Call(..) if !mutable && *inner == Ty::Str => {
+                    const_string_bytes(prog, e, depth + 1).and_then(|(kind, contents)| {
+                        (kind == ConstStringKind::Str).then_some((false, contents))
+                    })
                 }
                 _ => None,
             };
