@@ -4174,16 +4174,29 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
+    let mut exported = Vec::new();
     for round in 0..=depth_limit {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false), None)?;
+            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false), None)?);
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
         let std_calls = if may_import_as_stringify(&text) { standard_code_alias_offsets(&text) } else { Vec::new() };
-        let scope = ReferenceScope { depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round };
+        let tokens = if !exported.is_empty() && text.contains("use") {
+            crate::lexer::tokenize(text.as_bytes())
+        } else {
+            Vec::new()
+        };
+        let aliases = (!tokens.is_empty()).then(|| {
+            let (close, _) = brackets(text.as_bytes(), &tokens);
+            MacroAliases::new(&text, &tokens, &close, None, MacroSources::Exported(&exported))
+        });
+        let scope = ReferenceScope {
+            depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round,
+            aliases: aliases.as_ref().map(|aliases| (aliases, tokens.as_slice())),
+        };
         find_calls(ts, &macros, &origins, &text, &std_calls, scope, &mut reps)?;
         if reps.is_empty() {
             return Ok(Some(text));
@@ -4196,7 +4209,8 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             }
         }
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい)
-        let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros));
+        let again = reps.iter().any(|r| r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros)
+            || aliases.as_ref().is_some_and(|aliases| aliases.names.keys().any(|name| r.2.contains(name))));
         for (a, e, rep) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
@@ -4233,13 +4247,14 @@ fn std_path_tt(toks: &[TokenTree], i: usize) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct ReferenceScope {
+struct ReferenceScope<'a> {
     depth: usize,
     brace: bool,
     item: bool,
     concat_args: bool,
     eager_depth: usize,
     remaining: usize,
+    aliases: Option<(&'a MacroAliases<'a>, &'a [(u8, usize, usize)])>,
 }
 
 /// `name!(..)` / `name![..]` / `name!{..}` の呼び出し (いちばん外側だけ。中は次の周で展開する)
@@ -4249,10 +4264,10 @@ fn find_calls(
     origins: &ExpansionOrigins,
     text: &str,
     std_calls: &[usize],
-    scope: ReferenceScope,
+    scope: ReferenceScope<'_>,
     out: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), String> {
-    let ReferenceScope { depth, brace, item, concat_args, eager_depth, remaining } = scope;
+    let ReferenceScope { depth, brace, item, concat_args, eager_depth, remaining, aliases } = scope;
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     let mut i = 0;
     while i < toks.len() {
@@ -4263,7 +4278,23 @@ fn find_calls(
                     let name_text = name.to_string();
                     let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
                     let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
-                    if let Some(rules) = macros.get(key).filter(|_| !std_path_tt(&toks, i)) {
+                    let imported = || {
+                        let (aliases, tokens) = aliases?;
+                        if aliases.names.is_empty() { return None; }
+                        let offset = name.span().byte_range().start;
+                        let call = tokens.binary_search_by_key(&offset, |token| token.1).ok()?;
+                        let qualified = i >= 2 && pair_at(&toks, i - 2, ':', ':');
+                        let module = if qualified {
+                            if i < 3 || i >= 5 && pair_at(&toks, i - 5, ':', ':') { return None; }
+                            let TokenTree::Ident(module) = &toks[i - 3] else { return None };
+                            Some(module.to_string())
+                        } else {
+                            None
+                        };
+                        let binding = aliases.binding(key, call, module.as_deref())?;
+                        macros.get(binding.target)
+                    };
+                    if let Some(rules) = macros.get(key).or_else(imported).filter(|_| !std_path_tt(&toks, i)) {
                         if eager_depth != 0 && eager_depth >= remaining {
                             let lc = name.span().start();
                             return Err(format!("{}:{}: recursion limit reached while expanding `{name}!`", lc.line, lc.column + 1));
@@ -4419,7 +4450,9 @@ fn find_calls(
         if let (TokenTree::Group(g), false) = (&toks[i], inert) {
             let r = g.span().byte_range();
             let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
-            if inner.is_empty() || origins.has_macro(inner, macros) {
+            if inner.is_empty() || origins.has_macro(inner, macros)
+                || aliases.is_some_and(|(aliases, _)| aliases.names.keys().any(|name| inner.contains(name)))
+            {
                 let brace = g.delimiter() == proc_macro2::Delimiter::Brace;
                 // (a place of items, as expand_cfg's item_scope reads it: the body of a `mod`, `impl`, `trait` or
                 // `extern` block, going back over its head to the item before it; not a fn's or a struct's body)
