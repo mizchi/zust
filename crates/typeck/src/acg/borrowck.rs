@@ -4203,6 +4203,12 @@ impl Cx<'_> {
         }
         let sig = &self.prog.sigs[id as usize];
         let Some(&pt) = sig.params.get(i) else { return false };
+        // The lowered async future owns the closure and any arguments stored for the first poll.
+        if self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && matches!(self.prog.names[id as usize].as_str(), "__exr_async" | "__exr_async_args")
+        {
+            return true;
+        }
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
     }
 
@@ -4441,7 +4447,7 @@ impl Cx<'_> {
                 None => keep.push((p, pt, mode, at, at)),
             }
         }
-        for (p, pt, mode, at, path_at) in keep {
+        for (mut p, pt, mode, at, path_at) in keep {
             // (the use in the body, for a mutability error; the closure itself otherwise)
             let at = if at.line == 0 { sp } else { at };
             let pt = if p.proj.is_empty() { Some(t) } else { pt };
@@ -4481,6 +4487,10 @@ impl Cx<'_> {
                     self.bk_acc_place(p, if copy { Acc::Read } else { Acc::Move }, sp);
                     continue;
                 }
+            }
+            // A capture already held by reference also borrows through the enclosing environment.
+            if p.proj.is_empty() && self.bk.locals[l as usize].via_ref {
+                p.proj.push(Proj::Deref(false));
             }
             let ln = self.bk.loans.len() as u32;
             if path_at.line != 0 {

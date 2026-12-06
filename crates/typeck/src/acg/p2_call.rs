@@ -3189,7 +3189,7 @@ impl Cx<'_> {
         };
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
             && let Some((mutable, Ty::Dyn(object))) = self.pinned_reference(receiver)
-            && self.prog.method(sid, method).is_none()
+            && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
         {
             let (principal, _) = self.dyn_trait_args(object);
             let matching = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
@@ -6646,8 +6646,10 @@ impl Cx<'_> {
                     let f = format!("Box::{m}");
                     self.prog.index.get(&f).copied().into_iter().chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&i| {
                         let sg = &self.prog.sigs[i as usize];
+                        let mut solved = vec![None; sg.generics.len()];
                         sg.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) == tr0
-                            && sg.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sg.generics.len()]))
+                            && sg.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut solved))
+                            && self.prog.impl_sized_args_fit(i, &solved)
                     })
                 }
                 // Unit impls are indexed with the name of the empty tuple.

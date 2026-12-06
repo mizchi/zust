@@ -16650,7 +16650,7 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
 }
 
 // (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
-// it polls where it stands). Also what `Pin<Box<dyn Future<Output = T>>>` is: a future of T behind a pointer)
+// it polls where it stands). This is also the representation of an opaque future result.
 pub struct __AsyncFut<T> {
     f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
@@ -16685,7 +16685,7 @@ pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
     Pin { pointer: Box::new(x) }
 }
 impl<F: Future> Pin<Box<F>> {
-    // (a `Pin<Box<F>>` where a `Pin<Box<dyn Future<Output = F::Output>>>` is wanted (`__AsyncFut`))
+    // Convert a pinned boxed future into the representation of an opaque future result.
     pub fn __into_async(self) -> __AsyncFut<F::Output> {
         __exr_async_from(self)
     }

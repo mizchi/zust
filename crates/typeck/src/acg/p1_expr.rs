@@ -1426,8 +1426,7 @@ impl Cx<'_> {
             let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
             return Ok((Some(fat), want));
         }
-        // `Pin<Box<F>>` → `Pin<Box<dyn Future<Output = T>>>` (the prelude's `__AsyncFut<T>`, see the parser): F polled
-        // where it stands at the first poll
+        // Convert a pinned boxed future into the representation of an opaque future result.
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
             && ws != gs
             && self.prog.is_async_fut(ws)
@@ -4101,7 +4100,7 @@ impl Cx<'_> {
 
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
-        let Expr::Closure(_, inputs, _, _, _) = c else { return err(SP, "internal: expected a closure") };
+        let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
         let prog = self.prog;
         // (in a fn with a where clause no region proves (`where for<'a> &'a (): 'static`): the closure's predicates
         // are the fn's, which rustc proves where it makes the closure)
@@ -4158,9 +4157,13 @@ impl Cx<'_> {
         // (a closure whose kind nothing expected decides, returning a mutable borrow of what it captures by
         // reference: it is `FnMut`, and the borrow is through the `&mut self` of a call)
         let own_type = matches!(expected, Some(Ty::Struct(sid)) if prog.base_of(sid) == cd.sid);
-        if hint.is_none() && (expected.is_none() || own_type) && bound.is_none() && !to_prelude && self.user_code && self.bk.level >= 2 && regionck::enabled() {
-            let Expr::Closure(mv, _, _, body, _) = c else { unreachable!() };
-            let by_ref: Vec<&str> = cd.captures.iter().enumerate().filter(|(i, _)| !*mv && !cd.moved.get(*i).copied().unwrap_or(false)).map(|(_, n)| n.as_str()).collect();
+        // An async closure can lend its captures to its future. Its synthesized constructor starts at
+        // the `async` keyword, before the pipes. A synchronous closure returning an async block starts after them.
+        let async_closure = matches!(body.as_ref(), Expr::Call(f, _) if matches!(f.as_ref(), Expr::Path(None, p)
+            if (p.pos.line, p.pos.col) < (pos.line, pos.col) && p.segs.len() == 1 && p.segs[0].text.is_empty()
+                && matches!(p.segs[0].name.as_str(), "__exr_async" | "__exr_async_args")));
+        if !async_closure && hint.is_none() && (expected.is_none() || own_type) && bound.is_none() && !to_prelude && self.user_code && self.bk.level >= 2 && regionck::enabled() {
+            let by_ref: Vec<&str> = cd.captures.iter().enumerate().filter(|(i, _)| !*by_move && !cd.moved.get(*i).copied().unwrap_or(false)).map(|(_, n)| n.as_str()).collect();
             if let Some(sp) = regionck::fnmut_escape(body, &by_ref) {
                 return Err(self.at(sp, "captured variable cannot escape `FnMut` closure body (a mutable borrow of what the closure captures is returned)".to_string()));
             }
@@ -7007,8 +7010,37 @@ impl Cx<'_> {
         r
     }
 
+    fn pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+        let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
+        let [owner, method] = path.segs.as_slice() else { return Ok(None) };
+        if path.global || !owner.args.is_empty() || !method.args.is_empty() {
+            return Ok(None);
+        }
+        let Some((_, object @ Ty::Dyn(name))) = self.env.params.iter().find(|(parameter, _)| *parameter == owner.name) else {
+            return Ok(None);
+        };
+        let object = *object;
+        let name = *name;
+        let (principal, _) = self.dyn_trait_args(name);
+        let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
+            self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.pinned_reference(ty))
+                    .is_some_and(|(_, target)| target == Ty::Param(0))
+        }) else { return Ok(None) };
+        self.check_unsafe_call(id, path.pos)?;
+        let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
+        let (value, ty) = self.expr(receiver, Some(want))?;
+        let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+        let span = crate::parse::Span { start: path.pos, at: path.pos };
+        let method = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
+        self.dyn_method_call_on(value, name, method, Some(ty), expected).map(Some)
+    }
+
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
+            return Ok(result);
+        }
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {

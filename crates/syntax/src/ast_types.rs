@@ -297,14 +297,6 @@ fn auto_dyn(t: &PTy) -> Option<String> {
 }
 
 pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
-    // (the parser's marker of `dyn Future<Output = T>` behind Box / Pin: `__AsyncFut<T>`, a future behind a pointer)
-    if let PTy::Path(None, p) = t {
-        if p.segs.len() == 1 && p.segs[0].name == "__exr_fut" {
-            if let [crate::parse::GArg::Ty(o)] = &p.segs[0].args[..] {
-                return tysyn(&crate::parse::async_fut_ty(o.clone(), p.pos), self_ty);
-            }
-        }
-    }
     Ok(match t {
         PTy::Never => TySyn::Prim(Ty::Never),
         PTy::Tuple(v) if v.is_empty() => TySyn::Prim(Ty::Unit),

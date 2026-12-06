@@ -7279,7 +7279,12 @@ impl Program {
                 let fit = |i: u32| match self.sigs[i as usize].self_ty {
                     Some(st) => {
                         let mut sol = vec![None; self.sigs[i as usize].generics.len()];
-                        self.match_ty(st, t, &mut sol) && self.impl_sized_args_fit(i, &sol)
+                        let fits = if matches!(t, Ty::Box(_)) {
+                            self.match_ty_exact(st, t, &mut sol)
+                        } else {
+                            self.match_ty(st, t, &mut sol)
+                        };
+                        fits && self.impl_sized_args_fit(i, &sol)
                     }
                     None => false,
                 };
@@ -12255,7 +12260,12 @@ impl Program {
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) && self.dyn_named_as(p, a, sol) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) => match (self.dyn_parts(p), self.dyn_parts(a)) {
                 // (a trait object's arguments are no coercion site: their references' mutabilities agree)
-                (Some((n1, x)), Some((n2, y))) => n1 == n2 && x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.0 == q.0 && self.refs_agree(p.1, q.1, 0) && self.match_ty(p.1, q.1, sol)),
+                (Some((n1, x)), Some((n2, y))) => {
+                    let (_, send, sync) = crate::types::dyn_autos(p);
+                    let (_, actual_send, actual_sync) = crate::types::dyn_autos(a);
+                    (!exact || (send, sync) == (actual_send, actual_sync)) && n1 == n2 && x.len() == y.len()
+                        && x.iter().zip(&y).all(|(p, q)| p.0 == q.0 && self.refs_agree(p.1, q.1, 0) && self.match_ty(p.1, q.1, sol))
+                }
                 _ => false,
             },
             (a, b) => a == b,
