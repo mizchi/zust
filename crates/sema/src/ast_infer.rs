@@ -3064,6 +3064,16 @@ impl Inf<'_> {
                 }
             }
         }
+        // A range can index a slice reached through the receiver's Deref.
+        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+            && let Some(Ty::Struct(sid)) = self.resolve(d)
+            && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            && self.is_range_value(i)
+            && let Some(method) = self.prog.method(sid, "deref")
+            && let seq @ (Ty::Slice(_) | Ty::Str) = Self::strip_refs_ty(self.prog.sigs[method as usize].ret)
+        {
+            return self.known(seq);
+        }
         // (a Range value indexing a base whose type is not known yet, `(**self)[index]` through a Deref impl in an
         // instance of `impl<I: SliceIndex<[T]>> Index<I>` (smallvec): not a usize; the base's type decides later)
         if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && self.resolve(d).is_none() && self.is_range_value(i) {
@@ -5260,6 +5270,10 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
+            "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
+                Some(id) => self.apply_seq_helper(id, el, avs),
+                None => self.known(Ty::Usize),
+            },
             "binary_search" | "binary_search_by" | "binary_search_by_key" => {
                 let suffix = &n["binary_search".len()..];
                 let id = self.prog.index.get(&format!("__exr_slice_bsearch{suffix}")).copied();

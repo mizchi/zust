@@ -2062,7 +2062,7 @@ impl Cx<'_> {
         let shared = shared_pin || !self.bk.place_mut && self.prog.method(sid, "deref").is_some();
         let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
         let did = self.prog.method(sid, m)?;
-        if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_fat() && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) {
+        if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_unsized()) {
             return None;
         }
         let d = Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default());
@@ -2110,8 +2110,9 @@ impl Cx<'_> {
         // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
         // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
         if let Expr::Index(_, ix, _) = strip_paren(e) {
-            if matches!(&**ix, Expr::Range(..)) {
-                let r = self.keep_expr(Expr::Ref(self.bk.place_mut, Box::new(e.clone())));
+            let range = if matches!(&**ix, Expr::Range(..)) { Some(e.clone()) } else { self.range_value_index(e) };
+            if let Some(index) = range {
+                let r = self.keep_expr(Expr::Ref(self.bk.place_mut, Box::new(index)));
                 return self.indexable(r);
             }
         }
@@ -2126,6 +2127,12 @@ impl Cx<'_> {
                 if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
                     let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
                     return err(expr_start(e), format!("cannot borrow data in an `{n}` as mutable (E0596)"));
+                }
+                if self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+                    && self.prog.method(sid, "deref").is_some()
+                    && self.prog.method(sid, "deref_mut").is_none()
+                {
+                    return err(expr_start(e), "cannot mutably index through a type without `DerefMut` (E0596)");
                 }
             }
         }
@@ -2163,14 +2170,14 @@ impl Cx<'_> {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.prog.method(sid, m) {
                     let ret = self.prog.sigs[did as usize].ret;
-                    if matches!(ret, Ty::Ref(_, Ty::Slice(_))) {
+                    if matches!(self.strip_refs(ret), Ty::Slice(_)) {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
                         return self.indexable(d);
                     }
                     // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
                     if self.prog.has_param(ret) {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
-                        if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Slice(_)))) {
+                        if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
                             return self.indexable(d);
                         }
                     }
@@ -2284,8 +2291,8 @@ impl Cx<'_> {
         // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
         if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
             if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
-                matches!(self.prog.sigs[d as usize].ret, Ty::Ref(_, Ty::Str | Ty::Slice(_)))
-                    || self.prog.has_param(self.prog.sigs[d as usize].ret)
+                let ret = self.prog.sigs[d as usize].ret;
+                matches!(self.strip_refs(ret), Ty::Str | Ty::Slice(_)) || self.prog.has_param(ret)
             }) {
                 // (a `&mut` range of a type with no DerefMut (an Rc / Arc's shared value): rustc's E0596)
                 if m && self.prog.method(sid, "deref_mut").is_none() {
@@ -2295,7 +2302,7 @@ impl Cx<'_> {
                 }
                 let m2 = if m { "deref_mut" } else { "deref" };
                 let d = self.keep_expr(mcall(paren(base), m2, vec![]));
-                if matches!(self.peek(d), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_)))) {
+                if self.peek(d).is_some_and(|t| matches!(self.strip_refs(t), Ty::Str | Ty::Slice(_))) {
                     return self.slice_range(d, rg, m);
                 }
             }

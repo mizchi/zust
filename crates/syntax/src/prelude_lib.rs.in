@@ -1669,6 +1669,9 @@ impl<T> Vec<T> {
     pub fn sort_by_cached_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
         __exr_sort_cached(self.ptr, self.len, f);
     }
+    pub fn partition_point<F: FnMut(&T) -> bool>(&self, predicate: F) -> usize {
+        __exr_slice_partition_point(self.as_slice(), predicate)
+    }
     pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, f: F) -> Result<usize, usize> {
         __exr_bsearch_by(self.ptr, self.len, f)
     }
@@ -2819,6 +2822,19 @@ fn __exr_slice_sort_by_cached_key<T, K: Ord, F: FnMut(&T) -> K>(s: &mut [T], f: 
 }
 fn __exr_slice_bsearch<T: Ord>(s: &[T], x: &T) -> Result<usize, usize> {
     __exr_bsearch_lt(s.as_ptr() as *mut T, s.len(), x)
+}
+fn __exr_slice_partition_point<T, F: FnMut(&T) -> bool>(s: &[T], mut predicate: F) -> usize {
+    let mut lower = 0;
+    let mut upper = s.len();
+    while lower < upper {
+        let middle = lower + (upper - lower) / 2;
+        if predicate(&s[middle]) {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+    lower
 }
 fn __exr_slice_bsearch_by<T, F: FnMut(&T) -> Ordering>(s: &[T], f: F) -> Result<usize, usize> {
     __exr_bsearch_by(s.as_ptr() as *mut T, s.len(), f)
@@ -4572,6 +4588,12 @@ impl<I: ExactSizeIterator, T: Clone> ExactSizeIterator for Cloned<I, T> {
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Rev<I> {
     fn len(&self) -> usize { self.iter.len() }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
+    fn len(&self) -> usize {
+        let available = self.iter.len();
+        if available < self.n { available } else { self.n }
+    }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
     fn len(&self) -> usize { self.iter.len() }
