@@ -569,6 +569,26 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let Expr::Path(None, p) = &**f else {
                         return Err("unsupported constant".to_string());
                     };
+                    if matches!(sd.name.as_str(), "Layout" | "__p_Layout")
+                        && prog.is_prelude_ty(ty)
+                        && let Some(method) = p.segs.last().filter(|method| method.name == "new")
+                        && let Some(id) = prog.fn_by_p(&crate::program::PPath::of(p), None)
+                        && prog.sigs[id as usize].impl_of == Some(sid)
+                    {
+                        let [crate::parse::GArg::Ty(argument)] = method.args.as_slice() else {
+                            return Err("Layout::new requires one type argument".into());
+                        };
+                        if !args.is_empty() {
+                            return Err("Layout::new takes no value arguments".into());
+                        }
+                        let t = prog.resolve(&crate::ast_types::tysyn(argument, None)?)?;
+                        let (size, align) = prog.size_align(t);
+                        for (field, value) in [("__l_size", size), ("__l_align", align)] {
+                            let (ft, fo) = prog.field(sid, field).ok_or("missing Layout field")?;
+                            put_int(v, off + fo, ft.bits() / 8, i128::from(value));
+                        }
+                        return Ok(());
+                    }
                     let standard_path = match p.segs.as_slice() {
                         [_, _] => !p.global,
                         [root, module, _, _] => matches!(root.name.as_str(), "core" | "std") && module.name == "any",
