@@ -163,6 +163,13 @@ pub unsafe fn __core_read<T>(p: *const T) -> T {
 pub unsafe fn __core_write<T>(p: *mut T, v: T) {
     unsafe { p.write(v) }
 }
+pub unsafe fn __core_ptr_replace<T>(dest: *mut T, src: T) -> T {
+    unsafe {
+        let old = dest.read();
+        dest.write(src);
+        old
+    }
+}
 // (`ptr::swap`: of two raw pointers, which may be the same. Not `mem::swap`'s two `&mut`, which the borrow check
 // would take for two unique borrows (`ptr::swap(test, test)`))
 pub unsafe fn __core_ptr_swap<T>(a: *mut T, b: *mut T) {
@@ -1003,6 +1010,51 @@ pub unsafe fn __core_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *
 pub unsafe fn __core_dealloc(ptr: *mut u8, _layout: Layout) {
     unsafe { __exr_free(ptr) };
 }
+// The system allocator shares the libc allocation paths used by the alloc module.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct System;
+
+pub unsafe trait GlobalAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8;
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { self.alloc(layout) };
+        if !ptr.is_null() {
+            unsafe { __exr_memset(ptr, 0, layout.size()) };
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        let new_ptr = unsafe { self.alloc(new_layout) };
+        if !new_ptr.is_null() {
+            let count = if new_size < layout.size() { new_size } else { layout.size() };
+            unsafe {
+                __exr_memcpy(new_ptr, ptr as *const u8, count);
+                self.dealloc(ptr, layout);
+            }
+        }
+        new_ptr
+    }
+}
+
+unsafe impl GlobalAlloc for System {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { __core_alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { __core_alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe { __core_realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { __core_dealloc(ptr, layout) }
+    }
+}
+
 // (std's message, then abort)
 pub fn __core_handle_alloc_error(layout: Layout) -> ! {
     __exr_err_str::<()>("memory allocation of ");
@@ -7396,6 +7448,9 @@ impl<T> MaybeUninit<T> {
     // (a bitwise copy of the value, which stays where it is: the caller must not use both, as std's)
     pub unsafe fn assume_init_read(&self) -> T {
         unsafe { (&self.value as *const T).read() }
+    }
+    pub unsafe fn assume_init_drop(&mut self) {
+        unsafe { self.as_mut_ptr().drop_in_place() }
     }
     pub unsafe fn assume_init_mut(&mut self) -> &mut T {
         &mut self.value
@@ -16371,27 +16426,33 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
 // (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
 // it polls where it stands). Also what `Pin<Box<dyn Future<Output = T>>>` is: a future of T behind a pointer)
 pub struct __AsyncFut<T> {
-    f: Option<Box<dyn FnOnce() -> T>>,
+    f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
 impl<T> Future for __AsyncFut<T> {
     type Output = T;
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
-        let f = unsafe { self.get_unchecked_mut() }.f.take().expect("`async fn` resumed after completion");
-        Poll::Ready(f())
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (unsafe { self.get_unchecked_mut() }.f)(cx)
     }
 }
 unsafe impl<T> Send for __AsyncFut<T> {}
 unsafe impl<T> Sync for __AsyncFut<T> {}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
-    __AsyncFut { f: Some(Box::new(f)) }
+    let mut f = Some(f);
+    __AsyncFut { f: Box::new(move |_cx: &mut Context<'_>| {
+        let f = f.take().expect("`async fn` resumed after completion");
+        Poll::Ready(f())
+    }) }
 }
 // (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
 pub fn __exr_async_args<A, T, F: FnOnce(A) -> T>(a: A, f: F) -> __AsyncFut<T> {
     __exr_async(move || f(a))
 }
-// (`Box::pin(fut)` where a `Pin<Box<dyn Future<Output = T>>>` is wanted: fut polled where it stands at the first poll)
+// Poll a converted future once per call, with the caller's context and a stable address for its state.
 pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
-    __exr_async(move || __exr_await(f))
+    let mut f = Box::new(f);
+    __AsyncFut { f: Box::new(move |cx: &mut Context<'_>| {
+        Future::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx)
+    }) }
 }
 // (`Box::pin(x)`)
 pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
@@ -17499,6 +17560,10 @@ impl<T> OnceLock<T> {
 
 // A Cell has the same layout as its value, including the metadata for unsized values.
 impl<T: ?Sized> Cell<T> {
+    pub const fn as_ptr(&self) -> *mut T {
+        &self.val as *const T as *mut T
+    }
+
     pub fn from_mut(t: &mut T) -> &Cell<T> {
         unsafe { &*(t as *mut T as *const Cell<T>) }
     }
@@ -18188,6 +18253,13 @@ impl<T: __WrapSat + Copy> Shl<usize> for Wrapping<T> {
 impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 ^ o.0; }
 }
 // (`-Wrapping(x)`: 0 - x, wrapping; the zero is x - x)
 impl<T: __WrapSat + Copy> Neg for Wrapping<T> {

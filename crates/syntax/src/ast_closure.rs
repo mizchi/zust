@@ -477,6 +477,8 @@ fn str_lit_body(t: &str) -> Option<&str> {
 
 pub(crate) struct ClosureCaptures {
     pub(crate) vars: Vec<String>,
+    /// Captured names that still refer to a parameter of the enclosing function.
+    pub(crate) fn_params: Vec<bool>,
     pub(crate) fake_reads: Vec<String>,
 }
 
@@ -556,7 +558,11 @@ impl Free<'_> {
             Expr::Closure(_, ps, _, body, pos) => {
                 if self.captures.is_some() {
                     let local = |names: Vec<String>| names.into_iter().filter(|n| self.bound(n)).collect();
-                    let capture = ClosureCaptures { vars: local(free_vars(e)), fake_reads: local(fake_reads(e)) };
+                    let vars: Vec<_> = local(free_vars(e));
+                    let fn_params = vars.iter().map(|n| {
+                        self.scopes.iter().rposition(|scope| scope.contains(n)) == Some(0)
+                    }).collect();
+                    let capture = ClosureCaptures { vars, fn_params, fake_reads: local(fake_reads(e)) };
                     self.captures.as_deref_mut().unwrap().insert(*pos, capture);
                 }
                 self.scopes.push(vec![]);
@@ -980,6 +986,20 @@ fn each_child_stmts(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         _ => each_child(e, f),
     }
+}
+
+/// Whether the closure calls the captured binding by name.
+pub(crate) fn calls_capture(c: &Expr, name: &str) -> bool {
+    fn walk(e: &Expr, caps: &[String], depth: u32) -> bool {
+        if caps.is_empty() || depth > 64 {
+            return false;
+        }
+        if matches!(e, Expr::Call(f, _) if is_cap(unparen(f), caps)) {
+            return true;
+        }
+        scoped_children(e, caps, &mut |child, caps, _| walk(child, caps, depth + 1))
+    }
+    walk(c, &[name.to_string()], 0)
 }
 
 /// Whether the closure body uses a capture by value (call argument, body value, in `let y = x;`, `return x`)

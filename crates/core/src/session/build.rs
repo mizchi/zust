@@ -704,6 +704,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     };
     // statics: those referenced from code (and those referenced from their initial values)
     let mut datas: Vec<DataDef> = vec![];
+    let mut shared_thread_statics = vec![];
     let mut anon: HashMap<Vec<u8>, String> = HashMap::default();
     let mut anon_data = |bytes: &[u8], datas: &mut Vec<DataDef>| -> String {
         if let Some(n) = anon.get(&bytes.to_vec()) {
@@ -829,8 +830,17 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             }
             datas.push((name, dv.bytes, rs, false));
         }
+        let symbol = static_name(ci);
+        // A zago executable and its separately compiled libraries share the native thread runtime.
+        if c.item >= prog.prelude_from
+            && matches!(c.name.as_str(),
+                "__EXR_MAIN_THREAD" | "__EXR_MAIN_CTX" | "__EXR_TLS_KEY" | "__EXR_TLS_READY"
+                    | "__EXR_NEXT_TID" | "__EXR_TLS_NEXT" | "__EXR_THREAD_HOOK" | "__EXR_ONCE_HOOK" | "__EXR_PANICKED")
+        {
+            shared_thread_statics.push(symbol.clone());
+        }
         let n0 = datas.len();
-        place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
         // (a library's statics are exported)
         if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
@@ -1052,7 +1062,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         Some(w) => w(&funcs, &datas),
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
-            Ok(crate::minclif::write_object_for(machine, &funcs, &datas))
+            Ok(crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics))
         }
     }
 }
@@ -1730,7 +1740,7 @@ impl Session {
     pub fn build_path(&mut self, root: &std::path::Path, display: &str, output: &std::path::Path) -> R<BuildReport> {
         let (src, map) = crate::srcmap::load_crate(root, display, &self.opts.cfg_with(&self.opts.features))?;
         let src = if self.opts.test { with_harness(&src, display, &self.opts.cfg_with(&self.opts.features)) } else { src };
-        self.ctx = CrateCtx { map: map.clone(), ..Default::default() };
+        self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name))
         let r = self.build(&src, output).map_err(|e| if map.files.len() > 1 { self.ctx.map.relocate_err(&e) } else { e });
         self.ctx = CrateCtx::default();
@@ -1858,6 +1868,7 @@ impl Session {
             test_harness: c.test,
             dep_ranges: ranges,
             dep_editions,
+            standalone_path: false,
         };
         src
     }
@@ -2472,11 +2483,21 @@ impl Session {
                         }
                     }
                 }
+                let source_files = if !pms.is_empty()
+                    || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
+                {
+                    Some(map.source_files(false).into_boxed_slice())
+                } else {
+                    None
+                };
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                if let Some(files) = &source_files {
+                    kh.add(files);
+                }
                 kh.add(&crates[i].deps);
                 if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
                     for &j in &dependencies {
@@ -2533,7 +2554,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text)
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none()
                 {
                     text.clone()
                 } else {
@@ -2542,6 +2563,7 @@ impl Session {
                     let dep_offset = full.len();
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
+                    cfg.source_files = source_files;
                     if track_macro_spans {
                         cfg.macro_editions = macro_editions.into_iter()
                             .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))

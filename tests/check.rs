@@ -9,6 +9,163 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn opaque_returned_closure_must_match_its_declared_signature() {
+    let source = r#"
+fn make() -> u32 { 17 }
+fn wrapped() -> impl FnMut(u32) -> u32 {
+    let n = make();
+    move |value: bool| if value { n } else { 0 }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type mismatch in closure arguments")), "{diagnostics:?}");
+
+    let eager = source.replace("let n = make();", "let n: u32 = make();");
+    let diagnostics = check(&eager);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type mismatch in closure arguments")), "{diagnostics:?}");
+
+    let wrong_return = source.replace("move |value: bool| if value { n } else { 0 }", "move |value| -> bool { n == value }");
+    let diagnostics = check(&wrong_return);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("but it returns `bool`")), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_arguments_constrain_an_inferred_impl_type() {
+    let source = r#"
+use std::{marker::PhantomData, mem::MaybeUninit};
+
+trait PointsTo<T> {}
+struct Shared<T>(MaybeUninit<T>);
+impl<T> PointsTo<T> for Shared<T> {}
+
+struct Slot<T>(PhantomData<T>);
+impl<T> Slot<T> {
+    fn store<P: PointsTo<T>>(&self, _: P) {}
+}
+
+fn populate<T>(slot: &Slot<T>) {
+    let value = Shared(MaybeUninit::uninit());
+    slot.store(value);
+}
+
+fn main() {
+    populate(&Slot::<u8>(PhantomData));
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ambiguous = source
+        .replace("impl<T> PointsTo<T> for Shared<T> {}", "impl<T> PointsTo<T> for Shared<T> {}\nimpl PointsTo<u8> for Shared<u16> {}")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u8>)");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `T`")), "{diagnostics:?}");
+
+    let literal = source
+        .replace("struct Shared<T>(MaybeUninit<T>);", "struct Shared<T>(T);")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u32>)")
+        .replace("Shared(MaybeUninit::uninit())", "Shared(9)")
+        .replace("Slot::<u8>(PhantomData)", "Slot::<u32>(PhantomData)");
+    let diagnostics = check(&literal);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_arguments_constrain_bare_integer_literals() {
+    let source = r#"
+trait Sample {}
+impl Sample for u32 {}
+impl Sample for i32 {}
+trait SampleBorrow<X: Sample> { fn get(&self) -> &X; }
+impl<X: Sample> SampleBorrow<X> for X { fn get(&self) -> &X { self } }
+impl<X: Sample> SampleBorrow<X> for &X { fn get(&self) -> &X { self } }
+
+struct Uniform<X>(X);
+impl<X: Sample + Copy> Uniform<X> {
+    fn new<B: SampleBorrow<X>>(value: B) -> Uniform<X> { Uniform(*value.get()) }
+    fn sample(&self) -> X { self.0 }
+}
+fn main() {
+    let uniform = Uniform::new(42);
+    let value = uniform.sample();
+    let result: u32 = value;
+    println!("{result}");
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_candidates_use_the_same_type_variable() {
+    let source = r#"
+struct Shared<T>(std::mem::MaybeUninit<T>);
+trait Pick<X> { fn pick(&self); }
+impl Pick<Shared<u8>> for Shared<u8> { fn pick(&self) {} }
+impl Pick<Shared<u16>> for Shared<u8> { fn pick(&self) {} }
+fn consume<P: Pick<P>>(_: P) {}
+fn main() {
+    consume(Shared(std::mem::MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_applies_the_impl_bound() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T> {}
+trait Marker { fn marker(&self); }
+impl Marker for MaybeUninit<u32> { fn marker(&self) {} }
+struct Wrap<T>(T);
+impl<T: Marker> Choice<u8> for Wrap<T> {}
+fn choose<R: Choice<u8>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_preserves_omitted_defaults() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T, U = u8> { fn marker(&self); }
+struct Wrap<T>(MaybeUninit<T>);
+impl Choice<u16, u8> for Wrap<u32> { fn marker(&self) {} }
+fn choose<R: Choice<u16>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn nested_shared_closure_requires_fn() {
+    let source = r#"
+fn accept<F: Fn(&str) -> usize>(_: F) {}
+fn main() {
+    let mut value = String::new();
+    let append = |part: &str| {
+        value.push_str(part);
+        value.len()
+    };
+    accept(&&append);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("only implements the `FnMut` trait") || d.msg.contains("only implements `FnMut`")), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
@@ -6627,4 +6784,22 @@ fn placeholder_projection_bound_on_one_supertrait_path_is_kept() {
         let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&src);
         assert!(errors.is_empty(), "{both}: {errors:?}");
     }
+}
+
+#[test]
+fn fnonce_parameter_rebound_only_by_an_earlier_top_level_let() {
+    // A by-value `FnOnce` parameter called from two closures is moved into the first. An `if let` binding of the same
+    // name before them, or a `let` after them, does not change what they capture; a top-level `let` before them does.
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for body in [
+        "if let Some(f) = o { return f; } let c = || f(); let d = || f(); c() + d()",
+        "let c = || f(); let d = || f(); let f = o.unwrap_or(0); c() + d() + f",
+    ] {
+        let src = format!("fn run(f: impl FnOnce() -> u8, o: Option<u8>) -> u8 {{ {body} }}\nfn main() {{ println!(\"{{}}\", run(|| 1, None)); }}\n");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains("use of moved value: `f`")), "{body}: {errors:?}");
+    }
+    let src = "fn run(f: impl FnOnce() -> u8) -> u8 { let mut f = Some(f); let c = || f.take().map_or(0, |g| g()); let mut c = c; c() }\nfn main() { println!(\"{}\", run(|| 1)); }\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
 }

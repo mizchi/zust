@@ -598,7 +598,7 @@ const SHADOWABLE: &[&str] = &[
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
-    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
+    "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
@@ -1738,6 +1738,31 @@ fn mentions_std_env(src: &str) -> bool {
     false
 }
 
+/// Whether a use tree imports all the traits re-exported by the Unix prelude.
+fn imports_unix_prelude(src: &str) -> bool {
+    if !src.contains("prelude") || !src.contains('*') {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let is = |i, kind, text: &[u8]| tokens.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
+    for i in 0..tokens.len() {
+        if !is(i, 0, b"use") {
+            continue;
+        }
+        let end = (i + 1..tokens.len()).find(|&k| is(k, 1, b";")).unwrap_or(tokens.len());
+        let mut imports = vec![];
+        crate::lexer::use_walk(&tokens, bytes, i + 1, end, vec![], &mut imports);
+        if imports.iter().any(|(path, local)| {
+            local == b"*" && matches!(path.as_slice(), [root, os, unix, prelude]
+                if root == b"std" && os == b"os" && unix == b"unix" && prelude == b"prelude")
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -2173,6 +2198,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
     }
+    if need.contains("replace") && sc.has("ptr") {
+        need.insert("ptr_replace");
+    }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
     // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
     // whole source on every build)
@@ -2309,6 +2337,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
     let process_name = sc.has("process");
+    if need.contains("Command") && !need.contains("CommandExt") && sc.has("unix")
+        && sc.any("unix_prelude_import", &imports_unix_prelude)
+    {
+        need.insert("CommandExt");
+    }
+
     if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
@@ -3384,6 +3418,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut dur_ops = false;
     let mut nonnull_from = false;
     let mut wrap_ops = false;
+    let mut wrap_xor = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
@@ -3501,6 +3536,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
+        if !wrap_xor && need.contains("Wrapping") && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
+            wrap_xor = true;
+            changed = true;
+            op_impls.extend(["BitXor", "BitXorAssign"]);
+            need.extend(["bitxor", "bitxor_assign"]);
+        }
         // (NonNull's `impl From<&T>`: the trait's declaration, where NonNull comes only now, by another prelude
         // item's body (VecDeque's `as_slices`), and a `from` is wanted by a third's (a pointer's `{:?}`). It was
         // "cannot find trait `From`")
@@ -3542,7 +3583,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     Some("current_dir" | "set_current_dir" | "current_exe") => *env_text.get_or_insert_with(|| {
                         sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
-                    Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => *layout_text.get_or_insert_with(|| sc.has("Layout")),
+                    Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => {
+                        need.contains("System") || *layout_text.get_or_insert_with(|| sc.has("Layout"))
+                    }
                     _ => true,
                 };
                 if !ok {

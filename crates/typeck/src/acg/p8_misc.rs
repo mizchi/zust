@@ -913,6 +913,15 @@ impl Cx<'_> {
 
     /// Writes the default value of t to dst
     pub(crate) fn default_into(&mut self, dst: Value, t: Ty) -> R<()> {
+        if let Ty::Ref(_, Ty::Slice(element)) = t {
+            // An empty slice still has a non-null pointer aligned for its element.
+            let (_, align) = self.prog.size_align(**element);
+            let data = self.b.ins().iconst(PTR, i64::from(align));
+            let len = self.b.ins().iconst(PTR, 0);
+            self.b.ins().store(mf(), data, dst, 0);
+            self.b.ins().store(mf(), len, dst, 8);
+            return Ok(());
+        }
         // A hand-written `impl Default for S`
         if let Ty::Struct(sid) = t {
             let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
@@ -959,7 +968,7 @@ impl Cx<'_> {
             Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum => {
                 let fields = self.prog.structs[sid as usize].fields.clone();
                 for (_, ft, off) in fields {
-                    if matches!(ft, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
+                    if matches!(ft, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..) | Ty::Ref(_, Ty::Slice(_))) {
                         let d = self.addr_plus(dst, off as i32);
                         self.default_into(d, ft)?;
                     }
@@ -972,7 +981,7 @@ impl Cx<'_> {
             }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
-                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)) {
+                if matches!(e, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..) | Ty::Ref(_, Ty::Slice(_))) {
                     for i in 0..n {
                         let d = self.addr_plus(dst, (i * es) as i32);
                         self.default_into(d, *e)?;
@@ -1091,7 +1100,11 @@ impl Cx<'_> {
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty));
+        let uses_self = crate::program::names_word(&src, "Self");
+        let default_self = c.name.rsplit_once("::")
+            .filter(|(owner, _)| uses_self && prog.trait_decls.contains(*owner))
+            .and_then(|_| use_ty(self));
+        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self));
         EVALUATING.with(|stack| {
             let mut stack = stack.borrow_mut();
             if stack.contains(&key) {
@@ -1111,7 +1124,7 @@ impl Cx<'_> {
                 saved_params = Some(std::mem::replace(&mut self.env.params, bound));
                 Some(ut)
             }
-            None if crate::program::names_word(&src, "Self") => {
+            None if uses_self => {
                 let base = c.name.rsplit_once("::").map(|(a, _)| a.split(" as ").next().unwrap_or(a));
                 let st = base.and_then(|b| match prog.struct_index.get(b) {
                     Some(&sid) => Some(Ty::Struct(sid)),
@@ -1119,7 +1132,7 @@ impl Cx<'_> {
                 });
                 // (a trait's default: the type the use names, `T::IS_ZERO_SIZED` of `size_of::<Self>() == 0`
                 // (hashbrown) / `<u8 as Tr>::N`, not the Self of the fn reading it)
-                st.or_else(|| base.filter(|b| prog.trait_decls.contains(*b)).and_then(|_| use_ty(self)))
+                st.or(default_self)
             }
             None => None,
         };

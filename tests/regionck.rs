@@ -9416,3 +9416,31 @@ fn main() {
 "#;
     errors_at(src, &[(3, "temporary value dropped while borrowed")], "reference pattern");
 }
+
+#[test]
+fn rust_2018_closure_result_can_copy_through_a_captured_reference() {
+    let src = r#"
+struct Cursor<'a> { text: Option<&'a str>, offset: usize }
+impl<'a> Cursor<'a> {
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        self.text.take().map(|s| (s.as_ptr() as usize - self.offset, s))
+    }
+}
+fn main() {
+    let mut cursor = Cursor { text: Some("hello"), offset: 0 };
+    let _ = cursor.next();
+}
+"#;
+    let diagnostics = check_ed(src, 2018);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let escaping = r#"
+struct Cursor { offset: usize }
+fn bad<'a>(cursor: &mut Cursor) -> Option<&'a usize> {
+    Some(()).map(|_| &cursor.offset)
+}
+fn main() {}
+"#;
+    let diagnostics = check_ed(escaping, 2018);
+    assert!(diagnostics.iter().any(|(_, error)| error.contains("E0373") || error.contains("lifetime may not live long enough")), "{diagnostics:?}");
+}

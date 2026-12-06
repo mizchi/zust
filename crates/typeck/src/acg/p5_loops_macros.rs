@@ -1131,7 +1131,7 @@ impl Cx<'_> {
             // (nothing that is dropped moved out: all of it, as a temporary scrutinee no pattern moved from)
             let flag = self.new_flag(true);
             let depth = self.scopes.len();
-            self.temps.push(Owned { loc: Loc::Ptr(a), ty: t, flag, depth, off: 0 });
+            self.temps.push(Owned { loc: Loc::Ptr(a), ty: t, flag, depth, off: 0, extendable: true });
         }
         if let Some(top) = top {
             self.scopes.push(top);
@@ -3116,6 +3116,9 @@ impl Cx<'_> {
                 return None;
             }
         }
+        if let Some(id) = self.prog.box_fn_value(p) {
+            return Some(id);
+        }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
             Some(id) => self.prog.fn_of_path_self(id, p, &self.env),
             // (`S::f` where f is a default fn of a trait S implements)
@@ -3335,23 +3338,6 @@ impl Cx<'_> {
         if let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);
         }
-        // (`Box::new` / `Box::as_ref` / `Box::as_mut` as a value, `.map(Box::new)` (syn): the prelude's fn that calls
-        // it, Box's own being the compiler's)
-        if q.is_none() && p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") {
-            let f = match p.segs[1].name.as_str() {
-                "new" => Some("__exr_box_new"),
-                "as_ref" => Some("__exr_box_as_ref"),
-                "as_mut" => Some("__exr_box_as_mut"),
-                "into_raw" => Some("__exr_box_into_raw"),
-                _ => None,
-            };
-            if let Some((f, &id)) = f.and_then(|f| self.prog.index.get(f).map(|id| (f, id))) {
-                let mut np = crate::acg::path_of(f);
-                np.segs[0].args = p.segs[1].args.clone();
-                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
-                return self.fn_value(ne, id, _expected);
-            }
-        }
         if p.segs.iter().skip(1).any(|s| s.name == "crate") {
             return err(SP, "`crate` in paths can only be used in start position (E0433)");
         }
@@ -3431,6 +3417,21 @@ impl Cx<'_> {
                     let np = crate::parse::Path { call_origin: None, global: false, segs: vec![seg(&tn), seg(&last.name)], pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.expr(ne, _expected);
+                }
+                // A bare qualified type can use an unambiguous default constant of its trait.
+                if p.segs.len() == 1
+                    && let Some(candidates) = self.prog.const_by_last.get(&last.name)
+                {
+                    let mut defaults = candidates.iter().copied().filter(|&ci| {
+                        self.prog.consts[ci as usize].name.rsplit_once("::").is_some_and(|(tr, _)| {
+                            self.prog.trait_decls.contains(tr) && self.prog.implements(t, tr)
+                        })
+                    });
+                    if let Some(ci) = defaults.next()
+                        && defaults.next().is_none()
+                    {
+                        return self.const_value(e, ci, _expected);
+                    }
                 }
                 // (a blanket impl's own, `impl<T> Tr for T { const C: u32 = 22; }`: `<() as Tr>::C`, before the trait's
                 // default it replaces)
@@ -3537,6 +3538,18 @@ impl Cx<'_> {
                 np.segs[0].name = self.prog.tn(t);
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.expr(ne, _expected);
+            }
+        }
+        // A bare type qualification names the same inherent constant as the primitive path.
+        if let (Some(owner), [member]) = (q.as_deref(), p.segs.as_slice())
+            && let Some(t) = written_float(owner)
+        {
+            if let Some(x) = Self::float_inherent_const(t, &member.name) {
+                let v = if t == Ty::F32 { self.b.ins().f32const(x as f32) } else { self.b.ins().f64const(x) };
+                return Ok((Some(v), t));
+            }
+            if let Some(value) = self.float_int_const(t, &member.name) {
+                return Ok(value);
             }
         }
         // `f64::MAX` / `f64::consts::PI` / `std::f64::consts::E` and so on
@@ -3809,11 +3822,17 @@ impl Cx<'_> {
         if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
             if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
                 if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
-                    if crate::program::prim_assoc_const(t, &s1.name).is_some() {
+                    if crate::program::prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
                         return None;
                     }
                 }
             }
+        }
+        if let (Some(owner), [member]) = (qself.as_deref(), p.segs.as_slice())
+            && let Some(t) = written_float(owner)
+            && (Self::float_inherent_const(t, &member.name).is_some() || crate::program::prim_assoc_const(t, &member.name).is_some())
+        {
+            return None;
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
         if qself.is_none() && p.segs.len() >= 2 {
@@ -3894,6 +3913,37 @@ impl Cx<'_> {
         Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
+    /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
+    /// the trait arguments are needed to select even a single constant of that name.
+    #[cold]
+    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<&[String]>) -> Option<u32> {
+        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
+            return None;
+        }
+        let candidates = self.prog.const_by_last.get(name)?;
+        let matches = |ci: u32| {
+            if let Some(segment) = qualifier {
+                let args: Vec<Ty> = segment.args.iter().filter(|arg| !matches!(arg, crate::parse::GArg::Lifetime(_)))
+                    .map(|arg| match arg { crate::parse::GArg::Ty(ty) => self.parse_ty(ty).ok(), _ => None })
+                    .collect::<Option<_>>()?;
+                let args = (!args.is_empty()).then_some(args.as_slice());
+                return self.prog.const_impl_matches(ci, Some(ty), Some(&segment.name), args).then_some(());
+            }
+            if let Some(bounds) = bounds {
+                return bounds.iter().any(|bound| {
+                    let Some((trait_name, args)) = crate::ast_summary::bound_args(bound) else { return false };
+                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, &self.env).ok()).collect::<Option<Vec<_>>>() else { return false };
+                    let args = (!args.is_empty()).then_some(args.as_slice());
+                    self.prog.const_impl_matches(ci, Some(ty), Some(&trait_name), args)
+                }).then_some(());
+            }
+            self.prog.const_impl_matches(ci, Some(ty), None, None).then_some(())
+        };
+        let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
+        let one = matching.next()?;
+        matching.next().is_none().then_some(one)
+    }
+
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         // (`<&S>::C` / `<W<u8>>::C` / `<S as Tr>::C` as a place (`&<&S>::C`), of an impl for a reference (der's `impl
@@ -3903,6 +3953,10 @@ impl Cx<'_> {
         if let Some(q) = qself.as_ref().filter(|_| p.segs.len() <= 2 && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name))) {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
+                let qualifier = p.segs.len().checked_sub(2).map(|i| &p.segs[i]);
+                if let Some(ci) = self.collection_const(t0, n, qualifier, None) {
+                    return Some(ci);
+                }
                 let mut t = t0;
                 while let Ty::Ref(_, i) = t {
                     t = *i;
@@ -3936,6 +3990,16 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
+            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..))) {
+                let bounds = self.env.params.iter().any(|(name, _)| name == &a).then(|| {
+                    self.prog.sigs.get(self.root as usize)
+                        .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
+                        .map_or(&[][..], |(_, bounds)| bounds.as_slice())
+                });
+                if let Some(ci) = self.collection_const(t, &n, None, bounds) {
+                    return Some(ci);
+                }
+            }
             let base = match ty {
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
                 // the vector names below still find the impl's const under another of its names)
@@ -4191,4 +4255,9 @@ impl Cx<'_> {
         self.data_syms.extend(syms.into_iter().map(|(off, t)| (k, off, t)));
         Ok(k)
     }
+}
+
+fn written_float(owner: &crate::parse::Ty) -> Option<Ty> {
+    let crate::parse::Ty::Path(None, path) = owner else { return None };
+    Ty::prim(ident_of(path)?).filter(|t| t.is_float())
 }

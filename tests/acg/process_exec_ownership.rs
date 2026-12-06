@@ -1,5 +1,5 @@
 use std::io::{Error, ErrorKind};
-use std::os::unix::process::CommandExt;
+use std::os::unix::prelude::*;
 use std::process::{Command, Stdio};
 
 unsafe extern "C" {

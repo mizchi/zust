@@ -723,6 +723,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let b = g.body_of(id);
         (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
     };
+    if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
+        && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
+    {
+        return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", line_base + 1));
+    }
     // (a blanket method of a name that traits of two modules give is the one whose trait is in scope at this fn's
     // item, an instance's being its body's: Program::blanket_method)
     let _scope = prog.scope_guard(body_id);
@@ -1497,6 +1502,8 @@ pub struct Owned {
     pub depth: usize,
     /// the offset of the part of loc this owns (a part of a local partly moved out of, split_moved), else 0
     pub off: i32,
+    /// Whether a let initializer can extend this temporary into its block.
+    pub extendable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3191,6 +3198,12 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        if self.user_code && self.prog.sigs[self.root as usize].is_generic()
+            && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
+            && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
+        {
+            return Err(self.at(crate::wf::pos_of(ret).unwrap_or_default(), message));
+        }
         // The return of `impl Fn` has a callable representation before opaque type inference.
         let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
             if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)
@@ -5314,17 +5327,7 @@ impl Cx<'_> {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
             }
-            let mut i = by_ty(t, &m)?;
-            // (`<Box<[u8]>>::from_abi(js)`: among impls for instances of one type, the one for the type itself)
-            let group = self.prog.names[i as usize].split('#').next().unwrap_or("");
-            if let Some(cs) = self.prog.overloads.get(group) {
-                let own = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
-                if !own(i) {
-                    if let Some(&c) = cs.iter().find(|&&c| own(c)) {
-                        i = c;
-                    }
-                }
-            }
+            let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
             return Some((i, &self.prog.sigs[i as usize]));
         }
         // (`T::A::m(..)`: a fn of the associated type A of the type parameter T)
@@ -5407,6 +5410,20 @@ impl Cx<'_> {
         Some((i, &self.prog.sigs[i as usize]))
     }
 
+    /// Select the overload for the exact type named by an associated function path.
+    fn overload_for_exact_self(&self, id: u32, t: Ty) -> u32 {
+        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+        let Some(candidates) = self.prog.overloads.get(group) else { return id };
+        let own = |id: u32| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+        };
+        if own(id) {
+            return id;
+        }
+        candidates.iter().copied().find(|&candidate| own(candidate)).unwrap_or(id)
+    }
+
     /// The fn m of `<T as Tr>::A::m` / `T::A::m`: the path without its last segment is a type (an associated one), whose
     /// fn m it is, by by_ty
     #[cold]
@@ -5415,7 +5432,7 @@ impl Cx<'_> {
         let (m, pre) = p.segs.split_last()?;
         let ty = crate::parse::Ty::Path(q.cloned(), Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos });
         let t = self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))?;
-        by_ty(t, &m.name)
+        Some(self.overload_for_exact_self(by_ty(t, &m.name)?, t))
     }
 
     /// blk's statements (index, statement), with each destructuring `let pat = S::<&'a u32> {..};` (type arguments
@@ -5632,7 +5649,7 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     // (or a name two of the program's traits declare, one with a blanket impl: a value of a type parameter takes its bound's)
     let bound_receiver = (!prog.bound_inherent_methods.is_empty() || !prog.multi_blanket_methods.is_empty()) && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
-    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
         return vec![];
     }
     let mut out = vec![];

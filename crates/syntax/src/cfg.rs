@@ -25,6 +25,8 @@ pub struct CfgSet {
     pub edition: u16,
     /// Byte ranges of dependency macro definitions in the expansion input and their editions.
     pub macro_editions: Vec<(usize, usize, u16)>,
+    /// The source file name at each starting line of the expansion input.
+    pub source_files: Option<Box<[(u32, String)]>>,
 }
 
 impl CfgSet {

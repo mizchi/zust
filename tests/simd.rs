@@ -1,6 +1,5 @@
-//! Native SIMD (issue #30): tests/simd/*.rs use core::arch::x86_64's intrinsics (SSE .. SSE4.2, AVX, AVX2, FMA:
-//! 128- and 256-bit vectors). zustc's builds (the Cranelift backend, which holds a 256-bit vector as two 128-bit
-//! halves) print what rustc's builds print, with and without -O. minclif has no SIMD and says so.
+//! Native SIMD (issue #30): tests/simd/*.rs use core::arch::x86_64's intrinsics (SSE .. SSE4.2, AVX, AVX2, AVX-512, FMA).
+//! zustc's builds (the Cranelift backend, which holds wider vectors in 128-bit parts) print what rustc's builds print, with and without -O. minclif has no SIMD and says so.
 //! Skipped on a CPU without AVX2 and FMA (the programs' kernels need them to run under rustc).
 #![cfg(feature = "acg")]
 
@@ -52,6 +51,18 @@ fn x86_simd_like_rustc() {
     let mut bad = vec![];
     for p in &progs {
         let n = p.file_stem().unwrap().to_string_lossy().into_owned();
+        if n == "sha1" && !std::is_x86_feature_detected!("sha") {
+            continue;
+        }
+        if n == "avx512" && !std::is_x86_feature_detected!("avx512f") {
+            continue;
+        }
+        if n == "clmul" && !(std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("pclmulqdq")
+            && std::is_x86_feature_detected!("vpclmulqdq"))
+        {
+            continue;
+        }
         let rbin = d.join(format!("{n}.rustc"));
         let r = Command::new("rustc").args(["-Awarnings", "--edition", "2021"]).arg(p).arg("-o").arg(&rbin).output().unwrap();
         assert!(r.status.success(), "{n}: rustc: {}", String::from_utf8_lossy(&r.stderr));
@@ -106,6 +117,12 @@ fn simd_errors() {
         ("let v = _mm_set1_ps(1.0); let x = [0i32; 4]; unsafe { _mm_storeu_ps(x.as_mut_ptr(), v) };", "takes `*mut f32`"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4294967297>(a);", "too large"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4>(a);", "out of range"),
+        ("let a = _mm_set1_epi32(1); let _ = _mm_insert_epi32::<4>(a, 5);", "out of range"),
+        ("let a = _mm_set1_epi32(1); let _ = _mm_sha1rnds4_epu32::<4>(a, a);", "out of range (0..=3)"),
+        ("let a = _mm_set1_epi64x(1); let _ = _mm_insert_epi64::<2>(a, 5);", "out of range"),
+        ("let a = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, 0); let _ = _mm512_extracti32x4_epi32::<4>(a);", "out of range (0..=3)"),
+        ("} unsafe extern \"C\" { fn foreign() -> __m512i; } fn f() {", "512-bit vector through a foreign ABI"),
+        ("foreign(_mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, 0)); } extern \"C\" fn foreign(_v: __m512i) {} fn f() {", "512-bit vector through a foreign ABI"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_extractf128_ps::<0>(a);", "_mm_extractf128_ps"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<BIG>(a); } const BIG: usize = 4294967297; fn f() {", "too large"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_dp_ps::<256>(a, a);", "out of range"),
