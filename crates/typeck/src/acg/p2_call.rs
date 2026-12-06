@@ -6140,7 +6140,8 @@ impl Cx<'_> {
         }
     }
 
-    /// Infer an integer literal's type from an instantiated trait bound such as `B: SampleBorrow<u32>`.
+    /// A typed argument can resolve a trait bound shared with an unsuffixed literal,
+    /// such as `L: SampleBorrow<X>` and `H: SampleBorrow<X>` when `L` determines `X`.
     #[cold]
     fn int_literal_type_from_bounds(&self, sig: &FnSig, sol: &[Option<Ty>], param: u8) -> Option<Ty> {
         use crate::traits::Ans;
@@ -6154,23 +6155,27 @@ impl Cx<'_> {
         let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
         let inst: Vec<Ty> = inferred.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
         let mut typed_bounds = Vec::new();
-        let mut has_parameter = false;
+        let mut shared_parameter = false;
         for bound in bounds.iter().filter(|bound| bound.contains('<')) {
             let (tr, args) = crate::ast_summary::bound_args(bound)?;
             if !self.prog.tdb.user.contains(&tr) {
                 return None;
             }
+            let mut references_parameter = false;
             for arg in &args {
                 let arg = self.prog.resolve_g(arg, &names).ok()?;
-                has_parameter |= self.prog.has_param(arg);
+                references_parameter |= self.prog.has_param(arg);
                 let arg = self.prog.partial_subst(arg, &inferred);
                 if self.prog.has_param(arg) || self.prog.names_placeholder(arg, 0) {
                     return None;
                 }
             }
+            shared_parameter |= references_parameter && sig.generics.iter().enumerate().any(|(i, (_, other))| {
+                i != param as usize && sol[i].is_some_and(|ty| !self.prog.has_param(ty)) && other.contains(bound)
+            });
             typed_bounds.push(bound);
         }
-        if !has_parameter {
+        if !shared_parameter {
             return None;
         }
         let holds = |ty| {
@@ -6179,7 +6184,7 @@ impl Cx<'_> {
                     .all(|bound| self.prog.implements(ty, bound))
         };
         if holds(Ty::I32) {
-            return Some(Ty::I32);
+            return None;
         }
         let integer_types = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Usize, Ty::I8, Ty::I16, Ty::I64, Ty::Isize, Ty::U128, Ty::I128];
         let mut candidates = integer_types.into_iter().filter(|&ty| holds(ty));
