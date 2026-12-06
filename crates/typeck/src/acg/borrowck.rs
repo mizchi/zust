@@ -4808,14 +4808,28 @@ impl Cx<'_> {
             }
             Expr::Block(_, _, b) => {
                 for st in &b.stmts {
-                    if let crate::parse::Stmt::Let(pat, _, Some(x), ..) = st {
-                        if crate::ast_closure::binds_ref_mut(pat) {
-                            if let Some((p, t)) = self.bk_rooted_at(x, n) {
-                                self.bk_ref_mut_parts(pat, &p, t, out);
+                    match st {
+                        crate::parse::Stmt::Let(pat, _, init, els, ..) => {
+                            if let Some(x) = init {
+                                if crate::ast_closure::binds_ref_mut(pat)
+                                    && let Some((p, t)) = self.bk_rooted_at(x, n)
+                                {
+                                    self.bk_ref_mut_parts(pat, &p, t, out);
+                                }
+                                self.bk_cap_muts(x, n, out, calls);
+                            }
+                            if let Some(els) = els {
+                                self.bk_cap_muts(&Expr::Block(None, false, els.clone()), n, out, calls);
+                            }
+                            if crate::ast_closure::pat_binds_name_pub(pat, n) {
+                                break;
                             }
                         }
+                        crate::parse::Stmt::Expr(x, _) => self.bk_cap_muts(x, n, out, calls),
+                        _ => {}
                     }
                 }
+                return;
             }
             _ => {}
         }
@@ -4909,16 +4923,21 @@ impl Cx<'_> {
             Expr::Block(_, _, b) => {
                 for st in &b.stmts {
                     match st {
-                        crate::parse::Stmt::Let(pat, _, Some(init), els, ..) => {
-                            match self.bk_rooted_at(init, n) {
-                                Some((p, t)) if !matches!(pat, Pat::Ident(..)) => {
-                                    out.push((seen.clone(), None, CapMode::Use, super::SP));
-                                    self.bk_pat_cap(pat, &p, t, err_pos(init), out)
+                        crate::parse::Stmt::Let(pat, _, init, els, ..) => {
+                            if let Some(init) = init {
+                                match self.bk_rooted_at(init, n) {
+                                    Some((p, t)) if !matches!(pat, Pat::Ident(..)) => {
+                                        out.push((seen.clone(), None, CapMode::Use, super::SP));
+                                        self.bk_pat_cap(pat, &p, t, err_pos(init), out)
+                                    }
+                                    _ => self.bk_cap_paths(init, n, out),
                                 }
-                                _ => self.bk_cap_paths(init, n, out),
                             }
                             if let Some(eb) = els {
                                 self.bk_cap_paths(&Expr::Block(None, false, eb.clone()), n, out);
+                            }
+                            if crate::ast_closure::pat_binds_name_pub(pat, n) {
+                                break;
                             }
                         }
                         crate::parse::Stmt::Expr(x, _) => self.bk_cap_paths(x, n, out),
