@@ -163,6 +163,13 @@ pub unsafe fn __core_read<T>(p: *const T) -> T {
 pub unsafe fn __core_write<T>(p: *mut T, v: T) {
     unsafe { p.write(v) }
 }
+pub unsafe fn __core_ptr_replace<T>(dest: *mut T, src: T) -> T {
+    unsafe {
+        let old = dest.read();
+        dest.write(src);
+        old
+    }
+}
 // (`ptr::swap`: of two raw pointers, which may be the same. Not `mem::swap`'s two `&mut`, which the borrow check
 // would take for two unique borrows (`ptr::swap(test, test)`))
 pub unsafe fn __core_ptr_swap<T>(a: *mut T, b: *mut T) {

@@ -15648,6 +15648,7 @@ impl Program {
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
+                ("ptr", "replace") if n == 2 && !self.index.contains_key("ptr::replace") && !(self.has_mods && self.index.contains_key("replace")) => Some("__core_ptr_replace"),
                 // (`slice::from_ref(r)`: a one-value slice, not `ptr::from_ref`'s raw pointer)
                 ("slice", "from_ref") if !self.index.contains_key("slice::from_ref") => Some("__core_slice_from_ref"),
                 ("slice", "from_mut") if !self.index.contains_key("slice::from_mut") => Some("__core_slice_from_mut"),
@@ -15697,6 +15698,9 @@ impl Program {
         }
         // `core::cmp::max` / `core::mem::swap` and the like go to the prelude's `__core_*`
         if n >= 2 && matches!(name(0), "core" | "std") {
+            if n == 3 && name(1) == "ptr" && name(2) == "replace" {
+                return self.index.get("__core_ptr_replace").copied();
+            }
             return self.index.get(&format!("__core_{}", name(n - 1))).copied();
         }
         match n {

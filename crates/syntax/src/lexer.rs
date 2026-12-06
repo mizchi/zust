@@ -6010,6 +6010,9 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
+            if words().any(|w| w == "ptr") && src.contains("replace") {
+                return true;
+            }
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
@@ -6128,7 +6131,7 @@ fn is_standard_future_type(path: &[u8]) -> bool {
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
-        (b"std" | b"core", b"fmt") => NS_TYPE,
+        (b"std" | b"core", b"fmt" | b"ptr") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
@@ -7444,7 +7447,7 @@ fn rename_module_collisions_pass(
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // Keep imports of shared function names tied to the module they name.
             let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
-                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy"));
+                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy") | (Some(b"ptr"), b"replace"));
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
@@ -8005,7 +8008,7 @@ fn rename_module_collisions_pass(
         };
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
-        if !leading && segs.len() == 2 && matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write") {
+        if !leading && segs.len() == 2 && matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace") {
             let first = segs[0].as_slice();
             let binding = block_imports.iter().filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
@@ -8021,11 +8024,11 @@ fn rename_module_collisions_pass(
                 None
             };
             if let Some(path) = selected.filter(|path| {
-                if segs[1] == b"write" {
-                    matches!(path.as_slice(), b"std::fmt" | b"core::fmt")
-                } else {
-                    matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
-                        || path.starts_with(b"atomic__h") && local_atomic_type(sc, k, path).is_some()
+                match segs[1].as_slice() {
+                    b"write" => matches!(path.as_slice(), b"std::fmt" | b"core::fmt"),
+                    b"replace" => matches!(path.as_slice(), b"std::ptr" | b"core::ptr"),
+                    _ => matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
+                        || path.starts_with(b"atomic__h") && local_atomic_type(sc, k, path).is_some(),
                 }
             }) {
                 repl.push((k, k, path));
