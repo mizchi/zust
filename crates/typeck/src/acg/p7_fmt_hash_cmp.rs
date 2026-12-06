@@ -101,7 +101,7 @@ pub(crate) fn parse_fmt(
                 }
             }
         };
-        // [[fill]align][+][#][0][width][.prec][type]
+        // [[fill]align][sign][#][0][width][.prec][type]
         let sc: Vec<char> = sp.chars().collect();
         let mut j = 0;
         let mut spec = FmtSpec {
@@ -124,6 +124,9 @@ pub(crate) fn parse_fmt(
         }
         if sc.get(j) == Some(&'+') {
             spec.flags |= 2;
+            j += 1;
+        } else if sc.get(j) == Some(&'-') {
+            spec.flags |= 8;
             j += 1;
         }
         if sc.get(j) == Some(&'#') {

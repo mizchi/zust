@@ -5435,6 +5435,7 @@ pub struct Formatter {
     align: u8,
     zero: bool,
     plus: bool,
+    minus: bool,
     alt: bool,
     prec: usize,
     has_prec: bool,
@@ -5605,6 +5606,12 @@ impl Formatter {
     pub fn sign_plus(&self) -> bool {
         self.plus
     }
+    pub fn sign_minus(&self) -> bool {
+        self.minus
+    }
+    pub fn sign_aware_zero_pad(&self) -> bool {
+        self.zero
+    }
     pub fn width(&self) -> Option<usize> {
         if self.width > 0 { Some(self.width) } else { None }
     }
@@ -5700,6 +5707,7 @@ fn __exr_formatter<G>(buf: &mut String) -> Formatter {
         align: 0,
         zero: false,
         plus: false,
+        minus: false,
         alt: false,
         prec: 0,
         has_prec: false,
@@ -5724,6 +5732,7 @@ fn __exr_fmt_spec<G>(
     f.zero = flags & 1 != 0;
     f.plus = flags & 2 != 0;
     f.alt = flags & 4 != 0;
+    f.minus = flags & 8 != 0;
     f.prec = prec;
     f.has_prec = has_prec;
     f.radix = radix;
