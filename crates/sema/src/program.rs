@@ -3870,10 +3870,10 @@ impl Program {
             l.push(ii);
             r
         };
-        // (impls for Box: (trait, line), checked against blanket impls of the same trait after the loop)
+        // Impl items for Box, checked against blanket impls of the same trait after the loop.
         let mut box_impls: Vec<(String, usize, Option<TySyn>, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
-        let mut blanket_bounds: FxMap<String, Vec<Vec<String>>> = Default::default();
+        let mut blanket_bounds: FxMap<String, Vec<(usize, Vec<String>)>> = Default::default();
         let mut ref_box_impls: Vec<(String, usize, Ty)> = vec![];
         // Unbounded blankets record whether they cover unsized types. Other
         // impls record whether their self type is unsized.
@@ -4090,14 +4090,14 @@ impl Program {
                     // (a generic one for a Box of a trait object, `impl<I, O, E> Parser<I, O, E> for Box<dyn
                     // Parser<I, O, E> + '_>`: no single type either, but one that meets no closure bound (box_meets))
                     let of_dyn = sm.impl_self_ty.as_ref().filter(|t| st.is_none() && matches!(t, TySyn::App(_, args) if matches!(args.as_slice(), [TySyn::Dyn(_)])));
-                    box_impls.push((tr.clone(), it.line as usize, st, of_dyn.cloned()));
+                    box_impls.push((tr.clone(), ii, st, of_dyn.cloned()));
                 }
                 if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok()) {
                     p.prim_impls.insert((t, tr.clone()));
                     // (`impl Tr for &Box<str>`: the reference implements Tr, as other references' impls say)
                     if matches!(t, Ty::Ref(..)) {
                         p.ref_impls.insert((t, tr.clone()));
-                        ref_box_impls.push((tr.clone(), it.line as usize, t));
+                        ref_box_impls.push((tr.clone(), ii, t));
                     }
                 } else if !matches!(sm.impl_self_ty, Some(TySyn::Ref(..))) {
                     // (one with the impl's parameters, `impl<T: Parse> Parse for Box<T>` (syn): its self type as a
@@ -4138,7 +4138,7 @@ impl Program {
                 }
                 bare_blankets.insert(tr.clone());
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
-                blanket_bounds.entry(tr.clone()).or_default().push(if sm.where_types.is_empty() { bs } else { vec![] });
+                blanket_bounds.entry(tr.clone()).or_default().push((ii, if sm.where_types.is_empty() { bs } else { vec![] }));
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
                 // (whether every impl of the trait is a blanket impl that bounds its parameter by 'static, which its
@@ -4232,7 +4232,11 @@ impl Program {
         // (not one for `&T` / `&mut T`: a Box is no reference)
         // (not when each blanket has a bound that Box type cannot meet: syn's `impl<T: Parse> ParseQuote for T` beside
         // `impl ParseQuote for Box<Pat>`, with Pat no Parse)
-        let box_meets = |tr: &String, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
+        // If either header omits its arguments, it may be using trait parameter defaults.
+        let box_heads_unify = |blanket: usize, boxed: usize| {
+            sums[blanket].impl_trait_args.is_empty() || sums[boxed].impl_trait_args.is_empty() || heads_unify(&p, blanket, boxed)
+        };
+        let box_meets = |tr: &str, boxed: usize, st: &Option<TySyn>, of_dyn: &Option<TySyn>| {
             let unmet = |b: &String| match (st, of_dyn) {
                 (Some(st), _) => bound_unmet_syn(b, st, sums, user),
                 // (the generic impl for a Box of a trait object: only a closure bound, which says nothing of the
@@ -4240,14 +4244,19 @@ impl Program {
                 (None, Some(d)) => is_closure_bound(b) && bound_unmet_syn(b, d, sums, user),
                 (None, None) => false,
             };
-            blanket_bounds.get(tr).is_none_or(|bl| bl.iter().any(|bs| !bs.iter().any(unmet)))
+            blanket_bounds.get(tr).is_some_and(|bl| bl.iter().any(|(blanket, bs)| box_heads_unify(*blanket, boxed) && !bs.iter().any(unmet)))
         };
-        if let Some((tr, line, ..)) = box_impls.iter().find(|(tr, _, st, of_dyn)| bare_blankets.contains(tr) && box_meets(tr, st, of_dyn)) {
+        if let Some((tr, item, ..)) = box_impls.iter().find(|(tr, item, st, of_dyn)| box_meets(tr, *item, st, of_dyn)) {
+            let line = items[*item].line;
             return Err(format!("{line}:1: conflicting implementations of trait `{tr}` for type `Box<_>`"));
         }
         // (and `impl Tr for &Box<S>` when the reference meets the blanket impl's bounds, or may: `impl<T: Marker> Tr for
         // T` with `impl Marker for &Box<S>`)
-        if let Some((tr, line, _)) = ref_box_impls.iter().find(|(tr, _, t)| bare_blankets.contains(tr) && !matches!(p.blanket_certainty(*t, tr), Certainty::No)) {
+        if let Some((tr, item, _)) = ref_box_impls.iter().find(|(tr, item, t)| {
+            blanket_bounds.get(tr).is_some_and(|bl| bl.iter().any(|(blanket, _)| box_heads_unify(*blanket, *item)))
+                && !matches!(p.blanket_certainty(*t, tr), Certainty::No)
+        }) {
+            let line = items[*item].line;
             return Err(format!("{line}:1: conflicting implementations of trait `{tr}` for type `&Box<_>` (E0119)"));
         }
         // A derive counts as an impl (Clone / Copy and so on: the content is always a bit copy, so no body is needed)
