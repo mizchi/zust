@@ -2804,10 +2804,10 @@ impl Session {
         // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
         // comment, which the blanked copy keeps the positions of)
         // (the copy only for a source that names one: this runs on every check)
-        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility", "rust_2024_prelude_collisions"];
         let named = lints.iter().any(|l| lint_src.contains(l));
         let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
-        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
+        let denies = |lint: &str| {
             code.match_indices(lint).any(|(i, _)| {
                 let Some(open) = code[..i].rfind('(') else { return false };
                 if code[open..i].contains(')') {
@@ -2816,7 +2816,14 @@ impl Session {
                 let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
                 (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
             })
-        });
+        };
+        if named {
+            let compatibility = denies("rust_2024_compatibility");
+            prog.deny_deprecated_safe = compatibility || denies("deprecated_safe_2024");
+            prog.deny_future_prelude_collision = (compatibility || denies("rust_2024_prelude_collisions"))
+                && use_imports(&src, &items[..user], "future", |name| u16::from(name == "Future")) == 0
+                && use_imports(&src, &items[..user], "rust_2024", |name| u16::from(name == "Future")) == 0;
+        }
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         for it in items[..user_src].iter().take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr) {
             let attr = &src[it.start..it.end];
@@ -22169,6 +22176,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         | (p.deny_late_bound_args as u16) << 10
         | (p.deny_deprecated_safe as u16) << 11
         | (p.const_trait_impl as u16) << 12
+        | (p.deny_future_prelude_collision as u16) << 13
 }
 
 /// The attributes behind a feature gate, and the feature

@@ -28,9 +28,5 @@ fn main() {
         let x = hold!(7);
         println!("{}", *x);
     }
-    {
-        macro_rules! pin { ($e:expr) => { $e + 1 }; }
-        println!("{}", pin!(5));
-    }
     println!("{}", stringify!(core::pin::pin!(9)));
 }

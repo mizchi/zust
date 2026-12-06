@@ -1294,6 +1294,15 @@ impl Cx<'_> {
         if let Some(Ty::Struct(sid)) = self.peek(recv) {
             let base = self.prog.base_of(sid);
             let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
+            if pin && method == "poll" && self.user_code && self.prog.deny_future_prelude_collision
+                && self.edition() < 2024 && self.explicit_trait.is_none() && !self.prog.has_mods
+                && let [Ty::Ref(true, future)] = self.prog.structs[sid as usize].args.as_slice()
+                && (matches!(**future, Ty::Struct(f) if self.prog.is_async_fut(f)) || self.prog.implements(**future, "Future"))
+                && matches!(self.method_pick(Ty::Struct(sid), method, None), Ok(Some((tr, step)))
+                    if step > 0 && self.prog.user_traits.contains(tr))
+            {
+                return err(msp.at, "trait method `poll` will become ambiguous in Rust 2024");
+            }
             // (a method that takes this pin, of an impl for the reference it points at, `impl AsyncRead for &[u8]`'s
             //  `poll_read(self: Pin<&mut Self>, ..)`: that impl's, called with the pin)
             if pin && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(_, Ty::Ref(..)))) {

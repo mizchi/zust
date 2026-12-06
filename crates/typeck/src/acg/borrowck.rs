@@ -498,7 +498,7 @@ fn direct_arg(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
         }
         return;
     }
-    direct_ref(prog, a, out);
+    extended_refs(prog, a, out);
 }
 
 /// A value a call makes (not a place, not a constant rustc would promote): `f()`, `x.m()`, `vec![..]`
@@ -720,8 +720,13 @@ pub fn direct_ref(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
         }
         e
     }
-    if let Expr::Ref(_, x) = strip(a) {
-        if made_temp(prog, x) {
+    if let Expr::Ref(mutable, x) = strip(a) {
+        // A mutable reference to a block's value borrows a temporary even
+        // when its tail is a unit struct. Empty arrays can be promoted.
+        let block_temp = *mutable && matches!(strip(x), Expr::Block(_, _, block)
+            if block.stmts.last().is_some_and(|stmt| matches!(stmt, crate::parse::Stmt::Expr(tail, false)
+                if !matches!(strip(tail), Expr::Array(items) if items.is_empty()))));
+        if block_temp || made_temp(prog, x) {
             out.push(&**x as *const Expr as usize);
             out.push(strip(x) as *const Expr as usize);
         }

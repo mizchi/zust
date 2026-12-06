@@ -907,6 +907,8 @@ pub struct Program {
     /// `#![deny(deprecated_safe_2024)]`: before edition 2024, a safe call of `env::set_var` / `env::remove_var` is the
     /// lint's error
     pub deny_deprecated_safe: bool,
+    /// Diagnose a `poll` call whose trait selection changes with the Rust 2024 prelude.
+    pub deny_future_prelude_collision: bool,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -2319,6 +2321,7 @@ impl Program {
             deny_trivial_casts: (false, false),
             deny_late_bound_args: false,
             deny_deprecated_safe: false,
+            deny_future_prelude_collision: false,
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             primitive_binary_operators: Vec::new(),

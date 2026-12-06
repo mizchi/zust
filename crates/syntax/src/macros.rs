@@ -4936,6 +4936,21 @@ mod env_tests {
     use super::*;
 
     #[test]
+    fn local_pin_macro_shadows_the_standard_import_from_its_definition() {
+        let source = r#"
+            use std::pin::pin;
+            fn main() {
+                let pinned = pin!(7);
+                macro_rules! pin { ($e:expr) => { $e + 1 }; }
+                let plain = pin!(5);
+            }
+        "#;
+        let expanded = expand(source).unwrap().unwrap();
+        assert!(expanded.contains("pointer: &mut { 7 }"), "{expanded}");
+        assert!(expanded.split_whitespace().collect::<Vec<_>>().join(" ").contains("5 + 1"), "{expanded}");
+    }
+
+    #[test]
     fn mixed_edition_call_spans_keep_their_template_and_input_origins() {
         let definitions = r#"
             #[macro_export] macro_rules! literal { () => { std::env::set_var("k", "v") }; }

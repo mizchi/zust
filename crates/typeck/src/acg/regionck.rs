@@ -3220,7 +3220,7 @@ impl Cx<'_> {
     }
 
     /// A reference to a temporary whose value holds no region.
-    /// A nonempty mutable borrow cannot be promoted, even of a constant expression.
+    /// Mutable promotion is limited to empty arrays, including empty slice literals.
     pub(crate) fn rg_temp(&mut self, e: &Expr, t: Ty, mutable: bool) {
         if !self.rg_on() {
             return;
@@ -3229,7 +3229,7 @@ impl Cx<'_> {
         let k = x as *const Expr as usize;
         // (a constant whose type needs dropping (`&Test` with `impl Drop for Test`) is not promoted either)
         let dropped = || matches!(x, Expr::Path(None, p) if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none()) && self.needs_drop(t);
-        let mutable_storage = mutable && self.prog.size_align(t).0 != 0;
+        let mutable_storage = mutable && !matches!(t, Ty::Array(_, 0));
         if self.rg.calls.contains_key(&k) || !(mutable_storage || self.not_const(x) || dropped()) || self.bk_ty(t).1 {
             return;
         }
