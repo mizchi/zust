@@ -385,7 +385,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         && !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char)
         && let Some(pointee) = prog.const_array_pointee(pointer, *span, depth + 1)
     {
-        let (element, _, _) = pointee?;
+        let (element, _, element_ty) = pointee?;
+        if !prog.implements(element_ty, "Copy") {
+            return Err("cannot move out of a raw pointer (E0507)".into());
+        }
         return write(prog, &element, ty, v, off, depth + 1);
     }
     match ty {

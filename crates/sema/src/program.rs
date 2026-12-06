@@ -7795,6 +7795,10 @@ impl Program {
             .map(|(part, from_const, _)| (part, from_const, element)))
     }
 
+    pub fn const_array_pointer_element(&self, pointer: &crate::parse::Expr) -> Option<Ty> {
+        self.const_array_pointer(pointer).map(|(_, _, element)| element)
+    }
+
     /// Select an element from the initializer of a constant array or slice.
     pub(crate) fn const_index_part(
         &self, b: &crate::parse::Expr, i: &crate::parse::Expr, sp: crate::parse::Span, depth: u32,
@@ -8002,10 +8006,13 @@ impl Program {
                     };
                     if let crate::parse::Expr::Unary(op, pointer, span) = value
                         && op == "*"
-                        && self.const_array_pointer(pointer).is_some_and(|(_, _, element)| matches!(element, Ty::Struct(_)))
+                        && self.const_array_pointer_element(pointer).is_some_and(|element| matches!(element, Ty::Struct(_)))
                         && let Some(pointee) = self.const_array_pointee(pointer, *span, depth + 1)
                     {
-                        let (element, _, _) = pointee?;
+                        let (element, _, element_ty) = pointee?;
+                        if !self.implements(element_ty, "Copy") {
+                            return Err("cannot move out of a raw pointer (E0507)".into());
+                        }
                         env.push((name.clone(), 0, None, Some(element)));
                         continue;
                     }
@@ -9145,7 +9152,7 @@ impl Program {
         use crate::parse::Expr;
         match e {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
-            Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer(x).map(|(_, _, element)| element),
+            Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer_element(x),
             Expr::Struct(path, _, _) => {
                 let sid = self.struct_by_p(&PPath::of(path), None)?;
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
