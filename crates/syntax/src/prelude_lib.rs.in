@@ -7397,6 +7397,9 @@ impl<T> MaybeUninit<T> {
     pub unsafe fn assume_init_read(&self) -> T {
         unsafe { (&self.value as *const T).read() }
     }
+    pub unsafe fn assume_init_drop(&mut self) {
+        unsafe { self.as_mut_ptr().drop_in_place() }
+    }
     pub unsafe fn assume_init_mut(&mut self) -> &mut T {
         &mut self.value
     }
