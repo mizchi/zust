@@ -3998,17 +3998,20 @@ pub type Empty<T> = __IterEmpty<T>;
 pub fn __core_empty<T>() -> __IterEmpty<T> {
     __IterEmpty { _p: PhantomData }
 }
-pub struct __IterRepeatWith<F> {
+// (the item type is the struct's own argument, as on __IterFromFn: a closure whose result is known only from where
+// the iterator is collected (`repeat_with(|| Mutex::new(List::new())).take(n).collect()`) gets it from there)
+pub struct __IterRepeatWith<T, F> {
     f: F,
+    _p: PhantomData<T>,
 }
-impl<T, F: FnMut() -> T> Iterator for __IterRepeatWith<F> {
+impl<T, F: FnMut() -> T> Iterator for __IterRepeatWith<T, F> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         Some((self.f)())
     }
 }
-pub fn __core_repeat_with<T, F: FnMut() -> T>(f: F) -> __IterRepeatWith<F> {
-    __IterRepeatWith { f: f }
+pub fn __core_repeat_with<T, F: FnMut() -> T>(f: F) -> __IterRepeatWith<T, F> {
+    __IterRepeatWith { f: f, _p: PhantomData }
 }
 pub struct __IterSuccessors<T, F> {
     next: Option<T>,

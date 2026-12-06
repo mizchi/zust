@@ -2665,7 +2665,10 @@ impl Cx<'_> {
                 return Ok(r);
             }
         }
-        if let Some(r) = self.builtin_method(e)? {
+        self.cast_expected = (method == "cast" && gargs.is_empty()).then_some(expected).flatten();
+        let r = self.builtin_method(e);
+        self.cast_expected = None;
+        if let Some(r) = r? {
             self.rg_builtin(e, recv, r.1);
             return Ok(r);
         }
@@ -3069,13 +3072,35 @@ impl Cx<'_> {
             }
             _ => None,
         };
+        // (what the pin points at has a method of the name that takes the pin itself, `self: Pin<&mut Self>`: rustc's
+        // probe takes it at the receiver's by-value step, before a `&self` / `&mut self` method of the Pin wrapper
+        // (autoref), `me.inner.consume(amt)` of an `R: AsyncBufRead` beside AsyncBufReadExt's `consume(&mut self)`
+        // through `impl AsyncBufRead for Pin<P>`)
+        let pin_target_by_value = pin_base.is_some_and(|pin| {
+            let Ty::Struct(ps) = p0_ty else { return false };
+            let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return false };
+            let Ty::Struct(ts) = *inner else { return false };
+            self.placeholder_method(ts, &name).or_else(|| prog.self_method_at(ts, &name, None)).is_some_and(|id| {
+                matches!(prog.sigs[id as usize].params.first(), Some(&Ty::Struct(s)) if prog.base_of(s) == pin
+                    && matches!(prog.structs[s as usize].args.first(), Some(Ty::Ref(true, _) | Ty::Param(_))))
+            })
+        });
         // A method with `self: Pin<&mut Self>` needs the original pin of its Self. Merely finding a method
         // on the Pin wrapper does not make `Pin<&mut Pin<P>>` a candidate for `Pin<&mut Vec<u8>>`.
+        // (and a receiver that is no Pin takes no `self: Pin<&mut Self>` method: rustc's probe makes no pin of it, so
+        // `r.consume(2)` of an `R: AsyncBufRead + Unpin` is AsyncBufReadExt's `consume(&mut self)`, through autoref)
+        let user_code = self.user_code;
         let fits_pin = |id: u32| {
-            let Some(pin) = pin_base else { return true };
             let sig = &prog.sigs[id as usize];
+            let Some(pin) = pin_base else {
+                let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
+                    && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
+                let pin_recv = matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
+                return !(user_code && sig.has_self && !pin_recv && sig.params.first().is_some_and(|&t| pin_self(t)));
+            };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut vec![None; sig.generics.len()]),
+                Some(Ty::Ref(..)) => !pin_target_by_value,
                 _ => true,
             }
         };

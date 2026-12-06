@@ -9502,11 +9502,44 @@ impl Program {
             return Some(s);
         }
         let bs = self.structs[sid as usize].placeholder.as_ref()?;
-        let (b, decl) = bs.iter().find_map(|b| {
+        let short_of = |b: &str| {
             let tr = b.split('<').next().unwrap_or(b).trim();
-            let short = tr.rsplit("::").next().unwrap_or(tr);
-            self.assoc_bounds.get(&(short.to_string(), name.to_string())).map(|d| (b, d))
-        })?;
+            tr.rsplit("::").next().unwrap_or(tr).to_string()
+        };
+        // (or a supertrait's, as the supertrait is written: `L: Item` with `trait Item: Link` and `Link`'s `type
+        // Handle`, so that `L::Handle` is one type wherever it is written, tokio's `ShardedList<L: ShardedListItem>`
+        // popping a `LinkedList<L>`'s `Option<L::Handle>`. Not where a supertrait on the way names it in its
+        // arguments (`trait Case2: Three<B: Copy>`): what those say of it is not kept here)
+        let sup = || {
+            let mut seen: Vec<String> = bs.iter().map(|b| short_of(b)).collect();
+            let mut todo = seen.clone();
+            while let Some(t) = todo.pop() {
+                for sup in self.trait_supers.get(&t).into_iter().flatten() {
+                    let short = short_of(sup);
+                    if seen.contains(&short) {
+                        continue;
+                    }
+                    // (the supertrait as the trait writes it: trait_supers keeps the names alone)
+                    let written = [&self.trait_super_args, &self.trait_super_binds, &self.trait_lt_supers]
+                        .into_iter()
+                        .filter_map(|m| m.get(&t))
+                        .flat_map(|(_, ws)| ws.iter())
+                        .chain(std::iter::once(sup));
+                    for w in written.filter(|w| short_of(w) == short) {
+                        if w.contains('<') && w.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == name) {
+                            return None;
+                        }
+                    }
+                    if let Some(d) = self.assoc_bounds.get(&(short.clone(), name.to_string())) {
+                        return Some((sup, d));
+                    }
+                    seen.push(short.clone());
+                    todo.push(short);
+                }
+            }
+            None
+        };
+        let (b, decl) = bs.iter().find_map(|b| self.assoc_bounds.get(&(short_of(b), name.to_string())).map(|d| (b, d))).or_else(sup)?;
         // (a binding of it in the bound: its type is the bound's, not a placeholder)
         if b.split(|c: char| c == '<' || c == ',').any(|a| a.split('=').next().is_some_and(|x| x.trim() == name) && a.contains('=')) {
             return None;
