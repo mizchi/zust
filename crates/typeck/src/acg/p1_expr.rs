@@ -1582,7 +1582,12 @@ impl Cx<'_> {
                 non_const = Some((s, did));
             }
             let (r, rt) = self.call_fn_vals(did, &[(cur, Ty::Ref(m, intern(Ty::Struct(s))))], SP)?;
-            let (Some(r), Ty::Ref(_, inner)) = (r, rt) else { return Ok(None) };
+            // A wrapper may dereference to a reference itself (e.g. ScopeGuard<&mut [u8]>).
+            let (r, rt) = self.deref_refs(r, rt, Ty::Ref(m, intern(want)));
+            let (Some(r), Ty::Ref(rm, inner)) = (r, rt) else { return Ok(None) };
+            if m && !rm {
+                return Ok(None);
+            }
             let matched = if *inner == want {
                 Some(r)
             } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
