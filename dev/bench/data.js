@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796587983223,
+  "lastUpdate": 1796587993294,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -308803,6 +308803,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/394483b265042ba6b08c211451e1b6a83dcd7ee7"
         },
         "date": 1796587424665,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2166,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7bd8722f089b7f8f3ea03a53b301f93d6819b80d",
+          "message": "Support checked string splits and UTF-16 character widths (#1173)",
+          "timestamp": "2026-12-07T04:59:19+09:00",
+          "tree_id": "bec2aabb0b4a88a98ba9824a69c96a5c10586359",
+          "url": "https://github.com/mizchi/zust/commit/7bd8722f089b7f8f3ea03a53b301f93d6819b80d"
+        },
+        "date": 1796587987752,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
