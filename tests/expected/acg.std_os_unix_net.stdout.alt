@@ -1,0 +1,27 @@
+127.0.0.1:80
+"ping"
+unnamed unnamed
+(unnamed)
+true
+true
+None None
+Some(2s)
+InvalidInput
+true
+true
+"more"
+true
+4
+true
+true
+true
+true unnamed
+InvalidInput paths must not contain interior null bytes
+InvalidInput path must be shorter than SUN_LEN
+true
+abstract None
+true true
+None
+InvalidInput abstract socket name must be shorter than SUN_LEN
+true
+bound Unix sockets unavailable: EPERM

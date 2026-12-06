@@ -3,6 +3,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -27,7 +28,6 @@ fn kind(a: &std::os::unix::net::SocketAddr) -> &'static str {
 fn main() {
     let dir = std::env::temp_dir().join(format!("zust_ux_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("s.sock");
     println!("{}", other::v4());
 
     // (a stream pair)
@@ -56,8 +56,62 @@ fn main() {
     println!("{:?}", rest);
     println!("{}", a.as_fd().as_raw_fd() == a.as_raw_fd());
 
+    datagram_pair();
+    bound_sockets(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn datagram_pair() {
+    let (p1, p2) = UnixDatagram::pair().unwrap();
+    let mut big = [0u8; 16];
+    p1.send(b"pair").unwrap();
+    println!("{}", p2.recv(&mut big).unwrap());
+    println!("{}", format!("{:?}", p1).starts_with("UnixDatagram { fd: "));
+    p2.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    println!("{:?}", matches!(p2.recv(&mut big).unwrap_err().kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+    p1.shutdown(Shutdown::Both).unwrap();
+    println!("{:?}", p1.take_error().unwrap().is_none());
+    let pc = p1.try_clone().unwrap();
+    let raw = pc.as_raw_fd();
+    let owned: OwnedFd = pc.into();
+    let again = UnixDatagram::from(owned);
+    let raw2 = again.into_raw_fd();
+    let again = unsafe { UnixDatagram::from_raw_fd(raw2) };
+    println!("{} {}", raw == raw2, kind(&again.local_addr().unwrap()));
+}
+
+fn bound_sockets(dir: &Path) {
+    let path = dir.join("s.sock");
+
+    // Address construction and formatting do not require a socket.
+    let addr = SocketAddr::from_pathname(&path).unwrap();
+    let e = SocketAddr::from_pathname("a\0b").unwrap_err();
+    println!("{:?} {}", e.kind(), e);
+    let long = "x".repeat(108);
+    let e = SocketAddr::from_pathname(&long).unwrap_err();
+    println!("{:?} {}", e.kind(), e);
+    println!("{}", SocketAddr::from_pathname("x".repeat(107)).is_ok());
+    let abs = SocketAddr::from_abstract_name(format!("zust-ux-{}\t\"q\"\x01", std::process::id())).unwrap();
+    println!("{} {:?}", kind(&abs), abs.as_pathname());
+    let shown = format!("{:?}", abs);
+    println!("{} {}", shown.starts_with("\"zust-ux-"), shown.ends_with("\\t\\\"q\\\"\\x01\" (abstract)"));
+    println!("{:?}", addr.as_abstract_name());
+    let e = SocketAddr::from_abstract_name([b'n'; 108]).unwrap_err();
+    println!("{:?} {}", e.kind(), e);
+    let copy = abs.clone();
+    println!("{}", copy.as_abstract_name() == abs.as_abstract_name());
+
     // (a listener on a path)
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        // Linux sandboxes can deny socket(AF_UNIX) with EPERM while allowing socketpair.
+        // The comparison harness expects both binaries to print the same marker if this happens.
+        Err(e) if e.raw_os_error() == Some(1) => {
+            println!("bound Unix sockets unavailable: EPERM");
+            return;
+        }
+        Err(e) => panic!("UnixListener::bind failed: {e}"),
+    };
     let la = listener.local_addr().unwrap();
     println!("{} {}", kind(&la), la.as_pathname().unwrap() == path.as_path());
     println!("{}", format!("{:?}", la).ends_with("s.sock\" (pathname)"));
@@ -88,7 +142,6 @@ fn main() {
     let mut reply = String::new();
     c.read_to_string(&mut reply).unwrap();
     println!("{:?}", reply);
-    let addr = SocketAddr::from_pathname(&path).unwrap();
     let c2 = UnixStream::connect_addr(&addr).unwrap();
     (&c2).write_all(&[7]).unwrap();
     let c3 = UnixStream::connect(path.to_str().unwrap()).unwrap();
@@ -105,20 +158,7 @@ fn main() {
     let e = UnixStream::connect(&path).unwrap_err();
     println!("{:?}", e.kind());
 
-    // (addresses)
-    let e = SocketAddr::from_pathname("a\0b").unwrap_err();
-    println!("{:?} {}", e.kind(), e);
-    let long = "x".repeat(108);
-    let e = SocketAddr::from_pathname(&long).unwrap_err();
-    println!("{:?} {}", e.kind(), e);
-    println!("{}", SocketAddr::from_pathname("x".repeat(107)).is_ok());
-    let abs = SocketAddr::from_abstract_name(format!("zust-ux-{}\t\"q\"\x01", std::process::id())).unwrap();
-    println!("{} {:?}", kind(&abs), abs.as_pathname());
-    let shown = format!("{:?}", abs);
-    println!("{} {}", shown.starts_with("\"zust-ux-"), shown.ends_with("\\t\\\"q\\\"\\x01\" (abstract)"));
-    println!("{:?}", addr.as_abstract_name());
-    let e = SocketAddr::from_abstract_name([b'n'; 108]).unwrap_err();
-    println!("{:?} {}", e.kind(), e);
+    // (a listener on an abstract address)
     let al = UnixListener::bind_addr(&abs).unwrap();
     let back = al.local_addr().unwrap();
     println!("{} {}", kind(&back), back.as_abstract_name() == abs.as_abstract_name());
@@ -128,8 +168,6 @@ fn main() {
     let mut three = [0u8; 3];
     as_.read_exact(&mut three).unwrap();
     println!("{:?}", std::str::from_utf8(&three).unwrap());
-    let copy = abs.clone();
-    println!("{}", copy.as_abstract_name() == abs.as_abstract_name());
 
     // (datagrams)
     let dpath = dir.join("d.sock");
@@ -147,26 +185,9 @@ fn main() {
     println!("{}", d2.send_to_addr(b"three", &daddr).unwrap());
     let (n, _) = d1.recv_from(&mut big).unwrap();
     println!("{}", n);
-    let (p1, p2) = UnixDatagram::pair().unwrap();
-    p1.send(b"pair").unwrap();
-    println!("{}", p2.recv(&mut big).unwrap());
-    println!("{}", format!("{:?}", p1).starts_with("UnixDatagram { fd: "));
-    p2.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-    println!("{:?}", matches!(p2.recv(&mut big).unwrap_err().kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
-    p1.shutdown(Shutdown::Both).unwrap();
-    println!("{:?}", p1.take_error().unwrap().is_none());
-    let pc = p1.try_clone().unwrap();
-    let raw = pc.as_raw_fd();
-    let owned: OwnedFd = pc.into();
-    let again = UnixDatagram::from(owned);
-    let raw2 = again.into_raw_fd();
-    let again = unsafe { UnixDatagram::from_raw_fd(raw2) };
-    println!("{} {}", raw == raw2, kind(&again.local_addr().unwrap()));
     let e = UnixDatagram::bind(&dpath).unwrap_err();
     println!("{:?}", e.kind());
     let owned: OwnedFd = c3.into();
     let c3 = UnixStream::from(owned);
     println!("{}", kind(&c3.local_addr().unwrap()));
-    drop(d1);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
