@@ -2,6 +2,29 @@
 use zustc::{Options, Session};
 
 #[test]
+fn well_formed_types_use_blanket_impls_for_parameters() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+trait Parent {}
+trait Child: Parent {}
+impl<T: Parent> Child for T {}
+struct NeedsChild<T: Child + ?Sized>(*const T);
+struct Holds<T: Parent> { field: NeedsChild<T> }
+fn takes<T: Parent>(_: NeedsChild<T>) {}
+fn main() {}
+"#;
+    assert!(check(source).is_empty());
+    for invalid in [
+        source.replace("struct Holds<T: Parent>", "struct Holds<T>"),
+        source.replace("struct Holds<T: Parent>", "struct Holds<T: Parent + ?Sized>"),
+        source.replace("impl<T: Parent> Child for T {}", "impl<T: Parent + 'static> Child for T {}"),
+    ] {
+        let errors = check(&invalid);
+        assert!(errors.iter().any(|error| error.msg.contains("T: Child") && error.msg.contains("E0277")), "{errors:?}");
+    }
+}
+
+#[test]
 fn numeric_tuple_patterns_respect_field_visibility() {
     let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let src = r#"
