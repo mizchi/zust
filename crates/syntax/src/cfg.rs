@@ -31,6 +31,8 @@ pub struct CfgSet {
     pub crate_name: Option<String>,
     /// Built-in macros made public by dependencies.
     pub builtin_reexports: Vec<(Vec<String>, crate::macros::ReexportedBuiltinMacro)>,
+    /// Exported declarative macros reached under alternate names in dependencies.
+    pub macro_reexports: Vec<crate::macros::DependencyMacroReexports>,
     /// Combined source line ranges and their original starting lines.
     pub source_lines: Vec<(u32, u32)>,
 }
