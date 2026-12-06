@@ -2200,6 +2200,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("into_vec") {
         need.extend(["__exr_box_slice_into_vec", "Vec"]);
     }
+    if need.contains("into_boxed_bytes") {
+        need.insert("__exr_boxstr_into_boxed_bytes");
+    }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && box_from_path(sc.src) {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);

@@ -4573,6 +4573,9 @@ impl Inf<'_> {
                 }
             }
         }
+        if n == "into_boxed_bytes" && args.is_empty() && self.box_str_of(r).is_some() {
+            return self.known(Ty::Box(intern(Ty::Slice(intern(Ty::U8)))));
+        }
         // (std's `AsRef<T>` / `AsMut<T>` of a `Box<T>`: the str in the box)
         if args.is_empty() && matches!(n, "as_ref" | "as_mut") && self.box_str_of(r).is_some() {
             return self.known(Ty::Ref(n == "as_mut", intern(Ty::Str)));

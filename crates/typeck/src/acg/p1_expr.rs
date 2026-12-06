@@ -7302,7 +7302,7 @@ impl Cx<'_> {
                             return self.expr(e, expected);
                         }
                     }
-                    if m.name == "into_string" && cargs.len() == 1 && matches!(receiver, Some(Ty::Box(Ty::Str)))
+                    if matches!(m.name.as_str(), "into_string" | "into_boxed_bytes") && cargs.len() == 1 && matches!(receiver, Some(Ty::Box(Ty::Str)))
                         && self.callee(func).is_none()
                     {
                         let e = self.keep_expr(Expr::MethodCall(Box::new(first.clone()), m.name.clone(), vec![], vec![], crate::parse::Span { start: p.pos, at: p.pos }));
