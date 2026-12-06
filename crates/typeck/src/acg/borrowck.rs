@@ -5275,7 +5275,7 @@ impl Cx<'_> {
 
     /// What a value that cannot hold a closure holds of s: nothing of a confined loan, or what the captured local
     /// holds of one in confined_as (Bk::confined)
-    fn bk_unconfined(&self, s: Src) -> Option<Src> {
+    pub(crate) fn bk_unconfined(&self, s: Src) -> Option<Src> {
         match s {
             Src::Loan(ln) if self.bk.confined.contains_key(&ln) => self.bk.confined_as.get(&ln).map(|&l| Src::Local(l)),
             _ => Some(s),
