@@ -2951,6 +2951,16 @@ struct MacroAliases<'a> {
     root: usize,
     modules: Vec<(usize, usize)>,
     standard_named_modules: Vec<(&'a str, usize, usize, usize)>,
+    module_paths: HashMap<(usize, &'a str), usize>,
+    module_exports: HashMap<usize, HashMap<String, &'a str>>,
+    module_imports: HashMap<String, Vec<ModuleImport>>,
+}
+
+struct ModuleImport {
+    start: usize,
+    end: usize,
+    owner: usize,
+    target: usize,
 }
 
 struct MacroImport<'a> {
@@ -3114,6 +3124,7 @@ impl<'a> MacroAliases<'a> {
         }
         if let MacroSources::Exported(exported) = sources {
             aliases.resolve_exported(exported, &exported_imports, &module_paths, &module_parents);
+            aliases.module_paths = module_paths;
         }
         aliases
     }
@@ -3126,7 +3137,7 @@ impl<'a> MacroAliases<'a> {
         // Each pass resolves imports against the previous pass's module exports.
         // Named imports shadow a glob, and different glob targets are ambiguous.
         let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
-        for _ in 0..=imports.len() {
+        for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut bindings = Vec::new();
             for import in imports {
@@ -3156,6 +3167,11 @@ impl<'a> MacroAliases<'a> {
                 let Some(from) = path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied()) else {
                     continue;
                 };
+                if pass == 0 && !glob && let Some(&target) = modules.get(&(from, name)) {
+                    self.module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
+                        start: import.start, end: import.end, owner: import.module, target,
+                    });
+                }
                 let mut add = |alias: &str, target| {
                     bindings.push((alias.to_string(), target, import, glob));
                     if import.public && import.module == import.start {
@@ -3182,6 +3198,7 @@ impl<'a> MacroAliases<'a> {
                 (m, es.into_iter().filter_map(|(alias, (t, _))| t.map(|t| (alias, t))).collect())
             }).collect();
             if next == prior {
+                self.module_exports = prior;
                 for (alias, target, import, glob) in &bindings {
                     if bindings.iter().any(|(n, t, item, g)| n == alias && item.start == import.start
                         && (*glob && !g || glob == g && t != target))
@@ -3197,6 +3214,45 @@ impl<'a> MacroAliases<'a> {
             }
             prior = next;
         }
+    }
+
+    fn exported_module_call(&self, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
+        if self.module_exports.is_empty() { return None; }
+        let colons = |index| index >= 2 && token(index - 2) == ":" && token(index - 1) == ":";
+        if !colons(call) { return None; }
+        let mut start = call;
+        while start >= 3 && colons(start) && path_seg(token(start - 3).as_bytes()) {
+            start -= 3;
+        }
+        let mut parts = (start..call).step_by(3).map(&token).peekable();
+        let mut scopes = self.modules.iter().rev().filter(|&&(start, end)| start <= call && call < end);
+        let current = scopes.next().map_or(self.root, |&(start, _)| start);
+        let mut owner = current;
+        match parts.peek().copied()? {
+            "crate" => {
+                owner = self.root;
+                parts.next();
+            }
+            "self" => { parts.next(); }
+            "super" => {
+                while parts.peek() == Some(&"super") {
+                    if owner == self.root { return None; }
+                    owner = scopes.next().map_or(self.root, |&(start, _)| start);
+                    parts.next();
+                }
+            }
+            name => {
+                if let Some(import) = self.module_imports.get(name).into_iter().flatten()
+                    .filter(|entry| entry.owner == current && entry.start <= call && call < entry.end)
+                    .max_by_key(|entry| entry.start)
+                {
+                    owner = import.target;
+                    parts.next();
+                }
+            }
+        }
+        let module = parts.try_fold(owner, |owner, part| self.module_paths.get(&(owner, part)).copied())?;
+        self.module_exports.get(&module)?.get(token(call)).copied()
     }
 
     fn binding(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&MacroImport<'a>> {
@@ -3535,7 +3591,8 @@ fn expand_joined(
             let name = text.get(ident_start..ident_end).unwrap_or("");
             let bare_stringify = name == "stringify" && !colons(i);
             let key = if bare_stringify { origins.stringify_name(ident_start) } else { name };
-            let mut rules = macros.get(key).or_else(|| {
+            let module_target = aliases.exported_module_call(i, tk_str);
+            let mut rules = module_target.and_then(|target| macros.get(target)).or_else(|| macros.get(key)).or_else(|| {
                 if aliases.names.is_empty() {
                     return None;
                 }
@@ -3605,7 +3662,7 @@ fn expand_joined(
             }
             // (a path from `core` / `std` / `alloc` names their macro, not a `macro_rules!` of that name: embassy's
             // `macro_rules! assert { .. => { ::core::assert!($($x)*); } }`, which would call itself without end)
-            if rules.is_some() && i >= 3 && sym(i - 1, b':') && std_path(b, &toks, i) {
+            if rules.is_some() && module_target.is_none() && i >= 3 && sym(i - 1, b':') && std_path(b, &toks, i) {
                 rules = None;
             }
             // (a proc macro's function-like call: `name!(..)`, `path::name!(..)`, a name no `macro_rules!` has. A path
@@ -5140,6 +5197,38 @@ mod env_tests {
         assert_eq!(out.lines().count(), src.lines().count());
         assert!(out.lines().nth(2).unwrap().contains("assert_eq!(1, 1)"), "{out}");
         assert!(out.lines().nth(3).unwrap().contains("next()"), "{out}");
+    }
+
+    #[test]
+    fn exported_macros_are_available_through_imported_modules() {
+        let src = r#"
+            #[macro_export]
+            macro_rules! left_report { ($name:ident) => { const $name: u8 = 1; }; }
+            #[macro_export]
+            macro_rules! right_report { ($name:ident) => { const $name: u8 = 2; }; }
+
+            mod left { pub use crate::left_report as report; }
+            mod right { pub use crate::right_report as report; }
+
+            self::left::report!(ROOT);
+            mod caller {
+                use crate::left as logs;
+                logs::report!(OUTSIDE);
+                super::right::report!(PARENT);
+                crate::left::report!(ABSOLUTE);
+                fn nested() {
+                    use crate::right as logs;
+                    logs::report!(INSIDE);
+                }
+            }
+        "#;
+        for (source, wrapper) in [(src.to_string(), None), (format!("pub mod lib {{ {src} }}{DEP_MACROS_MARKER}"), Some("lib"))] {
+            let expanded = expand_with_crate_root(&source, None, &[], wrapper).unwrap().unwrap();
+            let compact = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+            for (name, value) in [("ROOT", 1), ("OUTSIDE", 1), ("PARENT", 2), ("ABSOLUTE", 1), ("INSIDE", 2)] {
+                assert!(compact.contains(&format!("const {name} : u8 = {value}")), "{expanded}");
+            }
+        }
     }
 
     #[test]
