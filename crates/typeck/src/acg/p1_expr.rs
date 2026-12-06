@@ -6847,6 +6847,21 @@ impl Cx<'_> {
 
     fn call_in(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Call(function, args) = c
+            && let Expr::Path(Some(owner), path) = strip_paren(function)
+            && let [root, module, conversion, method] = path.segs.as_slice()
+            && matches!(root.name.as_str(), "core" | "std") && root.args.is_empty()
+            && module.name == "convert" && module.args.is_empty()
+            && matches!((conversion.name.as_str(), method.name.as_str()), ("From", "from") | ("TryFrom", "try_from"))
+            && !self.prog.user_traits.contains(&conversion.name)
+        {
+            let mut path = path.clone();
+            path.global = false;
+            path.segs.drain(..2);
+            let call = Expr::Call(Box::new(Expr::Path(Some(owner.clone()), path)), args.clone());
+            let call = self.keep_expr(call);
+            return self.expr(call, expected);
+        }
+        if let Expr::Call(function, args) = c
             && let function @ Expr::If(..) = strip_paren(function)
             && let Some(result) = self.conditional_variant_call(function, args, expected)
         {
