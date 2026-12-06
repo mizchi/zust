@@ -16883,7 +16883,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let ii = p.item_of[id].unwrap_or(0) as usize;
         let item = a.items.get(ii);
         let body = item.and_then(|it| a.src.get(it.start..it.end)).unwrap_or("");
-        let calls_method = |name: &str, free_turbofish: bool| {
+        let calls_spaced_method = |name: &str| {
             item.is_some_and(|it| it.idents.iter().any(|&(start, end)| {
                 let (start, end) = (start as usize, end as usize);
                 if a.src.get(start..end) != Some(name) {
@@ -16892,8 +16892,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let before = a.src[it.start..start].trim_end();
                 let after = a.src[end..it.end].trim_start();
                 let qualified = before.ends_with("::") || before.ends_with('.') && !before.ends_with("..");
-                let turbofish = after.strip_prefix("::").is_some_and(|s| s.trim_start().starts_with('<'));
-                qualified && after.starts_with('(') || (qualified || free_turbofish) && turbofish
+                qualified && after.starts_with('(')
             }))
         };
         // (a signature that names a lifetime or `'static` (`-> Box<dyn X + 'static>`): what its body does with the
@@ -16949,7 +16948,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     _ => (&[], false),
                 };
                 if !ms.is_empty() {
-                    let called = ms.iter().any(|m| calls_method(m, true));
+                    let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
                     return called || compares;
                 }
@@ -16961,9 +16960,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             // as a `Box<dyn X + 'static>`, regions/regions-close-associated-type-into-object.rs))
             decls.is_none_or(|ds| {
                 ds.iter().any(|&d| {
-                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| calls_method(m, false));
-                    let self_assoc = names_regions && matches!(p.sigs[d as usize].ret, Ty::Assoc(x) if matches!(x.base, Ty::Param(_)));
-                    called && !self_assoc && !p.sigs[d as usize].regions.as_deref().is_some_and(|r| !r.lts.is_empty())
+                    let method = &p.sigs[d as usize];
+                    // A shared borrow of a different trait parameter needs the bound's concrete argument.
+                    // Its spaced call has the same limitation when checking with placeholders.
+                    let borrows_argument = b.contains('<') && matches!((method.params.first(), method.ret),
+                        (Some(Ty::Ref(false, Ty::Param(receiver))), Ty::Ref(false, Ty::Param(result))) if receiver != result);
+                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| {
+                        body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || borrows_argument && calls_spaced_method(m)
+                    });
+                    let self_assoc = names_regions && matches!(method.ret, Ty::Assoc(x) if matches!(x.base, Ty::Param(_)));
+                    called && !self_assoc && !method.regions.as_deref().is_some_and(|r| !r.lts.is_empty())
                 })
             })
         });
