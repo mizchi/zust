@@ -11112,6 +11112,11 @@ impl Program {
             return true;
         }
         let Some((kn, kb)) = sig.generics.get(k as usize) else { return true };
+        // (only the fn's own parameters: one of the impl's or the trait's is part of the self type, which may keep the
+        // value (`v.push(&x)` of `Vec<T>`, `f.call(&x)` of `F: FnLike<&'a isize, R>`))
+        if !self.fn_sized_gens.get(&id).is_some_and(|own| own.contains(&(k as usize))) {
+            return true;
+        }
         // (a bound that names a lifetime, with a `&mut` parameter (`&mut self` of `P<'a>`) the value may be stored in:
         // `fn put<S: Into<&'a u8>>(&mut self, s: S)`)
         if kb.iter().any(|b| b.contains('\'')) && sig.params.iter().any(|t| matches!(t, Ty::Ref(true, _))) {
