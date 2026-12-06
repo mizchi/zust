@@ -7505,7 +7505,7 @@ impl Cx<'_> {
             return Ok(r);
         }
         let Some((mut id, _)) = self.callee(func) else {
-            // A blanket impl can provide the default associated function of a supertrait bound.
+            // Resolve an associated function provided by the applicable blanket impl.
             if !self.prog.blanket_bounds.is_empty()
                 && let Expr::Path(None, p) = &**func
                 && !p.global
@@ -7521,7 +7521,7 @@ impl Cx<'_> {
                         && scope.is_none_or(|scope| scope.contains(trait_name))
                         && self.prog.traits.get(*trait_name).is_some_and(|methods| methods.iter().any(|&id| {
                             let sig = &self.prog.sigs[id as usize];
-                            sig.has_body && !sig.has_self && sig.params.len() == cargs.len()
+                            !sig.has_self && sig.params.len() == cargs.len()
                                 && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
                         }))
                         && self.prog.implements(ty, trait_name)
