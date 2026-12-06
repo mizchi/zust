@@ -1,3 +1,5 @@
+type ChannelIndex = u64;
+
 trait SignedPower {
     fn checked_next_power_of_two(self) -> u8;
 }
@@ -14,5 +16,7 @@ fn main() {
     let a: Option<usize> = Some(5);
     println!("{:?}", a.and_then(usize::checked_next_power_of_two));
     println!("{:?}", Some(3u8).and_then(u8::checked_next_power_of_two).unwrap_or(0) + 1);
+    println!("{:?} {:?}", Some(5u64).and_then(ChannelIndex::checked_next_power_of_two),
+        Some(u64::MAX).and_then(ChannelIndex::checked_next_power_of_two));
     println!("{} {}", 3i32.checked_next_power_of_two(), i32::checked_next_power_of_two(3));
 }
