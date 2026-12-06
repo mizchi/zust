@@ -3340,7 +3340,7 @@ impl Program {
                 // (`Self::X` of the impl's own X: see own_assocs)
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
-                let own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
+                let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(_)) => own_assocs
                         .get(&(h as usize))
                         .into_iter()
@@ -3353,6 +3353,33 @@ impl Program {
                         .collect(),
                     _ => vec![],
                 };
+                // A bound on Self can supply an inherited associated type,
+                // such as where Self: CallOnce<A> in an impl of CallMut<A>.
+                if let Some(st) = ss.self_ty.as_ref() {
+                    let mut from_bounds = FxMap::<String, Option<TySyn>>::default();
+                    for (_, _, bounds) in ss.preds.iter().filter(|(subject, tr, _)| subject == st && tr.is_empty()) {
+                        for bound in bounds {
+                            let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                            for (owner, name) in p.assoc_bounds.keys().filter(|(tr_name, _)| tr_name == &tr) {
+                                if own.iter().any(|(n, _, _)| n == name) {
+                                    continue;
+                                }
+                                let projected = if args.is_empty() {
+                                    TySyn::Assoc(Box::new(st.clone()), format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC))
+                                } else {
+                                    let parts = std::iter::once(st.clone()).chain(args.iter().cloned()).collect();
+                                    TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX))
+                                };
+                                from_bounds.entry(name.clone()).and_modify(|v| {
+                                    if v.as_ref() != Some(&projected) {
+                                        *v = None;
+                                    }
+                                }).or_insert(Some(projected));
+                            }
+                        }
+                    }
+                    own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
+                }
                 let ss_own;
                 let ss = if own.is_empty() {
                     ss
