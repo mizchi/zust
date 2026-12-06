@@ -2021,7 +2021,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     for (m, tys) in [
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
         ("hash_map", &["HashMap"][..]),
-        ("hash_set", &["HashSet", "SetIntoIter", "HashMap"][..]),
+        ("hash_set", &["HashSet", "HmSetIter", "SetIntoIter", "HashMap"][..]),
     ] {
         if sc.has(m) {
             need.extend(tys.iter().copied());

@@ -19246,6 +19246,12 @@ pub struct HmIter<K, V> {
     i: usize,
 }
 
+impl<K, V> HmIter<K, V> {
+    pub fn clone(&self) -> Self {
+        HmIter { st: self.st, ks: self.ks, vs: self.vs, cap: self.cap, i: self.i }
+    }
+}
+
 impl<K, V> Iterator for HmIter<K, V> {
     type Item = (&K, &V);
     fn next(&mut self) -> Option<(&K, &V)> {
@@ -19286,6 +19292,12 @@ pub struct HmKeys<K, V> {
     it: HmIter<K, V>,
 }
 
+impl<K, V> HmKeys<K, V> {
+    pub fn clone(&self) -> Self {
+        HmKeys { it: self.it.clone() }
+    }
+}
+
 impl<K, V> Iterator for HmKeys<K, V> {
     type Item = &K;
     fn next(&mut self) -> Option<&K> {
@@ -19298,6 +19310,12 @@ impl<K, V> Iterator for HmKeys<K, V> {
 
 pub struct HmValues<K, V> {
     it: HmIter<K, V>,
+}
+
+impl<K, V> HmValues<K, V> {
+    pub fn clone(&self) -> Self {
+        HmValues { it: self.it.clone() }
+    }
 }
 
 impl<K, V> Iterator for HmValues<K, V> {
@@ -19382,6 +19400,25 @@ impl<K, V> __FromIter for HashMap<K, V> {
 
 // --- HashSet<T> (HashMap<T, ()> の上に) ---
 
+pub struct HmSetIter<T> {
+    keys: HmKeys<T, ()>,
+}
+
+impl<T> HmSetIter<T> {
+    pub fn clone(&self) -> Self {
+        HmSetIter { keys: self.keys.clone() }
+    }
+}
+
+impl<T> Iterator for HmSetIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        self.keys.next()
+    }
+}
+
+impl<T> FusedIterator for HmSetIter<T> {}
+
 pub struct HashSet<T> {
     m: HashMap<T, ()>,
 }
@@ -19436,8 +19473,8 @@ impl<T> HashSet<T> {
     pub fn clear(&mut self) {
         self.m.clear();
     }
-    pub fn iter(&self) -> HmKeys<T, ()> {
-        self.m.keys()
+    pub fn iter(&self) -> HmSetIter<T> {
+        HmSetIter { keys: self.m.keys() }
     }
     pub fn into_iter(self) -> SetIntoIter<T> {
         SetIntoIter { it: self.m.into_iter() }
