@@ -67,3 +67,12 @@ forge の最適化パス (インライン展開、SROA、ロード転送付き�
   (`Function::is_effectively_cold`。`BlockLoweringOrder` が使う)。acg が cold にするブロック (acg の
   `set_cold_block` は空の関数) もすべて trap で終わる。明示的に印を付けても、`examples/` と `tests/acg/` の
   `-O` のバイナリ (約 830 本) は 1 バイトも変わらなかったので、変更は取りやめた。
+
+## B と F
+
+- **B、取り入れない。** 試作で測った: キャッシュのファイル全体を LZ4 にすると、gen5000 のキャッシュは 6.8 倍に縮むが、
+  実際のコードでは 1.8 倍で、編集後のビルドの命令数が 5.5% 増える (毎回の圧縮と展開)。エントリごとなら 1.15–1.28 倍。
+  名前の表なら実際のコードで 15–20% 縮む。[mizchi/zust#1064](https://github.com/mizchi/zust/issues/1064) に記録し、
+  not planned で閉じた。
+- **F、設計した。** [設計メモ](2026-12-06-02-shared-store-design.md)を参照: 出力が今なにに依存しているか、kache、
+  zago の前に kache を置いた結果、決める問い。

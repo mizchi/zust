@@ -72,6 +72,14 @@
     "docs_reports_2026-12-06-01-forge-survey.ja": {
       "path": "docs/ja/reports/2026-12-06-01-forge-survey.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-06-02-shared-store-design.en": {
+      "path": "docs/reports/2026-12-06-02-shared-store-design.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-06-02-shared-store-design.ja": {
+      "path": "docs/ja/reports/2026-12-06-02-shared-store-design.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -172,6 +180,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-06-01-forge-survey.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-06-02-shared-store-design",
+      "topic": "The Japanese file docs/ja/reports/2026-12-06-02-shared-store-design.md is a faithful translation of docs/reports/2026-12-06-02-shared-store-design.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-06-02-shared-store-design.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-06-02-shared-store-design.ja"
       }
     }
   ]

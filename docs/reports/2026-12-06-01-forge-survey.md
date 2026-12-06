@@ -67,3 +67,12 @@ would be designed together before any work. C, D and G later.
   (`Function::is_effectively_cold`, used by `BlockLoweringOrder`), and every block acg marks cold (its
   `set_cold_block` is a stub) ends in a trap. Marking them explicitly changed no byte of the `-O` binaries of
   `examples/` and `tests/acg/` (about 830 programs), so the change was dropped.
+
+## B and F
+
+- **B, not taken.** Measured with a prototype: LZ4 of the whole cache file compresses gen5000's cache 6.8x but real
+  code only 1.8x, and costs 5.5% more instructions in an edit build (compressing and decompressing every build). Per
+  entry it compresses 1.15–1.28x. A table of names would save 15–20% on real code; recorded in
+  [mizchi/zust#1064](https://github.com/mizchi/zust/issues/1064) and closed as not planned.
+- **F, designed.** See [the design notes](2026-12-06-02-shared-store-design.md): what the outputs depend on today,
+  kache, the result of putting kache in front of zago, and the questions to decide.
