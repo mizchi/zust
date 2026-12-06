@@ -13,6 +13,6 @@ LSP session	10.0865	1	61c00e5b
 traits check	1170.509	0.5	f8029a95
 traits edit	301.34	0.5	5d0b4e65
 crates no-op	10.048	2	1a41e0b9
-crates edit	312.102	0.5	9ddcd025
-patterns check	765.968	0.5	f95fd938
+crates edit	319.343	0.5	81d5de57
+patterns check	774.17	0.5	81d5de57
 patterns edit	257.295	0.5	8340982c
