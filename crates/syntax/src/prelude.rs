@@ -2076,8 +2076,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("iter");
         need.insert("iter_mut");
     }
-    if need.contains("zip") && sc.any_pre("iter_zip", &["iter", "zip"], &|source| has_module_function(source, b"iter", b"zip")) {
-        need.extend(["__core_zip", "IntoIterator", "Iterator", "next"]);
+    // A macro-expanded impl can use zip before its name enters the item index.
+    if sc.has("iter::zip") || sc.has_text("iter :: zip")
+        || need.contains("zip") && sc.any_pre("iter_zip", &["iter", "zip"], &|source| has_module_function(source, b"iter", b"zip"))
+    {
+        // Core helpers are indexed by the name without `__core_`.
+        need.extend(["zip", "core", "IntoIterator", "Iterator", "next"]);
     }
     // (`arr.into_iter()` on an array variable is `arr.iter().copied()`, which codegen writes without the name)
     if need.contains("into_iter") {
