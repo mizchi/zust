@@ -1134,10 +1134,9 @@ pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
     ok && seen
 }
 
-/// Whether closure c's body uses its capture n only as a value it reads (`i + end`, `&s[i..end]`, `f(end)`): never
-/// borrowed (`&n`, a method's receiver, a field's or an index's base, a match's scrutinee, a `let`'s value), nor in a
-/// macro or a closure in it. A capture of a type that holds no reference, so used, is not what the closure's result
-/// borrows (Bk::confined). The capture is the place n.fs (edition 2021's disjoint fields, `self.s`); fs empty: n
+/// Whether closure c's body reads its capture n by value. Formatting consumed by
+/// a print macro also creates no borrow that the closure's result can hold.
+/// The capture is the place n.fs (edition 2021's disjoint fields, `self.s`).
 pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
@@ -1227,9 +1226,16 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, 
         Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
         Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n, fs) => *ok = false,
-        Expr::Macro(_, g, _) => {
-            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
-                *ok = false;
+        Expr::Macro(path, args, pos) => {
+            if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                if let Some(arguments) = print_value_arguments(path, args, pos.at) {
+                    *seen = true;
+                    for argument in &arguments {
+                        value_walk(argument, n, fs, ok, seen, d + 1);
+                    }
+                } else {
+                    *ok = false;
+                }
             }
         }
         Expr::Closure(..) => {
@@ -1242,6 +1248,29 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, 
         x if is_path(x, n, fs) => *seen = true,
         _ => each_child(e, &mut |c| value_walk(c, n, fs, ok, seen, d + 1)),
     }
+}
+
+/// Expand the temporary formatting arguments consumed by a standard print macro.
+fn print_value_arguments(path: &Path, args: &MacroArguments, pos: Pos) -> Option<Vec<Expr>> {
+    let standard_name = |path: &Path, names: &[&str]| match path.segs.as_slice() {
+        [name] => !path.global && names.contains(&name.name.as_str()),
+        [root, name] => matches!(root.name.as_str(), "core" | "std") && names.contains(&name.name.as_str()),
+        _ => false,
+    };
+    if !standard_name(path, &["print", "println", "eprint", "eprintln"]) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for argument in macro_args_in(args, pos)? {
+        if let Expr::Macro(path, args, at) = unparen(&argument)
+            && standard_name(path, &["format_args", "format_args_nl"])
+        {
+            values.extend(macro_args_in(args, at.at)?);
+        } else {
+            values.push(argument);
+        }
+    }
+    Some(values)
 }
 
 /// Whether e names n anywhere

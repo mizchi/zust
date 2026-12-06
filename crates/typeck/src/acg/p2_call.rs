@@ -8302,7 +8302,15 @@ impl Cx<'_> {
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
             let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip)) && self.arg_apart(&sig0, pt, &fb);
-            if top_ref || hold || ref_result || apart {
+            // The fallback callable is consumed by these methods. Only loans its
+            // result may hold flow into the call result, even for recursive payload types.
+            let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
+                && !store_args.contains(&(i + skip))
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
+                    method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
+                });
+            if top_ref || hold || ref_result || apart || fallback {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -8327,8 +8335,15 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart {
+            if apart || fallback {
                 let srcs = self.bk_frame_end_quiet();
+                if !apart {
+                    for &source in &srcs {
+                        if let Some(source) = self.bk_unconfined(source) {
+                            self.bk.src(source);
+                        }
+                    }
+                }
                 self.bk_call_temp_all(&srcs);
             } else if hold && !top_ref {
                 let srcs = self.bk_frame_end();
