@@ -7570,7 +7570,11 @@ impl Cx<'_> {
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
-        let mut sol = self.turbofish_sol(&sig0, turbofish)?;
+        let explicit_types = self.turbofish_sol(&sig0, turbofish)?;
+        // A qualified path applies only to its callee, including when lowering nested argument calls.
+        self.seg_self = None;
+        self.seg_targs = None;
+        let mut sol = explicit_types.clone();
         // (a callee's where clause that a binder's lifetime outlives, `for<'a> &'a T: 'a` (SigSyn::hr_outlives, marked
         // `?`): it holds of a type that outlives every region, and rustc proves it from no where clause of the caller's,
         // its own included: of one of the caller's type parameters not bounded by 'static, "`T` does not live long
@@ -8663,7 +8667,7 @@ impl Cx<'_> {
             self.clear_flag(flag);
         }
         // 引数の型から改めて解く。引数に現れない型パラメータ (クロージャの戻り値など) は sol から
-        let mut sol0 = self.turbofish_sol(&sig0, turbofish)?;
+        let mut sol0 = explicit_types;
         for (a, b) in sol0.iter_mut().zip(&sol) {
             if a.is_none() {
                 *a = *b;
