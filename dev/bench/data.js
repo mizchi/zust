@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796586358520,
+  "lastUpdate": 1796586363447,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -307690,6 +307690,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/301142d276a657887d18e89858ccfea7e1189d4c"
         },
         "date": 1796585766138,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2166,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e2ff7ef01d4e670daa1a31db593374bb1f3a79c1",
+          "message": "Evaluate qualified const methods that take self by value (#1166)",
+          "timestamp": "2026-12-07T04:31:06+09:00",
+          "tree_id": "35e122efb53f931fc27255766d39ba89a007063f",
+          "url": "https://github.com/mizchi/zust/commit/e2ff7ef01d4e670daa1a31db593374bb1f3a79c1"
+        },
+        "date": 1796586362879,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
