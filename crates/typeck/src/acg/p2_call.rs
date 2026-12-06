@@ -10329,15 +10329,17 @@ impl Cx<'_> {
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        let unit_ref = matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
+        // A bound can be implemented for the reference itself, such as `BufMut for &mut [u8]`.
+        let bound_on_reference = matches!(t, Ty::Ref(true, Ty::Slice(_) | Ty::Array(..)))
+            || matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
-        let ref_multi = !unit_ref && matches!(t, Ty::Ref(..)) && self.prog.multi_blanket_methods.contains(method);
+        let ref_multi = !bound_on_reference && matches!(t, Ty::Ref(..)) && self.prog.multi_blanket_methods.contains(method);
         // A reference supplied for a type parameter can also expose a built-in method of its referent.
         let ref_inherent = matches!(t, Ty::Ref(..)) && self.explicit_trait.is_none()
             && Program::std_inherent(self.strip_refs(t), method);
-        if !(unit_ref || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
+        if !(bound_on_reference || ref_multi || ref_inherent || t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit) || struct_method || unsized_ref) {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -10384,7 +10386,7 @@ impl Cx<'_> {
                     k += 1;
                 }
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
-                    let id = if unit_ref {
+                    let id = if bound_on_reference {
                         self.prog.trait_fn_for(tr, method, t)
                     } else if ref_inherent {
                         self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
