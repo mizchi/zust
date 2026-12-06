@@ -12805,7 +12805,8 @@ fn syn_sendable(t: &crate::types::TySyn) -> bool {
         crate::types::TySyn::Prim(p) => crate::types::TYS.contains(p),
         crate::types::TySyn::Ref(_, i) | crate::types::TySyn::Array(i, _) | crate::types::TySyn::Slice(i) | crate::types::TySyn::Ptr(_, i) | crate::types::TySyn::Assoc(i, _) => syn_sendable(i),
         crate::types::TySyn::App(_, v) | crate::types::TySyn::Tuple(v) | crate::types::TySyn::FnPtr(v) => v.iter().all(syn_sendable),
-        crate::types::TySyn::Named(_) | crate::types::TySyn::Str | crate::types::TySyn::Dyn(_) | crate::types::TySyn::Infer => true,
+        crate::types::TySyn::Named(_) | crate::types::TySyn::Str | crate::types::TySyn::Dyn(_)
+        | crate::types::TySyn::Infer | crate::types::TySyn::ConstExpr(_) => true,
     }
 }
 

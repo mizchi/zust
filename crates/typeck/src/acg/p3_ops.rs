@@ -2491,7 +2491,9 @@ impl Cx<'_> {
                 let Some(Lit::Int(i)) = lit::lit(l) else { unreachable!() };
                 i.base10_digits().parse::<u32>().or_else(|er| err(SP, er))
             }
-            Expr::Path(..) if self.const_generic(e).is_some() => Ok(self.const_generic(e).unwrap()),
+            Expr::Path(..) if let Some(n) = self.const_generic(e) => {
+                u32::try_from(n).map_err(|_| "array length exceeds the supported range".into())
+            }
             // (E0435: a local where a constant goes, `let n = 3; [0; n]`, at its name)
             Expr::Path(None, p) if self.user_code && self.const_of(e).is_none() && ident_of(p).is_some_and(|n| self.lookup(n).is_some()) => {
                 Err(self.at(p.pos, "attempt to use a non-constant value in a constant (E0435)".to_string()))
