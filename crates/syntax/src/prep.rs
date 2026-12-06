@@ -1365,8 +1365,9 @@ pub fn std_renames(src: &str) -> Option<String> {
                 return false;
             }
             let tail = src[end..].trim_start();
-            tail.starts_with("/*") || tail.starts_with("//")
-                || tail.strip_prefix(m).is_some_and(|rest| rest.bytes().next().is_none_or(|c| !is_id(c)))
+            let starts_with_name = |name| tail.strip_prefix(name).is_some_and(|rest| rest.bytes().next().is_none_or(|c| !is_id(c)));
+            tail.starts_with("/*") || tail.starts_with("//") || starts_with_name(m)
+                || (m == "mpsc" && ["std", "core", "alloc"].into_iter().any(starts_with_name))
         }));
         let scoped = (has_imports || local_module)
             .then(|| use_scopes(src, toks.get_or_init(|| crate::lexer::tokenize(b)), m, name));
@@ -1396,9 +1397,13 @@ pub fn std_renames(src: &str) -> Option<String> {
                     if follows_module {
                         token().is_some_and(|(t, k)| {
                             let (start, absolute) = qualified_path_start(src, t, k);
-                            absolute || scoped.as_ref().is_none_or(|sc| {
+                            let root = &src[t[start].1..t[start].2];
+                            if absolute || scoped.is_none() {
+                                return m != "mpsc" || standard_root(root);
+                            }
+                            scoped.as_ref().is_some_and(|sc| {
                                 let path = t[start..k].iter().step_by(3).map(|&(_, a, b)| &src[a..b]);
-                                !matches!(sc.module_path_at(at, path), Some(ModuleTarget::Local(_)))
+                                standard_rename_module(m, sc.module_path_at(at, path))
                             })
                         })
                     } else {
@@ -1428,12 +1433,27 @@ pub fn std_renames(src: &str) -> Option<String> {
 /// The first token of an identifier path and whether it starts with `::`.
 fn qualified_path_start(src: &str, toks: &[(u8, usize, usize)], mut k: usize) -> (usize, bool) {
     while k >= 2 && &src[toks[k - 2].1..toks[k - 1].2] == "::" {
-        if k < 3 || toks[k - 3].0 != 0 {
+        if k < 3 || toks[k - 3].0 != 0
+            || matches!(&src[toks[k - 3].1..toks[k - 3].2], "as" | "return" | "break" | "in" | "let" | "ref" | "mut" | "dyn" | "impl" | "for")
+        {
             return (k, true);
         }
         k -= 3;
     }
     (k, false)
+}
+
+fn standard_root(name: &str) -> bool {
+    matches!(name.strip_prefix("r#").unwrap_or(name), "std" | "core" | "alloc")
+}
+
+fn standard_rename_module(module: &str, target: Option<ModuleTarget>) -> bool {
+    match target {
+        Some(ModuleTarget::Standard) => true,
+        Some(ModuleTarget::Local(_)) => false,
+        // Other renames still rely on indirect sources such as crate::loom's atomic reexports.
+        None => module != "mpsc",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1506,7 +1526,7 @@ impl UseScopes<'_> {
         let mut path = path.peekable();
         let root = path.next()?;
         let mut target = match root {
-            "::" => ModuleTarget::Standard,
+            "::" => path.next().filter(|name| standard_root(name)).map(|_| ModuleTarget::Standard)?,
             "crate" => ModuleTarget::Local(Some(0)),
             "self" | "super" => {
                 let mut modules = self.enclosing_blocks(i).filter_map(|(slot, module)| module.then_some(slot));
@@ -1524,7 +1544,7 @@ impl UseScopes<'_> {
             }
             "Self" => ModuleTarget::Local(None),
             first => self.relative_module_at(i, first)
-                .or_else(|| matches!(first, "std" | "core" | "alloc").then_some(ModuleTarget::Standard))?,
+                .or_else(|| standard_root(first).then_some(ModuleTarget::Standard))?,
         };
         for segment in path {
             target = match target {
@@ -1810,7 +1830,7 @@ fn use_scopes<'a>(src: &'a str, toks: &[(u8, usize, usize)], m: &str, name: &str
     for (at, slot, leaves) in imports {
         let mut segments = vec![];
         let (from_m, elsewhere) = classify_use(&leaves, m, name,
-            |path| !matches!(sc.module_path_at(at, path.iter().copied()), Some(ModuleTarget::Local(_))),
+            |path| standard_rename_module(m, sc.module_path_at(at, path.iter().copied())),
             |segment| segments.push(segment.as_ptr().addr() - src.as_ptr().addr()));
         sc.from_module.extend(segments);
         sc.uses[slot].0 |= from_m;
@@ -2151,6 +2171,15 @@ mod tests {
         let code = "use ::std::collections::btree_map::Entry as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
         let want = "use ::std::collections::btree_map::__BtE as StdEntry;\nfn f(_: btree_map::Entry) {}\n";
         assert_eq!(super::std_renames(&format!("{head}{code}")), Some(format!("{head}{want}")));
+    }
+
+    #[test]
+    fn std_renames_keep_foreign_module_paths() {
+        let foreign = "use tokio::sync::mpsc::Sender;\nuse ::tokio::sync::mpsc::Receiver;\nfn f(_: Sender<u8>, _: Receiver<u8>, _: tokio::sync::mpsc::Sender<u8>) {}\n";
+        assert_eq!(super::std_renames(foreign), None);
+        let standard = "fn g(_: ::std::sync::mpsc::Sender<u8>, _: std::sync::mpsc::Receiver<u8>) {}\n";
+        let want = "fn g(_: ::std::sync::mpsc::__Sndr<u8>, _: std::sync::mpsc::__Rcvr__<u8>) {}\n";
+        assert_eq!(super::std_renames(&format!("{foreign}{standard}")), Some(format!("{foreign}{want}")));
     }
 
     #[test]
