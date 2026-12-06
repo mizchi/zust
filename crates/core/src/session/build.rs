@@ -584,11 +584,16 @@ impl ObjectGraph {
     fn read_static(&mut self, a: &Analysis, insts: &Mutex<Insts>, ci: u32, statics: &mut Vec<u32>, functions: &mut Vec<u32>) -> R<()> {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
-        let value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
-        let mut data = vec![&value];
+        let mut value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
+        let mut data = vec![&mut value];
         while let Some(d) = data.pop() {
-            for (_, r) in &d.relocs {
+            for (_, r) in &mut d.relocs {
                 match r {
+                    DRef::FuncInst(base, arguments) => {
+                        let id = insts.lock().unwrap().request(&a.prog, *base, std::mem::take(arguments))?;
+                        functions.push(id);
+                        *r = DRef::Func(id);
+                    }
                     DRef::Anon(inner) => data.push(inner),
                     DRef::Static(c, _) => statics.push(*c),
                     DRef::Func(f) => functions.push(*f),
@@ -810,7 +815,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             static_name: &dyn Fn(u32) -> String,
             fname: &dyn Fn(u32) -> String,
             vtable: &mut dyn FnMut(crate::ast_consteval::StaticVtable, &mut Vec<DataDef>) -> String,
-        ) {
+        ) -> R<()> {
             let mut rs = vec![];
             for (off, r) in dv.relocs {
                 match r {
@@ -821,14 +826,16 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     crate::ast_consteval::DRef::Anon(inner) => {
                         *nested += 1;
                         let n = format!(".Lxn{}", *nested);
-                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable);
+                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable)?;
                         rs.push((off, n, 0));
                     }
                     crate::ast_consteval::DRef::Vtable(vt) => rs.push((off, vtable(vt, datas), 0)),
                     crate::ast_consteval::DRef::Func(f) => rs.push((off, fname(f), 0)),
+                    crate::ast_consteval::DRef::FuncInst(..) => return Err("unresolved generic function in static initializer".into()),
                 }
             }
             datas.push((name, dv.bytes, rs, false));
+            Ok(())
         }
         let symbol = static_name(ci);
         // A zago executable and its separately compiled libraries share the native thread runtime.
@@ -840,7 +847,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             shared_thread_statics.push(symbol.clone());
         }
         let n0 = datas.len();
-        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
         // (a library's statics are exported)
         if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {

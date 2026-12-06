@@ -14,6 +14,8 @@ pub enum DRef {
     Static(u32, u32),
     /// a function (`static F: fn() = f;`: an index into Program::sigs)
     Func(u32),
+    /// A generic function whose instance must be requested before code placement.
+    FuncInst(u32, Vec<Ty>),
     /// The vtable for a concrete pointee coerced to this trait object.
     Vtable(StaticVtable),
 }
@@ -72,6 +74,55 @@ pub fn fn_of(prog: &Program, e: &Expr) -> Option<u32> {
         expr = &initializer;
     }
     None
+}
+
+fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) -> Option<DRef> {
+    let mut expr = e;
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    let Expr::Path(None, path) = expr else { return None };
+    if path.segs.iter().any(|part| !part.args.is_empty()) {
+        return None;
+    }
+    let segments = path.segs.as_slice();
+    let is_default = match segments {
+        [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
+        [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
+            && owner.name == "Default" && method.name == "default",
+        _ => false,
+    };
+    if is_default && !prog.user_traits.contains("Default") && expected.params.is_empty()
+        && prog.implements(expected.ret, "Default")
+    {
+        return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
+    }
+    let id = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
+    let signature = &prog.sigs[id as usize];
+    if !signature.is_generic() || !signature.has_body || signature.is_extern || signature.is_unsafe
+        || signature.variadic || signature.trait_of.is_some()
+        || signature.params.len() != expected.params.len()
+        || signature.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| bound != "?Sized"))
+        || signature.regions.as_deref().is_some_and(|regions| !regions.ty_outlives.is_empty())
+    {
+        return None;
+    }
+    let mut substitutions = vec![None; signature.generics.len()];
+    if !signature.params.iter().zip(&expected.params)
+        .all(|(&a, &b)| prog.match_ty_exact(a, b, &mut substitutions))
+        || !prog.match_ty_exact(signature.ret, expected.ret, &mut substitutions)
+        || !prog.impl_sized_args_fit(id, &substitutions)
+    {
+        return None;
+    }
+    let arguments: Vec<_> = substitutions.into_iter().collect::<Option<_>>()?;
+    if arguments.iter().any(|&arg| prog.has_param(arg))
+        || !signature.params.iter().zip(&expected.params).all(|(&a, &b)| prog.subst(a, &arguments) == b)
+        || prog.subst(signature.ret, &arguments) != expected.ret
+    {
+        return None;
+    }
+    Some(DRef::FuncInst(id, arguments))
 }
 
 pub struct DataVal {
@@ -660,9 +711,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
         }
         Ty::Unit => Ok(()),
-        Ty::Fn(_) => {
-            let f = fn_of(prog, e).ok_or_else(|| format!("constants of type `{}` are not supported", prog.tn(ty)))?;
-            v.relocs.push((off, DRef::Func(f)));
+        Ty::Fn(expected) => {
+            let target = fn_of(prog, e).map(DRef::Func)
+                .or_else(|| function_instance(prog, e, expected))
+                .ok_or_else(|| format!("constants of type `{}` are not supported", prog.tn(ty)))?;
+            v.relocs.push((off, target));
             Ok(())
         }
         Ty::F64 => {
@@ -742,6 +795,7 @@ pub fn dump(dv: &DataVal, indent: usize, out: &mut Vec<String>) {
             DRef::Static(c, addend) => out.push(format!("{}@{o} static {c}+{addend}", " ".repeat(indent + 1))),
             DRef::Vtable(vt) => out.push(format!("{}@{o} vtable {:?} as {}", " ".repeat(indent + 1), vt.concrete, vt.object)),
             DRef::Func(f) => out.push(format!("{}@{o} fn {f}", " ".repeat(indent + 1))),
+            DRef::FuncInst(f, _) => out.push(format!("{}@{o} generic fn {f}", " ".repeat(indent + 1))),
             DRef::Anon(inner) => {
                 out.push(format!("{}@{o} anon", " ".repeat(indent + 1)));
                 dump(inner, indent + 2, out);

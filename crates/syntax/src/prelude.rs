@@ -3305,8 +3305,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if weak_default {
         need.extend(["default", "Default", "__weak_default"]);
     }
+    let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
+        && (need.contains("Default") || need.contains("default"));
+    if lock_default {
+        need.extend(["__lock_default", "default"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher") || weak_default;
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)

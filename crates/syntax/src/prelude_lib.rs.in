@@ -17230,6 +17230,12 @@ fn __exr_unlock(m: *mut u32) {
     }
 }
 
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Self {
+        Mutex::new(T::default())
+    }
+}
+
 impl<T> Mutex<T> {
     pub const fn new(v: T) -> Mutex<T> {
         Mutex { val: v, locked: 0 }
@@ -17490,6 +17496,12 @@ fn __exr_rw_wake(l: *mut __RwState) {
         if __exr_atomic_load(&mut (*l).waiting as *mut u32) != 0 {
             __exr_futex_wake_all(seq);
         }
+    }
+}
+
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> Self {
+        RwLock::new(T::default())
     }
 }
 
