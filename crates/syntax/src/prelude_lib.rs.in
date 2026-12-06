@@ -20143,6 +20143,48 @@ impl<K, V> Debug for BTreeMap<K, V> {
     }
 }
 
+// BTreeSet and BinaryHeap each borrow a slice, with different iterator types.
+pub struct __SetHeapIter<'a, T, const HEAP: bool> {
+    inner: Iter<T>,
+    borrow: PhantomData<&'a T>,
+}
+
+impl<'a, T, const HEAP: bool> __SetHeapIter<'a, T, HEAP> {
+    pub fn clone(&self) -> Self {
+        __SetHeapIter { inner: self.inner.clone(), borrow: PhantomData }
+    }
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T, const HEAP: bool> Iterator for __SetHeapIter<'a, T, HEAP> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T, const HEAP: bool> DoubleEndedIterator for __SetHeapIter<'a, T, HEAP> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T, const HEAP: bool> ExactSizeIterator for __SetHeapIter<'a, T, HEAP> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<'a, T, const HEAP: bool> FusedIterator for __SetHeapIter<'a, T, HEAP> {}
+
 pub struct BTreeSet<T> {
     v: Vec<T>,
 }
@@ -20237,8 +20279,8 @@ impl<T> BTreeSet<T> {
     pub fn clear(&mut self) {
         self.v.clear();
     }
-    pub fn iter(&self) -> Iter<T> {
-        self.v.iter()
+    pub fn iter(&self) -> __SetHeapIter<'_, T, false> {
+        __SetHeapIter { inner: self.v.iter(), borrow: PhantomData }
     }
     pub fn into_iter(self) -> IntoIter<T> {
         let mut s = self;
@@ -20938,8 +20980,8 @@ impl<T> BinaryHeap<T> {
         }
         h.into_vec()
     }
-    pub fn iter(&self) -> Iter<T> {
-        self.data.iter()
+    pub fn iter(&self) -> __SetHeapIter<'_, T, true> {
+        __SetHeapIter { inner: self.data.iter(), borrow: PhantomData }
     }
     pub fn into_iter(self) -> IntoIter<T> {
         self.into_vec().into_iter()

@@ -246,6 +246,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
             // (std::num's NonZero types: their impls only with them)
             w if w.starts_with("NonZero") => Some(w),
+            "__SetHeapIter" => Some(w),
             // HashMap's iterators (HmIter and so on) only when HashMap is used
             w if w.starts_with("Hm") => Some("HashMap"),
             _ => None,

@@ -901,7 +901,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
-    "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
+    "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "Split", "SplitTerminator", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "CharIndices", "Bytes", "SplitFn", "EscapeDebug",
 ];
 
