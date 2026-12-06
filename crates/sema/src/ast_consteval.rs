@@ -81,23 +81,30 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }
-    let Expr::Path(None, path) = expr else { return None };
-    if path.segs.iter().any(|part| !part.args.is_empty()) {
-        return None;
-    }
-    let segments = path.segs.as_slice();
-    let is_default = match segments {
-        [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
-        [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
-            && owner.name == "Default" && method.name == "default",
-        _ => false,
+    let id = match expr {
+        Expr::Macro(path, tokens, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO) => {
+            let name = tokens.strip_prefix('(')?.strip_suffix(')')?.trim();
+            let (false, name) = str_lit(name)? else { return None };
+            let name = std::str::from_utf8(&name).ok()?;
+            if !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX) { return None; }
+            *prog.index.get(name)?
+        }
+        Expr::Path(None, path) if path.segs.iter().all(|part| part.args.is_empty()) => {
+            let is_default = match path.segs.as_slice() {
+                [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
+                [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
+                    && owner.name == "Default" && method.name == "default",
+                _ => false,
+            };
+            if is_default && !prog.user_traits.contains("Default") && expected.params.is_empty()
+                && prog.implements(expected.ret, "Default")
+            {
+                return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
+            }
+            prog.fn_by_p(&crate::program::PPath::of(path), None)?
+        }
+        _ => return None,
     };
-    if is_default && !prog.user_traits.contains("Default") && expected.params.is_empty()
-        && prog.implements(expected.ret, "Default")
-    {
-        return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
-    }
-    let id = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
     let signature = &prog.sigs[id as usize];
     if !signature.is_generic() || !signature.has_body || signature.is_extern || signature.is_unsafe
         || signature.variadic || signature.trait_of.is_some()

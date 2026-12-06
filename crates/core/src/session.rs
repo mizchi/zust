@@ -11908,6 +11908,26 @@ fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
 fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
     let ii = a.prog.item_of[body as usize].ok_or("internal: no item")?;
     let it = &a.items[ii as usize];
+    if let Some(callback) = a.prog.names[body as usize].strip_prefix(crate::ast_summary::STATIC_CALLBACK_PREFIX)
+        && let Some((index, _)) = callback.split_once('$')
+        && let Ok(index) = index.parse::<usize>()
+    {
+        let source = &a.src[it.start..it.end];
+        let file = match a.macro_spans.as_ref() {
+            Some(spans) => crate::parse::parse_file_with_macro_spans(source, spans, it.start),
+            None => crate::parse::parse_file(source),
+        }.map_err(|error| relocate(error, it, &a.src))?;
+        let Some(crate::parse::Item { kind: crate::parse::ItemKind::Static(_, _, _, initializer), .. }) = file.items.into_iter().next() else {
+            return Err("internal: initializer of static callback missing".into());
+        };
+        let block = Block { stmts: vec![Stmt::Expr(initializer, false)], spos: Default::default() };
+        let closures = crate::ast_closure::closures_of(&block);
+        let unsafe_context = crate::ast_closure::closures_in_unsafe(&block);
+        let closure = closures.get(index).ok_or("internal: static callback missing")?;
+        let mut function = synth_closure(closure, unsafe_context[index]);
+        function.sig.params.remove(0);
+        return Ok(function);
+    }
     if let Some(cd) = a.prog.closures.get(&body) {
         let mut encl = a.encl.lock().unwrap();
         if !encl.contains_key(&ii) {
@@ -16921,7 +16941,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let mut skipped = false;
         let wanted = || record.is_some_and(|w| w(p.item_of[id].and_then(|ii| a.items.get(ii as usize)).map_or(0, |it| it.line)));
         // (a trait's default method no impl uses: its `Self` is a placeholder too, bounded by the trait)
-        if !sig.is_generic() || !sig.has_body || p.closures.contains_key(&(id as u32)) {
+        if !sig.is_generic() || !sig.has_body || p.closures.contains_key(&(id as u32))
+            || p.names[id].starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX)
+        {
             continue;
         }
         // (a fn of which instances are made: checked with them. Unless every instance gives a `Copy` type for a
