@@ -6,7 +6,7 @@ fn main() {
     let mut b = HashMap::new();
     b.insert(1u8, String::from("new"));
     b.insert(2u8, String::from("second"));
-    a.extend(*Box::new(b));
+    HashMap::extend(&mut a, *Box::new(b));
     a.extend(std::iter::once((3u8, String::from("third"))));
     a.extend([(4u8, String::from("fourth"))]);
     for key in 1u8..5 {
