@@ -9996,6 +9996,11 @@ impl CStr {
 
 // --- std::path / std::ffi (パスは UTF-8 の文字列として持つ: Path = str、OsString = String) ---
 
+// The native and Wasm targets both use slash-separated paths.
+pub fn __exr_path_is_separator(c: char) -> bool {
+    c == '/'
+}
+
 pub type Path = str;
 pub type OsStr = str;
 pub type OsString = String;
