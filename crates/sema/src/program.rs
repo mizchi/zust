@@ -7293,7 +7293,7 @@ impl Program {
                 let fit = |i: u32| match self.sigs[i as usize].self_ty {
                     Some(st) => {
                         let mut sol = vec![None; self.sigs[i as usize].generics.len()];
-                        self.match_ty(st, t, &mut sol)
+                        self.match_ty(st, t, &mut sol) && self.impl_sized_args_fit(i, &sol)
                     }
                     None => false,
                 };
