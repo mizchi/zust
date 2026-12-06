@@ -18678,8 +18678,8 @@ impl<K, V> HashMap<K, V> {
     pub fn __extend_pair_refs<I: Iterator<Item = (&K, &V)>>(&mut self, mut iter: I) where K: Copy, V: Copy {
         while let Some((k, v)) = iter.next() { self.insert(*k, *v); }
     }
-    pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) {
-        let mut it = it;
+    pub fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, it: I) {
+        let mut it = it.into_iter();
         while let Some((k, v)) = it.next() {
             self.insert(k, v);
         }
