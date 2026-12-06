@@ -132,6 +132,47 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
 }
 
 #[test]
+fn thread_runtime_state_is_shared_with_dependencies() {
+    let (actual, expected) = zustc_and_rustc(
+        "shared_thread_runtime",
+        &[
+            ("ws.txt", "lib views views.rs edition=2021\nbin app app.rs views edition=2021\n"),
+            ("views.rs", r#"
+use std::thread::{self, ThreadId};
+
+thread_local! {
+    static ID: ThreadId = thread::current().id();
+}
+
+pub fn thread_ids() -> (ThreadId, ThreadId) {
+    (thread::current().id(), ID.with(|id| *id))
+}
+"#),
+            ("app.rs", r#"
+use std::thread;
+
+thread_local! {
+    static NUMBER: u32 = 42;
+}
+
+fn compare() {
+    let this = thread::current().id();
+    let (other, cached) = views::thread_ids();
+    println!("{} {} {}", this == other, this == cached, NUMBER.with(|n| *n));
+}
+
+fn main() {
+    compare();
+    thread::spawn(compare).join().unwrap();
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "true true 42\ntrue true 42\n");
+}
+
+#[test]
 fn same_named_reference_traits_resolve_in_library_scope() {
     let (actual, expected) = zustc_and_rustc(
         "reference_trait_scope",

@@ -658,6 +658,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     };
     // statics: those referenced from code (and those referenced from their initial values)
     let mut datas: Vec<DataDef> = vec![];
+    let mut shared_thread_statics = vec![];
     let mut anon: HashMap<Vec<u8>, String> = HashMap::default();
     let mut anon_data = |bytes: &[u8], datas: &mut Vec<DataDef>| -> String {
         if let Some(n) = anon.get(&bytes.to_vec()) {
@@ -783,8 +784,17 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             }
             datas.push((name, dv.bytes, rs, false));
         }
+        let symbol = static_name(ci);
+        // A zago executable and its separately compiled libraries share the native thread runtime.
+        if c.item >= prog.prelude_from
+            && matches!(c.name.as_str(),
+                "__EXR_MAIN_THREAD" | "__EXR_MAIN_CTX" | "__EXR_TLS_KEY" | "__EXR_TLS_READY"
+                    | "__EXR_NEXT_TID" | "__EXR_TLS_NEXT" | "__EXR_THREAD_HOOK" | "__EXR_ONCE_HOOK" | "__EXR_PANICKED")
+        {
+            shared_thread_statics.push(symbol.clone());
+        }
         let n0 = datas.len();
-        place(dv, static_name(ci), &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
         // (a library's statics are exported)
         if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
@@ -1006,7 +1016,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         Some(w) => w(&funcs, &datas),
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
-            Ok(crate::minclif::write_object_for(machine, &funcs, &datas))
+            Ok(crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics))
         }
     }
 }
