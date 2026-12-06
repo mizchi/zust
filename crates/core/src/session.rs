@@ -2990,14 +2990,14 @@ impl Session {
                 continue;
             }
             // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
-            if !["fs", "env", "future", "iter"].iter().any(|m| rest.contains(m)) {
+            if !["fs", "env", "future", "iter", "catch_unwind"].iter().any(|m| rest.contains(m)) {
                 continue;
             }
             let mut leaves = Vec::new();
             std_use_leaves(rest.trim_end().trim_end_matches(';'), &mut Vec::new(), &mut leaves, 0);
             for (path, local) in leaves {
                 let [module, orig] = path.as_slice() else { continue };
-                if !matches!(module.as_str(), "fs" | "env" | "future" | "iter") {
+                if !matches!(module.as_str(), "fs" | "env" | "future" | "iter") && (module != "panic" || orig != "catch_unwind") {
                     continue;
                 }
                 let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
