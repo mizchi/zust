@@ -6274,19 +6274,7 @@ impl Cx<'_> {
                 if !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
                     continue;
                 }
-                let Some(imps) = self.prog.impl_targs.get(&tr) else { continue };
-                let mut cands: Vec<Vec<Ty>> = imps
-                    .iter()
-                    .filter_map(|(ist, args, ng)| {
-                        let mut isol = vec![None; *ng];
-                        if !self.prog.match_ty(*ist, st, &mut isol) {
-                            return None;
-                        }
-                        let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
-                        a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
-                    })
-                    .collect();
-                cands.dedup();
+                let cands = self.impl_args_for_bound(&tr, st);
                 if let [a] = cands.as_slice() {
                     if a.len() == want.len() {
                         let mut s2 = sol.to_vec();
@@ -6297,6 +6285,27 @@ impl Cx<'_> {
                 }
             }
         }
+    }
+
+    /// Concrete arguments that a trait impl can supply for a known subject.
+    #[cold]
+    fn impl_args_for_bound(&self, tr: &str, st: Ty) -> Vec<Vec<Ty>> {
+        let mut candidates = Vec::new();
+        for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
+            let mut solution = vec![None; *generics];
+            if !self.prog.match_ty(*receiver, st, &mut solution) {
+                continue;
+            }
+            let args: Vec<Ty> = args.iter().map(|&arg| self.prog.partial_subst(arg, &solution)).collect();
+            if args.iter().all(|&arg| !self.prog.has_param(arg)) && !candidates.contains(&args) {
+                candidates.push(args);
+            }
+        }
+        if candidates.len() > 1 && self.prog.tdb.user.contains(tr) {
+            // A matching impl head can still be excluded by its own predicates.
+            candidates.retain(|args| self.prog.tdb.holds_with(self.prog, st, tr, args.clone()) != crate::traits::Ans::No);
+        }
+        candidates
     }
 
     /// The concrete arguments supplied by a bound on a generic associated type.
@@ -6444,16 +6453,7 @@ impl Cx<'_> {
                 if want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
                     let mut cands = caller(&tr, st);
                     if cands.is_empty() {
-                        cands = self.prog.impl_targs.get(&tr).into_iter().flatten()
-                            .filter_map(|(ist, args, ng)| {
-                                let mut isol = vec![None; *ng];
-                                if !self.prog.match_ty(*ist, st, &mut isol) {
-                                    return None;
-                                }
-                                let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
-                                a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
-                            })
-                            .collect();
+                        cands = self.impl_args_for_bound(&tr, st);
                     }
                     cands.dedup();
                     if let [a] = cands.as_slice() {
