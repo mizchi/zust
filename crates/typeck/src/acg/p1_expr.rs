@@ -3263,6 +3263,15 @@ impl Cx<'_> {
         false
     }
 
+    fn const_array_element(&self, expr: &Expr, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        is_promotable(self, expr) || matches!(strip_paren(expr), Expr::Call(function, args)
+            if matches!(strip_paren(function), Expr::Path(None, path) if self.prog.const_fn_name(path).is_some())
+                && args.iter().all(|arg| self.const_array_element(arg, depth + 1)))
+    }
+
     /// a constant expression's value as static data: a reference to it
     fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
         let (dv, t) = self.promote_val(rexpr, inner_exp)?;
@@ -3785,7 +3794,11 @@ impl Cx<'_> {
                 }
             }
         }
-        let mark = (!m && is_promotable(self, rexpr)).then(|| self.lower_mark());
+        // An explicit const block may borrow an array built by const function calls.
+        // Its elements must be evaluated into static data when the borrow escapes the block.
+        let const_array = self.const_initializer && matches!(strip_paren(rexpr), Expr::Array(elements)
+            if elements.iter().all(|element| self.const_array_element(element, 0)));
+        let mark = (!m && (const_array || is_promotable(self, rexpr))).then(|| self.lower_mark());
         // (the instances of the generic fns it names by a turbofish, for the promoted data: `&Vtable { drop:
         // object_drop::<E> }` in a generic fn, anyhow's ErrorVTable)
         let promote_fns = if mark.is_some() { self.promoted_fn_instances(rexpr) } else { vec![] };

@@ -6221,7 +6221,7 @@ impl Program {
     }
 
     /// The evaluator's definition for a free or associated const function at this path.
-    pub(crate) fn const_fn_name<'a>(&'a self, p: &'a crate::parse::Path) -> Option<&'a str> {
+    pub fn const_fn_name<'a>(&'a self, p: &'a crate::parse::Path) -> Option<&'a str> {
         let [first, rest @ ..] = p.segs.as_slice() else { return None };
         if rest.is_empty() {
             return self.const_fns.contains_key(first.name.as_str()).then_some(first.name.as_str());
