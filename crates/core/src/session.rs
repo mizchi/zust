@@ -3850,6 +3850,14 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         return Ok(());
     }
     let ids = prog.opaque.clone();
+    // A forward call sees an unknown result until its opaque body is inferred.
+    // Unit is a real type and can select a different method on that result.
+    for &id in &ids {
+        let ret = &mut prog.sigs[id as usize].ret;
+        if *ret == Ty::Unit {
+            *ret = Ty::Param(crate::program::HOLE);
+        }
+    }
     let mut done = vec![false; ids.len()];
     for _ in 0..4 {
         let mut progress = false;
