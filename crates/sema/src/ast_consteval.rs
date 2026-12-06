@@ -3,7 +3,7 @@
 //! tests/ast_consteval.rs checks that it gives the same results as the syn version for the statics of all files.
 
 use crate::parse::{Expr, Path};
-use crate::program::{It, Program, R};
+use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
 /// A reference from within data to other data
@@ -419,7 +419,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     }
     // (a call of a `const fn` whose body is `let`s and a tail: that tail with the parameters and lets put in)
     if let Expr::Call(f, args) = e {
-        if let Expr::Path(None, p) = &**f {
+        if let Expr::Path(None, p) = strip_parens(f) {
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
                 && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
             if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
@@ -662,7 +662,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     Ok(())
                 }
                 Expr::Call(f, args) => {
-                    let Expr::Path(None, p) = &**f else {
+                    let Expr::Path(None, p) = strip_parens(f) else {
                         return Err("unsupported constant".to_string());
                     };
                     if matches!(sd.name.as_str(), "Layout" | "__p_Layout")
@@ -709,13 +709,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         return Ok(());
                     }
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
-                    // (only a constructor of this struct: a call of a const fn (`static C: (f64, u8) = m();`) is
-                    // not one, and its fields are not its arguments)
-                    // (constructor shims without a recorded const body can use their arguments as fields)
                     if vi.is_none() {
-                        let base = prog.structs[prog.base_of(sid) as usize].name.split('<').next().unwrap_or("").to_string();
-                        let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
-                        if last != base && last != "Self" && p.segs.len() < 2 {
+                        let base = prog.base_of(sid);
+                        let constructor = if matches!(&**f, Expr::Paren(_)) {
+                            // Parentheses can wrap any callable, including an unsupported const fn.
+                            let path = crate::program::PPath::of(p);
+                            prog.struct_by_p(&path, Some(base)) == Some(base) && prog.fn_by_p(&path, Some(base)).is_none()
+                        } else {
+                            // The prelude uses qualified constructor shims with no recorded const body.
+                            let name = prog.structs[base as usize].name.split('<').next().unwrap_or("");
+                            p.segs.len() >= 2 || p.segs.last().is_some_and(|seg| seg.name == name || seg.name == "Self")
+                        };
+                        if !constructor {
                             return Err("unsupported constant (a call of a function)".to_string());
                         }
                     }
@@ -878,7 +883,7 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
 
     let ty @ Ty::Struct(sid) = prog.const_ty_of(scrutinee).or_else(|| {
         let path = match scrutinee {
-            Expr::Call(function, _) => match &**function {
+            Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
                 _ => return None,
             },
@@ -988,7 +993,7 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
             const_enum_value(prog, &selected, depth + 1)
         }
         Expr::Call(target, args)
-            if let Expr::Path(None, path) = &**target
+            if let Expr::Path(None, path) = strip_parens(target)
                 && let Some(name) = prog.const_fn_name(path) =>
         {
             let (parameters, body) = &prog.const_fns[name];
@@ -1195,8 +1200,9 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
             if p.segs[0].name == "f64" { f64::from_bits(u as u64) } else { f32::from_bits(u as u32) as f64 }
         }
         // (a call of a const fn returning a float: its body inlined)
-        Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if ident(p).is_some_and(|n| prog.const_fns.contains_key(n))) => {
-            let Expr::Path(None, p) = &**f else { unreachable!() };
+        Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
+            && ident(p).is_some_and(|n| prog.const_fns.contains_key(n)) =>
+        {
             let (ps, body) = &prog.const_fns[ident(p).unwrap()];
             let tail = inline_const_fn(prog, ps, body, args)?;
             eval_float(prog, &tail, depth + 1)?

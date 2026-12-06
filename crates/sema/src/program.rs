@@ -7972,7 +7972,7 @@ impl Program {
             Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
-            Expr::Call(function, args) if let Expr::Path(None, path) = &**function
+            Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
                 && let Some(name) = self.const_fn_name(path)
                 && matches!(self.const_ty_of(b), Some(Ty::Struct(_))) =>
             {
@@ -8937,7 +8937,7 @@ impl Program {
                 Ok((to.wrap(value), Some(to)))
             }
             // A scalar const function's body with its parameters bound.
-            Expr::Call(f, args) if let Expr::Path(None, p) = &**f
+            Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
                 && let Some(name) = self.const_fn_name(p)
             => {
                 if depth > 48 {
@@ -9493,7 +9493,7 @@ impl Program {
                 let sid = self.struct_by_p(&PPath::of(path), None)?;
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
             }
-            Expr::Call(function, _) if let Expr::Path(None, path) = &**function => {
+            Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function) => {
                 let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
                 self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
                     let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
@@ -9572,7 +9572,7 @@ impl Program {
                 if let Some((ty, _)) = crate::parse::int_bound_call(f, args) {
                     return It::of_ty(ty);
                 }
-                let Expr::Path(None, path) = &**f else { return None };
+                let Expr::Path(None, path) = strip_parens(f) else { return None };
                 let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
                 It::of_name(&self.prim_of_name(ret))
             }
@@ -16032,7 +16032,7 @@ pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
 }
 
 /// e without the parentheses around it
-fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
+pub(crate) fn strip_parens(e: &crate::parse::Expr) -> &crate::parse::Expr {
     match e {
         crate::parse::Expr::Paren(x) => strip_parens(x),
         e => e,
