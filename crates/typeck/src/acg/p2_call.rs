@@ -3709,14 +3709,18 @@ impl Cx<'_> {
             };
             if *bi == st {
                 if let Some(bv) = bv {
-                    match recv_temp {
-                        Some(f) => self.clear_flag(f),
+                    let moved_field = match recv_temp {
+                        Some(f) => { self.clear_flag(f); None }
+                        None if p0t == Ty::Box(bi) && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                            self.own_temp(bv, p0t)
+                        }
                         None => {
                             self.mark_moved(recv);
                             // (the Box moves into the call: a use of it after is E0382)
                             self.bk_acc(recv, borrowck::Acc::Move);
+                            None
                         }
-                    }
+                    };
                     // (the receiver is the Box: of its type also where p0 is what a temporary Box points to,
                     // `Box::new(S).f()`; an `unsafe fn` is so here too, E0133 outside `unsafe`)
                     self.check_unsafe_call(id, msp.start)?;
@@ -3729,7 +3733,7 @@ impl Cx<'_> {
                     if self.rg_on() || self.rg.eligible {
                         self.rg.call_sp = borrowck::pos(e);
                     }
-                    let r = self.call_fn(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field);
                     // (the result's tree is this call's, as on the other path)
                     self.rg_took_call(e);
                     // (the call takes the receiver after its arguments: what the holder holds ends there, not
@@ -3766,16 +3770,20 @@ impl Cx<'_> {
             if rc && (p0t == Ty::Struct(ps) || self.prog.match_ty_exact(Ty::Struct(ps), p0t, &mut vec![None; self.prog.sigs[id as usize].generics.len()])) {
                 if let Place::Mem(a0, o0, _) = p0 {
                     let v0 = self.addr_plus(a0, o0);
-                    match recv_temp {
-                        Some(f) => self.clear_flag(f),
+                    let moved_field = match recv_temp {
+                        Some(f) => { self.clear_flag(f); None }
+                        None if matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                            self.own_temp(v0, p0t)
+                        }
                         None => {
                             self.mark_moved(recv);
                             // (the Arc moves into the call: a use of it after is E0382)
                             self.bk_acc(recv, borrowck::Acc::Move);
+                            None
                         }
-                    }
+                    };
                     self.check_unsafe_call(id, msp.start)?;
-                    return self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    return self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field);
                 }
             }
         }
@@ -3957,9 +3965,13 @@ impl Cx<'_> {
         // `self` を値で受ける: 受け手からムーブ
         // (a temporary receiver's holder ends after the call, which takes it after the arguments)
         let mut consumed_holder = None;
+        let mut moved_field = None;
         if !matches!(recv_ty, Ty::Ref(..)) && self.needs_drop(st) {
             match recv_temp {
                 Some(f) => self.clear_flag(f),
+                None if !through_ref && !via_deref && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(p0) => {
+                    moved_field = self.own_temp(recv_v, st);
+                }
                 None => self.mark_moved(recv),
             }
             consumed_holder = recv_holder.filter(|_| !through_ref);
@@ -4064,7 +4076,7 @@ impl Cx<'_> {
         // (a receiver by value whose regions the result is kept apart from (recv_apart): what it holds lives until
         // the call, not in the result)
         let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref);
-        let r = self.call_fn(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos);
+        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field);
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
         }
@@ -7258,10 +7270,10 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call_fn(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp) -> R<V> {
-        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false)
+        self.call_fn_mode(id, recv, args, turbofish, expected, span, false, false, None)
     }
 
-    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool) -> R<V> {
+    pub(crate) fn call_fn_mode(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, fixed_trait_args: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (a compound assignment's: taken here, so that a call among its arguments does not)
         let act = self.bk.activate.take();
         let t0 = self.bk.call_temps.len();
@@ -7276,7 +7288,7 @@ impl Cx<'_> {
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
         let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
-        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once);
+        let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field);
         if hinted {
             self.peek_ret = None;
         }
@@ -7438,7 +7450,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool) -> R<V> {
+    fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
         // (the receiver's region tree is this call's: the calls in the arguments must not take it)
@@ -8561,6 +8573,10 @@ impl Cx<'_> {
             };
             // (a block argument's type is its tail's: rustc points there, `f({ String::new() })`)
             vals.push((v, t, value_pos(a)));
+        }
+        // The moved receiver must still drop in the caller if an argument returns early.
+        if let Some(flag) = moved_field {
+            self.clear_flag(flag);
         }
         // 引数の型から改めて解く。引数に現れない型パラメータ (クロージャの戻り値など) は sol から
         let mut sol0 = self.turbofish_sol(&sig0, turbofish)?;

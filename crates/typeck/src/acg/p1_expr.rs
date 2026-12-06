@@ -1865,33 +1865,18 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    // A field moved out of a temporary (`f().0`): no drop of the whole temporary; only the other fields drop here
-                    // (fields cannot move out of a type that implements Drop, so dropping field by field is fine)
+                    // A field moved out of a temporary leaves the other fields owned until their normal drop scope.
                     if let (Expr::Field(..), Place::Mem(a, o, t), Some(v)) = (strip_paren(e), p, r.0) {
-                        if let Some(tm) = self.temps.iter().rev().find(|tm| tm.loc == Loc::Ptr(a)).map(|tm| (tm.flag, tm.ty)) {
-                            if let Ty::Struct(sid) = tm.1 {
-                                let fields = self.prog.structs[sid as usize].fields.clone();
-                                if !self.prog.structs[sid as usize].is_enum && fields.iter().any(|f| f.2 as i32 == o) {
-                                    let v = if t.is_agg() {
-                                        let tmp = self.temp(t);
-                                        self.copy(tmp, v, t);
-                                        tmp
-                                    } else {
-                                        v
-                                    };
-                                    self.clear_flag(tm.0);
-                                    for (_, ft, off) in fields {
-                                        if off as i32 != o && self.needs_drop(ft) {
-                                            let fa = self.addr_plus(a, off as i32);
-                                            self.drop_in_place(fa, ft);
-                                        }
-                                    }
-                                    return Ok((Some(v), t));
-                                }
-                            }
+                        if self.split_temp_field(p) {
+                            let v = if t.is_agg() {
+                                let tmp = self.temp(t);
+                                self.copy(tmp, v, t);
+                                tmp
+                            } else {
+                                v
+                            };
+                            return Ok((Some(v), t));
                         }
-                    }
-                    if let (Expr::Field(..), Place::Mem(a, o, t), Some(v)) = (strip_paren(e), p, r.0) {
                         if self.zeroable(t) {
                             // Moving only a field: save the value and make the original "empty" (0).
                             // The owner is still dropped (a 0 Box frees nothing, a 0 Option is None)
@@ -3632,7 +3617,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -6420,7 +6405,7 @@ impl Cx<'_> {
                 // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
                 let boxed_env = callee_boxes == 1 && !callee_refs;
                 let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
                         self.clear_flag(o.flag);
@@ -7178,7 +7163,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -7712,7 +7697,7 @@ impl Cx<'_> {
             kept = true;
         }
         let id = chosen;
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None);
         if kept {
             self.keep_overload.set(None);
         }

@@ -1131,7 +1131,7 @@ impl Cx<'_> {
             // (nothing that is dropped moved out: all of it, as a temporary scrutinee no pattern moved from)
             let flag = self.new_flag(true);
             let depth = self.scopes.len();
-            self.temps.push(Owned { loc: Loc::Ptr(a), ty: t, flag, depth, off: 0 });
+            self.temps.push(Owned { loc: Loc::Ptr(a), ty: t, flag, depth, off: 0, extendable: true });
         }
         if let Some(top) = top {
             self.scopes.push(top);
