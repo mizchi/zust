@@ -5052,6 +5052,23 @@ impl<T, const N: usize> ExactSizeIterator for __ArrayIntoIter<T, N> {
 
 impl<T, const N: usize> FusedIterator for __ArrayIntoIter<T, N> {}
 
+impl<T: Clone, const N: usize> Clone for __ArrayIntoIter<T, N> {
+    fn clone(&self) -> Self {
+        let mut copy = __ArrayIntoIter {
+            storage: unsafe { MaybeUninit::<[MaybeUninit<T>; N]>::uninit().assume_init() },
+            front: self.front,
+            back: self.front,
+        };
+        while copy.back < self.back {
+            let index = copy.back;
+            let value = unsafe { <T as Clone>::clone(&*(self.storage.as_ptr() as *const T).add(index)) };
+            unsafe { (copy.storage.as_mut_ptr() as *mut T).add(index).write(value) };
+            copy.back += 1;
+        }
+        copy
+    }
+}
+
 impl<T: Debug, const N: usize> Debug for __ArrayIntoIter<T, N> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), __FmtError> {
         f.debug_tuple("IntoIter").field(&self.as_slice()).finish()

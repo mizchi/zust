@@ -5666,6 +5666,69 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
     out
 }
 
+/// The directly imported Display and Debug traits in each module.
+pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<(u32, u32, u8)> {
+    let bytes = src.as_bytes();
+    let own;
+    let tokens = match tokens {
+        Some(tokens) => tokens,
+        None => {
+            own = tokenize(bytes);
+            &own
+        }
+    };
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
+    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let line = |i: usize| 1 + newlines.partition_point(|&at| at < tokens[i].1) as u32;
+    let mut scopes = vec![(1, u32::MAX, 0u8)];
+    let mut modules = vec![(0usize, 0usize)];
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        match text(i) {
+            b"mod" if text(i + 2) == b"{" => {
+                depth += 1;
+                modules.push((scopes.len(), depth));
+                scopes.push((line(i + 2), u32::MAX, 0));
+                i += 3;
+                continue;
+            }
+            b"{" => depth += 1,
+            b"}" => {
+                if modules.last().is_some_and(|&(scope, d)| scope > 0 && d == depth) {
+                    let (scope, _) = modules.pop().unwrap();
+                    scopes[scope].1 = line(i);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            b"use" if text(i + 1) != b"<" => {
+                let (scope, module_depth) = *modules.last().unwrap();
+                let end = (i + 1..tokens.len()).find(|&at| text(at) == b";").unwrap_or(tokens.len());
+                if depth == module_depth {
+                    let mut imports = vec![];
+                    use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
+                    for (path, _) in imports {
+                        if let [.., module, name] = path.as_slice()
+                            && module == b"fmt"
+                        {
+                            scopes[scope].2 |= match name.as_slice() {
+                                b"Display" => 1,
+                                b"Debug" => 2,
+                                b"*" => 3,
+                                _ => 0,
+                            };
+                        }
+                    }
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    scopes
+}
+
 /// The qualifier and partial name at the cursor in an unfinished `use` tree.
 pub fn use_completion_path(source: &str, cursor: usize) -> Option<(Vec<String>, &str)> {
     let before = source.get(..cursor)?;

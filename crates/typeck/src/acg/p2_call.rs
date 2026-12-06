@@ -855,34 +855,10 @@ impl Cx<'_> {
             // (a value of a type parameter with a Display or Debug bound, `x: T` with `T: Debug`, in its instance: the
             // bound's, as rustc's lookup takes it, whatever is imported (bound_method_call's choice for other methods))
             None if self.param_fmt_bound(recv).is_some() => self.param_fmt_bound(recv).unwrap_or("Display").to_string(),
-            None => {
-                let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref()).map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
-                let (d, g) = (self.prog.implements(base, "Display"), self.prog.implements(base, "Debug"));
-                // (the fmt traits in scope at the call, as rustc's lookup sees them: the impl's own, and those the
-                // program imports (`use std::fmt::Debug;`). Of the program, not of this scope: one imported in another
-                // module counts too, so where both are, the impl's trait decides, which is in scope here for sure;
-                // with both in scope rustc's is E0034 (multiple applicable items), with neither E0599)
-                let imp = self.prog.fmt_imports;
-                let vd = d && (imp & 1 != 0 || inside == Some("Display"));
-                let vg = g && (imp & 2 != 0 || inside == Some("Debug"));
-                // (both imported and no impl to decide: which one this module sees is not known here (one module may
-                // import Debug, another Display), so no pick, which could be the wrong one: the ordinary lookup, which
-                // finds no method. Both in this one module is rustc's E0034 anyway)
-                if vd && vg && !matches!(inside, Some("Display" | "Debug")) {
-                    return Ok(None);
-                }
-                let pick = |d: bool, g: bool| match (d, g) {
-                    (true, false) => Some("Display"),
-                    (false, true) => Some("Debug"),
-                    (true, true) if inside == Some("Debug") => Some("Debug"),
-                    (true, true) => Some("Display"),
-                    _ => None,
-                };
-                match pick(vd, vg).or_else(|| pick(d, g)) {
-                    Some(t) => t.to_string(),
-                    None => return Ok(None),
-                }
-            }
+            None => match self.fmt_trait_for_type(base) {
+                Some(tr) => tr.to_string(),
+                None => return Ok(None),
+            },
         };
         if let Ty::Struct(sid) = base {
             let own = |s: u32| format!("{}::<{tr}>::fmt", self.prog.structs[s as usize].name);
@@ -898,6 +874,29 @@ impl Cx<'_> {
         let call = Expr::Call(Box::new(path_expr(h)), vec![Expr::Ref(false, Box::new(paren(recv.clone()))), f.clone()]);
         let call: &Expr = self.keep_expr(call);
         self.expr(call, expected).map(Some)
+    }
+
+    fn fmt_trait_for_type(&self, ty: Ty) -> Option<&'static str> {
+        let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
+            .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
+        let (display, debug) = (self.prog.implements(ty, "Display"), self.prog.implements(ty, "Debug"));
+        let imports = self.prog.item_of[self.root as usize]
+            .map_or(self.prog.fmt_imports, |item| self.prog.fmt_imports_at(item as usize));
+        let visible_display = display && (imports & 1 != 0 || inside == Some("Display"));
+        let visible_debug = debug && (imports & 2 != 0 || inside == Some("Debug"));
+        // Both traits may have been imported by different modules. In an
+        // impl the trait itself is known to be in the current scope.
+        if visible_display && visible_debug && !matches!(inside, Some("Display" | "Debug")) {
+            return None;
+        }
+        let pick = |d, g| match (d, g) {
+            (true, false) => Some("Display"),
+            (false, true) => Some("Debug"),
+            (true, true) if inside == Some("Debug") => Some("Debug"),
+            (true, true) => Some("Display"),
+            _ => None,
+        };
+        pick(visible_display, visible_debug).or_else(|| pick(display, debug))
     }
 
     /// `a.clone_from(&b)` of a type with no `clone_from` of its own (a number, a String, a collection, a derive):
@@ -3398,6 +3397,15 @@ impl Cx<'_> {
                     return err(SP, format!("no method named `{name}` found for {what} `{}` in the current scope (E0599)", self.prog.tn(Ty::Struct(sid))));
                 }
                 break (a, o, sid, c);
+            }
+            // The receiver's concrete type can become available only after
+            // lowering an inferred aggregate. It is already evaluated here.
+            if name == "fmt" && margs.len() == 1 && self.explicit_trait.is_none()
+                && let Some(tr) = self.fmt_trait_for_type(Ty::Struct(sid))
+                && let Some(&id) = self.prog.index.get(&format!("{}::<{tr}>::fmt", self.prog.structs[self.prog.base_of(sid) as usize].name))
+                && self.prog.impl_bounds_hold(id, Ty::Struct(sid))
+            {
+                break (a, o, sid, id);
             }
             // ExactSizeIterator is in the Rust prelude. For an inclusive range the
             // concrete element type is enough to select its len without loading

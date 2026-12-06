@@ -2977,6 +2977,12 @@ impl Session {
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, &items[..user]);
+            if prog.fmt_imports & 3 == 3 && has_mod_word {
+                prog.fmt_scopes = lexer::fmt_trait_scopes(src0, src0_toks.as_deref());
+                if prog.item_lines.is_empty() {
+                    prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+                }
+            }
         }
         if src[..user_end].contains("_assign") {
             prog.op_assign_imports = use_imports(&src, &items[..user], "ops", crate::program::op_assign_trait_bit);
@@ -11941,7 +11947,7 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
-        let fmt_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains(".fmt")).then_some(a.prog.fmt_imports);
+        let fmt_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains(".fmt")).then(|| a.prog.fmt_imports_at(ii));
         // (and whether std's Borrow is imported, only when its body calls a `borrow` (borrow_rewrite, which the prelude's
         // bodies do not ask))
         let borrow_mask = || a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("borrow")).then_some(a.prog.borrow_imported);
@@ -12098,7 +12104,7 @@ impl Session {
         }
         // (and the fmt traits the program imports, which `x.fmt(f)` takes its trait from (#256): a `use std::fmt::Debug;`
         // changed elsewhere changes the call, the body the same; also an inlined body's)
-        h.add(&a.prog.fmt_imports);
+        h.add(&a.prog.fmt_imports_at(ii));
         // (and whether std's Borrow is imported, which `x.borrow()` takes std's impls by)
         h.add(&a.prog.borrow_imported);
         if let Some(m) = op_assign_mask() {
