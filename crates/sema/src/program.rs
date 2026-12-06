@@ -2810,7 +2810,9 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
-                if early == Ty::Unit && matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..)) {
+                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..))
+                    || stat.is_none() && matches!(t, TySyn::Named(_)))
+                {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
                 }
                 p.consts.push(ConstDef {
@@ -8823,6 +8825,36 @@ impl Program {
         matches!(self.structs[id as usize].variants[variant].kind, VariantKind::Unit).then_some((id, variant))
     }
 
+    fn const_unit_variant_value(&self, value: &crate::parse::Expr, depth: u32) -> Option<(u32, crate::parse::Expr)> {
+        use crate::parse::Expr;
+        if depth > 64 {
+            return None;
+        }
+        let Expr::Path(None, path) = strip_parens(value) else { return None };
+        if let Some((owner, _)) = self.const_unit_variant(path) {
+            return Some((owner, value.clone()));
+        }
+        let index = match path.segs.as_slice() {
+            [name] if !path.global && name.args.is_empty() => *self.const_index.get(&name.name)?,
+            _ => crate::ast_consteval::assoc_const(self, path)?.0,
+        };
+        let constant = &self.consts[index as usize];
+        if constant.stat.is_some() {
+            return None;
+        }
+        let initializer = self.const_initializer(&constant.name, &constant.expr).ok()?;
+        let (owner, variant) = self.const_unit_variant_value(&initializer, depth + 1)?;
+        let declared = Ty::Struct(owner);
+        let matches = constant.ty == declared || constant.ty == Ty::Unit
+            && self.early_syn.get(&index).is_some_and(|syn| match syn {
+                TySyn::Named(name) if name == "Self" => self.const_self_name(&constant.name)
+                    .is_some_and(|name| self.struct_index.get(&name) == Some(&owner)),
+                TySyn::Named(name) => self.struct_index.get(name) == Some(&owner) || self.alias_adt(name) == Some(owner),
+                _ => false,
+            });
+        matches.then_some((owner, variant))
+    }
+
     fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
         use crate::parse::Pat;
         match pattern {
@@ -8833,6 +8865,33 @@ impl Program {
             }),
             _ => None,
         }
+    }
+
+    /// Evaluate an inherent scalar const method on a unit variant, including during layout.
+    fn const_unit_variant_method(
+        &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::Expr;
+        let (owner, variant) = self.const_unit_variant_value(receiver, depth + 1)?;
+        let definition = &self.structs[owner as usize];
+        if !definition.generics.is_empty() {
+            return None;
+        }
+        let name = format!("{}::{method}", definition.name);
+        let (parameters, body) = self.const_fns.get(&name)?;
+        let [parameter] = parameters.as_slice() else { return None };
+        if parameter != "self" {
+            return None;
+        }
+        let (_, result) = self.const_fn_tys.get(&name)?;
+        let kind = It::of_name(&self.prim_of_name(result))?;
+        Some((|| {
+            let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+            let mut environment = vec![(parameter.clone(), 0, None, Some(variant))];
+            let (value, _) = self.eval_block_env(&block, &mut environment, depth + 1, Some(kind), true)
+                .map_err(|error| placed_at(unplaced(error), at))?;
+            Ok((kind.wrap(value), Some(kind)))
+        })())
     }
 
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
@@ -9453,6 +9512,11 @@ impl Program {
                     && let Some(Ty::Array(_, len)) = self.const_ty_of(recv) && len < CONST_LEN_BASE =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
+            }
+            Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
+            {
+                result
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
