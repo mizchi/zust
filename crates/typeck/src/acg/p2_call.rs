@@ -1552,21 +1552,33 @@ impl Cx<'_> {
             self.lets.insert(&**place as *const Expr as usize, *inner);
             return self.expr(call, expected);
         }
-        // (`impl Deref<Target = [T; N]>` (or a slice, str) with no method m of its own: `t.m()` is `t.deref().m()`,
-        // decided before anything is evaluated, so the user's deref runs once; only for the structs Program found such a
-        // deref of)
+        // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
-        if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)).filter(|t| matches!(t, Ty::Struct(s) if !self.prog.deref_to_seq.is_empty() && self.prog.deref_to_seq.contains(&self.prog.base_of(*s)))) {
+        if let Some(receiver_ty) = self.peek(recv)
+            && let Ty::Struct(sid) = self.strip_refs(receiver_ty)
+            && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+        {
             let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
                 if let Some(did) = self.prog.method(sid, "deref") {
-                    if let Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = self.prog.sigs[did as usize].ret {
+                    let target = match self.prog.sigs[did as usize].ret {
+                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
+                        _ if self.explicit_trait.is_none() => self.deref_target(sid).filter(|&target| {
+                            let slice = self.strip_refs(target);
+                            matches!(target, Ty::Ref(..)) && matches!(slice, Ty::Slice(_))
+                                && Program::std_inherent(slice, method) && !self.takes_mut_self(slice, method)
+                        }),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
                         // (`deref_mut` for a method that takes `&mut self` (`c.reverse()`), as autoderef takes it)
-                        let m = if self.prog.method(sid, "deref_mut").is_some() && self.takes_mut_self(*target, method) { "deref_mut" } else { "deref" };
+                        let needs_mut = self.takes_mut_self(self.strip_refs(target), method);
+                        let m = if self.prog.method(sid, "deref_mut").is_some() && needs_mut { "deref_mut" } else { "deref" };
+                        let deref_ty = Ty::Ref(m == "deref_mut", intern(target));
                         let d = Expr::MethodCall(Box::new(Expr::Paren(recv.clone())), m.to_string(), vec![], vec![], msp);
                         let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
                         let Expr::MethodCall(deref, ..) = ne else { unreachable!() };
-                        self.lets.insert(&**deref as *const Expr as usize, Ty::Ref(m == "deref_mut", target));
+                        self.lets.insert(&**deref as *const Expr as usize, deref_ty);
                         return self.expr(ne, expected);
                     }
                 }
