@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 16:15 UTC on `1be2bc6`: 189 of 273 crates build (74.4% of their downloads); 1070 errors in 78 packages.
+Survey of 2026-12-06 16:38 UTC on `70ce82c`: 191 of 273 crates build (74.8% of their downloads); 1058 errors in 75 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -32,14 +32,14 @@ Survey of 2026-12-06 16:15 UTC on `1be2bc6`: 189 of 273 crates build (74.4% of t
 | 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.8% | 2 |
 | 10 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 |
 | 11 | macro `…` is not supported | none yet | 0.7% | 0 |
-| 12 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.7% | 1 |
+| 12 | prelude: type `UleError` | [#250](https://github.com/mizchi/zust/issues/250) | 0.7% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.0% | 1 | mismatched types (to sort by cause) |
+| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 2.0% | 1 | mismatched types (to sort by cause) |
 | T1 | [#250](https://github.com/mizchi/zust/issues/250) | 1.4% | 6 | prelude: type `UleError` |
 | T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.1% | 1 | E0277: std impls the prelude lacks, found as a bound |
@@ -62,7 +62,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.6%); cannot find struct `…` for impl (1.2%); the parameter type `…` may not live long enough (it must out… (1.1%); macro `…` is not supported (0.7%); cannot infer the return type of this closure; annotate it (`… (0.7%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.6%); cannot find struct `…` for impl (1.2%); the parameter type `…` may not live long enough (it must out… (1.1%); macro `…` is not supported (0.7%); cannot infer the return type of this closure; annotate it (`… (0.4%).
 
 <!-- /crate-priorities -->
 
