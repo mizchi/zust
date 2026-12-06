@@ -6769,11 +6769,12 @@ impl Cx<'_> {
                 return Err(self.at(p.pos, "explicit use of destructor method (E0040)".to_string()));
             }
         }
-        // (`std::clone::Clone::clone(&x)`, `std::fmt::Write::write_str(&mut s, ..)`: the call its last two segments
-        // make, `Clone::clone(&x)`, as the type inference reads it (#153))
-        if let Expr::Path(None, p) = &**func {
+        // Calls through std's modules use the last two segments of the trait path.
+        // Keep the receiver type of `<S as std::fmt::Display>::fmt` on the shortened path.
+        if let Expr::Path(owner, p) = &**func {
             if let Some(k) = self.prog.std_trait_path_skip(p) {
-                let tail = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos });
+                let path = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), ..p.clone() };
+                let tail = Expr::Path(owner.clone(), path);
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
                 return self.expr(ne, expected);
             }

@@ -5239,6 +5239,12 @@ impl Cx<'_> {
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
                 }
+                if m == "fmt" && matches!(tr.as_str(), "Display" | "Debug") && matches!(t, Ty::Struct(_)) {
+                    let name = format!("{}::<{tr}>::fmt", self.ty_key(t));
+                    if let Some(id) = self.trait_candidate_where(&name, tr, |id| self.self_fits(id, t)) {
+                        return Some((id, &self.prog.sigs[id as usize]));
+                    }
+                }
                 // (among impls of the trait for instances of one type, `<Box<[f32]> as FromWasmAbi>::from_abi` beside
                 // Box<[u8]>'s: the one for the type itself)
                 let key = format!("{}::{m}", self.ty_key(t));
