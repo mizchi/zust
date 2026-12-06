@@ -323,10 +323,12 @@ const BAD: u8 = runtime();
 const fn bad() -> u8 {
     runtime()
 }
+fn hidden() { return; let _ = const { runtime() }; }
+const fn untaken() -> u8 { if false { runtime() } else { 7 } }
 fn main() { let _ = const { runtime() }; }
 "#);
-    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
-    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6]) {
+    assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
+    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6, 7, 8]) {
         assert_eq!(diagnostic.line, line, "{diagnostic:?}");
         assert!(diagnostic.msg.contains("cannot call non-const function `runtime`"), "{diagnostic:?}");
         assert!(diagnostic.msg.ends_with("(E0015)"), "{diagnostic:?}");
@@ -336,7 +338,16 @@ fn main() { let _ = const { runtime() }; }
 const fn id<T>(value: T) -> T { value }
 const GOOD: u8 = id(7u8);
 const fn make_fn() -> fn() -> u8 { || runtime() }
-fn main() { let _ = (GOOD, make_fn()()); }
+const fn after_loop(x: u8) -> u8 {
+    if false {
+        loop {}
+        #[allow(unreachable_code)]
+        runtime()
+    } else {
+        x
+    }
+}
+fn main() { let _ = (GOOD, make_fn()(), after_loop(7)); }
 "#);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
