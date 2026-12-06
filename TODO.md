@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 09:55 UTC on `2d86f3d`: 175 of 273 crates build (69.3% of their downloads); 1224 errors in 88 packages.
+Survey of 2026-12-06 10:22 UTC on `0408796`: 175 of 273 crates build (69.3% of their downloads); 1222 errors in 88 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.3% | 1 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 2 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.2% | 3 |
 | 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.8% | 0 |
 | 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 0 |
 | 5 | x86_64 intrinsics zustc lacks | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 3 |
@@ -40,7 +40,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 3.0% | 16 | prelude: type `__m128i` |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.3% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 1 | mismatched types (to sort by cause) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.2% | 1 | mismatched types (to sort by cause) |
 | T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 1 | value paths zustc cannot resolve |
 | T1 | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 1 | x86_64 intrinsics zustc lacks |
 | T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.2% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
