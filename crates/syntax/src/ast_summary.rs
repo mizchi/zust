@@ -4041,10 +4041,15 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
         _ => format!("{}::{}", ow.base, fs.name),
     };
-    if !ow.is_trait && ow.impl_trait.is_none() && ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_)) {
+    if !ow.is_trait && ow.impl_trait.is_none() {
+        let simple_owner = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_));
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);
-        if !sig.has_self || bool_method {
+        // The static's type supplies the fields of a constructor of the generic owner.
+        let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
+            && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
+                && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        if (simple_owner && (!sig.has_self || bool_method)) || generic_constructor {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
