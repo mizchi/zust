@@ -2316,6 +2316,16 @@ impl Machine {
 
 /// An ELF .o for machine with fns in .text and data in .data (the fns' relocation types are that machine's)
 pub fn write_object_for(machine: Machine, funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Vec<u8> {
+    write_object_with_weak_data_for(machine, funcs, datas, &[])
+}
+
+/// Write an ELF object whose specified data definitions are coalesced across linked objects.
+pub fn write_object_with_weak_data_for(
+    machine: Machine,
+    funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)],
+    datas: &[DataDef],
+    weak_data: &[String],
+) -> Vec<u8> {
     let pad = |v: &mut Vec<u8>, a: usize, fill: u8| {
         while v.len() % a != 0 {
             v.push(fill);
@@ -2356,14 +2366,16 @@ pub fn write_object_for(machine: Machine, funcs: &[(String, Vec<u8>, Vec<Reloc>,
             }
         }
         for (i, (name, bytes, _, g)) in datas.iter().enumerate() {
-            if *g == global {
+            let weak = weak_data.contains(name);
+            if (*g || weak) == global {
                 let n = add_str(name, &mut strtab);
-                syms.push((n, ((global as u8) << 4) | 1, 2, doffs[i] as u64, bytes.len() as u64));
+                let binding = if weak { 2 } else { u8::from(global) };
+                syms.push((n, (binding << 4) | 1, 2, doffs[i] as u64, bytes.len() as u64));
                 index.insert(name.clone(), syms.len() as u32 - 1);
             }
         }
     }
-    let first_global = syms.iter().position(|s| s.1 >> 4 == 1).unwrap_or(syms.len()) as u32;
+    let first_global = syms.iter().position(|s| s.1 >> 4 != 0).unwrap_or(syms.len()) as u32;
     let undefined = |name: &str, syms: &mut Vec<(u32, u8, u16, u64, u64)>, index: &mut FMap<String, u32>, strtab: &mut Vec<u8>| {
         if !index.contains_key(name) {
             let n = add_str(name, strtab);
