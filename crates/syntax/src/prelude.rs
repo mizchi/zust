@@ -889,7 +889,7 @@ pub fn unix_socket_addr(src: &str) -> Option<String> {
 }
 
 /// `vec::Drain<'a, T>` through std's `vec` (slab's `use alloc::vec::{self, Vec};` beside its own `Drain`): written
-/// STD_VEC_DRAIN, which tysyn reads as the IntoIter `Vec::drain` gives here, so the path is not the program's `Drain`
+/// STD_VEC_DRAIN, which tysyn reads as the iterator `Vec::drain` returns, so the path is not the program's `Drain`
 /// (its last name). Only when a `use` brings std's `vec`, and nothing else is named `vec` outside the crate modules
 /// (`crates`, `pub mod name { .. }` at the top of orig, whose paths through their own modules prep has renamed
 /// `name__vec__Drain`): no `mod vec` there in orig (the source before prep flattened its modules, which leaves a path
@@ -2598,8 +2598,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_concat_vec");
         }
     }
-    // (what Vec::drain gives, the prelude's IntoIter, is iterated: `v.drain(..).next()`. `vec::Drain<'a, T>` is that
-    // IntoIter, whose name does not appear)
     // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
     if need.contains("Vec") && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|m| need.contains(*m)) {
         // (which clones each element: `__exr_clone` for a key that needs dropping)
@@ -2618,7 +2616,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     cache.vec_drain = sc.has("vec::Drain");
     if cache.vec_drain {
-        need.extend(["IntoIter", "Iterator"]);
+        need.extend(["__VecDrain", "IntoIter", "Iterator"]);
+    }
+    if cache.vec_drain || need.contains("__VecDrain") || need.contains("drain") && need.contains("Vec") {
+        if need.contains("next_back") || need.contains("rev") {
+            need.insert("DoubleEndedIterator");
+        }
     }
     // contains on arrays / slices (a prelude function that compares by PartialEq unless the elements are integers)
     if need.contains("contains") {

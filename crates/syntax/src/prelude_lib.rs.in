@@ -1379,15 +1379,15 @@ impl<T> Vec<T> {
         self.len = at;
         r
     }
-    // `v.drain(a..b)` (codegen が範囲を (lo, hi) にして呼ぶ)。取り出した要素を持つ IntoIter を返す
+    // Codegen lowers `v.drain(a..b)` to the two range bounds.
     // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
-    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> IntoIter<T> {
+    pub fn __drain_incl(&mut self, lo: usize, e: usize) -> __VecDrain<'_, T> {
         if e == usize::MAX {
             panic!("range end index {} out of range for slice of length {}", e, self.len);
         }
         self.__drain(lo, e + 1)
     }
-    pub fn __drain(&mut self, lo: usize, hi: usize) -> IntoIter<T> {
+    pub fn __drain(&mut self, lo: usize, hi: usize) -> __VecDrain<'_, T> {
         if lo > hi || hi > self.len {
             panic!("range end index out of range");
         }
@@ -1407,7 +1407,7 @@ impl<T> Vec<T> {
             j += 1;
         }
         self.len -= hi - lo;
-        r.into_iter()
+        __VecDrain { inner: r.into_iter(), borrow: PhantomData }
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
@@ -4941,6 +4941,13 @@ impl<T> Iterator for IntoIter<T> {
 }
 
 impl<T> IntoIter<T> {
+    pub fn as_slice(&self) -> &[T] {
+        if self.i == self.v.len {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.v.as_ptr().add(self.i), self.v.len - self.i) }
+    }
+
     pub fn len(&self) -> usize {
         self.v.len - self.i
     }
@@ -4967,6 +4974,47 @@ impl<T> IntoIter<T> {
         }
     }
 }
+
+pub struct __VecDrain<'a, T> {
+    inner: IntoIter<T>,
+    borrow: PhantomData<&'a mut Vec<T>>,
+}
+
+impl<'a, T> __VecDrain<'a, T> {
+    pub fn as_slice(&self) -> &[T] {
+        self.inner.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<'a, T> Iterator for __VecDrain<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for __VecDrain<'a, T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for __VecDrain<'a, T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<'a, T> FusedIterator for __VecDrain<'a, T> {}
 
 // `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
 // and the tail go back into the Vec

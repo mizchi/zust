@@ -5871,6 +5871,9 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("Split") && words().any(|w| w == "slice") && words().any(|w| w == "Split") {
                 return true;
             }
+            if stmt.contains("Drain") && words().any(|w| w == "vec") && words().any(|w| w == "Drain") {
+                return true;
+            }
             // (the brace-first form too, `use {std::rc::Weak};`: the pass reads the tree exactly)
             if words().any(|w| w == "process" || w == "Weak") {
                 return true;
@@ -6013,7 +6016,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
-        (b"slice", b"Split") => NS_TYPE,
+        (b"slice", b"Split") | (b"vec", b"Drain") => NS_TYPE,
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
         (b"rc" | b"sync", b"Weak") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
