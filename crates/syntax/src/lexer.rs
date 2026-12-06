@@ -4696,10 +4696,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                                 k = brace_close(s, &toks, k) + 1;
                                 continue;
                             }
-                            // Hoist items from const and static initializer blocks as in function bodies.
+                            // A macro's expression fragment can wrap the initializer block in parentheses.
+                            // Hoist its static items with their own storage, as in function bodies.
                             None => {
-                                if init_item == Some(depth) && eq && !outer {
-                                    fn_bodies.push((depth, k));
+                                if init_item == Some(depth) && !outer {
+                                    let mut start = if k > 0 && tok(k - 1) == b"unsafe" { k - 1 } else { k };
+                                    while start > 0 && is_sym(start - 1, b"(") {
+                                        start -= 1;
+                                    }
+                                    if eq || eq_at(start) {
+                                        fn_bodies.push((depth, k));
+                                    }
                                 }
                             }
                         }
