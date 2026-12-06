@@ -91,6 +91,42 @@ fn main() { assert_eq!(with_counter(Counter::advance).unwrap(), 6); }
 }
 
 #[test]
+fn callable_result_elision_ignores_regions_inside_type_arguments() {
+    let source = r#"
+struct Guard<T: ?Sized> { owner: Box<T> }
+struct Mapped<T: ?Sized, U: ?Sized> { data: *mut U, owner: Box<T> }
+impl<T: ?Sized> Guard<T> {
+    fn map<F, U: ?Sized>(mut this: Self, f: F) -> Mapped<T, U>
+    where F: FnOnce(&mut T) -> &mut U,
+    {
+        let data = f(&mut *this.owner) as *mut U;
+        Mapped { data, owner: this.owner }
+    }
+    fn into_mapped(this: Self) -> Mapped<T, T> {
+        Self::map(this, |value| value)
+    }
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let invalid = source
+        .replace("-> Mapped<T, T>", "-> Mapped<T, u32>")
+        .replace("|value| value", "|_| { let mut local = 0u32; &mut local }");
+    let errors = check(&invalid);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("cannot return a reference to a local variable"), "{errors:?}");
+
+    let invalid = source
+        .replace("into_mapped(this: Self)", "into_mapped(this: Self, other: &mut T)")
+        .replace("|value| value", "|_| other");
+    let errors = check(&invalid);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("may not live long enough"), "{errors:?}");
+}
+
+#[test]
 fn elided_callable_inputs_are_independent() {
     let source = r#"
 fn same<'a>(_: &'a mut u32, _: &'a mut u32) {}
