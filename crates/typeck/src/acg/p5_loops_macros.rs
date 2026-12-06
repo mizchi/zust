@@ -3643,6 +3643,14 @@ impl Cx<'_> {
         // body the code generator makes for the type, as a call `Info::default()` is)
         if q.is_none() && segs.len() == 2 && segs[1] == "default" && p.segs[1].args.is_empty() && self.lookup(&segs[0]).is_none() {
             let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
+            if segs[0] == "Box" && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+                && let Some(Ty::Fn(signature)) = _expected
+                && signature.params.is_empty() && matches!(signature.ret, Ty::Box(_)) && self.prog.implements(signature.ret, "Default")
+                && let Some(&id) = self.prog.index.get("__exr_default")
+            {
+                let default = self.keep_expr(path_expr("__exr_default"));
+                return self.fn_value(default, id, _expected);
+            }
             if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
                 let mut np = crate::acg::path_of("__exr_default");
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];

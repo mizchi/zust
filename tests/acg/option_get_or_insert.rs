@@ -12,6 +12,10 @@ impl Default for Value {
     }
 }
 
+fn make_default<T: Default>() -> T {
+    T::default()
+}
+
 fn main() {
     let mut value = Some(Value(1));
     value.get_or_insert(Value(2)).0 += 10;
@@ -30,4 +34,9 @@ fn main() {
     let mut defaulted = None::<Value>;
     defaulted.get_or_insert_default().0 += 10;
     println!("{}", defaulted.as_ref().unwrap().0);
+
+    let mut boxed = None::<Box<u32>>;
+    *boxed.get_or_insert_with(Box::default).as_mut() += 7;
+    let mut integer = None::<u32>;
+    println!("{} {}", boxed.as_ref().unwrap(), integer.get_or_insert_with(make_default));
 }
