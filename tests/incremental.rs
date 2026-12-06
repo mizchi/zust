@@ -24,7 +24,7 @@ fn cache_and_parallel() {
     let out = dir.join("p");
     let cp = dir.join("p.cache");
     let run = |src: &str, jobs: usize, cache: bool| {
-        let mut s = Session::new(Options { jobs, no_cache: !cache, ..Default::default() });
+        let mut s = Session::new(Options { jobs, no_cache: !cache, keep_obj: true, ..Default::default() });
         if cache {
             s.load_cache(&cp);
         }
@@ -52,6 +52,42 @@ fn cache_and_parallel() {
     let (_, o5, s5) = run(&src2, 1, false);
     assert!(o3 == o4 && o4 == o5, "objects differ");
     assert!(s3 == s4 && s4 == s5);
+}
+
+/// The object is not kept next to the output (only its hash, in the cache), and the link is still skipped when the
+/// object is the one the output was linked from: not after an edit, nor when the output changed since
+#[test]
+fn object_not_kept_link_skipped() {
+    let dir = std::env::temp_dir().join(format!("d2cache_obj_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cp = dir.join("p.cache");
+    let obj = dir.join("p.o");
+    let run = |src: &str, keep_obj: bool| {
+        let mut s = Session::new(Options { jobs: 1, keep_obj, ..Default::default() });
+        s.load_cache(&cp);
+        let rep = s.build(src, &out).unwrap();
+        s.save_cache(&cp).unwrap();
+        rep.linked
+    };
+    let src = program(31);
+    assert!(run(&src, false));
+    assert!(!obj.exists(), "the object stays after linking");
+    assert!(!run(&src, false), "an unchanged object is linked again");
+    // a changed fn: a new object, linked
+    assert!(run(&program(37), false));
+    assert!(!run(&program(37), false));
+    // the output replaced since the last link: linked again
+    std::fs::remove_file(&out).unwrap();
+    std::fs::write(&out, b"not the program").unwrap();
+    assert!(run(&program(37), false));
+    assert!(!std::process::Command::new(&out).output().unwrap().stdout.is_empty());
+    // --keep-obj keeps it, also when the link is skipped; without it, a kept one goes
+    assert!(!run(&program(37), true));
+    assert!(obj.exists());
+    assert!(!run(&program(37), false));
+    assert!(!obj.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A constant's cast through a type alias: changing the alias changes the constant, and the function that uses

@@ -130,6 +130,15 @@ zago run
     そのままクレートの読むものになる。
 - **rustc のビルド** (ホスト向けのライブラリとスクリプト) は、rustc (`rustc -vV`)、ソース、依存の成果物、それらの
   ビルドスクリプトが `OUT_DIR` に書いたファイルが同じ間は取っておく。
+  - ホスト向けのライブラリには、何からビルドしたかのハッシュで名前を付ける: パッケージ、features、依存を何から
+    ビルドしたか、ビルドスクリプトが返したもの、`OUT_DIR` の中身。target ディレクトリのものは何も入れない: 新しい
+    target ディレクトリでも、別のプロジェクトでも、registry のパッケージは同じ名前に、rustc は同じコマンドになる。
+    rustc には `--remap-path-prefix=<target ディレクトリ>=/zago-target` を渡すので、ライブラリのファイルも同じになる
+    (でなければ、`OUT_DIR` のファイルの `include!` が target ディレクトリのパスを埋め込む)。だからストア (下) と
+    rustc の前に置いたコンパイラキャッシュが効く。zago は cargo と同じく `RUSTC_WRAPPER` (ワークスペースの
+    メンバーには `RUSTC_WORKSPACE_WRAPPER` も) を通して rustc を実行する: `RUSTC_WRAPPER=kache`
+    ([kache](https://github.com/kunobi-ninja/kache)) か `sccache` にすると、serde (derive) と thiserror を使うプロジェクトのコールドビルドは
+    8.9 秒から 3.1 秒になる ([測定](reports/2026-12-06-02-shared-store-design.md))。
 
 どのクレートも、`env!` / `option_env!` のために cargo の変数を受け取る: `CARGO_PKG_*`、`CARGO_MANIFEST_DIR`、
 `CARGO_CRATE_NAME`、bin なら `CARGO_BIN_NAME`。`OUT_DIR` とスクリプトの `rustc-env` はその上に加わる。
@@ -181,6 +190,30 @@ proc macro を使うと、何もビルドする前にエラーになる:
   - proc-macro のクレートのルートは、その feature で読む。なので、`#[cfg_attr(feature = "x", proc_macro_attribute)]`
     は、その feature が有効なら数える;
 - 関数のようなマクロ (`html!(..)`) は、#29 を示す `compile_error!` に展開する。
+
+## プロジェクトが共有するストア
+
+`ZUST_STORE=1` (か `ZUST_STORE=<ディレクトリ>`) にすると、registry のパッケージのクレートをプロジェクトと target
+ディレクトリの間で共有する: ビルドはそれぞれのオブジェクトと展開を `$XDG_CACHE_HOME/zust/store`
+(`~/.cache/zust/store`) に置き、同じクレートが要る別のプロジェクトのビルドは、展開とコンパイルの代わりにそこから
+取る (`--time` は `from the store` と出す)。registry のパッケージの rustc のホスト向けライブラリ (proc macro、
+ビルドスクリプトの依存) も、名前のハッシュでそこに置く (`--time` は `from the store (rustc)`)。ただし、target
+ディレクトリのパスを値として持ちうるものは置かない: ソースが同じ文の `include!` の外で `OUT_DIR` を書くもの、
+ビルドスクリプトが target ディレクトリを含む `rustc-env` を返すもの。既定では使わない。
+
+- キーはクレートの指紋: zustc (バイナリの大きさと時刻)、設定、クレートのテキスト、features、cfg、環境、proc macro
+  (rustc が何からビルドしたかで)、依存のインタフェース。プロジェクトのものは何も入れない: `OUT_DIR` と
+  `CARGO_MANIFEST_DIR` が効くのは、クレートか依存がテキストでその名前を書くときだけで (`OUT_DIR` のファイルの
+  `include!` は、すでにテキストに展開されている)、proc macro のスタブのパスは target ディレクトリからの相対で取る。
+- 取るときに、ファイルをそれぞれハッシュと照らす。合わないものがあればそのエントリは外れとし、エントリを消す。
+  ファイルはコピーし、リンクしない。ストアのディレクトリは `0700`。
+- ストアは予算 `ZUST_STORE_MAX` (既定は 2G) に収める: エントリを足したビルドは、収まるまで、最も長く使われていない
+  ものを消す。`zago store stats` は大きさを出し、`zago store gc [--max <大きさ>]` は削る。
+- 共有しないもの: ワークスペース自身のクレートと path のパッケージ (panic のメッセージがそのファイルを名指す)、
+  proc macro のスタブ、関数ごとの編集用キャッシュ (`<crate>.cache`)。
+- 別のプロジェクトがビルドした serde (derive) と thiserror を使うプロジェクトのコールドビルドは、ストアだけで
+  8.3–9.1 秒から 2.8–3.1 秒になる。残りはおもにビルドスクリプトで、これはプロジェクトごとにビルドして実行する
+  ([設計と測定](reports/2026-12-06-02-shared-store-design.md))。
 
 ## 検査
 

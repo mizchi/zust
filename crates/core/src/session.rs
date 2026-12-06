@@ -830,6 +830,12 @@ pub struct Options {
     /// `-L` directories, searched for the `lib<name>.a` of a `#[link(name = "..")]`
     pub lib_dirs: Vec<std::path::PathBuf>,
     pub no_cache: bool,
+    /// keep `<output>.o` after linking (by default it is removed: the cache keeps its hash, which is all the next
+    /// build needs to skip an unchanged link)
+    pub keep_obj: bool,
+    /// the store of per-crate outputs shared by projects (crate::store; zago sets it from `ZUST_STORE`): a workspace
+    /// build takes a `shared` crate from it, and puts there the ones it builds
+    pub store: Option<crate::store::Store>,
     /// 段階ごとの時間を stderr に出す
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
@@ -855,7 +861,7 @@ pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
     }
 }
 

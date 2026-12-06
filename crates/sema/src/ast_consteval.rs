@@ -871,7 +871,7 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
             if let Some(guard) = &arm.guard {
                 let guard = subst(guard, &bindings)?;
                 let (value, ty) = prog.eval_t(&guard, depth + 1, It::of_ty(Ty::Bool))?;
-                if ty != It::of_ty(Ty::Bool) && !crate::program::is_bool_expr(&guard) {
+                if ty != Some(It::BOOL) && !crate::program::is_bool_expr(&guard) {
                     return Err("constant match guard must be boolean".into());
                 }
                 if !bool_from_bits(value) { continue; }
@@ -893,11 +893,7 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
             const_enum_value(prog, &tail, depth + 1)
         }
         Expr::If(condition, yes, Some(no)) => {
-            let (value, ty) = prog.eval_t(condition, depth + 1, It::of_ty(Ty::Bool))?;
-            if ty != It::of_ty(Ty::Bool) && !crate::program::is_bool_expr(condition) {
-                return Err("constant if condition must be boolean".into());
-            }
-            if bool_from_bits(value) {
+            if const_enum_if_condition(prog, condition, depth)? {
                 let tail = inline_const_block(yes, Vec::new())?;
                 const_enum_value(prog, &tail, depth + 1)
             } else {
@@ -910,7 +906,7 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
         {
             let (parameters, body) = &prog.const_fns[name];
             let args = static_const_args(prog, name, args, depth + 1)?;
-            let tail = inline_const_fn(parameters, body, &args)?;
+            let tail = inline_enum_const_fn(prog, parameters, body, &args, depth + 1)?;
             const_enum_value(prog, &tail, depth + 1)
         }
         Expr::Path(None, path) => {
@@ -929,6 +925,35 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
     }
 }
 
+fn const_enum_if_condition(prog: &Program, condition: &Expr, depth: u32) -> R<bool> {
+    let (value, ty) = prog.eval_t(condition, depth + 1, It::of_ty(Ty::Bool))?;
+    if ty != Some(It::BOOL) && !crate::program::is_bool_expr(condition) {
+        return Err("constant if condition must be boolean".into());
+    }
+    Ok(bool_from_bits(value))
+}
+
+/// An enum-returning const function can exit at a leading guard before its tail.
+fn inline_enum_const_fn(prog: &Program, parameters: &[String], src: &str, args: &[Expr], depth: u32) -> R<Expr> {
+    use crate::parse::Stmt;
+
+    if parameters.len() != args.len() {
+        return Err("wrong number of arguments in a constant call".into());
+    }
+    let env: Vec<_> = parameters.iter().cloned().zip(args.iter().map(|arg| Expr::Paren(Box::new(arg.clone())))).collect();
+    let Expr::Block(_, _, block) = crate::parse::parse_expr(src)? else { return Err("unsupported const fn".into()) };
+    let mut stmts = block.stmts.as_slice();
+    while let Some((Stmt::Expr(Expr::If(condition, yes, None), _), rest)) = stmts.split_first() {
+        let [Stmt::Expr(Expr::Return(Some(value), _), _)] = yes.stmts.as_slice() else { break };
+        let condition = subst(condition, &env)?;
+        if const_enum_if_condition(prog, &condition, depth)? {
+            return subst(value, &env);
+        }
+        stmts = rest;
+    }
+    inline_const_stmts(stmts, env)
+}
+
 /// A float constant: a literal, `-x`, `+ - * /` of them, a cast of an integer constant, another const
 /// A `const fn`'s body (`let`s and a tail expression) as one expression of its arguments
 fn inline_const_fn(ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
@@ -940,9 +965,13 @@ fn inline_const_fn(ps: &[String], body: &str, args: &[Expr]) -> R<Expr> {
     inline_const_block(&b, env)
 }
 
-fn inline_const_block(b: &crate::parse::Block, mut env: Vec<(String, Expr)>) -> R<Expr> {
-    let n = b.stmts.len();
-    for (i, st) in b.stmts.iter().enumerate() {
+fn inline_const_block(b: &crate::parse::Block, env: Vec<(String, Expr)>) -> R<Expr> {
+    inline_const_stmts(&b.stmts, env)
+}
+
+fn inline_const_stmts(stmts: &[crate::parse::Stmt], mut env: Vec<(String, Expr)>) -> R<Expr> {
+    let n = stmts.len();
+    for (i, st) in stmts.iter().enumerate() {
         match st {
             crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, _, name, None), _, Some(init), None, _) if i + 1 < n => {
                 let x = subst(init, &env)?;

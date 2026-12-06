@@ -77,8 +77,10 @@ zustc hello.rs -o hello
 - **Output path:** without `-o`, the output goes next to the input with the extension removed (`hello`).
 - **Files next to the output:**
   - `hello.cache`: the cache
-  - `hello.o`: the object file
   - `hello.link`: the saved link line
+  - `hello.stamp`: the stat stamps of what the build read (a no-op build stops there)
+- **The object file** `hello.o` is written for the linker and removed after it: the cache keeps its hash, which is all
+  the next build needs. `--keep-obj` keeps it.
 - **Rebuilds:** only the functions that changed are recompiled. If nothing changed, zustc does not even link.
 
 `mod x;` reads `x.rs` or `x/mod.rs`.
@@ -163,6 +165,7 @@ zago run
 | `-j N` | at most N worker processes: for code generation, and for `check` (default: the number of CPUs) |
 | `--time` | print the time of each phase and the peak RSS |
 | `--no-cache` | neither read nor write the cache |
+| `--keep-obj` | keep the object file `<output>.o` after linking |
 
 Panics are reported in the same form as rustc: `thread 'main' panicked at src/main.rs:LINE:COL:`, then the message,
 then exit code 101. Integer overflow is checked as in a rustc debug build; `-O` turns the checks off.

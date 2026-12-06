@@ -4849,6 +4849,16 @@ impl Cx<'_> {
         Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
     }
 
+    pub(crate) fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.prog.base_of(id);
+        if !self.prog.is_prelude_ty(Ty::Struct(base)) || self.prog.structs[base as usize].name != "Pin" {
+            return None;
+        }
+        let [Ty::Ref(mutable, target)] = self.prog.structs[id as usize].args.as_slice() else { return None };
+        Some((*mutable, **target))
+    }
+
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -4996,6 +5006,13 @@ impl Cx<'_> {
                 let recv = match ds.params.first() {
                     Some(Ty::Ref(m, _)) if ds.has_self => [Ty::Ref(*m, intern(t))],
                     Some(Ty::Box(_)) if ds.has_self => [Ty::Box(intern(t))],
+                    Some(&pin @ Ty::Struct(id)) if ds.has_self
+                        && let Some((mutable, Ty::Param(0))) = self.pinned_reference(pin) =>
+                    {
+                        let receiver = self.prog.instantiate(self.prog.base_of(id), vec![Ty::Ref(mutable, intern(t))])
+                            .or_else(|error| err(span, error))?;
+                        [Ty::Struct(receiver)]
+                    }
                     _ => {
                         fns.push(u32::MAX);
                         continue;
@@ -5117,7 +5134,7 @@ impl Cx<'_> {
     pub(crate) fn dyn_call(
         &mut self, fat: Value, idx: usize, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp, caller: Option<Sp>,
     ) -> R<V> {
-        self.indirect_call(Indirect::Vtable(fat, idx, caller), params, ret, args, span)
+        self.indirect_call(Indirect::Vtable { object: fat, index: idx, caller, pinned: false }, params, ret, args, span)
     }
 
     /// A call through a function pointer / vtable
@@ -5126,13 +5143,23 @@ impl Cx<'_> {
             return err(span, format!("expected {} arguments, found {}", params.len(), args.len()));
         }
         let mut sig = self.prog.sigs[0].clone();
-        let env = matches!(callee, Indirect::Vtable(..));
+        let env = matches!(callee, Indirect::Vtable { .. });
         sig.params = env.then_some(Ty::Ptr(false, intern(Ty::U8))).into_iter().chain(params.iter().copied()).collect();
         sig.ret = ret;
         sig.is_main = false;
         sig.is_extern = false;
         let data = match callee {
-            Indirect::Vtable(fat, ..) => Some(self.b.ins().load(PTR, mf(), fat, 0)),
+            Indirect::Vtable { object, pinned, .. } => {
+                let pointer = self.b.ins().load(PTR, mf(), object, 0);
+                if pinned {
+                    // A concrete Pin<&T> contains one pointer and is passed by address.
+                    let receiver = self.temp(Ty::Ptr(false, intern(Ty::U8)));
+                    self.b.ins().store(mf(), pointer, receiver, 0);
+                    Some(receiver)
+                } else {
+                    Some(pointer)
+                }
+            }
             Indirect::Ptr(_) => None,
         };
         let mut vals = vec![];
@@ -5173,9 +5200,9 @@ impl Cx<'_> {
         }
         self.bk.fnptr_reborrows = reborrows;
         let fp = match callee {
-            Indirect::Vtable(fat, idx, _) => {
-                let vt = self.b.ins().load(PTR, mf(), fat, 8);
-                self.b.ins().load(PTR, mf(), vt, 8 * idx as i32)
+            Indirect::Vtable { object, index, .. } => {
+                let vt = self.b.ins().load(PTR, mf(), object, 8);
+                self.b.ins().load(PTR, mf(), vt, 8 * index as i32)
             }
             Indirect::Ptr(fp) => fp,
         };
@@ -5194,7 +5221,7 @@ impl Cx<'_> {
             }
         }
         let sr = self.b.import_signature(clif_sig(&sig));
-        if let Indirect::Vtable(_, _, Some(pos)) = callee {
+        if let Indirect::Vtable { caller: Some(pos), .. } = callee {
             let (line, column) = self.loc(pos);
             self.store_tc_caller(((line as i64) << 16) | column as i64);
         }
@@ -5544,8 +5571,20 @@ impl Cx<'_> {
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
-        if !ds.has_self || !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_))) || ds.generics.len() > 1 + targs.len() {
+        let pin = ds.params.first().and_then(|&ty| self.pinned_reference(ty))
+            .filter(|&(_, target)| target == Ty::Param(0));
+        if !ds.has_self || (pin.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_)))) || ds.generics.len() > 1 + targs.len() {
             return err(SP, format!("`{}` cannot be called through `dyn` (it needs `&self`)", self.prog.names[decls[idx] as usize]));
+        }
+        if let Some((mutable, _)) = pin {
+            if !recv_ty.and_then(|ty| self.pinned_reference(ty))
+                .is_some_and(|(held, target)| held == mutable && target == Ty::Dyn(crate::types::intern_str(tr_full)))
+            {
+                return err(span.at, format!("`{name}` requires a pinned trait object"));
+            }
+            if let Expr::MethodCall(recv, ..) = mc {
+                self.mark_moved(recv);
+            }
         }
         // (`self: Box<Self>` through a `Box<dyn Tr>`: the box goes to the method, which owns it now)
         if by_box {
@@ -5627,7 +5666,10 @@ impl Cx<'_> {
             }
         }
         let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
-        let r = self.dyn_call(fat, idx, &ps, ret, &args, SP, caller);
+        let r = self.indirect_call(
+            Indirect::Vtable { object: fat, index: idx, caller, pinned: pin.is_some() },
+            &ps, ret, &args, SP,
+        );
         if let Some((recv, flows, t0)) = two_phase {
             // (the arguments' loans live to the call, where the `&mut` loan is taken; what they borrow may flow on)
             let srcs = self.bk_frame_end();

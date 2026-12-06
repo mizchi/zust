@@ -131,6 +131,16 @@ A package's `build.rs` runs before its crates are built, as under cargo:
     its first build script to its last compiled crate, so the `OUT_DIR` a script filled is the one its crates read.
 - **rustc's builds** of the host libraries and scripts are kept while the rustc (`rustc -vV`), the sources, the
   dependencies' artifacts and the files their build scripts wrote to `OUT_DIR` are the same.
+  - A host library is named by a hash of what it is built from: its package, its features, what its dependencies
+    were built from, what its build script gave, and the contents of its `OUT_DIR`. Nothing of the target directory
+    goes in: a new target directory, or another project, gives a registry package the same name and rustc the same
+    command. rustc is given `--remap-path-prefix=<target dir>=/zago-target`, so the library is the same file too
+    (an `include!` of a file in `OUT_DIR` would otherwise put the target directory's path in it). So the store
+    (below) and a compiler cache in front of rustc serve them. zago runs rustc as cargo does, through
+    `RUSTC_WRAPPER` (and for the workspace's members `RUSTC_WORKSPACE_WRAPPER`): with
+    `RUSTC_WRAPPER=kache` ([kache](https://github.com/kunobi-ninja/kache)) or `sccache`, a cold build of a project with serde
+    (derive) and thiserror takes 3.1 s in place of 8.9 s
+    ([the measurement](reports/2026-12-06-02-shared-store-design.md)).
 
 Every crate also gets cargo's variables for `env!` / `option_env!`: `CARGO_PKG_*`, `CARGO_MANIFEST_DIR`,
 `CARGO_CRATE_NAME`, and for a bin `CARGO_BIN_NAME`. `OUT_DIR` and the script's `rustc-env` come on top of those.
@@ -181,6 +191,31 @@ anything is built:
   - The proc-macro crate's root is read with its features, so `#[cfg_attr(feature = "x", proc_macro_attribute)]`
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
+
+## The store shared by projects
+
+With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are shared between projects and target
+directories: a build puts each one's object and expansion in `$XDG_CACHE_HOME/zust/store` (`~/.cache/zust/store`),
+and a build of another project that needs the same crate takes them from there in place of expanding and compiling it
+(`--time` says `from the store`). rustc's host libraries of registry packages (proc macros, the dependencies of
+build scripts) go there too, by the hash they are named by (`--time`: `from the store (rustc)`), except one that may
+keep a path of the target directory as a value: its sources name `OUT_DIR` outside an `include!` of the same
+statement, or its build script gives a `rustc-env` that names the target directory. Off by default.
+
+- The key is the crate's fingerprint: zustc (the binary's size and time), the settings, the crate's text, its
+  features, cfgs and environment, its proc macros (by what rustc built them from), and its dependencies'
+  interfaces. Nothing of the project goes in: `OUT_DIR` and `CARGO_MANIFEST_DIR` count only when the crate or a
+  dependency names them in its text (an `include!` of a file in `OUT_DIR` is expanded into the text already), and the
+  proc-macro stubs' paths are taken relative to the target directory.
+- Each file is checked against its hash when it is taken; one that does not match makes the entry a miss, and the
+  entry is removed. Files are copied, never linked. The store's directories are `0700`.
+- The store keeps within a budget, `ZUST_STORE_MAX` (2G by default): a build that added entries removes the least
+  recently used ones until it fits. `zago store stats` shows its size, `zago store gc [--max <size>]` trims it.
+- Not shared: the workspace's own crates and path packages (their panic messages name their files), proc-macro
+  stubs, and the per-function edit caches (`<crate>.cache`).
+- A cold build of a project with serde (derive) and thiserror that another project built takes 2.8–3.1 s in place
+  of 8.3–9.1 s with the store alone; what is left is mostly the build scripts, which are built and run in each
+  project ([the design and the measurements](reports/2026-12-06-02-shared-store-design.md)).
 
 ## Checking
 

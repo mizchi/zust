@@ -243,6 +243,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     }
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
+    bs.time = o.time;
     let mut bs_out: BTreeMap<Node, build_script::Output> = BTreeMap::new();
     // (a check: a build script that fails is the error of its package's crates (below))
     let mut bs_err: BTreeMap<Node, String> = BTreeMap::new();
@@ -295,6 +296,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             cfgs: vec![],
             env: vec![],
             proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
             test: false,
         });
     }
@@ -302,6 +305,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         let run_pm = zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
+        // (all their host libraries first, as one graph, so that rustc builds those of different proc macros side by
+        //  side. A failure is left for each proc macro's own build below to report)
+        if run_pm && pms.len() > 1 {
+            let _ = bs.prebuild_proc_macros(&pms);
+        }
         for &pn in &pms {
             let p = pn.0;
             let pk = &g.pkgs[p].m;
@@ -367,6 +375,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 cfgs: vec![],
                 env: vec![],
                 proc_macro: dylib.clone(),
+                proc_macro_key: dylib.as_ref().map(|d| bs.artifact_id(d)),
+                shared: false,
                 test: false,
             });
             if dylib.is_none() && !failed {
@@ -399,6 +409,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             cfgs,
             env,
             proc_macro: None,
+            proc_macro_key: None,
+            // (a registry package's sources do not change: its crate may come from the store shared by projects)
+            shared: pk.source.is_some(),
             test: false,
         });
     }
@@ -454,6 +467,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 cfgs,
                 env,
                 proc_macro: None,
+                proc_macro_key: None,
+                shared: false,
                 test: false,
             });
         }
@@ -559,6 +574,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     env,
                     // (`harness = false`: its own `main`; `cfg(test)` comes from `cfgs` above)
                     proc_macro: None,
+                    proc_macro_key: None,
+                    shared: false,
                     test: t.harness,
                 });
                 labels.push((crates.len() - 1, label, t.harness, t.name.clone()));
@@ -756,7 +773,8 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
 fn session_opts(o: &BuildOpts) -> R<Options> {
-    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, ..Options::default() };
+    // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
+    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), ..Options::default() };
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }

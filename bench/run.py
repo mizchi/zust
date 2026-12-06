@@ -41,7 +41,7 @@ def bench(n):
         gen(n, 1, src)
         edit = measure(build)
         r1 = subprocess.run([out], capture_output=True, text=True).stdout.strip()
-        # (zustc's cache takes the machine code from the .o, so the .o is counted too)
+        # (a .o kept by an older zustc is counted too; zustc now removes it after linking unless --keep-obj)
         extra = du(out + ".o") if store.endswith(".cache") else 0
         rows.append((tool, cold, noop, edit, os.path.getsize(out), du(store) + extra, r1))
 
