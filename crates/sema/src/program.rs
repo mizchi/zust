@@ -3572,6 +3572,9 @@ impl Program {
                     p.resolve_g(&ss.ret, &gnames)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
+                if ss.is_extern && (ret == Ty::Vec(512) || params.contains(&Ty::Vec(512))) {
+                    return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", it.line));
+                }
                 let self_ty = match &ss.self_ty {
                     Some(t) => Some(
                         p.resolve_g(t, &gnames)

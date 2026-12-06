@@ -18,8 +18,10 @@ unsafe fn run() {
     let loaded = unsafe { _mm512_loadu_si512(words.as_ptr().cast()) };
     let mask = _mm512_set_epi64(0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88);
     let mixed = unsafe { xor_words(loaded, mask) };
-    let combined = unsafe { apply(xor_words, mixed, loaded) };
     let mut output = [0i64; 8];
+    unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), mixed); }
+    println!("{:?}", output);
+    let combined = unsafe { apply(xor_words, mixed, loaded) };
     unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), combined); }
     println!("{:?}", output);
     let part0 = _mm512_extracti32x4_epi32::<0>(combined);
