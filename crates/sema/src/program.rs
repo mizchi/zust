@@ -15365,7 +15365,7 @@ impl Program {
                     Some(None) => self.imported_variant_among(n),
                     v => v.copied().flatten(),
                 };
-                let unit =v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
+                let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
                 let named = |id: u32| {
                     let sd = &self.structs[id as usize];
                     !sd.fields.is_empty() && sd.fields[0].0 != "0"
