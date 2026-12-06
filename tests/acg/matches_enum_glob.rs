@@ -22,8 +22,12 @@ mod method {
         matches!(method, Get | Head)
     }
 
+    fn check_raw(method: Inner) -> bool {
+        matches!(method, Get | r#Head)
+    }
+
     pub fn valid() -> bool {
-        check(Head) && !check(Put) && check(Get)
+        check(Head) && !check(Put) && check(Get) && check_raw(Head)
     }
 }
 
