@@ -3222,6 +3222,8 @@ impl<'a> MacroAliases<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn exported_module_call(&self, macros: &ModuleMacros<'a>, call: usize, token: impl Fn(usize) -> &'a str) -> Option<&'a str> {
         let colons = |index| index >= 2 && token(index - 2) == ":" && token(index - 1) == ":";
         if !colons(call) { return None; }
@@ -3667,7 +3669,7 @@ fn expand_joined(
             }
             // (a path from `core` / `std` / `alloc` names their macro, not a `macro_rules!` of that name: embassy's
             // `macro_rules! assert { .. => { ::core::assert!($($x)*); } }`, which would call itself without end)
-            if rules.is_some() && module_target.is_none() && i >= 3 && sym(i - 1, b':') && std_path(b, &toks, i) {
+            if rules.is_some() && i >= 3 && sym(i - 1, b':') && std_path(b, &toks, i) && module_target.is_none() {
                 rules = None;
             }
             // (a proc macro's function-like call: `name!(..)`, `path::name!(..)`, a name no `macro_rules!` has. A path
