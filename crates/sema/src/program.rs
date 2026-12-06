@@ -7757,6 +7757,40 @@ impl Program {
         }
         match b {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
+            Expr::If(condition, yes, no) => {
+                if self.eval_t(condition, depth + 1, Some(It::BOOL))?.0 != 0 {
+                    self.eval_block_with(yes, &mut vec![], depth + 1, None, false, |tail| {
+                        self.const_part(tail, depth + 1, pick)
+                    })
+                } else {
+                    self.const_part(no.as_deref().ok_or("missing else in constant projection")?, depth + 1, pick)
+                }
+            }
+            Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, |tail| {
+                self.const_part(tail, depth + 1, pick)
+            }),
+            Expr::Call(function, args) if let Expr::Path(None, path) = &**function
+                && let Some(name) = self.const_fn_name(path)
+                && matches!(self.const_ty_of(b), Some(Ty::Struct(_))) =>
+            {
+                let (parameters, body) = &self.const_fns[name];
+                if parameters.len() != args.len() {
+                    return Err("wrong number of arguments in a constant call".into());
+                }
+                let types = self.const_fn_tys.get(name).map(|(types, _)| types.as_slice()).unwrap_or_default();
+                let mut env = vec![];
+                for (i, (parameter, arg)) in parameters.iter().zip(args).enumerate() {
+                    let want = types.get(i).and_then(|ty| It::of_name(&self.prim_of_name(ty)));
+                    let (value, ty) = self.eval_t(arg, depth + 1, want)?;
+                    let ty = want.or(ty);
+                    env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
+                }
+                let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+                let record = self.eval_block_with(&block, &mut env, depth + 1, None, true, |tail| {
+                    self.const_record_value(tail, depth + 1)
+                }).map_err(|error| placed_at(unplaced(error), path.pos))?;
+                self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
+            }
             Expr::Unary(op, x, sp) if op == "*" => {
                 if let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
                     let (part, other, _) = pointee?;
@@ -7866,6 +7900,19 @@ impl Program {
         })
     }
 
+    pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
+        use crate::parse::Expr;
+        let (mut record, _) = self.const_part(expr, depth, &|expr| matches!(expr, Expr::Struct(_, _, None)).then(|| expr.clone()))?;
+        let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
+        let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
+        for (name, field) in fields {
+            let ty = self.field(sid, name).and_then(|(ty, _)| It::of_ty(ty)).ok_or("unsupported constant record field")?;
+            let (value, _) = self.eval_t(field, depth + 1, Some(ty))?;
+            *field = typed_lit(ty.wrap(value), Some(ty), crate::parse::expr_pos(field));
+        }
+        Ok(record)
+    }
+
     /// A nongeneric const method taking a shared receiver from a named constant and returning bool.
     fn const_bool_method(&self, recv: &crate::parse::Expr, method: &str) -> Option<(&[String], &[String], &str)> {
         let crate::parse::Expr::Path(None, p) = strip_parens(recv) else { return None };
@@ -7942,9 +7989,16 @@ impl Program {
     /// A block of `let x = ..;` statements and a tail expression, with the locals in env (typed: a `let` keeps its
     /// value's type, the tail is evaluated as `want`)
     fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
+        self.eval_block_with(b, env, depth, want, function_body, |tail| self.eval_t(tail, depth, want))
+    }
+
+    fn eval_block_with<T>(
+        &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
+        depth: u32, want: Option<It>, function_body: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+    ) -> R<T> {
         // (the untyped locals this block registers are dropped when it is done)
         let start = LAZY.with(|l| l.borrow().0);
-        let r = self.eval_block_in(b, env, depth, want, function_body);
+        let r = self.eval_block_in(b, env, depth, function_body, finish);
         // (a local whose untyped value failed and that no use evaluated: an error if the block does not refer to it
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
@@ -7998,8 +8052,11 @@ impl Program {
         });
     }
 
-    fn eval_block_in(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
-        use crate::parse::{Pat, Stmt};
+    fn eval_block_in<T>(
+        &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
+        depth: u32, function_body: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+    ) -> R<T> {
+        use crate::parse::{Expr, Pat, Stmt};
         let n = b.stmts.len();
         for (k, s) in b.stmts.iter().enumerate() {
             let value = match s {
@@ -8010,7 +8067,7 @@ impl Program {
             if let Some(value) = value {
                 let value = subst_consts(value, env);
                 self.note_refs(&value);
-                return self.eval_t(&value, depth, want);
+                return finish(&value);
             }
             match s {
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
@@ -8037,6 +8094,13 @@ impl Program {
                         env.push((name.clone(), 0, None, Some(element)));
                         continue;
                     }
+                    if matches!(strip_parens(&x), Expr::Struct(..) | Expr::If(..) | Expr::Block(..) | Expr::Call(..))
+                        && matches!(self.const_ty_of(&x), Some(Ty::Struct(_)))
+                    {
+                        let value = self.const_record_value(&x, depth + 1)?;
+                        env.push((name.clone(), 0, None, Some(value)));
+                        continue;
+                    }
                     let lt = ty.as_ref().and_then(|t| It::of_name(&self.cast_prim(t))).or_else(|| self.static_ty(&x));
                     // (with no type yet, its failing untyped value is not an error: `let x = 1 / ((!0 >> 7) + 1);` is
                     // 0 as a u8, whose use evaluates it again at that type)
@@ -8053,6 +8117,29 @@ impl Program {
                     // marker, so a chain of them does not grow)
                     let lazy = if t.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                     env.push((name.clone(), t.map_or(v, |it| it.wrap(v)), t, lazy));
+                }
+                Stmt::Expr(Expr::AssignOp(op, target, value, span), _)
+                    if let Expr::Field(base, field, _) = strip_parens(target)
+                        && let Expr::Path(None, path) = strip_parens(base)
+                        && let [name] = path.segs.as_slice()
+                        && let Some((slot, (_, _, None, Some(record)))) = env.iter().enumerate().rev().find(|(_, (n, ..))| *n == name.name)
+                        && let Some(Ty::Struct(sid)) = self.const_ty_of(record)
+                        && let Expr::Struct(_, fields, None) = record =>
+                {
+                    let mutable = b.stmts[..k].iter().rev().find_map(|statement| match statement {
+                        Stmt::Let(Pat::Ident(false, mutable, local, None), ..) if *local == name.name => Some(*mutable),
+                        _ => None,
+                    });
+                    if mutable != Some(true) {
+                        return Err(format!("cannot assign to `{}` as it is not declared as mutable (E0594)", name.name));
+                    }
+                    let i = fields.iter().position(|(name, _)| name == field).ok_or("missing field in constant")?;
+                    let ty = self.field(sid, field).and_then(|(ty, _)| It::of_ty(ty)).ok_or("unsupported constant field assignment")?;
+                    let expression = Expr::Binary(op.clone(), Box::new(fields[i].1.clone()), Box::new(subst_consts(value, env)), *span);
+                    self.note_refs(&expression);
+                    let (value, _) = self.eval_t(&expression, depth + 1, Some(ty))?;
+                    let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
+                    fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
                 // (`x = 3;` to a local: its new value)
                 Stmt::Expr(crate::parse::Expr::Assign(l, r), _) => {
@@ -9169,7 +9256,7 @@ impl Program {
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
-    fn const_ty_of(&self, e: &crate::parse::Expr) -> Option<Ty> {
+    pub(crate) fn const_ty_of(&self, e: &crate::parse::Expr) -> Option<Ty> {
         use crate::parse::Expr;
         match e {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
@@ -9177,6 +9264,19 @@ impl Program {
             Expr::Struct(path, _, _) => {
                 let sid = self.struct_by_p(&PPath::of(path), None)?;
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
+            }
+            Expr::Call(function, _) if let Expr::Path(None, path) = &**function => {
+                let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
+                self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct))
+            }
+            Expr::Block(None, _, block) => match block.stmts.last()? {
+                crate::parse::Stmt::Expr(tail, false) => self.const_ty_of(tail),
+                _ => None,
+            },
+            Expr::If(_, yes, Some(no)) => {
+                let crate::parse::Stmt::Expr(tail, false) = yes.stmts.last()? else { return None };
+                let ty = self.const_ty_of(tail)?;
+                (self.const_ty_of(no) == Some(ty)).then_some(ty)
             }
             Expr::Field(x, f, _) => match self.const_ty_of(x)? {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
@@ -15724,6 +15824,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
+        Expr::Struct(path, fields, rest) => Expr::Struct(
+            path.clone(), fields.iter().map(|(name, value)| (name.clone(), subst_consts(value, env))).collect(),
+            rest.as_ref().map(|value| r(value)),
+        ),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
         Expr::If(c, t, els) => {
