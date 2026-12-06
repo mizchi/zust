@@ -16881,7 +16881,21 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a placeholder calls its bounds' methods as the trait declares them, which says little of the regions; a fn
         // whose body calls a method a bound's trait declares is not made: its typeck is the cost, its check little)
         let ii = p.item_of[id].unwrap_or(0) as usize;
-        let body = a.items.get(ii).and_then(|it| a.src.get(it.start..it.end)).unwrap_or("");
+        let item = a.items.get(ii);
+        let body = item.and_then(|it| a.src.get(it.start..it.end)).unwrap_or("");
+        let calls_method = |name: &str, free_turbofish: bool| {
+            item.is_some_and(|it| it.idents.iter().any(|&(start, end)| {
+                let (start, end) = (start as usize, end as usize);
+                if a.src.get(start..end) != Some(name) {
+                    return false;
+                }
+                let before = a.src[it.start..start].trim_end();
+                let after = a.src[end..it.end].trim_start();
+                let qualified = before.ends_with("::") || before.ends_with('.') && !before.ends_with("..");
+                let turbofish = after.strip_prefix("::").is_some_and(|s| s.trim_start().starts_with('<'));
+                qualified && after.starts_with('(') || (qualified || free_turbofish) && turbofish
+            }))
+        };
         // (a signature that names a lifetime or `'static` (`-> Box<dyn X + 'static>`): what its body does with the
         // associated types of its parameters' bounds may be required of those regions. Not others: checking each
         // generic fn that calls such a method costs its typeck (+4.9% of the traits KPI))
@@ -16935,7 +16949,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     _ => (&[], false),
                 };
                 if !ms.is_empty() {
-                    let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
+                    let called = ms.iter().any(|m| calls_method(m, true));
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
                     return called || compares;
                 }
@@ -16947,7 +16961,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             // as a `Box<dyn X + 'static>`, regions/regions-close-associated-type-into-object.rs))
             decls.is_none_or(|ds| {
                 ds.iter().any(|&d| {
-                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")));
+                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| calls_method(m, false));
                     let self_assoc = names_regions && matches!(p.sigs[d as usize].ret, Ty::Assoc(x) if matches!(x.base, Ty::Param(_)));
                     called && !self_assoc && !p.sigs[d as usize].regions.as_deref().is_some_and(|r| !r.lts.is_empty())
                 })
