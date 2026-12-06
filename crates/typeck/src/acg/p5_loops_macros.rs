@@ -3008,6 +3008,45 @@ impl Cx<'_> {
         Some(self.keep_expr(ne))
     }
 
+    /// `Tr::f` of a trait's fn whose Self nothing else tells: the one type the fn's where clauses bound by Tr, as rustc
+    /// takes the only one that fits: a type parameter (`X: Tr`), or an associated type of one whose trait bounds it
+    /// (`D: Deserializer<'de>`, whose `type Error: de::Error`): `<X as Tr>::f` / `<D::Error as Tr>::f`
+    fn trait_fn_by_bound(&mut self, p: &crate::parse::Path) -> Option<&'static Expr> {
+        if p.segs.len() < 2 || p.segs.iter().any(|s| !s.args.is_empty()) {
+            return None;
+        }
+        let id = self.prog.fn_by_p(&PPath::of(p), self.self_sid)?;
+        let sg = &self.prog.sigs[id as usize];
+        let tr = sg.trait_of.clone()?;
+        if sg.impl_trait.is_some() || sg.has_self || tr.contains('<') || self.prog.trait_ngen.get(&tr).is_some_and(|&n| n > 1) {
+            return None;
+        }
+        let root = self.prog.sigs.get(self.root as usize)?;
+        let mut hits: Vec<String> = vec![];
+        for (g, bs) in &root.generics {
+            if g == "Self" || !self.env.params.iter().any(|(n, _)| n == g) {
+                continue;
+            }
+            if bs.iter().any(|b| self.prog.bound_implies(b, &[&tr], false, 0)) {
+                hits.push(g.clone());
+            }
+            for b in bs {
+                let head = b.split('<').next().unwrap_or(b).trim();
+                let key = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()).cloned();
+                let Some(key) = key else { continue };
+                for ((t, a), abs) in &self.prog.assoc_bounds {
+                    if *t == key && abs.iter().any(|ab| self.prog.bound_implies(ab, &[&tr], false, 0)) {
+                        hits.push(format!("{g}::{a}"));
+                    }
+                }
+            }
+        }
+        hits.dedup();
+        let [only] = hits.as_slice() else { return None };
+        let ne = crate::parse::parse_expr_at(&format!("<{only} as {tr}>::{}", p.segs[p.segs.len() - 1].name), p.pos).ok()?;
+        Some(self.keep_expr(ne))
+    }
+
     pub(crate) fn fn_item(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         if qself.is_some() {
@@ -3414,6 +3453,11 @@ impl Cx<'_> {
                 if let Some(ne) = self.trait_fn_for_expected(p, ft) {
                     return self.expr(ne, _expected);
                 }
+            }
+            // (else the one type the fn's where clauses bound by the trait: `s.parse().map_err(de::Error::custom)?` in
+            // serde's `fn deserialize<D: Deserializer<'de>>` is `<D::Error as de::Error>::custom`)
+            if let Some(ne) = self.trait_fn_by_bound(p) {
+                return self.expr(ne, _expected);
             }
         }
         if let Some(id) = self.fn_item(e) {

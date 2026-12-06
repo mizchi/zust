@@ -5440,6 +5440,16 @@ impl Program {
         if matches!(t, Ty::Ref(..) | Ty::Box(_)) && self.ref_impl_pat_holds(t, tr) {
             return true;
         }
+        // (`t: From<t>`: std's `impl<T> From<T> for T`, compared without lifetimes (`&'a str: From<&'de str>` with
+        // `V = &'de str`, serde's `next_value::<V>` of a `V: From<&'de str>`))
+        if let Some(x) = tr.strip_prefix("From").map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
+            if !self.has_param(t) {
+                let plain = |s: &str| crate::traits::instantiate_bound(self, s, &[], &[]).unwrap_or_default().replace(' ', "");
+                if !x.contains("::") && !plain(x).is_empty() && plain(x) == plain(&self.tn(t)) {
+                    return true;
+                }
+            }
+        }
         if let Some(r) = self.implements_std(t, tr) {
             return r;
         }
@@ -11070,6 +11080,49 @@ impl Program {
             })
             .collect();
         (out, (poff + pmax).next_multiple_of(align), align)
+    }
+
+    /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
+    /// parameter whose bounds and k's mention each other (`T: From<D>`). Not through an associated type (`D::Error`),
+    /// whose value an impl gives apart from D's own lifetime; a type parameter of no bound in common with k (a trait
+    /// method's `Self` beside its `D: Deserializer<'de>`) is chosen apart from k's value
+    pub fn ret_names_param(&self, id: u32, k: u8) -> bool {
+        fn named(prog: &Program, t: Ty, depth: u32, out: &mut Vec<u8>) -> bool {
+            match t {
+                Ty::Param(p) => {
+                    out.push(p);
+                    false
+                }
+                _ if depth >= 8 => true,
+                Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => named(prog, *i, depth + 1, out),
+                Ty::Struct(sid) => {
+                    let st = &prog.structs[sid as usize];
+                    st.symbolic && st.args.iter().any(|&a| named(prog, a, depth + 1, out))
+                }
+                Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| named(prog, a, depth + 1, out)),
+                Ty::Assoc(_) => false,
+                // (a `dyn` with type parameters in it: not known which)
+                Ty::Dyn(_) => prog.has_param(t),
+                _ => false,
+            }
+        }
+        let Some(sig) = self.sigs.get(id as usize) else { return true };
+        let mut ps = vec![];
+        if named(self, sig.ret, 0, &mut ps) || ps.contains(&k) {
+            return true;
+        }
+        let Some((kn, kb)) = sig.generics.get(k as usize) else { return true };
+        // (a bound that names a lifetime, with a `&mut` parameter (`&mut self` of `P<'a>`) the value may be stored in:
+        // `fn put<S: Into<&'a u8>>(&mut self, s: S)`)
+        if kb.iter().any(|b| b.contains('\'')) && sig.params.iter().any(|t| matches!(t, Ty::Ref(true, _))) {
+            return true;
+        }
+        let mentions =|bounds: &[String], name: &str| {
+            bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name))
+        };
+        ps.iter().any(|&j| {
+            sig.generics.get(j as usize).is_none_or(|(jn, jb)| mentions(jb, kn) || mentions(kb, jn))
+        })
     }
 
     /// Whether type parameters remain in the type

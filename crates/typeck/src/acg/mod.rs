@@ -3927,8 +3927,9 @@ impl Cx<'_> {
             let last = k + 1 == n;
             let t0 = self.temps.len();
             self.stmt_i = i;
-            // (a `let` before this one that bound no name: its gen_pending is no other binding's)
-            if self.gen_pending.is_some() {
+            // (a `let` before this one that bound no name: its gen_pending is no other binding's. Not the pending of a
+            // `let` whose initializer this block is (`let map = tri!(..);`, a macro's block): an outer scope's)
+            if self.gen_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_pending = None;
             }
             match st {
@@ -5649,7 +5650,13 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     // (or a name two of the program's traits declare, one with a blanket impl: a value of a type parameter takes its bound's)
     let bound_receiver = (!prog.bound_inherent_methods.is_empty() || !prog.multi_blanket_methods.is_empty()) && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
+    // (or a bound whose trait bounds an associated type, where a name several traits declare is called on a value of
+    // it: `map.end()` of `S::SerializeMap` (assoc_bound_method_call))
+    let assoc_receiver = !prog.multi_trait_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| {
+        let head = b.split('<').next().unwrap_or(b).trim();
+        prog.assoc_bounds.keys().any(|(t, _)| t == head || t.rsplit("__").next() == head.rsplit("::").next())
+    }));
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !assoc_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
         return vec![];
     }
     let mut out = vec![];

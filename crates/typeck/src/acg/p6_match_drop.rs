@@ -1555,6 +1555,16 @@ impl Cx<'_> {
                 }
                 Ok(())
             }
+            // (`Err(fmt::Error) => ..` / `m::Unit => ..`: a unit struct named by a path, of the value's type (through
+            // references), which always matches)
+            Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.unit_struct_path(path).is_some() => {
+                let (pd, _) = self.pat_deref(p, BindMode::Move);
+                let sid = self.unit_struct_path(path).unwrap();
+                match pd.ty() {
+                    Ty::Struct(have) if self.prog.base_of(have) == self.prog.base_of(sid) => Ok(()),
+                    t => err(path.pos, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(t), self.prog.tn(Ty::Struct(sid)))),
+                }
+            }
             // (`X => ..` with `const X: u64 = !0 as u16 as u64;` / `const FOO: &[u8] = b"foo";`: equal to its value)
             Pat::Ident(..) if self.const_pat_ok(pat, p.ty()) => {
                 let n = const_ident_pat(self.prog, pat).unwrap().to_string();
@@ -1962,6 +1972,20 @@ impl Cx<'_> {
     /// Whether n names a unit struct of the program (`struct S;`, not generic)
     pub(crate) fn unit_struct_named(&self, n: &str) -> bool {
         !self.prog.unit_structs.is_empty() && self.prog.unit_structs.contains(n) && self.prog.struct_index.get(n).is_some_and(|&sid| self.prog.structs[sid as usize].generics.is_empty())
+    }
+
+    /// The unit struct a path pattern names (`m::Unit`, std's `fmt::Error`, which is the prelude's `__FmtError` as in
+    /// expressions)
+    fn unit_struct_path(&self, path: &Path) -> Option<u32> {
+        let unit = |sid: u32| {
+            let sd = &self.prog.structs[self.prog.base_of(sid) as usize];
+            sd.fields.is_empty() && !sd.is_enum && !self.prog.is_tuple(sid)
+        };
+        self.pat_struct_by(path).filter(|&sid| unit(sid)).or_else(|| {
+            let names: Vec<&str> = path.segs.iter().map(|s| s.name.as_str()).collect();
+            let std_name = crate::types::std_unit_name(&names);
+            (std_name != names[names.len() - 1]).then(|| self.prog.struct_index.get(std_name).copied()).flatten().filter(|&sid| unit(sid))
+        })
     }
 
     pub(crate) fn unit_struct_pat(&self, n: &str, t: Ty) -> bool {
