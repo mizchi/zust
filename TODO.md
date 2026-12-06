@@ -17,14 +17,14 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 08:15 UTC on `f60a30d`: 169 of 273 crates build (67.1% of their downloads); 1403 errors in 92 packages.
+Survey of 2026-12-06 08:38 UTC on `2bcdd70`: 170 of 273 crates build (67.7% of their downloads); 1383 errors in 92 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.6% | 1 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.5% | 1 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.2% | 1 |
 | 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.7% | 0 |
-| 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 0 |
+| 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 0 |
 | 5 | x86_64 intrinsics zustc lacks | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 3 |
 | 6 | cannot find struct `…` for impl | none yet | 1.2% | 2 |
 | 7 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 0 |
@@ -38,18 +38,18 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 2.9% | 17 | prelude: type `__m128i` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 3.0% | 17 | prelude: type `__m128i` |
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.6% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.4% | 1 | value paths zustc cannot resolve |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.3% | 1 | value paths zustc cannot resolve |
 | T1 | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 1 | x86_64 intrinsics zustc lacks |
 | T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#257](https://github.com/mizchi/zust/issues/257) | 1.0% | 1 | parser: syntax zustc does not parse |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.8% | 1 | a macro call in item position |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.5% | 1 | false E0119: impls read as overlapping |
+| T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.5% | 1 | `**x` through a Deref impl |
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.4% | 1 | cannot infer an `impl Trait` return type |
-| T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.4% | 1 | `**x` through a Deref impl |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.4% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.3% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.2% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
