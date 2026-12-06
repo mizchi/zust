@@ -4534,7 +4534,7 @@ impl Cx<'_> {
     }
 
     /// `recv.borrow()` by std's Borrow impls, and the `&Q` it is: `T: Borrow<T>` and `&T: Borrow<T>` (recv itself, as
-    /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), `Vec<T>: Borrow<[T]>` (`&recv[..]`). Q is what the expected
+    /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), and arrays and vectors borrowed as slices. Q is what the expected
     /// type `&Q` says, or the bound `K: Borrow<Q>` of the function on the type parameter the receiver is declared with
     /// (equivalent's `PartialEq::eq(self, key.borrow())` of `key: &K`, with `K = String` and `Q = str`). None where a
     /// `borrow` of the program's own may be the one called (a RefCell's, `impl MyBorrow for u32`), or a Q none of these
@@ -4722,6 +4722,10 @@ impl Cx<'_> {
             x = paren(Expr::Unary("*".into(), Box::new(x), Default::default()));
             u = *i;
         }
+        let slice = |recv| (Expr::Ref(false, Box::new(Expr::Index(Box::new(recv), Box::new(Expr::Range(None, None, false)), Default::default()))), qr);
+        if matches!((base, q), (Ty::Array(element, _), Ty::Slice(target)) if element == target) {
+            return Some(slice(r));
+        }
         let Ty::Struct(sid) = base else { return None };
         let b = self.prog.base_of(sid);
         if self.prog.struct_item.get(b as usize).is_none_or(|&i| i < self.prog.prelude_from) {
@@ -4729,9 +4733,7 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
-            ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => {
-                Some((Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))), qr))
-            }
+            ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => Some(slice(r)),
             _ => None,
         }
     }
