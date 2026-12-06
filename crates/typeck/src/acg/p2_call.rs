@@ -6077,13 +6077,28 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// A default method of a generic trait (`trait Getter<T> { fn do_get2(&self) -> (T, T) { .. } }`) on a type with
-    /// one impl of the trait (`impl Getter<isize> for isize`): the trait's parameters (after Self) are that impl's
-    /// arguments, when nothing else gave them. Once Self is known, before the arguments are lowered, so a literal
-    /// argument takes that type (`p.translate(3)` with `impl Movable<isize> for Point`)
-    pub(crate) fn trait_args_from_impl(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
-        let (None, Some(tr), Some(Some(st))) = (sig.self_ty, sig.trait_of.as_deref(), sol.first().copied()) else { return };
+    /// Fill omitted trait arguments from the receiver's declared bound or matching default-method impl.
+    /// When Self is known before lowering the arguments, a literal can take the inferred type
+    /// (`p.translate(3)` with `impl Movable<isize> for Point`).
+    pub(crate) fn trait_args_from_receiver(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let (Some(tr), Some(Some(st))) = (sig.trait_of.as_deref(), sol.first().copied()) else { return };
         if !sol.iter().skip(1).any(|x| x.is_none()) {
+            return;
+        }
+        // A generic receiver's declared bound supplies its trait arguments.
+        // A matching blanket impl can otherwise choose arguments for a different bound.
+        if let Ty::Struct(placeholder) = st
+            && self.prog.is_placeholder(placeholder)
+            && let Some(arguments) = self.placeholder_bound_targs(placeholder, tr)
+        {
+            for (slot, argument) in sol.iter_mut().skip(1).zip(arguments) {
+                if slot.is_none() {
+                    *slot = argument;
+                }
+            }
+            return;
+        }
+        if sig.self_ty.is_some() {
             return;
         }
         let Some(imps) = self.prog.impl_targs.get(tr) else { return };
@@ -6526,47 +6541,7 @@ impl Cx<'_> {
             }
         }
         self.solve_assoc_bounds(&sig, &mut sol);
-        self.trait_args_from_impl(&sig, &mut sol);
-        // (a default method of a generic trait: `trait Getter<T> { fn do_get2(&self) -> (T, T) { .. } }` on a type
-        // with `impl Getter<isize> for isize`: the trait's parameters (after Self) are that impl's arguments, when nothing else gave them)
-        if let (None, Some(tr), Some(Some(st))) = (sig.self_ty, sig.trait_of.as_deref(), sol.first().copied()) {
-            if sol.iter().skip(1).any(|x| x.is_none()) {
-                if let Some(imps) = self.prog.impl_targs.get(tr) {
-                    let fits: Vec<Vec<Ty>> = imps
-                        .iter()
-                        .filter_map(|(ist, args, ng)| {
-                            let mut isol = vec![None; *ng];
-                            if !self.prog.match_ty(*ist, st, &mut isol) {
-                                return None;
-                            }
-                            let a: Vec<Ty> = args.iter().map(|&a| self.prog.partial_subst(a, &isol)).collect();
-                            a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
-                        })
-                        .collect();
-                    if let [a] = fits.as_slice() {
-                        for (i, &t) in a.iter().enumerate() {
-                            if let Some(x @ None) = sol.get_mut(1 + i) {
-                                *x = Some(t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // (a method of a placeholder's bound's trait (zustc check of a generic fn nothing calls): the trait's parameters
-        // the arguments did not give are the bound's arguments (`F: FnLike<&'a isize, &'a isize>` gives `R` of
-        // `fn call(&self, arg: A) -> R`))
-        if let (Some(tr), Some(Some(Ty::Struct(ps)))) = (sig.trait_of.as_deref(), sol.first().copied()) {
-            if self.prog.is_placeholder(ps) && sol.iter().skip(1).any(|x| x.is_none()) {
-                if let Some(targs) = self.placeholder_bound_targs(ps, tr) {
-                    for (i, t) in targs.into_iter().enumerate() {
-                        if let (Some(x @ None), Some(t)) = (sol.get_mut(1 + i), t) {
-                            *x = Some(t);
-                        }
-                    }
-                }
-            }
-        }
+        self.trait_args_from_receiver(&sig, &mut sol);
         if sol.iter().any(|s| s.is_none()) && sig.impl_trait.is_some() && sig.self_ty.is_some() {
             self.impl_args_from_caller_bound(&sig, &mut sol);
         }
@@ -7895,7 +7870,9 @@ impl Cx<'_> {
                 }
             }
             vals.push((r, rt, span));
-            self.trait_args_from_impl(&sig0, &mut sol);
+            if sig0.self_ty.is_none() {
+                self.trait_args_from_receiver(&sig0, &mut sol);
+            }
         }
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
         // (a prelude fn's only, whose `I: Iterator` stands for std's `I: IntoIterator` (`zip`, `extend`, `entries`): a
