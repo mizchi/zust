@@ -8395,7 +8395,17 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
                     method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
                 });
-            if top_ref || hold || ref_result || apart || fallback {
+            // A callback result that consists only of its output cannot carry
+            // the context a standard future borrow uses while polling.
+            let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
+                && fb.as_ref().is_some_and(|(params, result)| params.is_empty() && matches!(result, Ty::Param(_)) && *result == sig0.ret)
+                && !self.bk_ret_from(id, i + skip)
+            {
+                self.bk_future_poll_captures(strip_paren(a))
+            } else {
+                None
+            };
+            if top_ref || hold || ref_result || apart || fallback || poll_context.is_some() {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -8420,10 +8430,24 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart || fallback {
+            if apart || fallback || poll_context.is_some() {
                 let srcs = self.bk_frame_end_quiet();
                 if !apart {
+                    if let Some((_, pin, future)) = poll_context {
+                        let pointee = self.bk_pinned_contents(pin, future);
+                        self.bk.src(borrowck::Src::Local(pointee));
+                    }
                     for &source in &srcs {
+                        let excluded = poll_context.is_some_and(|(context, pin, _)| match source {
+                            borrowck::Src::Local(local) => local == context || local == pin,
+                            borrowck::Src::Loan(loan) => {
+                                let local = self.bk.loans[loan as usize].place.local;
+                                local == context || local == pin
+                            }
+                        });
+                        if excluded {
+                            continue;
+                        }
                         if let Some(source) = self.bk_unconfined(source) {
                             self.bk.src(source);
                         }
