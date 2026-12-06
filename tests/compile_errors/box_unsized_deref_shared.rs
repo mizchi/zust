@@ -15,4 +15,7 @@ fn invalid(value: &Box<Text>) -> &mut str {
     &mut value[..]
 }
 
-fn main() {}
+fn main() {
+    let value = Box::new(Text(String::from("text")));
+    let _ = invalid(&value);
+}
