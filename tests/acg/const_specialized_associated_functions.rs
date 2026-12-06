@@ -13,6 +13,7 @@ impl<T> Choice<T> {
 impl Choice<u8> {
     const fn value() -> usize { 41 }
     const fn width(&self) -> u8 { self.0 + 1 }
+    const fn nonzero(&self) -> bool { self.0 != 0 }
 }
 
 impl Choice<u16> {
@@ -34,6 +35,7 @@ impl BitLength<usize> {
 }
 
 struct Buffer([u8; BitLength::from_bits(113).bytes()]);
+struct Present([u8; Choice::new(255).nonzero() as usize]);
 
 static FIRST: [u8; Limited::value("")] = [1; 31];
 static SECOND: usize = Choice::<u8>::value();
@@ -42,4 +44,5 @@ static FOURTH: u16 = Choice::<u16>::new(511).width();
 
 fn main() {
     println!("{} {} {} {} {}", FIRST.len(), SECOND, THIRD, FOURTH, Buffer([0; 15]).0.len());
+    println!("{}", Present([0]).0.len());
 }

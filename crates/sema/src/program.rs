@@ -2315,13 +2315,13 @@ impl Program {
     /// (sums: the build rewrites a few of them for itself (`impl Alias`, closures of one name) and puts them back
     /// before it returns, so the caller's are as they were; only those are copied)
     pub fn build_with_edition(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool) -> R<Program> {
-        Self::build_with_item_editions(items, sums, need_main, user, edition, deny_bare, vec![])
+        Self::build_with_item_editions(items, sums, need_main, user, edition, (deny_bare, false), vec![])
     }
 
-    /// Like build_with_edition, also accepting the edition of each item in a mixed-edition workspace.
-    pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, deny_bare: bool, item_editions: Vec<u16>) -> R<Program> {
+    /// Like build_with_edition, with per-item editions and lint settings needed during layout.
+    pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, deny_bare, item_editions);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -2330,7 +2330,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, deny_bare: bool, item_editions: Vec<u16>) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
@@ -2414,7 +2414,7 @@ impl Program {
             path_lts: false,
             deny_unused_alloc: false,
             deny_unused_mut: false,
-            allow_overflowing_literals: false,
+            allow_overflowing_literals,
             use_prefixes: Vec::new(),
             use_leaves: Vec::new(),
             imported_variants: vec![],
@@ -2551,7 +2551,7 @@ impl Program {
                 let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
                     .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
                 let key = if let Some((_, owner)) = inherent.filter(|(sig, owner)| sig.generics.is_empty()
-                    && (!sig.has_self || matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
+                    && (!sig.has_self || !sig.is_unsafe && matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
                         && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)))
                 {
                     let group = p.const_fn_specializations.entry(n.clone()).or_default();
@@ -8960,6 +8960,39 @@ impl Program {
         })())
     }
 
+    /// Check a constructor's integer literal before the evaluator truncates it to the parameter's width.
+    fn const_constructor_arg(&self, expression: &crate::parse::Expr, kind: It, depth: u32) -> R<i128> {
+        use crate::parse::Expr;
+        let (literal, negative) = match strip_parens(expression) {
+            Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
+            other => (other, false),
+        };
+        let mismatch = "mismatched argument type in constant constructor";
+        if let Expr::Lit(text, pos) = literal {
+            if text.starts_with('\'') {
+                return Err(placed_at(mismatch.into(), *pos));
+            }
+            if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
+                let written = self.static_ty(literal).unwrap_or(kind);
+                if written.name() != kind.name() || negative && !kind.signed {
+                    return Err(placed_at(mismatch.into(), *pos));
+                }
+                let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
+                    else if kind.bits == 128 { u128::MAX } else { (1u128 << kind.bits) - 1 };
+                if magnitude > limit && !self.allow_overflowing_literals {
+                    return Err(placed_at(format!("literal out of range for `{}`", kind.name()), *pos));
+                }
+                let value = magnitude as i128;
+                return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
+            }
+        }
+        let (value, actual) = self.eval_t(expression, depth, Some(kind))?;
+        if actual.is_some_and(|actual| actual.name() != kind.name()) {
+            return Err(mismatch.into());
+        }
+        Ok(value)
+    }
+
     /// Evaluate a scalar const method on a tuple struct returned by a const constructor.
     fn const_constructed_tuple_method(
         &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
@@ -8999,7 +9032,7 @@ impl Program {
             return None;
         }
         let (_, result) = self.const_fn_tys.get(key)?;
-        let result = It::of_name(&self.prim_of_name(result))?;
+        let result = if result == "bool" { It::BOOL } else { It::of_name(&self.prim_of_name(result))? };
         let names: Vec<_> = header.generics.iter().map(String::as_str).collect();
         let mut types = vec![None; names.len()];
         let template = self.resolve_g(&header.owner, &names).ok()?;
@@ -9015,10 +9048,7 @@ impl Program {
             }
             let mut env = vec![];
             for ((name, value), kind) in parameters.iter().zip(values).zip(kinds) {
-                let (value, actual) = self.eval_t(value, depth + 1, Some(kind))?;
-                if actual.is_some_and(|actual| actual.name() != kind.name()) {
-                    return Err("mismatched argument type in constant constructor".into());
-                }
+                let value = self.const_constructor_arg(value, kind, depth + 1)?;
                 env.push((name.clone(), value, Some(kind), None));
             }
             let Expr::Block(_, _, ctor) = crate::parse::parse_expr(ctor_body)? else { return Err("unsupported const fn".into()) };

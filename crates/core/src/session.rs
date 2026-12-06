@@ -2694,15 +2694,42 @@ impl Session {
         }
         unsafe_impls(&src, &items[..user_src])?;
         let need_main = self.ctx.lib.is_none() && !lib_attr && !archive;
+        // Lint attributes can affect evaluation of literals in array lengths during layout.
+        let lint_start = if item_attrs { 0 } else { own_end };
+        let lint_src = &src[lint_start..];
+        // A comment or a string mentioning an attribute does not set its lint level.
+        let in_text = |i: usize| {
+            let line = &src[src[..i].rfind('\n').map_or(0, |k| k + 1)..i];
+            let (mut quoted, mut esc, mut prev) = (false, false, ' ');
+            for c in line.chars() {
+                match c {
+                    _ if esc => esc = false,
+                    '\\' if quoted => esc = true,
+                    '"' => quoted = !quoted,
+                    '/' if !quoted && prev == '/' => return true,
+                    _ => {}
+                }
+                prev = c;
+            }
+            quoted
+        };
+        let lint_allowed = |lint: &str| lint_src.contains(lint) && lint_src.match_indices(lint).any(|(i, _)| {
+            let i = lint_start + i;
+            let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
+            ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
+        });
+        let allow_overflowing_literals = lint_allowed("overflowing_literals");
+        let allow_implicit_autorefs = lint_allowed("dangerous_implicit_autorefs");
+        let layout_lints = (deny_bare, allow_overflowing_literals);
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), deny_bare));
+        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, deny_bare, item_editions)
+            None => Program::build_with_item_editions(&items, &mut sums, need_main, user, edition, layout_lints, item_editions)
                 .map_err(|e| {
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
@@ -2837,39 +2864,7 @@ impl Session {
                 list.split(',').any(|x| matches!(x.trim(), "unused_mut" | "unused" | "warnings"))
             })
         });
-        // (an `allow` / `warn` / `expect` of it anywhere, at the crate or an item: not denied there, so not checked)
-        // (one search of the source for the name, then the attribute around each place it is written)
-        // (not the name in a string or after `//` on its line: `"#[allow(overflowing_literals)]"` allows nothing)
-        let in_text = |i: usize| {
-            let line = &src[src[..i].rfind('\n').map_or(0, |k| k + 1)..i];
-            let (mut quoted, mut esc, mut prev) = (false, false, ' ');
-            for c in line.chars() {
-                match c {
-                    _ if esc => esc = false,
-                    '\\' if quoted => esc = true,
-                    '"' => quoted = !quoted,
-                    '/' if !quoted && prev == '/' => return true,
-                    _ => {}
-                }
-                prev = c;
-            }
-            quoted
-        };
-        // With no attributes in the user items, search only the generated tail for lint attributes.
-        let lint_start = if item_attrs { 0 } else { own_end };
-        let lint_src = &src[lint_start..];
-        // (`contains` first: it is the quick search, and a source that names neither lint, as most do, is read by it
-        // alone; this runs on every build)
-        prog.allow_overflowing_literals = lint_src.contains("overflowing_literals") && lint_src.match_indices("overflowing_literals").any(|(i, _)| {
-            let i = lint_start + i;
-            let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
-            ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
-        });
-        prog.allow_implicit_autorefs = lint_src.contains("dangerous_implicit_autorefs") && lint_src.match_indices("dangerous_implicit_autorefs").any(|(i, _)| {
-            let i = lint_start + i;
-            let head = &src[src[..i].rfind('(').map(|k| src[..k].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)).unwrap_or(i)..i];
-            ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
-        });
+        prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
         prog.deny_late_bound_args = deny_late_bound_args;
         // (the lint, or the group it is in, `rust_2024_compatibility`, named in a deny / forbid list, or a warn list
@@ -7475,7 +7470,7 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
 /// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, deny_bare: bool) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool)) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -7483,6 +7478,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&user);
     h.add(&edition);
     h.add(&deny_bare);
+    h.add(&allow_overflowing_literals);
     let mut first: FxMap<usize, u32> = FxMap::default();
     for (i, it) in items.iter().enumerate() {
         let (k, of) = match it.kind {
