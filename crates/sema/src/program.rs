@@ -727,6 +727,13 @@ struct ConstFnSpecializations {
 }
 
 #[derive(Clone)]
+struct ConstConstructor {
+    owner: TySyn,
+    generics: Vec<String>,
+    params: Vec<TySyn>,
+}
+
+#[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
     pub track_caller: FxSet<u32>,
@@ -976,6 +983,7 @@ pub struct Program {
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
     const_fn_specializations: FxMap<String, ConstFnSpecializations>,
+    const_constructors: FxMap<String, ConstConstructor>,
     /// Same-named fns of separate trait impls for one type (`impl From<&str> for P`, `impl From<String> for P`):
     /// the first name → the candidates (later ones are named like `P::from#1`). The caller picks by argument types
     pub overloads: FxMap<String, Vec<u32>>,
@@ -2450,6 +2458,7 @@ impl Program {
             const_fns: Default::default(),
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
+            const_constructors: Default::default(),
             overloads: Default::default(),
             self_ty_groups: FxSet::default(),
             fn_targs: FxMap::default(),
@@ -2539,10 +2548,12 @@ impl Program {
                 // (an associated const fn's `Self::f(..)` / `Self::C` / `Self { .. }`: its type's, by name, as the
                 // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
-                let key = if let Some(owner) = sm.fns.iter().find_map(|(name, sig)| {
-                    (name == n && sig.generics.is_empty() && !sig.has_self && sig.impl_trait.is_none())
-                        .then_some(sig.self_ty.as_ref()).flatten().filter(|ty| matches!(ty, TySyn::App(..)))
-                }) {
+                let inherent = sm.fns.iter().find(|(name, sig)| name == n && sig.impl_trait.is_none())
+                    .and_then(|(_, sig)| sig.self_ty.as_ref().filter(|ty| matches!(ty, TySyn::App(..))).map(|ty| (sig, ty)));
+                let key = if let Some((_, owner)) = inherent.filter(|(sig, owner)| sig.generics.is_empty()
+                    && (!sig.has_self || matches!(sig.params.as_slice(), [TySyn::Ref(false, param)] if &**param == *owner)
+                        && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)))
+                {
                     let group = p.const_fn_specializations.entry(n.clone()).or_default();
                     let key = format!("{n}#const{}", group.functions.len());
                     group.functions.push((owner.clone(), key.clone()));
@@ -2550,6 +2561,13 @@ impl Program {
                 } else {
                     n.clone()
                 };
+                if let Some((sig, owner)) = inherent.filter(|(sig, owner)| !sig.has_self && !sig.is_unsafe && &sig.ret == *owner
+                    && sig.preds.is_empty() && sig.generics.iter().all(|(_, bounds)| bounds.is_empty()))
+                {
+                    p.const_constructors.insert(key.clone(), ConstConstructor {
+                        owner: owner.clone(), generics: sig.generics.iter().map(|(name, _)| name.clone()).collect(), params: sig.params.clone(),
+                    });
+                }
                 p.const_fns.insert(key.clone(), (ps.clone(), body));
                 if let Some((_, parameters, result)) = sm.const_fn_tys.iter().find(|(name, _, _)| name == n) {
                     p.const_fn_tys.insert(key, (parameters.clone(), result.clone()));
@@ -8942,6 +8960,98 @@ impl Program {
         })())
     }
 
+    /// Evaluate a scalar const method on a tuple struct returned by a const constructor.
+    fn const_constructed_tuple_method(
+        &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::{Expr, Path, Ty as ParseTy};
+        let Expr::Call(ctor, values) = strip_parens(receiver) else { return None };
+        let Expr::Path(None, path) = strip_parens(ctor) else { return None };
+        let [owner, constructor] = path.segs.as_slice() else { return None };
+        if path.global || !constructor.args.is_empty() {
+            return None;
+        }
+        let group = self.const_fn_specializations.get(&format!("{}::{method}", owner.name))?;
+        let ctor_name = format!("{}::{}", owner.name, constructor.name);
+        let header = self.const_constructors.get(&ctor_name)?;
+        let (parameters, ctor_body) = self.const_fns.get(&ctor_name)?;
+        let explicit = if owner.args.is_empty() {
+            if group.inherent_definitions != 1 { return None; }
+            None
+        } else {
+            let syntax = ParseTy::Path(None, Path { segs: vec![owner.clone()], ..path.clone() });
+            Some(self.resolve(&crate::ast_types::tysyn(&syntax, None).ok()?).ok()?)
+        };
+        let mut candidates = group.functions.iter().filter_map(|(owner, key)| {
+            let receiver = self.resolve(owner).ok()?;
+            explicit.is_none_or(|want| want == receiver).then_some((receiver, key))
+        });
+        let (target @ Ty::Struct(sid), key) = candidates.next()? else { return None };
+        let definition = &self.structs[sid as usize];
+        let fields = &definition.fields;
+        if candidates.next().is_some() || definition.is_enum || fields.is_empty()
+            || fields.iter().enumerate().any(|(i, (name, _, _))| name.parse::<usize>() != Ok(i))
+        {
+            return None;
+        }
+        let (method_params, method_body) = self.const_fns.get(key)?;
+        if method_params.as_slice() != ["self"] {
+            return None;
+        }
+        let (_, result) = self.const_fn_tys.get(key)?;
+        let result = It::of_name(&self.prim_of_name(result))?;
+        let names: Vec<_> = header.generics.iter().map(String::as_str).collect();
+        let mut types = vec![None; names.len()];
+        let template = self.resolve_g(&header.owner, &names).ok()?;
+        if !self.match_ty_exact(template, target, &mut types) {
+            return None;
+        }
+        let types = types.into_iter().collect::<Option<Vec<_>>>()?;
+        let kinds = header.params.iter().map(|ty| It::of_ty(self.subst(self.resolve_g(ty, &names).ok()?, &types)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((|| {
+            if values.len() != parameters.len() || kinds.len() != parameters.len() {
+                return Err("wrong number of arguments in a constant call".into());
+            }
+            let mut env = vec![];
+            for ((name, value), kind) in parameters.iter().zip(values).zip(kinds) {
+                let (value, actual) = self.eval_t(value, depth + 1, Some(kind))?;
+                if actual.is_some_and(|actual| actual.name() != kind.name()) {
+                    return Err("mismatched argument type in constant constructor".into());
+                }
+                env.push((name.clone(), value, Some(kind), None));
+            }
+            let Expr::Block(_, _, ctor) = crate::parse::parse_expr(ctor_body)? else { return Err("unsupported const fn".into()) };
+            let tuple = self.eval_block_with(&ctor, &mut env, depth + 1, None, true, |tail| {
+                let Expr::Call(ctor, values) = strip_parens(tail) else { return Err("unsupported constant tuple constructor".into()) };
+                if !matches!(strip_parens(ctor), Expr::Path(None, p)
+                    if !p.global && matches!(p.segs.as_slice(), [segment] if segment.name == owner.name && segment.args.is_empty()))
+                    || values.len() != fields.len()
+                {
+                    return Err("unsupported constant tuple constructor".into());
+                }
+                let mut tuple = Vec::with_capacity(values.len());
+                for (value, (_, ty, _)) in values.iter().zip(fields) {
+                    let kind = It::of_ty(*ty).ok_or("unsupported constant tuple field type")?;
+                    let (number, actual) = self.eval_t(value, depth + 1, Some(kind))?;
+                    if actual.is_some_and(|actual| actual.name() != kind.name()) {
+                        return Err("mismatched field type in constant constructor".into());
+                    }
+                    tuple.push(typed_lit(number, Some(kind), crate::parse::expr_pos(value)));
+                }
+                Ok(Expr::Tuple(tuple))
+            })?;
+            let Expr::Block(_, _, body) = crate::parse::parse_expr(method_body)? else { return Err("unsupported const fn".into()) };
+            let mut env = vec![("self".to_string(), 0, None, Some(tuple))];
+            let (value, actual) = self.eval_block_env(&body, &mut env, depth + 1, Some(result), true)
+                .map_err(|error| placed_at(unplaced(error), at))?;
+            if actual.is_some_and(|actual| actual.name() != result.name()) {
+                return Err("mismatched return type in constant method".into());
+            }
+            Ok((result.wrap(value), Some(result)))
+        })())
+    }
+
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
@@ -9563,6 +9673,11 @@ impl Program {
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
+            {
+                result
+            }
+            Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
+                && let Some(result) = self.const_constructed_tuple_method(recv, method, depth, span.start) =>
             {
                 result
             }
