@@ -87,7 +87,9 @@ src.rs ──srcmap (mod x; files)──▶ macros (macro_rules!) ──▶ flat
    - Changing a signature recompiles only that method and its callers (2 misses).
    - A method call like `x.len()` enters the reference graph by the last segment of the name (`len`), without looking at types. This counts as referencing `len` of every type, so it is an over-approximation, but it is on the safe side.
 4. **Reformatting or editing comments recompiles nothing.**
-   The cache hits on everything, and the `.o` is identical, so linking is skipped too.
+   The cache hits on everything, and the object is identical, so linking is skipped too (the cache keeps the hash of
+   the object the output was linked from, and the output's stat stamp after the link; the `.o` itself is removed after
+   linking unless `--keep-obj`).
 5. **Unchanged items are not even parsed.**
    Parsing a whole file with syn takes 80ms for 1000 functions (320KB). The own lexer takes only 2.6ms.
 6. **Unreachable functions are not parsed, type checked or code generated.**

@@ -386,36 +386,63 @@ impl Session {
             }
             None => output.with_extension("o"),
         };
-        // (and the output was linked from that object: not older than it)
-        // (a regular file: a directory at the output path is not an executable)
-        let mtime = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-        // Open the regular output only after checking its metadata so a FIFO cannot block the build.
-        // The object can be byte-identical when switching between an executable and an archive.
-        let same = std::fs::read(&obj_path).is_ok_and(|old| old == obj)
-            && matches!((mtime(output), mtime(&obj_path)), (Some(e), Some(o)) if e >= o)
-            && std::fs::File::open(output).is_ok_and(|mut f| {
-                use std::io::Read;
-                let mut header = [0; 8];
-                match f.read_exact(&mut header) {
-                    Ok(()) => (header == *b"!<arch>\n") == a.archive,
-                    Err(_) => false,
-                }
-            });
+        // The link is skipped when the object is the one the output was last linked from. The cache keeps that
+        // object's hash and the output's stat stamp right after the link (forge leaves a hash next to each output
+        // in the same way), so the object itself need not stay on disk: it is written for the linker and removed
+        // after it, unless `--keep-obj`. (A stamp that moved means the output was changed or replaced since: a
+        // directory, a FIFO or another kind of output at the path never matches a regular file's stamp.)
+        let link_key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("zustc-linked-object");
+            h.add(&a.archive);
+            h.finish()
+        };
+        let obj_hash = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add(&obj[..]);
+            h.finish()
+        };
+        let linked = |obj_hash: crate::key::Key| -> Option<Vec<u8>> {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(output).ok().filter(|m| m.is_file())?;
+            let mut v = Vec::with_capacity(56);
+            v.extend_from_slice(&obj_hash.to_le_bytes());
+            for x in [m.dev(), m.ino(), m.size(), m.mtime() as u64, m.mtime_nsec() as u64] {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            Some(v)
+        };
+        let same = self.get(link_key).is_some_and(|old| linked(obj_hash).is_some_and(|now| now == old));
         if same {
             tm.lap("link", "skipped (object unchanged)".to_string());
         } else {
             std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
-            let used = if a.archive {
-                write_archive(&obj_path, output)?;
-                "ar".to_string()
+            let res = if a.archive {
+                write_archive(&obj_path, output).map(|()| "ar".to_string())
             } else {
                 let libs = native_libs(&a.src, &a.items, &self.opts.lib_dirs);
                 let mut objs: Vec<&std::path::Path> = vec![obj_path.as_path()];
                 objs.extend(libs.iter().map(|l| l.as_path()));
-                self.opts.link(&objs, output)?
+                self.opts.link(&objs, output)
             };
+            if !self.opts.keep_obj {
+                let _ = std::fs::remove_file(&obj_path);
+            }
+            let used = res?;
+            if let Some(v) = linked(obj_hash) {
+                self.put(link_key, v);
+            }
             rep.linked = true;
             tm.lap("link", used);
+        }
+        // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
+        // older zustc goes)
+        if same {
+            if !self.opts.keep_obj {
+                let _ = std::fs::remove_file(&obj_path);
+            } else if !std::fs::read(&obj_path).is_ok_and(|old| old == obj) {
+                std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
+            }
         }
         if self.opts.time {
             eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);

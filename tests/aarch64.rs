@@ -99,7 +99,7 @@ fn aarch64_objects_are_aarch64_elf() {
     let src = dir.join("p.rs");
     std::fs::write(&src, PROGRAM).unwrap();
     let exe = dir.join("p");
-    let r = Command::new(ZUSTC).env("ZUSTC_CC_AARCH64", "true").args(["--target", TARGET, "--no-cache"]).arg(&src).arg("-o").arg(&exe).output().unwrap();
+    let r = Command::new(ZUSTC).env("ZUSTC_CC_AARCH64", "true").args(["--target", TARGET, "--no-cache", "--keep-obj"]).arg(&src).arg("-o").arg(&exe).output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let (machine, kinds) = machine_and_relocs(&std::fs::read(exe.with_extension("o")).unwrap());
     assert_eq!(machine, 183, "EM_AARCH64");

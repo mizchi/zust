@@ -32,7 +32,7 @@ fn parallel_builds_write_the_object_of_one_job() {
     let build = |jobs: &str, split: bool| -> (Vec<u8>, String) {
         let out = dir.join(format!("p_{jobs}_{split}"));
         let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"));
-        c.args(["--no-cache", "-j", jobs]).arg(&src).arg("-o").arg(&out).env_remove("ZUSTC_BUILD_PAR_MIN");
+        c.args(["--no-cache", "--keep-obj", "-j", jobs]).arg(&src).arg("-o").arg(&out).env_remove("ZUSTC_BUILD_PAR_MIN");
         if split {
             c.env("ZUSTC_BUILD_PAR_MIN", "1");
         }
