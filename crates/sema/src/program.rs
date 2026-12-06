@@ -1256,7 +1256,7 @@ fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, V
         TySyn::Assoc(base, name) => {
             qualify_bound_projections(p, base, generics);
             if let TySyn::Named(param) = &**base
-                && !name.starts_with('#') && p.assoc_traits_of(name) > 1
+                && param != "Self" && !name.starts_with('#') && p.assoc_traits_of(name) > 1
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
             {
                 let mut owners = bounds.iter().filter_map(|b| {
