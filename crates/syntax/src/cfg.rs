@@ -27,6 +27,8 @@ pub struct CfgSet {
     pub macro_editions: Vec<(usize, usize, u16)>,
     /// The source file name at each starting line of the expansion input.
     pub source_files: Option<Box<[(u32, String)]>>,
+    /// The name of the crate containing built-in location macros.
+    pub crate_name: Option<String>,
 }
 
 impl CfgSet {

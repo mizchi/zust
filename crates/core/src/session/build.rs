@@ -1710,6 +1710,8 @@ fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
     crate::cfg::CfgSet {
         edition: c.edition.unwrap_or(opts.edition),
         test_harness: c.test || opts.test,
+        crate_name: Some(c.env.iter().find(|(key, _)| key == "CARGO_CRATE_NAME")
+            .map_or_else(|| c.name.clone(), |(_, value)| value.clone())),
         ..opts.cfg_of(&c.features, &c.cfgs, &c.env)
     }
 }
@@ -2561,7 +2563,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none()
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
                 {
                     text.clone()
                 } else {

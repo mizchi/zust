@@ -2637,9 +2637,11 @@ fn collect_defs(
 fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: Option<&str>, crate_module: Option<&str>) -> Option<String> {
     let b = text.as_bytes();
     let track_file = origins.track_file;
+    let track_module_path = origins.track_module_path;
     let builtin = |name: &[u8]| match name {
         b"stringify" => Some("stringify"),
         b"file" if track_file => Some("file"),
+        b"module_path" if track_module_path => Some("module_path"),
         _ => None,
     };
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
@@ -2710,7 +2712,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // An invocation receives its input as written. A captured definition starts its textual
     // scope only if the transcriber emits it as code, where its enclosing block is then known.
     let mut deferred_builtin = Vec::new();
-    if text.contains("stringify") || origins.track_file && text.contains("file") {
+    if origins.names_builtin(text) {
         deferred_builtin.resize(toks.len(), false);
         let mut i = 0;
         while i + 2 < toks.len() {
@@ -2757,12 +2759,12 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     while i < toks.len() {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
-            let standard_file_import = track_file && {
+            let standard_import = (track_file || track_module_path) && {
                 let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
                 root < toks.len() && matches!(tk(root), b"std" | b"core")
             };
             while j < toks.len() && !sym(j, b';') {
-                if toks[j].0 == 0 && !(standard_file_import && tk(j) == b"file") {
+                if toks[j].0 == 0 && !(standard_import && matches!(builtin(tk(j)), Some("file" | "module_path"))) {
                     used.push(tk(j));
                 }
                 j += 1;
@@ -3401,7 +3403,7 @@ fn expand_with_alias_hint(
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src)
-        && cfg.is_none_or(|cfg| cfg.source_files.is_none())
+        && cfg.is_none_or(|cfg| cfg.source_files.is_none() && (cfg.crate_name.is_none() || !src.contains("module_path")))
     {
         return Ok((None, true));
     }
@@ -3468,7 +3470,9 @@ fn expand_joined(
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
-    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() {
+    let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
+    let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty());
+    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
         return Ok((None, true));
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
@@ -3490,6 +3494,7 @@ fn expand_joined(
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
     origins.track_file = !source_files.is_empty();
+    origins.track_module_path = track_module_path;
     let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
     if resolve_columns && origins.spans.is_none() {
         origins.spans = Some(MacroSpans::new(edition));
@@ -3545,7 +3550,7 @@ fn expand_joined(
             }
         }
     }
-    if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() {
+    if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
         return Ok((Some(text), may_have_std_aliases));
     }
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
@@ -3582,12 +3587,21 @@ fn expand_joined(
         if pm_done && !has_pin_module {
             has_pin_module = may_use_pin_module(&text);
         }
-        let std_aliases = if has_pin_module || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file) {
+        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file) {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
         };
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
+        let modules: Vec<_> = if track_module_path {
+            (0..toks.len().saturating_sub(2)).filter_map(|i| {
+                (tk_str(i) == "mod" && toks[i + 1].0 == 0 && tk_str(i + 2) == "{" && close[i + 2] != usize::MAX
+                    && !(i == 1 && crate_module == Some(tk_str(i + 1)) && tk_str(0) == "pub"))
+                    .then(|| (i + 2, close[i + 2], tk_str(i + 1).trim_start_matches("r#")))
+            }).collect()
+        } else {
+            vec![]
+        };
         let pm_scope = (!pms.is_empty()).then(|| crate::pm::Scope::new(pms, b, &toks));
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
@@ -3620,6 +3634,8 @@ fn expand_joined(
                 origins.builtin_name("stringify", ident_start)
             } else if origins.track_file && name == "file" && !colons(i) {
                 origins.builtin_name("file", ident_start)
+            } else if track_module_path && name == "module_path" && !colons(i) {
+                origins.builtin_name("module_path", ident_start)
             } else {
                 name
             };
@@ -3723,6 +3739,18 @@ fn expand_joined(
                 )
             {
                 reps.push((start, toks[i + 3].2, filename, Vec::new(), None));
+                i += 4;
+                continue;
+            }
+            if track_module_path && close[i + 2] == i + 3 && pm_bang.is_none()
+                && let Some(start) = location_macro_start("module_path", &std_aliases, b, &toks, i, rules.is_none())
+            {
+                let mut path = crate_name.unwrap().to_owned();
+                for &(_, _, name) in modules.iter().filter(|&&(open, end, _)| open < i && i < end) {
+                    path.push_str("::");
+                    path.push_str(name);
+                }
+                reps.push((toks[start].1, toks[i + 3].2, format!("{path:?}"), Vec::new(), None));
                 i += 4;
                 continue;
             }
@@ -3962,6 +3990,7 @@ fn expand_joined(
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
+                || track_module_path && r.2.contains("module_path")
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
@@ -4048,6 +4077,25 @@ fn file_macro_expansion<'a>(
     call: usize,
     no_rules: bool,
 ) -> Option<(usize, String)> {
+    let start = location_macro_start("file", aliases, text, tokens, call, no_rules)?;
+    let offset = tokens[start].1;
+    let prefix = source.get(..origins.source_offset(offset))?;
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
+    let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
+    let (_, filename) = &files[index];
+    Some((offset, format!("{filename:?}")))
+}
+
+/// The first token of a direct or imported standard location macro invocation.
+#[cold]
+fn location_macro_start<'a>(
+    builtin: &str,
+    aliases: &MacroAliases<'a>,
+    text: &'a [u8],
+    tokens: &[(u8, usize, usize)],
+    call: usize,
+    no_rules: bool,
+) -> Option<usize> {
     let bytes = |i: usize| &text[tokens[i].1..tokens[i].2];
     let name = |i: usize| tokens.get(i).map_or("", |&(_, start, end)| {
         std::str::from_utf8(&text[start..end]).unwrap_or("")
@@ -4058,26 +4106,20 @@ fn file_macro_expansion<'a>(
             && (tokens[i].1 == 0 || text[tokens[i].1 - 1] != b'\'')
     };
     let alias = no_rules.then(|| aliases.standard_call(call, name)).flatten()
-        .filter(|&(_, root, target)| target == "file" && matches!(root, "std" | "core"));
-    let start = if let Some((start, _, _)) = alias {
-        start
-    } else if bytes(call) != b"file" {
-        return None;
+        .filter(|&(_, root, target)| target == builtin && matches!(root, "std" | "core"));
+    if let Some((start, _, _)) = alias {
+        Some(start)
+    } else if bytes(call) != builtin.as_bytes() {
+        None
     } else if !colons(call) && no_rules {
-        call
+        Some(call)
     } else if call >= 3 && colons(call) && matches!(bytes(call - 3), b"std" | b"core")
         && !(colons(call - 3) && call >= 6 && is_named_qualifier(call - 6))
     {
-        if colons(call - 3) { call - 5 } else { call - 3 }
+        Some(if colons(call - 3) { call - 5 } else { call - 3 })
     } else {
-        return None;
-    };
-    let offset = tokens[start].1;
-    let prefix = source.get(..origins.source_offset(offset))?;
-    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
-    let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
-    let (_, filename) = &files[index];
-    Some((offset, format!("{filename:?}")))
+        None
+    }
 }
 
 /// Replacements in the order applied. An offset in generated text maps to the beginning of the
@@ -4087,6 +4129,7 @@ struct ExpansionOrigins {
     // (edit count when collected, definition start, lexical scope end, built-in name, renamed binding)
     builtin_bindings: Vec<(usize, usize, usize, &'static str, String)>,
     track_file: bool,
+    track_module_path: bool,
     edits: Vec<(usize, usize, usize)>,
     // The edit and the offsets and editions of the `macro_rules` keywords it inserted.
     definition_editions: Vec<(usize, OriginMarks)>,
@@ -4094,6 +4137,11 @@ struct ExpansionOrigins {
 }
 
 impl ExpansionOrigins {
+    fn names_builtin(&self, text: &str) -> bool {
+        text.contains("stringify") || self.track_file && text.contains("file")
+            || self.track_module_path && text.contains("module_path")
+    }
+
     fn builtin_name(&self, builtin: &'static str, at: usize) -> &str {
         if self.builtin_bindings.is_empty() { return builtin; }
         let mut pos = at;
@@ -4118,14 +4166,14 @@ impl ExpansionOrigins {
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
         // The transcriber can supply the definition's name through a metavariable.
-        if text.contains("stringify") || self.track_file && text.contains("file") {
+        if self.names_builtin(text) {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
         }
     }
 
     fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
-        (!self.builtin_bindings.is_empty() && (text.contains("stringify") || self.track_file && text.contains("file")))
+        (!self.builtin_bindings.is_empty() && self.names_builtin(text))
             || macros.keys().any(|name| text.contains(name.as_str()))
     }
 
@@ -4666,7 +4714,7 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
 const STD_MACRO_ALIASES: &[&str] = &[
     "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
     "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg", "pin",
-    "file",
+    "file", "module_path",
 ];
 
 pub fn may_use_pin_module(src: &str) -> bool {
@@ -4816,6 +4864,21 @@ pub fn lower_std_macro_aliases_with_spans(
 #[inline]
 pub fn may_use_file_macro(src: &str) -> bool {
     src.contains("file") && contains_file_macro_token(src)
+}
+
+/// An explicit crate name overrides the standalone source file's stem.
+pub fn crate_name_attribute(src: &str) -> Option<&str> {
+    if !src.contains("crate_name") {
+        return None;
+    }
+    crate::lexer::tokenize(src.as_bytes()).windows(7).find_map(|attr| {
+        let token = |i: usize| &src[attr[i].1..attr[i].2];
+        if [token(0), token(1), token(2), token(3), token(4), token(6)] == ["#", "!", "[", "crate_name", "=", "]"] {
+            token(5).strip_prefix('"')?.strip_suffix('"')
+        } else {
+            None
+        }
+    })
 }
 
 #[cold]
