@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796595266185,
+  "lastUpdate": 1796595271510,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -312884,6 +312884,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/21937348cac7d1e7e012916e3a0564353fa07032"
         },
         "date": 1796594726516,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "650c60d21f0ca38bb519bd7667e5055b4bb06c3a",
+          "message": "Dispatch bound methods on mutable slice references (#1196)\n\n* Dispatch generic methods on mutable slice references through their bounds\n\n* Check reference blanket impl bounds before dispatch\n\n* Keep generic reference receivers by value when declared as Self",
+          "timestamp": "2026-12-07T06:56:47+09:00",
+          "tree_id": "e0b271c3bbe6488eb1c5a79a31cd28578939ad95",
+          "url": "https://github.com/mizchi/zust/commit/650c60d21f0ca38bb519bd7667e5055b4bb06c3a"
+        },
+        "date": 1796595270752,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
