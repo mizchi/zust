@@ -2027,7 +2027,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(tys.iter().copied());
         }
     }
-    if need.contains("Iter") && sc.has("linked_list::Iter") {
+    // Expanded paths can put whitespace around the path separator.
+    if need.contains("Iter") && sc.has("linked_list") {
         need.extend(["LinkedList", "__LinkedListIter"]);
     }
     if need.contains("LinkedList") || need.contains("__LinkedListIter") {
