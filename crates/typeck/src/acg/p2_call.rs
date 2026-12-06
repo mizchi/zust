@@ -7709,8 +7709,12 @@ impl Cx<'_> {
                 let actual = strip_paren(a);
                 matches!(if ref_self { tail_only(actual) } else { actual }, Expr::Ref(..))
             };
-            // (an argument `&x` the result does not borrow from: its loan ends with the call)
-            let flows = !(top_ref && matches!(pt, Ty::Ref(..)) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
+            // A reference coerced to a raw pointer cannot pass its outer loan to the result.
+            let flows = !top_ref || match pt {
+                Ty::Ptr(..) => false,
+                Ty::Ref(..) => self.bk_ret_from(id, i + skip) || store_args.contains(&(i + skip)),
+                _ => true,
+            };
             // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
             let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
             // (a call's result passed for a reference: the loans it holds live until the call too, as a `&x`
