@@ -16536,6 +16536,12 @@ pub struct NonNull<T> {
     p: *mut T,
 }
 
+impl<T: ?Sized> Pointer for NonNull<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
+    }
+}
+
 // (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
 impl<T: ?Sized> Debug for NonNull<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
