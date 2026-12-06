@@ -3738,7 +3738,7 @@ impl Program {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
-                normalize_impl_collection_args(p, &mut header);
+                normalize_impl_header(p, &mut header);
                 (header, impl_unification_generics(sm))
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
@@ -3861,7 +3861,7 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
                     if let Err(e) = p.resolve_g(a, &gn) {
-                        if e.starts_with("cannot find type") {
+                        if e.starts_with("cannot find type") || const_eval_err(&e) {
                             return Err(format!("{}:1: {e}", it.line));
                         }
                     }
@@ -13756,8 +13756,8 @@ fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn
     }
 }
 
-/// Compare impl headers with the same collection arguments that method dispatch uses.
-fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
+/// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
+fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
     match ty {
         TySyn::App(name, args) => {
             if matches!(name.as_str(), "HashMap" | "HashSet")
@@ -13767,16 +13767,25 @@ fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
                 args.truncate(collection_args_without_hasher(name, arity, args).len());
             }
             for arg in args {
-                normalize_impl_collection_args(p, arg);
+                normalize_impl_header(p, arg);
             }
         }
         TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for arg in args {
-                normalize_impl_collection_args(p, arg);
+                normalize_impl_header(p, arg);
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
-            normalize_impl_collection_args(p, inner);
+            normalize_impl_header(p, inner);
+        }
+        TySyn::ConstExpr(text) => {
+            if let Ok(n) = p.const_usize(text) {
+                *ty = if n < u64::from(CONST_LEN_BASE) {
+                    TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n))
+                } else {
+                    TySyn::Prim(Ty::ConstArg(n))
+                };
+            }
         }
         _ => {}
     }
@@ -13799,7 +13808,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
-        normalize_impl_collection_args(p, &mut header);
+        normalize_impl_header(p, &mut header);
         (header, gs)
     };
     let r = dup && {
