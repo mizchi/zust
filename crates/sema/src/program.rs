@@ -7352,8 +7352,27 @@ impl Program {
     /// default_method for a method call: one with `self`, as self_method. A trait's default associated function
     /// without it (`fn val() -> i32 { 5 }`) is no method candidate: `w.val()` goes on to what w derefs to
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        let r = self.default_method_inner(sid, name, true);
-        r.or_else(|| self.blanket_method(name).filter(|&b| self.sigs[b as usize].has_self))
+        self.default_method_inner(sid, name, true).or_else(|| {
+            let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
+            let Some(group) = self.blanket_all.get(name) else { return Some(preferred) };
+            let receiver = Ty::Struct(sid);
+            let applies = |id: u32| {
+                let sig = &self.sigs[id as usize];
+                let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
+                let tr = tr.split('<').next().unwrap_or(tr).trim();
+                sig.has_self && self.implements(receiver, tr)
+                    && self.trait_supers.get(tr).is_none_or(|bounds| bounds.iter().all(|bound| self.implements(receiver, bound)))
+                    && self.impl_bounds_hold(id, receiver)
+            };
+            if applies(preferred) {
+                return Some(preferred);
+            }
+            let mut applicable = group.iter().copied().filter(|&id| id != preferred && applies(id));
+            match (applicable.next(), applicable.next()) {
+                (Some(id), None) => Some(id),
+                _ => Some(preferred),
+            }
+        })
     }
 
     /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
