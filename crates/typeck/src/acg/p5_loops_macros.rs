@@ -3432,6 +3432,21 @@ impl Cx<'_> {
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.expr(ne, _expected);
                 }
+                // A bare qualified type can use an unambiguous default constant of its trait.
+                if p.segs.len() == 1
+                    && let Some(candidates) = self.prog.const_by_last.get(&last.name)
+                {
+                    let mut defaults = candidates.iter().copied().filter(|&ci| {
+                        self.prog.consts[ci as usize].name.rsplit_once("::").is_some_and(|(tr, _)| {
+                            self.prog.trait_decls.contains(tr) && self.prog.implements(t, tr)
+                        })
+                    });
+                    if let Some(ci) = defaults.next()
+                        && defaults.next().is_none()
+                    {
+                        return self.const_value(e, ci, _expected);
+                    }
+                }
                 // (a blanket impl's own, `impl<T> Tr for T { const C: u32 = 22; }`: `<() as Tr>::C`, before the trait's
                 // default it replaces)
                 if p.segs.len() >= 2 {
