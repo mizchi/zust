@@ -7116,7 +7116,7 @@ impl Program {
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
                 zust_syntax::prelude::str_method_name(name),
-                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "get" | "split_at" | "chars" | "char_indices" | "bytes" | "encode_utf16"
+                "len" | "is_empty" | "is_char_boundary" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "get" | "split_at" | "split_at_checked" | "chars" | "char_indices" | "bytes" | "encode_utf16"
                     | "split_whitespace" | "split_ascii_whitespace" | "lines" | "contains" | "starts_with" | "ends_with" | "find"
                     | "rfind" | "split" | "split_inclusive" | "rsplit" | "split_terminator" | "splitn" | "rsplitn" | "split_once"
                     | "rsplit_once" | "matches" | "match_indices" | "trim" | "trim_start" | "trim_end" | "trim_matches"
@@ -16316,7 +16316,7 @@ fn receiver_mismatch(line: &str, m: &str, s: &FnSig, in_impl: bool) -> String {
 /// Program::builtin_static: std's own methods of a str (by reference)
 const BUILTIN_STR: &[&str] = &[
     "len", "is_empty", "is_char_boundary", "as_bytes", "as_bytes_mut", "as_ptr", "as_mut_ptr", "get", "get_mut", "get_unchecked", "get_unchecked_mut", "split_at",
-    "split_at_mut", "chars", "char_indices", "bytes", "split_whitespace", "split_ascii_whitespace", "lines", "encode_utf16", "contains", "starts_with", "ends_with",
+    "split_at_mut", "split_at_checked", "chars", "char_indices", "bytes", "split_whitespace", "split_ascii_whitespace", "lines", "encode_utf16", "contains", "starts_with", "ends_with",
     "find", "rfind", "split", "rsplit", "split_terminator", "rsplit_terminator", "split_inclusive", "splitn", "rsplitn", "split_once", "rsplit_once", "matches",
     "rmatches", "match_indices", "rmatch_indices", "trim", "trim_start", "trim_end", "trim_matches", "trim_start_matches", "trim_end_matches", "strip_prefix",
     "strip_suffix", "parse", "is_ascii", "eq_ignore_ascii_case", "make_ascii_uppercase", "make_ascii_lowercase", "escape_debug", "escape_default", "escape_unicode",
