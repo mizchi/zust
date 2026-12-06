@@ -28,6 +28,13 @@ impl std::ops::Deref for Data<u8, One> {
     type Target = [u8];
     fn deref(&self) -> &[u8] { &self.0 }
 }
+struct Frame(u8);
+impl From<&[u8]> for Frame {
+    fn from(bytes: &[u8]) -> Self { Self(bytes[0] + 1) }
+}
+impl From<Data<u8, One>> for Frame {
+    fn from(data: Data<u8, One>) -> Self { Self(data.0[0]) }
+}
 trait State: Sized { type Count: Size; fn bytes(&self) -> Serialized<Self>; }
 type Serialized<T> = Data<u8, <T as State>::Count>;
 impl State for u8 {
@@ -41,4 +48,7 @@ fn main() {
     assert_eq!(read(&v), 7);
     let other: [u8; 1] = Other.into();
     println!("{} {}", b[0], other[0]);
+    let frame: Frame = v.into();
+    let from_slice: Frame = (&*v).into();
+    println!("{} {}", frame.0, from_slice.0);
 }
