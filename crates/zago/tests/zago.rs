@@ -224,7 +224,8 @@ fn host_library_names_do_not_depend_on_the_target_directory() {
     for t in ["t1", "t2"] {
         let td = sc.0.join(t);
         let mut cmd = Command::new(ZAGO);
-        cmd.arg("run").arg("--manifest-path").arg(&m).env("CARGO_TARGET_DIR", &td);
+        // (no wrapper the environment has: CI's kache, which passes rustc flags of its own, for the first)
+        cmd.arg("run").arg("--manifest-path").arg(&m).env("CARGO_TARGET_DIR", &td).env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER");
         if t == "t2" {
             cmd.env("RUSTC_WRAPPER", &wrapper);
         }
