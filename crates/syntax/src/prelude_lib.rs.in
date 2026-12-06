@@ -23918,6 +23918,23 @@ fn __exr_str_lines<G>(s: &str) -> Split {
     Split { p: s.as_ptr(), len: s.len(), i: 0, sep: 10, mode: 2, done: false, bk: false }
 }
 
+pub struct __SplitTerminatorFn<F>(SplitFn<F>);
+
+impl<F: FnMut(char) -> bool> Iterator for __SplitTerminatorFn<F> {
+    type Item = &str;
+
+    fn next(&mut self) -> Option<&str> {
+        if self.0.i == self.0.len {
+            return None;
+        }
+        self.0.next()
+    }
+}
+
+fn __exr_str_split_terminator_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __SplitTerminatorFn<F> {
+    __SplitTerminatorFn(__exr_str_split_fn::<(), F>(s, f))
+}
+
 pub struct SplitTerminator {
     p: *const u8,
     len: usize,

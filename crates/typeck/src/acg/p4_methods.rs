@@ -1103,7 +1103,12 @@ impl Cx<'_> {
                 }
             }
         }
-        let Some(mut t) = self.peek(a) else { return false };
+        let Some(mut t) = self.peek(a) else {
+            return self.fn_item(strip_paren(a)).is_some_and(|id| {
+                let signature = &self.prog.sigs[id as usize];
+                signature.params == [Ty::Char] && signature.ret == Ty::Bool
+            });
+        };
         while let Ty::Ref(_, i) = t {
             t = *i;
         }
