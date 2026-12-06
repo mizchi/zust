@@ -7620,7 +7620,11 @@ impl Program {
             }
         }
         // (a const generic argument's expression `{ A - 16 }` comes as the expression's text)
-        let v = if !self.const_index.contains_key(name) && (name.starts_with(|c: char| c.is_ascii_digit()) || name.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b':'))) {
+        let v = if !self.const_index.contains_key(name) && (
+            name.split_once("::").is_some_and(|(owner, _)| self.aliases.contains_key(owner))
+            || name.starts_with(|c: char| c.is_ascii_digit())
+            || name.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b':'))
+        ) {
             let e = crate::parse::parse_expr(name)?;
             self.eval_const(&e, 1)?
         } else {
@@ -8215,6 +8219,11 @@ impl Program {
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
     /// error, `!` and `<<` keep its bits (`!0u8` is 255, so `!0u8 as u16` is 255)
     pub(crate) fn eval_t(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>) -> R<(i128, Option<It>)> {
+        self.eval_t_in(e, depth, want, None)
+    }
+
+    fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        let eval = |e, depth, want| self.eval_t_in(e, depth, want, env);
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
@@ -8236,7 +8245,7 @@ impl Program {
                 })
             }
             Expr::Macro(..) => Err(self.const_macro_failure(e, depth).unwrap_or_else(|| "unsupported expression in constant".to_string())),
-            Expr::Paren(x) => self.eval_t(x, depth, want),
+            Expr::Paren(x) => eval(x, depth, want),
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
@@ -8244,7 +8253,7 @@ impl Program {
                 if target == "usize" && let Some(v) = self.eval_cast_bool_method(x, depth) {
                     return Ok((v?, it));
                 }
-                let (v, _) = self.eval_t(x, depth, None)?;
+                let (v, _) = eval(x, depth, None)?;
                 Ok(match it {
                     Some(it) => (it.wrap(v), Some(it)),
                     None => (v, None),
@@ -8252,21 +8261,21 @@ impl Program {
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) => match b.stmts.as_slice() {
-                [crate::parse::Stmt::Expr(x, false)] => self.eval_t(x, depth, want),
+                [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false),
             },
-            Expr::Ref(false, x) => self.eval_t(x, depth, want),
+            Expr::Ref(false, x) => eval(x, depth, want),
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
                     _ => None,
                 };
                 // (of this text: eval_t, which keeps an E0080's place, not eval_const)
-                let c = self.eval_t(c, depth, None)?.0;
+                let c = eval(c, depth, None)?.0;
                 let x = tail(t).ok_or("unsupported expression in constant")?;
                 // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
-                if c != 0 { self.eval_t(&x, depth, want) } else { self.eval_t(els, depth, want) }
+                if c != 0 { eval(&x, depth, want) } else { eval(els, depth, want) }
             }
             Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
                 let variant = match strip_parens(scrutinee) {
@@ -8280,7 +8289,7 @@ impl Program {
                         if hit && selected.is_none() { selected = Some(arm); }
                     }
                 } else if arms.iter().all(|arm| const_bool_pattern(&arm.pat, false).is_some()) {
-                    let (value, ty) = self.eval_t(scrutinee, depth + 1, None)?;
+                    let (value, ty) = eval(scrutinee, depth + 1, None)?;
                     if ty != Some(It::BOOL) {
                         return Err("unsupported match in constant".into());
                     }
@@ -8290,7 +8299,7 @@ impl Program {
                 }
                 let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
-                self.eval_t(&arm.body, depth + 1, want)
+                eval(&arm.body, depth + 1, want)
             }
             // (an untyped local of a block: its expression at the wanted type, once per type)
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name.starts_with("__zust_lazy_") => {
@@ -8304,7 +8313,7 @@ impl Program {
                     return r;
                 }
                 // (an earlier local only, so no cycle: the same depth, or a long chain would hit the limit)
-                let r = self.eval_t(&x, depth, want);
+                let r = eval(&x, depth, want);
                 LAZY.with(|l| {
                     if let Some(e) = l.borrow_mut().1.get_mut(&id) {
                         e.1.push((want, r.clone()));
@@ -8320,7 +8329,7 @@ impl Program {
                     && !self.aliases.contains_key(&integer.name) && !self.struct_index.contains_key(&integer.name)
                     && method.name == "from_str_radix" && integer.args.is_empty() && method.args.is_empty()
                     && crate::ast_consteval::str_lit(input).is_some_and(|(bytes, _)| !bytes)
-                    && let Ok((radix, radix_type)) = self.eval_t(radix, depth + 1, It::of_ty(Ty::U32))
+                    && let Ok((radix, radix_type)) = eval(radix, depth + 1, It::of_ty(Ty::U32))
                     && radix_type.is_none_or(|ty| Some(ty) == It::of_ty(Ty::U32))
                     && !(2..=36).contains(&radix) =>
             {
@@ -8394,7 +8403,7 @@ impl Program {
                 match (name, args.as_slice()) {
                     ("unreachable_unchecked", []) => Err(placed_at("entering unreachable code (E0080)".into(), path.pos)),
                     ("assert_unchecked", [condition]) => {
-                        let (value, ty) = self.eval_t(condition, depth + 1, None)?;
+                        let (value, ty) = eval(condition, depth + 1, None)?;
                         if ty != Some(It::BOOL) {
                             return Err("assert_unchecked expects a boolean constant".into());
                         }
@@ -8434,7 +8443,7 @@ impl Program {
                         env.push((n.clone(), 0, None, Some(a.clone())));
                         continue;
                     }
-                    let (v, t) = self.eval_t(a, depth + 1, pt)?;
+                    let (v, t) = eval(a, depth + 1, pt)?;
                     let t = pt.or(t);
                     env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
                 }
@@ -8456,7 +8465,7 @@ impl Program {
                     let element_ty = want.or_else(|| elements.iter().find_map(|element| self.static_ty(element)));
                     let mut values = Vec::with_capacity(elements.len());
                     for element in elements {
-                        let value = self.eval_t(element, depth + 1, element_ty);
+                        let value = eval(element, depth + 1, element_ty);
                         // Keep checking later elements if this evaluator does not
                         // handle one. A definite const error applies even when
                         // its element is not selected.
@@ -8465,7 +8474,7 @@ impl Program {
                         }
                         values.push(value);
                     }
-                    let index = usize::try_from(self.eval_t(i, depth, None)?.0).map_err(|_| "invalid array index in constant")?;
+                    let index = usize::try_from(eval(i, depth, None)?.0).map_err(|_| "invalid array index in constant")?;
                     return values.into_iter().nth(index).unwrap_or_else(|| Err(placed_at(
                         format!("index out of bounds: the length is {} but the index is {index} (E0080)", elements.len()),
                         sp.start,
@@ -8479,7 +8488,7 @@ impl Program {
                 };
                 // (a part of another constant has its places in that constant's text; one of an array written here,
                 // `[255u8 + 1][0]`, in this one)
-                let r = self.eval_t(&part, depth + 1, want.or(et));
+                let r = eval(&part, depth + 1, want.or(et));
                 if other { r.map_err(unplaced) } else { r }
             }
             Expr::Field(b, f, _) => {
@@ -8492,14 +8501,14 @@ impl Program {
                     }
                     _ => self.early_part_ty(b, f.parse::<usize>().ok()),
                 };
-                let r = self.eval_t(&part, depth + 1, want.or(ft));
+                let r = eval(&part, depth + 1, want.or(ft));
                 if other { r.map_err(unplaced) } else { r }
             }
             // (`-` of a literal is the negative literal: `-128i8` is i8::MIN, and so is `-(128i8)`; `-i8::MIN` overflows)
             Expr::Unary(op, x, _) if op == "-" && matches!(strip_parens(x), Expr::Lit(..)) => {
                 let Expr::Lit(t, _) = strip_parens(x) else { unreachable!() };
                 let raw = lit_int(t).ok_or("not an integer constant")?;
-                let (_, it) = self.eval_t(x, depth, want)?;
+                let (_, it) = eval(x, depth, want)?;
                 match it {
                     Some(it) if it == It::BOOL => Err("unsupported negation of a boolean constant".into()),
                     // (`-170141183460469231731687303715884105728i128` is i128::MIN: its magnitude wrapped to MIN)
@@ -8509,7 +8518,7 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
-                let (v, t) = self.eval_t(x, depth, want)?;
+                let (v, t) = eval(x, depth, want)?;
                 match (op.as_str(), t) {
                     ("!", Some(ty)) if ty == It::BOOL => boolean(v == 0),
                     ("-", Some(ty)) if ty == It::BOOL => Err("unsupported negation of a boolean constant".into()),
@@ -8548,14 +8557,14 @@ impl Program {
                 let ow = if cmp { None } else { want };
                 // (`&&` / `||` short-circuit: `true || (u8::MAX + 1 == 0)` is true)
                 if matches!(op, "&&" | "||") {
-                    let (lv, lt) = self.eval_t(l, depth, None)?;
+                    let (lv, lt) = eval(l, depth, None)?;
                     if lt != Some(It::BOOL) {
                         return Err("expected a boolean constant".into());
                     }
                     if (op == "&&") == (lv == 0) {
                         return boolean(op == "||");
                     }
-                    let (rv, rt) = self.eval_t(r, depth, None)?;
+                    let (rv, rt) = eval(r, depth, None)?;
                     if rt != Some(It::BOOL) {
                         return Err("expected a boolean constant".into());
                     }
@@ -8586,12 +8595,12 @@ impl Program {
                 // (the operands' common type, read before they are evaluated: in `(4 / ((!0 >> 7) + 1)) & 7u8` the
                 // left one is a u8 too; a shift's right operand is its own)
                 let common = if shift { ow.or_else(|| self.static_ty(l)) } else { ow.or_else(|| self.static_ty(l)).or_else(|| self.static_ty(r)) };
-                let l0 = self.eval_t(l, depth, common)?;
-                let r0 = self.eval_t(r, depth, if shift { None } else { common })?;
+                let l0 = eval(l, depth, common)?;
+                let r0 = eval(r, depth, if shift { None } else { common })?;
                 // (an unsuffixed operand is the other's type, evaluated as it: in `!0 & 7u8` the `!0` is a u8's)
                 let mutual = !shift && !matches!(op, "&&" | "||");
-                let l1 = if mutual && l0.1.is_none() && r0.1.is_some() { self.eval_t(l, depth, r0.1)? } else { l0 };
-                let r1 = if mutual && r0.1.is_none() && l1.1.is_some() { self.eval_t(r, depth, l1.1)? } else { r0 };
+                let l1 = if mutual && l0.1.is_none() && r0.1.is_some() { eval(l, depth, r0.1)? } else { l0 };
+                let r1 = if mutual && r0.1.is_none() && l1.1.is_some() { eval(r, depth, l1.1)? } else { r0 };
                 let ((lv, lt), (rv, rt)) = (l1, r1);
                 // (two operands of different integer types: `i8::MAX + 1u8` is rustc's E0308, not an overflow)
                 if !shift {
@@ -8726,6 +8735,20 @@ impl Program {
                 if let Some(t) = Ty::prim(&p.segs[0].name).filter(|&t| prim_assoc_const(t, &p.segs[1].name).is_some()) {
                     return self.prim_const_t(t, &p.segs[1].name);
                 }
+                let owner = &p.segs[0].name;
+                let member = &p.segs[1].name;
+                let bound = env.and_then(|env| match owner.as_str() {
+                    "Self" => env.self_ty,
+                    _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
+                });
+                if let Some(ty) = bound {
+                    return self.eval_assoc_int(ty, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                }
+                if self.aliases.contains_key(owner)
+                    && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, member, depth))
+                {
+                    return value;
+                }
                 // (an impl's associated const: `i128::MAX_STR_LEN`)
                 let full = format!("{}::{}", p.segs[0].name, p.segs[1].name);
                 if self.const_index.contains_key(&full) {
@@ -8776,14 +8799,14 @@ impl Program {
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, _, args, sp) => {
-                let (v, t) = self.eval_t(recv, depth, None)?;
+                let (v, t) = eval(recv, depth, None)?;
                 let bits = t.map_or(128, |it| it.bits);
                 let unsigned = t.is_some_and(|it| !it.signed);
                 let u = if bits < 128 { (v as u128) & ((1u128 << bits) - 1) } else { v as u128 };
                 let u32t = Some(It::U32);
                 // (an argument is its parameter's type: `pow`'s exponent a u32, `min` / `max`'s the receiver's)
                 let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
-                let a: Vec<i128> = args.iter().map(|x| Ok(self.eval_t(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
+                let a: Vec<i128> = args.iter().map(|x| Ok(eval(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
                     ("ilog10", []) if (unsigned && u != 0) || (!unsigned && v > 0) => {
                         let mut n = if unsigned { u } else { v as u128 };
@@ -8851,6 +8874,54 @@ impl Program {
             }
             _ => Err("unsupported expression in constant".into()),
         }
+    }
+
+    /// Evaluate an associated integer constant with the type arguments of its owner.
+    fn eval_assoc_int(&self, ty: Ty, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+        if depth > 64 {
+            return Some(Err(format!("cycle while evaluating constant `{member}`")));
+        }
+        if prim_assoc_const(ty, member).is_some() {
+            return Some(self.prim_const_t(ty, member));
+        }
+        let (self_sid, name) = match ty {
+            Ty::Struct(sid) => {
+                let base = self.base_of(sid);
+                (Some(base), self.structs[base as usize].name.clone())
+            }
+            _ => (None, self.tn(ty)),
+        };
+        let mut index = *self.const_index.get(&format!("{name}::{member}"))?;
+        if let Some(&group) = self.const_group.get(&index) {
+            let mut matching = self.const_groups[group as usize].iter().copied().filter(|candidate| {
+                self.const_impls.get(candidate).is_some_and(|decl| {
+                    decl.self_ty.is_some_and(|pattern| self.match_ty_exact(pattern, ty, &mut vec![None; decl.ngen]))
+                })
+            });
+            index = matching.next()?;
+            if matching.next().is_some() {
+                return Some(Err(format!("multiple applicable constants named `{member}`")));
+            }
+        }
+        let constant = &self.consts[index as usize];
+        let Some(decl) = self.const_generics.get(&index).filter(|decl| decl.init_uses_params) else {
+            return Some(self.const_int_t(&constant.name, depth));
+        };
+        let mut solved = vec![None; decl.params.len()];
+        if !self.match_ty_exact(decl.self_ty, ty, &mut solved) {
+            return None;
+        }
+        let params = decl.params.iter().zip(solved).map(|(name, ty)| Some((name.clone(), ty?))).collect::<Option<_>>()?;
+        let env = TyEnv { self_sid, params, self_ty: Some(ty) };
+        Some((|| {
+            let expr = crate::parse::parse_expr(&constant.expr)?;
+            let declared = It::of_ty(constant.ty);
+            let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
+            Ok(match declared {
+                Some(ty) => (ty.wrap(value), Some(ty)),
+                None => (value, inferred),
+            })
+        })())
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
