@@ -1510,6 +1510,35 @@ fn only_cfg_attrs(body: &str) -> bool {
     })
 }
 
+/// A spliced braced macro is already a statement. Keep an attributed
+/// block expression a statement when its fragment was wrapped in parentheses.
+fn attributed_block_statement(mut body: String) -> String {
+    if !body.trim_start().starts_with('#') || !body.trim_end().ends_with(')') {
+        return body;
+    }
+    let Ok(tokens) = body.parse::<TokenStream>() else { return body };
+    let mut tokens = tokens.into_iter();
+    let mut first = tokens.next();
+    while matches!(&first, Some(TokenTree::Punct(p)) if p.as_char() == '#') {
+        if !matches!(tokens.next(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket) {
+            return body;
+        }
+        first = tokens.next();
+    }
+    let Some(TokenTree::Group(fragment)) = first else { return body };
+    if fragment.delimiter() != Delimiter::Parenthesis || tokens.next().is_some() {
+        return body;
+    }
+    let span = fragment.span().byte_range();
+    let Some(code) = body.get(span.start + 1..span.end.saturating_sub(1)) else { return body };
+    use crate::parse::Expr;
+    if matches!(crate::parse::parse_expr(code), Ok(Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..) | Expr::Const(..))) {
+        body.replace_range(span.end - 1..span.end, "}");
+        body.replace_range(span.start..span.start + 1, "{");
+    }
+    body
+}
+
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
 fn body_lets(body: &[Pt], out: &mut Vec<String>) {
@@ -3785,7 +3814,7 @@ fn expand_joined(
             } else if spliced {
                 // (followed by `;` or the block's end: the statements go into the block as they are; the
                 // expansion's own `let`s are already renamed for hygiene, so they do not capture names)
-                body
+                if more { attributed_block_statement(body) } else { body }
             } else if stmt_pos {
                 stmt_expansion(body, alone, more, &mut definition_editions)
             } else {
@@ -4311,6 +4340,8 @@ fn find_calls(
                                     };
                                 let rep = if operand {
                                     format!("({body})")
+                                } else if spliced && more {
+                                    attributed_block_statement(body)
                                 } else if top || spliced || after_expr || concat_args && concat_argument_expansion(&body) {
                                     body
                                 } else if stmt_pos {
