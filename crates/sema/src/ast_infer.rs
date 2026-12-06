@@ -4351,9 +4351,9 @@ impl Inf<'_> {
                 }
             }
         }
-        // (a Vec's `drain(range)`: the lowering's `__drain`, an `IntoIter<T>` (regex-syntax's `lits.as_mut().map(|lits|
+        // (a Vec's `drain(range)`: the lowering's `__drain`, a `vec::Drain<T>` (regex-syntax's `lits.as_mut().map(|lits|
         // lits.drain(..))`, a closure whose result nothing else tells))
-        if n == "drain" && args.len() == 1 && matches!(&args[0], Expr::Range(..)) && self.prog.struct_index.contains_key("IntoIter") {
+        if n == "drain" && args.len() == 1 && matches!(&args[0], Expr::Range(..)) && self.prog.struct_index.contains_key("__VecDrain") {
             let r = self.expr(recv);
             let d = self.deref_expr(r);
             let vec = matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
@@ -4365,7 +4365,7 @@ impl Inf<'_> {
                         self.unify(v, k);
                     }
                 }
-                let ib = self.prog.struct_index["IntoIter"];
+                let ib = self.prog.struct_index["__VecDrain"];
                 return self.adt(ib, vec![el]);
             }
         }

@@ -590,14 +590,14 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         return Ok(TySyn::App("Result".into(), vec![tysyn(a, self_ty)?, io_err]));
     }
     // `std::vec::Drain<'a, T>`, and `vec::Drain` through std's `vec` (written STD_VEC_DRAIN: prelude::std_vec_drain),
-    // what `Vec::drain` gives: its elements moved out, the prelude's IntoIter. Not the program's own `Drain`, slab's,
+    // what `Vec::drain` gives: the distinct prelude drain type. Not the program's own `Drain`, slab's,
     // whose field is one; nor a `vec::Drain` of the program's own `mod vec`, its last name as for other paths
     let std_root = |i: usize| matches!(p.segs[i].name.as_str(), "std" | "alloc" | "core");
     if (n == 1 && last.name == crate::prelude::STD_VEC_DRAIN) || (n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "vec" && last.name == "Drain") {
         let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
             return Err("`vec::Drain` needs a type argument".to_string());
         };
-        return Ok(TySyn::App("IntoIter".into(), vec![tysyn(a, self_ty)?]));
+        return Ok(TySyn::App("__VecDrain".into(), vec![tysyn(a, self_ty)?]));
     }
     // `std::string::Drain<'a>` / `alloc::string::Drain<'a>`: what `String::drain` gives, the prelude's StrDrain. Not a
     // `Drain` of the program's own `mod string`
