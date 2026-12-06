@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796599258067,
+  "lastUpdate": 1796599267742,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -315110,6 +315110,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a68765f08129ffa1992ea6dfabed6f581390f881"
         },
         "date": 1796598700588,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74ecba06f036b55ec82b36ddc3b39e683d50e3cf",
+          "message": "Resolve chained aliases for primitive method callbacks (#1209)\n\n* Resolve chained aliases for primitive method callbacks\n\n* Keep associated types out of primitive alias chains",
+          "timestamp": "2026-12-07T08:11:26+09:00",
+          "tree_id": "2d45eeb916986dc62c2cb1e9e6c9053f09435109",
+          "url": "https://github.com/mizchi/zust/commit/74ecba06f036b55ec82b36ddc3b39e683d50e3cf"
+        },
+        "date": 1796599262307,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
