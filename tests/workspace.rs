@@ -889,6 +889,37 @@ fn renamed_dependency_of_a_bin_does_not_reach_a_library() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn unrenamed_dependency_is_visible_beside_a_crate_root_module() {
+    let (got, want) = zustc_and_rustc(
+        "unrenamed_extern_prelude",
+        &[
+            ("support.rs", "pub struct Value(pub u32); pub fn value() -> Value { Value(11) }"),
+            ("consumer.rs", r#"
+                pub mod support {
+                    use support::{value, Value};
+                    pub fn result() -> Value { value() }
+                    pub fn local() -> u32 { 20 }
+                }
+                pub fn f() -> u32 {
+                    crate::support::result().0 + support::local()
+                }
+                mod nested {
+                    mod support {
+                        pub fn local() -> u32 { 40 }
+                    }
+                    pub fn local() -> u32 { support::local() }
+                }
+                pub fn shadowed() -> u32 { nested::local() }
+            "#),
+            ("app.rs", "fn main() { println!(\"{} {}\", consumer::f(), consumer::shadowed()); }"),
+            ("ws.txt", "lib support support.rs\nlib consumer consumer.rs support\nbin app app.rs consumer\n"),
+        ],
+    );
+    assert_eq!(want, "31 40\n");
+    assert_eq!(got, want);
+}
+
 /// Only a dependency's renamed dependency changes (`chosen=a` to `chosen=b`, the texts the same): its generic fn, which
 /// the bin instantiates, names the other crate now, so the bin is compiled again though the items it reaches are the same
 #[test]

@@ -6384,6 +6384,17 @@ fn rename_module_collisions_pass(
         let Some((alias, target)) = rest.split_once('=') else { continue };
         let root = if owner.is_empty() { Some(usize::MAX) } else { mod_of_path.get(&vec![owner.as_bytes().to_vec()]).copied() };
         if let (Some(root), Some(&t)) = (root, mod_of_path.get(&vec![target.as_bytes().to_vec()])) {
+            // An unrenamed dependency already resolves at the source root.
+            // Keep it here when a same-named module at the crate root would
+            // otherwise capture the path from a nested module.
+            if alias == target {
+                let Some(owner) = mods.get(root) else { continue };
+                let mut sibling = owner.0.clone();
+                sibling.push(alias.as_bytes().to_vec());
+                if !mod_of_path.contains_key(&sibling) {
+                    continue;
+                }
+            }
             ext_alias.insert((root, alias.as_bytes().to_vec()), t);
         }
     }
