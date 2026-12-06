@@ -3738,7 +3738,7 @@ impl Program {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
-                normalize_impl_collection_args(p, &mut header);
+                normalize_impl_header(p, &mut header);
                 (header, impl_unification_generics(sm))
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
@@ -3861,7 +3861,7 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
                     if let Err(e) = p.resolve_g(a, &gn) {
-                        if e.starts_with("cannot find type") {
+                        if e.starts_with("cannot find type") || const_eval_err(&e) {
                             return Err(format!("{}:1: {e}", it.line));
                         }
                     }
@@ -5336,12 +5336,12 @@ impl Program {
             let b = self.base_of(sid);
             // (`#[derive(Default)]` on an enum takes its `#[default]` unit variant: no bound on the arguments)
             if b != sid && !(tr == "Default" && self.structs[b as usize].is_enum) && self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr)) && self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) {
-                return self.structs[sid as usize].args.iter().all(|&a| matches!(a, Ty::Array(Ty::Unit, _)) || self.has_param(a) || self.implements(a, tr));
+                return self.structs[sid as usize].args.iter().all(|&a| matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || self.implements(a, tr));
             }
         }
-        // (a const generic argument is an array type carrying the length)
+        // Const arguments are encoded as array lengths when they fit.
         if tr == CONST_GENERIC || tr.strip_prefix(CONST_GENERIC).is_some_and(|r| r.starts_with(':')) {
-            return matches!(t, Ty::Array(Ty::Unit, _));
+            return matches!(t, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_));
         }
         // The built-in AsRef<str> / AsRef<[T]> (strings, Vec, arrays, slices and references to them)
         if tr.starts_with("AsRef") && tr.contains('<') {
@@ -6056,7 +6056,7 @@ impl Program {
         for &id in ids {
             let Some(&ii) = self.struct_item.get(id as usize).filter(|&&ii| (ii as usize) < user) else { continue };
             for (k, d) in self.struct_defaults[&id].iter().enumerate() {
-                let Some(TySyn::Array(_, ArrLen::Const(text))) = d else { continue };
+                let Some(TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = d else { continue };
                 if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
                     continue;
                 }
@@ -7450,6 +7450,7 @@ impl Program {
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
             }
+            TySyn::ConstExpr(text) => encode_const_argument(self.const_usize(text)?),
             TySyn::Named(n) => {
                 if let Some(t) = names(n) {
                     return Ok(t);
@@ -7488,7 +7489,7 @@ impl Program {
                 }
                 // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
                 if self.const_index.contains_key(n) {
-                    Ty::Array(intern(Ty::Unit), self.const_usize(n)? as u32)
+                    encode_const_argument(self.const_usize(n)?)
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
@@ -9656,7 +9657,7 @@ impl Program {
         let next = |pos: &usize| codes.map(|c| c.get(*pos).copied());
         let elided = if in_fn { R_BOUND } else { R_ELIDED };
         match t {
-            TySyn::Prim(_) | TySyn::Str => true,
+            TySyn::Prim(_) | TySyn::Str | TySyn::ConstExpr(_) => true,
             TySyn::Ref(_, i) => take(pos, out, elided) && self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
             TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => self.splice_alias_codes(i, codes, pos, out, tps, in_fn, depth + 1),
             TySyn::Tuple(ts) => ts.iter().all(|x| self.splice_alias_codes(x, codes, pos, out, tps, in_fn, depth + 1)),
@@ -12486,6 +12487,11 @@ impl Program {
                     }
                     todo.push((*e, gs, alias_depth))
                 }
+                TySyn::ConstExpr(text) => {
+                    let mut deps = vec![];
+                    self.size_of_deps(&text, 0, &mut deps);
+                    todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
+                }
                 _ => {}
             }
         }
@@ -13234,7 +13240,7 @@ impl Program {
             t if t.is_fat() => (16, 8),
             // (an unsized tail has size 0 and the element's alignment: the tail of `S<[T]>` sits where `S<[T; N]>`'s does)
             Ty::Slice(e) => (0, self.size_align(*e).1),
-            Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) => (0, 1),
+            Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) => (0, 1),
             t => (t.bits() / 8, t.bits() / 8),
         }
     }
@@ -13293,6 +13299,7 @@ impl Program {
             Ty::Ptr(false, i) => format!("*const {}", self.tn(*i)),
             Ty::Ptr(true, i) => format!("*mut {}", self.tn(*i)),
             Ty::Array(i, n) => format!("[{}; {n}]", self.tn(*i)),
+            Ty::ConstArg(n) => n.to_string(),
             Ty::Slice(i) => format!("[{}]", self.tn(*i)),
             Ty::Str => "str".into(),
             Ty::Dyn(s) => format!("dyn {}", self.dyn_shown(s, true).replace(" (", "(").replace("( ", "(").replace(" )", ")")),
@@ -13395,6 +13402,7 @@ impl Program {
                 }
             }
             Ty::Vec(b) => h.add(&(112u8, b)),
+            Ty::ConstArg(n) => h.add(&(113u8, n)),
             t => h.add(&ty_code(t)),
         }
     }
@@ -13748,8 +13756,8 @@ fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn
     }
 }
 
-/// Compare impl headers with the same collection arguments that method dispatch uses.
-fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
+/// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
+fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
     match ty {
         TySyn::App(name, args) => {
             if matches!(name.as_str(), "HashMap" | "HashSet")
@@ -13759,16 +13767,25 @@ fn normalize_impl_collection_args(p: &Program, ty: &mut TySyn) {
                 args.truncate(collection_args_without_hasher(name, arity, args).len());
             }
             for arg in args {
-                normalize_impl_collection_args(p, arg);
+                normalize_impl_header(p, arg);
             }
         }
         TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for arg in args {
-                normalize_impl_collection_args(p, arg);
+                normalize_impl_header(p, arg);
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
-            normalize_impl_collection_args(p, inner);
+            normalize_impl_header(p, inner);
+        }
+        TySyn::ConstExpr(text) => {
+            if let Ok(n) = p.const_usize(text) {
+                *ty = if n < u64::from(CONST_LEN_BASE) {
+                    TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n))
+                } else {
+                    TySyn::Prim(Ty::ConstArg(n))
+                };
+            }
         }
         _ => {}
     }
@@ -13791,7 +13808,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
-        normalize_impl_collection_args(p, &mut header);
+        normalize_impl_header(p, &mut header);
         (header, gs)
     };
     let r = dup && {
@@ -15658,11 +15675,20 @@ impl Program {
 }
 
 /// When name is a const generic argument (`[(); n]`) in the type environment, its value
-pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u32> {
+pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u64> {
     env.params.iter().find(|(n, _)| n == name).and_then(|(_, t)| match t {
-        Ty::Array(Ty::Unit, n) if *n < CONST_LEN_BASE => Some(*n),
+        Ty::Array(Ty::Unit, n) if *n < CONST_LEN_BASE => Some(u64::from(*n)),
+        Ty::ConstArg(n) => Some(*n),
         _ => None,
     })
+}
+
+fn encode_const_argument(value: u64) -> Ty {
+    if value < u64::from(CONST_LEN_BASE) {
+        Ty::Array(intern(Ty::Unit), value as u32)
+    } else {
+        Ty::ConstArg(value)
+    }
 }
 
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one

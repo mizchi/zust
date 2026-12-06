@@ -45,6 +45,8 @@ pub enum Ty {
     Param(u8),
     /// `[T; N]` (an aggregate type handled as a value)
     Array(&'static Ty, u32),
+    /// A const generic argument that does not fit in the array-length encoding.
+    ConstArg(u64),
     /// `[T]` (unsized; appears only as the pointee of `&[T]`)
     Slice(&'static Ty),
     /// `str` (unsized; appears only as the pointee of `&str`)
@@ -244,7 +246,7 @@ impl Ty {
             | Ty::Slice(_)
             | Ty::Str
             | Ty::Dyn(_)
-            | Ty::Assoc(_) => 0,
+            | Ty::Assoc(_) | Ty::ConstArg(_) => 0,
         }
     }
 }
@@ -262,6 +264,8 @@ pub enum TySyn {
     Tuple(Vec<TySyn>),
     /// `[T; N]` (N is a literal or the name of a const)
     Array(Box<TySyn>, ArrLen),
+    /// An expression passed to a const generic parameter.
+    ConstExpr(String),
     Slice(Box<TySyn>),
     Str,
     Ptr(bool, Box<TySyn>),

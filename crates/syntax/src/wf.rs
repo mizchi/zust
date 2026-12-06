@@ -539,7 +539,7 @@ fn self_ty_params(t: &crate::types::TySyn, tparams: &[String], out: &mut Vec<Str
         return false;
     }
     match t {
-        TySyn::Prim(_) | TySyn::Str => true,
+        TySyn::Prim(_) | TySyn::Str | TySyn::ConstExpr(_) => true,
         TySyn::Named(n) => {
             if tparams.contains(n) && !out.contains(n) {
                 out.push(n.clone());

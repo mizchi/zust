@@ -3212,6 +3212,12 @@ fn syn_mangle(t: &TySyn, out: &mut String) {
             out.push('_');
             syn_mangle(i, out);
         }
+        TySyn::ConstExpr(text) => {
+            out.push('A');
+            name(text, out);
+            out.push('_');
+            syn_mangle(&TySyn::Prim(Ty::Unit), out);
+        }
         TySyn::App(n, xs) => {
             name(n, out);
             out.push_str("_L");
