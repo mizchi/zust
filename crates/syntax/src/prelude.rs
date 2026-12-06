@@ -403,11 +403,11 @@ fn impls_cmp_trait(src: &str) -> bool {
 
 /// Whether the source seems to use an unbounded range such as `(1..)` as a value (whether `..)` appears)
 fn open_range(src: &str) -> bool {
-    // `(1..)` / `(start..)`: only an identifier or digits between `(` and `..)`
+    // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
     let b = src.as_bytes();
     src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
         let mut k = i;
-        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
+        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
             k -= 1;
         }
         k < i && k > 0 && b[k - 1] == b'('

@@ -4783,6 +4783,12 @@ pub struct RangeFrom<T> {
     pub start: T,
 }
 
+impl<T: PartialOrd> RangeFrom<T> {
+    pub fn contains(&self, x: &T) -> bool {
+        self.start <= *x
+    }
+}
+
 impl<T: Copy + Ord> Iterator for RangeFrom<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
@@ -4798,7 +4804,7 @@ pub struct RangeTo<T> {
     pub end: T,
 }
 
-impl<T: Copy + Ord> RangeTo<T> {
+impl<T: PartialOrd> RangeTo<T> {
     pub fn contains(&self, x: &T) -> bool {
         *x < self.end
     }
@@ -4809,7 +4815,7 @@ pub struct RangeToInclusive<T> {
     pub end: T,
 }
 
-impl<T: Copy + Ord> RangeToInclusive<T> {
+impl<T: PartialOrd> RangeToInclusive<T> {
     pub fn contains(&self, x: &T) -> bool {
         *x <= self.end
     }
@@ -4818,13 +4824,16 @@ impl<T: Copy + Ord> RangeToInclusive<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RangeFull;
 
-impl<T: Copy + Ord> Range<T> {
+impl<T: PartialOrd> Range<T> {
     pub fn contains(&self, x: &T) -> bool {
         self.start <= *x && *x < self.end
     }
     pub fn is_empty(&self) -> bool {
         !(self.start < self.end)
     }
+}
+
+impl<T: Copy + Ord> Range<T> {
     pub fn next_back(&mut self) -> Option<T> {
         if self.start < self.end {
             self.end = self.end - 1;
@@ -4841,13 +4850,16 @@ pub struct RangeInclusive<T> {
     pub done: bool,
 }
 
-impl<T: Copy + Ord> RangeInclusive<T> {
+impl<T: PartialOrd> RangeInclusive<T> {
     pub fn contains(&self, x: &T) -> bool {
-        self.start <= *x && *x <= self.end
+        !self.done && self.start <= *x && *x <= self.end
     }
     pub fn is_empty(&self) -> bool {
         self.done || !(self.start <= self.end)
     }
+}
+
+impl<T: Copy + Ord> RangeInclusive<T> {
     pub fn next_back(&mut self) -> Option<T> {
         if self.done || self.start > self.end {
             return None;
