@@ -33,6 +33,32 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn dependency_deny_warnings_does_not_deny_consumer_imports() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_dependency_import_lint_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    let app = dir.join("app.rs");
+    let target = dir.join("target");
+    std::fs::write(&workspace, "lib helper helper.rs\nbin app app.rs helper\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), "#![deny(warnings)]\npub fn answer() -> u32 { 42 }\n").unwrap();
+    let body = "use std::cmp::Ordering;\nfn main() { println!(\"{}\", helper::answer()); }\n";
+    std::fs::write(&app, body).unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!((run(&target.join("app"), &dir, 0).0).trim(), "42");
+
+    std::fs::write(&app, format!("#![deny(unused_imports)]\n{body}")).unwrap();
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[1].errors.iter().any(|error| error.contains("app.rs:2:1: unused import: `std::cmp::Ordering`")), "{check:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
