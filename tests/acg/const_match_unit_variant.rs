@@ -7,6 +7,25 @@ enum Mode {
     Disk = 9,
 }
 
+impl Mode {
+    const DEFAULT: Self = Self::Memory;
+
+    const fn limit(self) -> usize {
+        match self {
+            Self::Memory => 5,
+            Self::Network => 2,
+            Self::Disk => 9,
+        }
+    }
+
+    const fn code(self) -> usize {
+        self as usize
+    }
+}
+
+struct Index([u8; Mode::DEFAULT.limit()]);
+const LOOKUP: Index = Index([0; Mode::Memory.code()]);
+
 struct Configuration(AtomicUsize);
 
 impl Configuration {
@@ -33,4 +52,5 @@ fn main() {
         DISK.0.load(Ordering::Relaxed),
         MEMORY
     );
+    println!("{} {}", LOOKUP.0.len(), Mode::Disk.limit());
 }

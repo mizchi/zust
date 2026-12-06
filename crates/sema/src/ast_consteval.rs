@@ -196,7 +196,7 @@ pub fn static_place(prog: &Program, e: &Expr) -> Option<(u32, Ty, u32)> {
 /// `Type::NAME`: the associated const of that name of the named type (by the name the program keeps it under, not
 /// `Self::NAME`, a type parameter's or one of a type with arguments, whose value depends on where it is read), unless
 /// more impls have one of the name (Program::const_group). Its index and name
-fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
+pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
     let [ty, name] = &p.segs[..] else { return None };
     if p.global || ty.name == "Self" || !ty.args.is_empty() || !name.args.is_empty() || ty.fn_args.is_some() || name.fn_args.is_some() {
         return None;
