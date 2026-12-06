@@ -41,6 +41,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 | gathers | `i32gather` / `i64gather` (`epi32`, `epi64`, `ps`, `pd`) and their `mask_` forms, `::<SCALE>`: lane by lane; a lane the mask leaves out keeps `src` and reads a scratch slot, not its address |
 | masked memory | `maskload` / `maskstore` (`ps`, `pd`, `epi32`, `epi64`): lane by lane, without a branch; a lane the mask leaves out reads or writes a scratch slot, never memory |
 | scalar | the `_ss` / `_sd` forms of `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, the compares, `cmp`, the FMAs: lane 0 of the packed result into a's lanes; `load_ss` / `_sd` and `store_ss` / `_sd` read and write one element; `set_ss` / `_sd`, `move_ss` / `_sd` |
+| SHA-1 | `sha1msg1_epu32`, `sha1msg2_epu32`, `sha1nexte_epu32`, `sha1rnds4_epu32::<IMM>` on 128-bit vectors, lowered to integer operations |
 | other | `mulhi_epi16` / `epu16`, `mulhrs_epi16` (`-32768 * -32768` wraps, as pmulhrsw), `sad_epu8`, `maddubs_epi16` (saturating), `dp_ps` / `dp_pd::<IMM>` (summed in Intel's order: `(t3 + t2) + (t1 + t0)`) |
 
 A shuffle by an immediate is a table of the elements it picks (Intel's definitions; the 256-bit forms of most work
@@ -50,9 +51,10 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES / SHA / CLMUL, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
-and evaluates its pointer argument. The backends ignore the cache hint. AVX-512 is left out for now: few
-machines have it, and implementations of it differ in problems (the ISA leaves it out too, above). The gathers and
+and CRC instructions, AES / SHA-256, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and evaluates its pointer argument. The backends ignore the cache hint. Selected AVX-512 integer operations work on four 128-bit parts, including
+unaligned load and store, XOR, construction, and extraction. Carry-less multiplication forms an independent
+polynomial product in each 128-bit lane at all three widths. The gathers and
 `sllv` / `srav` are lane by lane, a few instructions per lane rather than one `vpgatherdd` / `vpsllvd`. `#[target_feature]` is accepted and changes
 nothing (the intrinsics are always available). Intrinsics that read, write, or prefetch through a raw pointer need `unsafe`.
 A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,

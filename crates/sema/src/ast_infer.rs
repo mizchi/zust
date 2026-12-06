@@ -430,10 +430,10 @@ pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) 
     (inferred, margs, texts)
 }
 
-/// Infer an opaque return while using its declared associated type equalities.
+/// Infer an opaque return using the declared associated type equalities and call signature.
 pub fn infer_opaque_return(
     prog: &Program,
-    decl: &crate::parse::FnSig,
+    (recv, params, written): (bool, &[(Pat, PTy)], Option<&PTy>),
     body: &Block,
     sig: &FnSig,
     env: &TyEnv,
@@ -441,8 +441,8 @@ pub fn infer_opaque_return(
     root: u32,
 ) -> Option<Ty> {
     infer_block(
-        prog, decl.recv.is_some(), &decl.params, body,
-        (&sig.params, &sig.generics), env, &[], (expected, decl.ret.as_ref()),
+        prog, recv, params, body,
+        (&sig.params, &sig.generics), env, &[], (expected, written),
         Some((root, 0)), &[], false,
     ).0.1
 }
@@ -593,7 +593,10 @@ fn infer_block(
             s.into_of.push((v, *t));
         }
     }
-    let expected = ret.filter(|_| ordered_arguments).map(|_| s.ret);
+    let callable_hint = opaque.and_then(crate::ast_summary::opaque_fn_type)
+        .and_then(|ty| s.parse_ty(&ty));
+    let expected = callable_hint.map(|ty| s.known(ty))
+        .or_else(|| ret.filter(|_| ordered_arguments).map(|_| s.ret));
     let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
@@ -1698,7 +1701,15 @@ impl Inf<'_> {
                             continue;
                         }
                     }
-                    let v = if i + 1 == n && !*semi && self.ordered_arguments { self.expr_for_param(e, expected) } else { self.expr(e) };
+                    let v = if i + 1 == n && !*semi && expected.is_some() {
+                        if self.ordered_arguments {
+                            self.expr_for_param(e, expected)
+                        } else {
+                            self.expr_expected_var(e, expected)
+                        }
+                    } else {
+                        self.expr(e)
+                    };
                     if i + 1 == n && !*semi {
                         res = Some(v);
                     }

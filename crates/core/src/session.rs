@@ -3907,6 +3907,13 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         let Some(ii) = prog.item_of[id as usize] else { continue };
         if let Some(f) = parse_fn(src, &items[ii as usize])? {
             record_opaque_bounds(prog, id, &f.sig.ret);
+            let sig = &prog.sigs[id as usize];
+            if !sig.is_generic()
+                && let Some(ret) = &f.sig.ret
+                && let Some(message) = prog.opaque_callable_error(sig.ret, ret, &TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty })
+            {
+                return Err(format!("{}:1: {message}", items[ii as usize].line));
+            }
         }
     }
     if prog.opaque.is_empty() {
@@ -3943,7 +3950,10 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         return Err(format!("{}:1: cannot resolve opaque type (`{me}` returns its own result for other arguments)", items[ii as usize].line));
                     }
                 }
-                let holed = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).map(opaque_holes);
+                let holed = f.sig.ret.as_ref().and_then(|t| match t {
+                    crate::parse::Ty::Impl(_) => crate::ast_summary::opaque_fn_type(t).map(|_| t.clone()),
+                    _ => Some(opaque_holes(t)),
+                });
                 prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
                 done[k] = true;
@@ -3999,10 +4009,21 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 .filter(|&t| (t != Ty::Unit || no_value) && !prog.has_param(t) && !has_hole_ty(t));
             // An associated type equality on the opaque result may be the only
             // constraint on a generic function item's result, such as in `Option::map`.
-            let resolved = complete(r).or_else(|| {
-                complete(crate::ast_infer::infer_opaque_return(prog, &f.sig, &f.block, &sig, &env, decl, id))
-            });
+            let infer_with_bounds = || {
+                let written = (f.sig.recv.is_some(), f.sig.params.as_slice(), f.sig.ret.as_ref());
+                complete(crate::ast_infer::infer_opaque_return(prog, written, &f.block, &sig, &env, decl, id))
+            };
+            let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_fn_type).is_some() {
+                infer_with_bounds()
+            } else {
+                complete(r).or_else(infer_with_bounds)
+            };
             if let Some(t) = resolved {
+                if let Some(ret) = &f.sig.ret
+                    && let Some(message) = prog.opaque_callable_error(t, ret, &env)
+                {
+                    return Err(format!("{}:1: {message}", items[ii as usize].line));
+                }
                 prog.sigs[id as usize].ret = t;
                 done[k] = true;
                 progress = true;

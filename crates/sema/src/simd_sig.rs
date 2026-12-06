@@ -169,7 +169,9 @@ pub fn x86_split(name: &str) -> Option<X86<'_>> {
     if name == "_mm_prefetch" {
         return Some(X86 { bits: 128, op: "prefetch", suffix: "" });
     }
-    let (bits, rest) = if let Some(r) = name.strip_prefix("_mm256_") {
+    let (bits, rest) = if let Some(r) = name.strip_prefix("_mm512_") {
+        (512, r)
+    } else if let Some(r) = name.strip_prefix("_mm256_") {
         (256, r)
     } else {
         // (`_mm_broadcastsi128_si256` makes a 256-bit vector, as its `_mm256_` spelling)
@@ -180,7 +182,7 @@ pub fn x86_split(name: &str) -> Option<X86<'_>> {
     Some(X86 { bits, op: &rest[..i], suffix: &rest[i + 1..] })
 }
 
-/// The lanes a suffix names: (lane type, unsigned). `si128` / `si256` (bits, any lanes): i8
+/// The lanes a suffix names: (lane type, unsigned). Bit vector suffixes use i8.
 pub fn x86_lane(suffix: &str) -> Option<(Ty, bool)> {
     Some(match suffix {
         "ps" | "ss" => (Ty::F32, false),
@@ -192,14 +194,16 @@ pub fn x86_lane(suffix: &str) -> Option<(Ty, bool)> {
         "epi32" => (Ty::I32, false),
         "epu32" => (Ty::U32, true),
         "epi64" | "epi64x" => (Ty::I64, false),
-        "si128" | "si256" => (Ty::I8, false),
+        "si128" | "si256" | "si512" => (Ty::I8, false),
         _ => return None,
     })
 }
 
 /// The width a cast's part names, if it names one (`castps256` / `si128` / `m128`)
 pub fn x86_width(part: &str) -> Option<u16> {
-    if part.ends_with("256") {
+    if part.ends_with("512") {
+        Some(512)
+    } else if part.ends_with("256") {
         Some(256)
     } else if part.ends_with("128") || part.starts_with("m128") {
         Some(128)
@@ -216,6 +220,19 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
     // (n vector operands, then the result vector)
     let vs = |n: usize| -> Option<(Vec<SArg>, Ty)> { Some(((0..n).map(|k| V(x86_arg_width(x, k))).collect(), Ty::Vec(x86_ret_width(x)))) };
     let to = |n: usize, r: Ty| -> Option<(Vec<SArg>, Ty)> { Some(((0..n).map(|k| V(x86_arg_width(x, k))).collect(), r)) };
+    if x.op == "clmulepi64" && matches!((x.bits, x.suffix), (128, "si128") | (256 | 512, "epi128")) {
+        return vs(2);
+    }
+    if x.bits == 512 {
+        return match (x.op, x.suffix) {
+            ("loadu", "si512") => Some((vec![pc(Ty::Vec(512))], Ty::Vec(512))),
+            ("storeu", "si512") => Some((vec![pm(Ty::Vec(512)), V(512)], Ty::Unit)),
+            ("xor", "si512") => vs(2),
+            ("set", "epi64") => Some((vec![S(Ty::I64); 8], Ty::Vec(512))),
+            ("castsi128", "si512") | ("castsi512", "si128") | ("extracti32x4", "epi32") => vs(1),
+            _ => None,
+        };
+    }
     if let Some(g) = x86_gather(x) {
         // (src, pointer, indices, mask / pointer, indices)
         let r = V(g.res_bits);
@@ -267,6 +284,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "hadd" | "hsub" | "hadds" | "hsubs" => vs(2),
         op if op.starts_with("broadcast") && op != "broadcast" => vs(1),
         "blendv" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub" => vs(3),
+        "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" if x.bits == 128 && x.suffix == "epu32" => vs(2),
         "movemask" | "testz" => to(if x.op == "testz" { 2 } else { 1 }, Ty::I32),
         "extract" => to(1, if x.suffix == "epi64" { Ty::I64 } else { Ty::I32 }),
         "insert" if x.bits == 128 && matches!(x.suffix, "epi32" | "epi64") => Some((vec![V(128), S(lt)], Ty::V128)),
@@ -305,7 +323,7 @@ pub fn x86_arg_width(x: X86, k: usize) -> u16 {
 pub fn x86_ret_width(x: X86) -> u16 {
     match x.op {
         op if op.starts_with("cast") || op.starts_with("zext") => x86_width(x.suffix).unwrap_or(x.bits),
-        "extractf128" | "extracti128" => 128,
+        "extractf128" | "extracti128" | "extracti32x4" => 128,
         "cvtpd" if x.suffix == "ps" && x.bits == 256 => 128,
         _ => x.bits,
     }

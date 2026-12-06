@@ -7117,6 +7117,26 @@ impl Cx<'_> {
                         let sig = &self.prog.sigs[c as usize];
                         sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
                     };
+                    // An unsuffixed literal must take an integer RHS even if inference
+                    // recorded the receiver's struct type for the operand.
+                    if let [arg] = rest
+                        && is_unsuffixed_int_lit(arg)
+                        && self.peek(arg).is_none_or(|t| !t.is_int())
+                        && let Some(tr) = base(first)
+                        && (crate::program::op_assign_trait_bit(tr) != 0
+                            || matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"))
+                        && all.iter().all(|&c| base(c) == Some(tr))
+                    {
+                        let rhs = |c: u32| self.prog.sigs[c as usize].params.get(1).copied();
+                        let mut numeric = all.iter().copied().filter(|&c| rhs(c).is_some_and(|t| t.is_int()) && bounds_hold(c, at, false));
+                        let one = numeric.next();
+                        if let (Some(c), None) = (one, numeric.next()) {
+                            return Some(c);
+                        }
+                        if let Some(c) = all.iter().copied().find(|&c| rhs(c) == Some(Ty::I32) && bounds_hold(c, at, false)) {
+                            return Some(c);
+                        }
+                    }
                     // Prefer an impl whose projected predicates actually hold when both receivers
                     // fit. An unresolved predicate can still be used when no better impl is known.
                     by(&|c| exact(c) && args_fit(c) && bounds_hold(c, at, true))
@@ -7570,7 +7590,11 @@ impl Cx<'_> {
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
-        let mut sol = self.turbofish_sol(&sig0, turbofish)?;
+        let explicit_types = self.turbofish_sol(&sig0, turbofish)?;
+        // A qualified path applies only to its callee, including when lowering nested argument calls.
+        self.seg_self = None;
+        self.seg_targs = None;
+        let mut sol = explicit_types.clone();
         // (a callee's where clause that a binder's lifetime outlives, `for<'a> &'a T: 'a` (SigSyn::hr_outlives, marked
         // `?`): it holds of a type that outlives every region, and rustc proves it from no where clause of the caller's,
         // its own included: of one of the caller's type parameters not bounded by 'static, "`T` does not live long
@@ -8663,7 +8687,7 @@ impl Cx<'_> {
             self.clear_flag(flag);
         }
         // 引数の型から改めて解く。引数に現れない型パラメータ (クロージャの戻り値など) は sol から
-        let mut sol0 = self.turbofish_sol(&sig0, turbofish)?;
+        let mut sol0 = explicit_types;
         for (a, b) in sol0.iter_mut().zip(&sol) {
             if a.is_none() {
                 *a = *b;

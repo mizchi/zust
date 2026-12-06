@@ -723,6 +723,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let b = g.body_of(id);
         (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.contains(&id), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
     };
+    if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
+        && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
+    {
+        return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", line_base + 1));
+    }
     // (a blanket method of a name that traits of two modules give is the one whose trait is in scope at this fn's
     // item, an instance's being its body's: Program::blanket_method)
     let _scope = prog.scope_guard(body_id);
@@ -3193,6 +3198,12 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        if self.user_code && self.prog.sigs[self.root as usize].is_generic()
+            && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
+            && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
+        {
+            return Err(self.at(crate::wf::pos_of(ret).unwrap_or_default(), message));
+        }
         // The return of `impl Fn` has a callable representation before opaque type inference.
         let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
             if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)

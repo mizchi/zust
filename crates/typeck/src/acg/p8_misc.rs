@@ -1091,7 +1091,11 @@ impl Cx<'_> {
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty));
+        let uses_self = crate::program::names_word(&src, "Self");
+        let default_self = c.name.rsplit_once("::")
+            .filter(|(owner, _)| uses_self && prog.trait_decls.contains(*owner))
+            .and_then(|_| use_ty(self));
+        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self));
         EVALUATING.with(|stack| {
             let mut stack = stack.borrow_mut();
             if stack.contains(&key) {
@@ -1111,7 +1115,7 @@ impl Cx<'_> {
                 saved_params = Some(std::mem::replace(&mut self.env.params, bound));
                 Some(ut)
             }
-            None if crate::program::names_word(&src, "Self") => {
+            None if uses_self => {
                 let base = c.name.rsplit_once("::").map(|(a, _)| a.split(" as ").next().unwrap_or(a));
                 let st = base.and_then(|b| match prog.struct_index.get(b) {
                     Some(&sid) => Some(Ty::Struct(sid)),
@@ -1119,7 +1123,7 @@ impl Cx<'_> {
                 });
                 // (a trait's default: the type the use names, `T::IS_ZERO_SIZED` of `size_of::<Self>() == 0`
                 // (hashbrown) / `<u8 as Tr>::N`, not the Self of the fn reading it)
-                st.or_else(|| base.filter(|b| prog.trait_decls.contains(*b)).and_then(|_| use_ty(self)))
+                st.or(default_self)
             }
             None => None,
         };

@@ -1894,8 +1894,11 @@ impl Insts {
                 params: b.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
                 self_ty: sig.self_ty,
             };
-            let decl = body.3.as_ref().and_then(|t| prog.opaque_decl(t, &env));
-            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], decl, Some((base, 0)));
+            let (written, nested) = match body.3.as_ref() {
+                Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
+                nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
+            };
+            let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, base);
             match r.filter(|&t| !prog.has_param(t)) {
                 Some(t) => sig.ret = t,
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
@@ -3236,6 +3239,10 @@ impl Program {
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
                     let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                    if matches!(hs.impl_self.as_deref(), Some("__slice" | "__array")) && hs.impl_trait.is_some() {
+                        let info = p.const_impl_info(items, sums, ii, hs, &gn);
+                        p.const_impls.insert(k as u32, info);
+                    }
                     if !gn.is_empty() {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) { p.resolve_g(t, &gn).ok() } else { None };
                         let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
@@ -3569,6 +3576,9 @@ impl Program {
                     p.resolve_g(&ss.ret, &gnames)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
+                if ss.is_extern && (ret == Ty::Vec(512) || params.contains(&Ty::Vec(512))) {
+                    return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", it.line));
+                }
                 let self_ty = match &ss.self_ty {
                     Some(t) => Some(
                         p.resolve_g(t, &gnames)
@@ -11860,6 +11870,22 @@ impl Program {
         }
     }
 
+    /// Check the type of a hidden callable against its declared call signature.
+    pub fn opaque_callable_error(&self, actual: Ty, declared: &crate::parse::Ty, env: &TyEnv) -> Option<String> {
+        let (params, output) = self.callable_sig(actual)?;
+        let written = crate::ast_summary::opaque_fn_type(declared)?;
+        let syn = crate::ast_types::tysyn(&written, None).ok()?;
+        let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
+        if params != expected.params {
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: output }));
+            return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
+        }
+        (output != expected.ret).then(|| format!(
+            "expected the returned closure to return `{}`, but it returns `{}` (E0271)",
+            self.tn(expected.ret), self.tn(output),
+        ))
+    }
+
     /// Whether this is the prelude's eager std::future::Ready wrapper.
     pub fn is_std_ready(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
@@ -12966,6 +12992,20 @@ impl Program {
         Ok(())
     }
 
+    fn const_impl_info(&self, items: &[SrcItem], sums: &[Summary], item: usize, header: &Summary, names: &[&str]) -> ConstImpl {
+        let self_ty = header.impl_self_ty.as_ref().and_then(|ty| self.resolve_g(ty, names).ok());
+        let (trait_name, trait_args) = if header.impl_trait.is_some() {
+            let (name, args) = impl_trait_of(self, items, sums, item, names);
+            (Some(name), args)
+        } else {
+            (None, None)
+        };
+        let maybe_unsized = names.iter().enumerate()
+            .filter_map(|(i, name)| header.adt_unsized.iter().any(|p| p == name).then_some(i))
+            .collect();
+        ConstImpl { self_ty, trait_name, trait_args, ngen: names.len(), maybe_unsized }
+    }
+
     /// The impls of the consts of const_groups, once types resolve: their self types and trait arguments. Two inherent
     /// impls' consts whose self types may be one type are E0592's duplicate after all (`impl<T> W<T> { const C }` and
     /// `impl W<u8> { const C }`), at the first one's line as rustc has it
@@ -12977,17 +13017,8 @@ impl Program {
                 let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind else { continue };
                 let sm = &sums[h as usize];
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
-                let self_ty = sm.impl_self_ty.as_ref().and_then(|t| self.resolve_g(t, &gn).ok());
-                let (trait_name, trait_args) = match sm.impl_trait {
-                    Some(_) => {
-                        let (n, a) = impl_trait_of(self, items, sums, ii, &gn);
-                        (Some(n), a)
-                    }
-                    None => (None, None),
-                };
-                let ngen = gn.len();
-                let maybe_unsized = gn.iter().enumerate().filter_map(|(i, n)| sm.adt_unsized.iter().any(|name| name == n).then_some(i)).collect();
-                self.const_impls.insert(ci, ConstImpl { self_ty, trait_name, trait_args, ngen, maybe_unsized });
+                let info = self.const_impl_info(items, sums, ii, sm, &gn);
+                self.const_impls.insert(ci, info);
             }
             let cs = &self.const_groups[g];
             for (k, &b) in cs.iter().enumerate() {
@@ -13012,33 +13043,34 @@ impl Program {
         Ok(())
     }
 
+    pub fn const_impl_matches(&self, c: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>) -> bool {
+        let tr = tr.map(|tr| tr.rsplit("::").next().unwrap_or(tr));
+        let Some(im) = self.const_impls.get(&c) else { return false };
+        let mut sol = vec![None; im.ngen];
+        if let Some(t) = t {
+            if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
+                || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
+            {
+                return false;
+            }
+        }
+        if tr.is_some_and(|tr| im.trait_name.as_deref() != Some(tr)) {
+            return false;
+        }
+        match (args, &im.trait_args) {
+            (None, _) => true,
+            (Some(a), Some(ta)) => a.len() == ta.len() && ta.iter().zip(a).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)),
+            (Some(_), None) => false,
+        }
+    }
+
     /// Of the consts of ci's group (const_groups), the one of the impl a use names: by the self type t (an exact match
     /// of the impl's), the trait tr and its arguments args, and else by the type the use expects (want, typenum's
     /// `let x: i16 = Z0::INT`). ci itself when ci has no group, or when none fits
     pub fn pick_const(&self, ci: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>, want: Option<Ty>) -> u32 {
         let Some(&g) = self.const_group.get(&ci) else { return ci };
         let group = &self.const_groups[g as usize];
-        let tr = tr.map(|tr| tr.rsplit("::").next().unwrap_or(tr));
-        let fits = |c: u32| -> bool {
-            let Some(im) = self.const_impls.get(&c) else { return false };
-            let mut sol = vec![None; im.ngen];
-            if let Some(t) = t {
-                if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
-                    || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
-                {
-                    return false;
-                }
-            }
-            if tr.is_some_and(|tr| im.trait_name.as_deref() != Some(tr)) {
-                return false;
-            }
-            match (args, &im.trait_args) {
-                (None, _) => true,
-                (Some(a), Some(ta)) => a.len() == ta.len() && ta.iter().zip(a).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)),
-                (Some(_), None) => false,
-            }
-        };
-        let fit: Vec<u32> = group.iter().copied().filter(|&c| fits(c)).collect();
+        let fit: Vec<u32> = group.iter().copied().filter(|&c| self.const_impl_matches(c, t, tr, args)).collect();
         if let [c] = fit[..] {
             return c;
         }

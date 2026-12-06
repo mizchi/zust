@@ -3432,6 +3432,21 @@ impl Cx<'_> {
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                     return self.expr(ne, _expected);
                 }
+                // A bare qualified type can use an unambiguous default constant of its trait.
+                if p.segs.len() == 1
+                    && let Some(candidates) = self.prog.const_by_last.get(&last.name)
+                {
+                    let mut defaults = candidates.iter().copied().filter(|&ci| {
+                        self.prog.consts[ci as usize].name.rsplit_once("::").is_some_and(|(tr, _)| {
+                            self.prog.trait_decls.contains(tr) && self.prog.implements(t, tr)
+                        })
+                    });
+                    if let Some(ci) = defaults.next()
+                        && defaults.next().is_none()
+                    {
+                        return self.const_value(e, ci, _expected);
+                    }
+                }
                 // (a blanket impl's own, `impl<T> Tr for T { const C: u32 = 22; }`: `<() as Tr>::C`, before the trait's
                 // default it replaces)
                 if p.segs.len() >= 2 {
@@ -3912,6 +3927,37 @@ impl Cx<'_> {
         Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
+    /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
+    /// the trait arguments are needed to select even a single constant of that name.
+    #[cold]
+    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<&[String]>) -> Option<u32> {
+        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
+            return None;
+        }
+        let candidates = self.prog.const_by_last.get(name)?;
+        let matches = |ci: u32| {
+            if let Some(segment) = qualifier {
+                let args: Vec<Ty> = segment.args.iter().filter(|arg| !matches!(arg, crate::parse::GArg::Lifetime(_)))
+                    .map(|arg| match arg { crate::parse::GArg::Ty(ty) => self.parse_ty(ty).ok(), _ => None })
+                    .collect::<Option<_>>()?;
+                let args = (!args.is_empty()).then_some(args.as_slice());
+                return self.prog.const_impl_matches(ci, Some(ty), Some(&segment.name), args).then_some(());
+            }
+            if let Some(bounds) = bounds {
+                return bounds.iter().any(|bound| {
+                    let Some((trait_name, args)) = crate::ast_summary::bound_args(bound) else { return false };
+                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, &self.env).ok()).collect::<Option<Vec<_>>>() else { return false };
+                    let args = (!args.is_empty()).then_some(args.as_slice());
+                    self.prog.const_impl_matches(ci, Some(ty), Some(&trait_name), args)
+                }).then_some(());
+            }
+            self.prog.const_impl_matches(ci, Some(ty), None, None).then_some(())
+        };
+        let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
+        let one = matching.next()?;
+        matching.next().is_none().then_some(one)
+    }
+
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         // (`<&S>::C` / `<W<u8>>::C` / `<S as Tr>::C` as a place (`&<&S>::C`), of an impl for a reference (der's `impl
@@ -3921,6 +3967,10 @@ impl Cx<'_> {
         if let Some(q) = qself.as_ref().filter(|_| p.segs.len() <= 2 && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name))) {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
+                let qualifier = p.segs.len().checked_sub(2).map(|i| &p.segs[i]);
+                if let Some(ci) = self.collection_const(t0, n, qualifier, None) {
+                    return Some(ci);
+                }
                 let mut t = t0;
                 while let Ty::Ref(_, i) = t {
                     t = *i;
@@ -3954,6 +4004,16 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
+            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..))) {
+                let bounds = self.env.params.iter().any(|(name, _)| name == &a).then(|| {
+                    self.prog.sigs.get(self.root as usize)
+                        .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
+                        .map_or(&[][..], |(_, bounds)| bounds.as_slice())
+                });
+                if let Some(ci) = self.collection_const(t, &n, None, bounds) {
+                    return Some(ci);
+                }
+            }
             let base = match ty {
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
                 // the vector names below still find the impl's const under another of its names)
