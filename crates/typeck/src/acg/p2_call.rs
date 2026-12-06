@@ -7694,7 +7694,7 @@ impl Cx<'_> {
         let result_hint = expected.or_else(|| {
             // The type solved for a standard map's result can determine the type of a generic function item.
             self.peek_ret.and_then(|(callee, ty)| {
-                (callee == id && matches!(self.prog.names[id as usize].as_str(), "Option::map" | "Result::map")
+                (callee == id && matches!(self.prog.names[id as usize].as_str(), "Option::map" | "Result::map" | "Iterator::map")
                     && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                     && !has_hole(self.prog, ty)).then_some(ty)
             })
