@@ -6778,7 +6778,80 @@ impl Cx<'_> {
         r
     }
 
+    /// An immediate call of one of two tuple variants with the same layout.
+    #[cold]
+    fn conditional_variant_call(&mut self, function: &Expr, args: &[Expr], expected: Option<Ty>) -> Option<R<V>> {
+        let Ty::Struct(sid) = expected? else { return None };
+        if self.prog.has_param(Ty::Struct(sid)) {
+            return None;
+        }
+        let Expr::If(condition, first, Some(second)) = function else { return None };
+        let Expr::Block(None, false, second) = &**second else { return None };
+        let [Stmt::Expr(left, false)] = first.stmts.as_slice() else { return None };
+        let [Stmt::Expr(right, false)] = second.stmts.as_slice() else { return None };
+        let constructor = |expr: &Expr| {
+            let Expr::Path(None, path) = strip_paren(expr) else { return None };
+            if path.segs.iter().any(|segment| !segment.args.is_empty())
+                || ident_of(path).is_some_and(|name| self.lookup(name).is_some())
+            {
+                return None;
+            }
+            let (owner, variant) = self.prog.variant_by_p(&PPath::of(path), self.self_sid)?;
+            if owner != sid && owner != self.prog.base_of(sid) {
+                return None;
+            }
+            let def = self.prog.structs[sid as usize].variants.get(variant)?;
+            (def.kind == crate::types::VariantKind::Tuple && def.fields.len() == args.len())
+                .then_some((variant, def))
+        };
+        let (left, left_def) = constructor(left)?;
+        let (right, right_def) = constructor(right)?;
+        if !left_def.fields.iter().zip(&right_def.fields).all(|(a, b)| a.1 == b.1 && a.2 == b.2) {
+            return None;
+        }
+        let (left_discr, right_discr) = (left_def.discr, right_def.discr);
+        let tag = self.prog.structs[sid as usize].tag;
+
+        // Finish selecting the constructor before evaluating the arguments in the enclosing
+        // expression. A temporary borrowed by an argument must live through the outer statement.
+        let selected = |source: &Block, value: bool| Block {
+            stmts: vec![Stmt::Expr(Expr::Lit(value.to_string(), SP), false)],
+            spos: source.spos.clone(),
+        };
+        let selector = self.keep_expr(Expr::If(
+            condition.clone(),
+            selected(first, true),
+            Some(Box::new(Expr::Block(None, false, selected(second, false)))),
+        ));
+        Some((|| {
+            let destination = self.dst_hint.take();
+            let condition = self.expr(selector, Some(Ty::Bool));
+            self.dst_hint = destination;
+            let (Some(condition), _) = condition? else { return Ok((None, Ty::Never)) };
+            let args: Vec<_> = args.iter().enumerate().collect();
+            if left == right {
+                return self.variant_value(sid, left, &args, expected);
+            }
+            let result = self.adt_value(sid, Some(left), &args, expected, SP)?;
+            if let (Some(value), ty) = result {
+                self.rg_variants(ty, &[left, right], &args);
+                let tag = clif_ty(tag).unwrap();
+                let first = self.b.ins().iconst(tag, left_discr);
+                let second = self.b.ins().iconst(tag, right_discr);
+                let selected = self.b.ins().select(condition, first, second);
+                self.b.ins().store(mf(), selected, value, 0);
+            }
+            Ok(result)
+        })())
+    }
+
     fn call_in(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        if let Expr::Call(function, args) = c
+            && let function @ Expr::If(..) = strip_paren(function)
+            && let Some(result) = self.conditional_variant_call(function, args, expected)
+        {
+            return result;
+        }
         if let Expr::Call(function, args) = c
             && let Expr::Path(None, path) = &**function
             && let Some((input, output)) = self.prog.signedness_cast_path(path)
