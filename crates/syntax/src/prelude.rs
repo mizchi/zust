@@ -598,7 +598,7 @@ const SHADOWABLE: &[&str] = &[
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
-    "Once", "OnceState", "Layout", "LayoutError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
+    "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
@@ -3583,7 +3583,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     Some("current_dir" | "set_current_dir" | "current_exe") => *env_text.get_or_insert_with(|| {
                         sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
-                    Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => *layout_text.get_or_insert_with(|| sc.has("Layout")),
+                    Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => {
+                        need.contains("System") || *layout_text.get_or_insert_with(|| sc.has("Layout"))
+                    }
                     _ => true,
                 };
                 if !ok {
