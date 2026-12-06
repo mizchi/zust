@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796584511374,
+  "lastUpdate": 1796584516235,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -306577,6 +306577,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/430d0178543d172c087519bf7956c65f7c00c057"
         },
         "date": 1796583852061,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2166,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9e8a0b6626b22a8d229423ea44bac06906492c20",
+          "message": "Resolve formatting trait calls through generic type paths (#1156)",
+          "timestamp": "2026-12-07T04:02:29+09:00",
+          "tree_id": "d5a19f80ba674703503587ca05a87f8b7bb51094",
+          "url": "https://github.com/mizchi/zust/commit/9e8a0b6626b22a8d229423ea44bac06906492c20"
+        },
+        "date": 1796584515657,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
