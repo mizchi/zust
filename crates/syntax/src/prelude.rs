@@ -2373,6 +2373,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("Owned") && need.contains("ToOwned") {
         need.insert("String");
     }
+    if need.contains("to_owned") {
+        need.extend(["ToOwned", "Clone", "clone", "__exr_to_owned_clone"]);
+    }
     // `s + "x"` / `s += "x"`: String's add / add_assign (operators do not appear as identifiers)
     if need.contains("String") || need.contains("to_string") || need.contains("format") {
         need.extend(["add", "add_assign"]);
