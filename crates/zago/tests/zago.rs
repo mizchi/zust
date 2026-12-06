@@ -1030,6 +1030,56 @@ fn renamed_dependencies_run_like_cargo() {
     assert_eq!(zago_outcomes(&err), cargo_outcomes(&out), "{err}");
 }
 
+#[test]
+fn multiple_versions_of_a_library_run_like_cargo() {
+    let sc = Scratch::new("library-versions");
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+exclude = ["legacy", "current", "bridge"]
+
+[dependencies]
+old = { package = "shared", path = "legacy" }
+new = { package = "shared", path = "current" }
+bridge = { path = "bridge" }
+"#),
+        ("legacy/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"),
+        ("current/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"2.0.0\"\nedition = \"2021\"\n"),
+        ("bridge/Cargo.toml", "[package]\nname = \"bridge\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nshared = { path = \"../current\" }\n"),
+        ("legacy/src/lib.rs", r#"pub struct Record(pub u8);
+pub fn label(value: Record) -> String {
+    format!("{} old {}", env!("CARGO_CRATE_NAME"), value.0)
+}
+"#),
+        ("current/src/lib.rs", r#"pub struct Record(pub &'static str);
+pub fn label(value: Record) -> String {
+    format!("{} new {}", env!("CARGO_CRATE_NAME"), value.0)
+}
+"#),
+        ("bridge/src/lib.rs", "pub fn record() -> shared::Record { shared::Record(\"bridge\") }\n"),
+        ("src/main.rs", r#"fn main() {
+    println!("{}", old::label(old::Record(3)));
+    println!("{}", new::label(new::Record("app")));
+    println!("{}", new::label(bridge::record()));
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let (ok, want, err) = cargo(&["run", "--offline", "-q"], &manifest, &target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(want, "shared old 3\nshared new app\nshared new bridge\n");
+    let (ok, got, err) = zago(&["run", "-v"], &manifest, &target);
+    assert!(ok, "zago run: {err}");
+    assert_eq!(got, want);
+}
+
 /// Proc macros a library re-exports, through that library under another name: `pub use pm::{answer, Describe};` in
 /// facade, and `f = { package = "facade" }` in the bin, which derives `f::Describe` and, imported, `Describe`, and calls
 /// `f::answer!()` beside a `macro_rules! answer` of its own (which a bare `answer!()` calls)

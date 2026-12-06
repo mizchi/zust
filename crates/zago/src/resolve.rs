@@ -249,21 +249,21 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         queue.push(k);
     }
     while let Some(k) = queue.pop() {
-        // (the path dependencies of this package, so locked path packages can be found)
-        for d in &g.pkgs[k].m.deps {
-            if let Some(p) = &d.path {
-                if let Ok(m) = manifest::load(&p.join("Cargo.toml"), ws.as_ref()) {
-                    if let Some(pp) = m.package {
-                        path_dirs.entry((pp.name.clone(), pp.version.clone())).or_insert_with(|| p.clone());
-                    }
-                }
-            }
-        }
+        // Read the named path packages before resolving their lock entries.
+        // Two paths can give the same package name with different versions.
+        let dependencies = g.pkgs[k].m.deps.clone();
+        let path_versions: Vec<_> = dependencies.iter().map(|d| {
+            let path = d.path.as_ref()?;
+            let package = manifest::load(&path.join("Cargo.toml"), ws.as_ref()).ok()?.package?;
+            let version = package.version;
+            path_dirs.entry((package.name, version.clone())).or_insert_with(|| path.clone());
+            Some(version)
+        }).collect();
         let li = *of_lock.iter().find(|(_, v)| **v == k).unwrap().0;
         let mut edges = vec![];
         let ldeps = lock.packages[li].deps.clone();
-        for (di, d) in g.pkgs[k].m.deps.clone().iter().enumerate() {
-            let Some(target_li) = pick(&lock, &ldeps, d) else {
+        for (di, (d, path_version)) in dependencies.iter().zip(path_versions.iter()).enumerate() {
+            let Some(target_li) = pick(&lock, &ldeps, d, path_version.as_deref()) else {
                 // (not locked: a dev-dependency of a package outside the workspace, or an optional one no feature
                 //  turns on)
                 if d.kind == DepKind::Dev && !g.pkgs[k].member || d.optional {
@@ -280,10 +280,8 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
                     let lp = &lock.packages[target_li];
                     let (dir, id) = match &lp.source {
                         None => {
-                            let dir = path_dirs
-                                .get(&(lp.name.clone(), lp.version.clone()))
-                                .cloned()
-                                .or_else(|| d.path.clone())
+                            let dir = d.path.clone()
+                                .or_else(|| path_dirs.get(&(lp.name.clone(), lp.version.clone())).cloned())
                                 .ok_or_else(|| format!("no directory for the path package `{} v{}`", lp.name, lp.version))?;
                             let id = path_id(&dir, &lp.name, &lp.version);
                             (dir, id)
@@ -330,8 +328,8 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
 }
 
 /// The locked package a declaration resolved to: among the dependent's locked dependencies, those of the declared
-/// package, then the one whose version the requirement allows (and whose kind of source matches)
-fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep) -> Option<usize> {
+/// package, then the one that matches the version requirement and declared source.
+fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep, path_version: Option<&str>) -> Option<usize> {
     let req = VersionReq::parse(&d.req);
     let cands: Vec<usize> = ldeps.iter().filter(|x| x.name == d.package).filter_map(|x| lock.find(x)).collect();
     let ok = |&&li: &&usize| {
@@ -344,7 +342,7 @@ fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep) -> Option<usize> {
         //  repository for a git dependency; another registry's entry for `registry = ..`; crates.io's for the rest,
         //  or a path entry that `[patch]` put there. A mismatch is no candidate, so the caller asks for a new lock)
         let src_ok = match (&d.path, &d.git, &d.registry, p.source.as_deref()) {
-            (Some(_), _, _, s) => s.is_none(),
+            (Some(_), _, _, source) => source.is_none() && path_version.is_none_or(|version| version == p.version),
             (None, Some(url), _, Some(s)) => {
                 let norm = |u: &str| u.trim_end_matches('/').trim_end_matches(".git").to_string();
                 s.strip_prefix("git+").and_then(|r| r.split(['?', '#']).next()).is_some_and(|r| norm(r) == norm(url))
