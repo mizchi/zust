@@ -206,6 +206,8 @@ pub struct Bk {
     pub bind_srcs: Option<Vec<Src>>,
     /// What the last scrutinee holds
     pub scrut: Vec<Src>,
+    /// The loan of a temporary scrutinee's storage taken by explicit reference patterns.
+    pub scrut_storage_loan: Option<u32>,
     /// The last scrutinee as a place, and its position
     pub scrut_place: Option<(BPlace, Sp)>,
     /// The expression being lowered moves a `&mut T` it reads (`let b = a;`, `{a}`), not reborrows it
@@ -3072,6 +3074,7 @@ impl Cx<'_> {
             }
         }
         self.bk.scrut = srcs;
+        self.bk.scrut_storage_loan = own_loan;
         // (a pattern that writes `'static` (`Foo::Bar::<'static> { .. }`): checked from here on)
         if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && pats.iter().any(|p| pat_any(p, &|q| matches!(q, Pat::TupleStruct(pp, _) | Pat::Struct(pp, _, _) if crate::regions::path_names_lt(pp)))) {
             self.rg_late_on();
