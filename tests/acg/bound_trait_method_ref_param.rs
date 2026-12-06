@@ -130,6 +130,16 @@ impl<T: WriteByte + ?Sized> WriteByte for &mut T {
 
 fn encode<T: WriteByte>(out: &mut T, byte: u8) { out.append(byte); }
 
+trait TakeSlice {
+    fn take(self) -> usize;
+}
+
+impl<E> TakeSlice for &mut [E] {
+    fn take(self) -> usize { self.len() }
+}
+
+fn consume<T: TakeSlice>(out: T) -> usize { out.take() }
+
 fn main() {
     let n = 5u32;
     let mut m = 6u32;
@@ -153,4 +163,5 @@ fn main() {
     let mut bytes = [0u8; 2];
     encode(&mut &mut bytes[..], 9);
     println!("{:?}", bytes);
+    println!("{}", consume(&mut bytes[..]));
 }

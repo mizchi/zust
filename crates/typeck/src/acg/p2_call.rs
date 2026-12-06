@@ -10397,8 +10397,10 @@ impl Cx<'_> {
                 }) else {
                     continue;
                 };
-                let first = self.prog.sigs[id as usize].params.first().copied();
-                let takes_ref = matches!(first, Some(Ty::Ref(..))) && first != Some(t);
+                let sig = &self.prog.sigs[id as usize];
+                let first = sig.params.first().copied();
+                // A by-value receiver of `impl<E> Trait for &mut [E]` is still the declared `Self`.
+                let takes_ref = matches!(first, Some(Ty::Ref(..))) && first != sig.self_ty && first != Some(t);
                 let takes_mut = takes_ref && matches!(first, Some(Ty::Ref(true, _)));
                 if method == "clone" && takes_mut && matches!(self.peek(recv), Some(Ty::Ref(false, _))) {
                     continue;
