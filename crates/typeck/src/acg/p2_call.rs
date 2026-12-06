@@ -1274,6 +1274,14 @@ impl Cx<'_> {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
         }
+        // A derived comparison can apply at the receiver's own type, before autoderef.
+        if let [arg] = margs.as_slice()
+            && gargs.is_empty()
+            && matches!(method.as_str(), "eq" | "ne" | "partial_cmp" | "cmp")
+            && let Some(result) = self.derived_unsized_newtype_cmp(recv, method, arg, expected, msp)?
+        {
+            return Ok(result);
+        }
         if let Some(r) = self.rhs_cmp_method(e)? {
             return Ok(r);
         }
@@ -4745,8 +4753,67 @@ impl Cx<'_> {
         self.body(&body, sig)
     }
 
-    /// `a.eq(&b)` (and ne / lt / le / gt / ge) with a's type a struct or enum whose PartialEq (PartialOrd for the
-    /// orderings) is derived and which has no method of the name: `a == b` (b the argument through its `&`)
+    /// A comparison derived for a newtype over a slice or str uses the
+    /// field's fat reference, including its metadata.
+    #[cold]
+    #[inline(never)]
+    fn derived_unsized_newtype_cmp(
+        &mut self,
+        recv: &Expr,
+        method: &str,
+        arg: &Expr,
+        expected: Option<Ty>,
+        span: crate::parse::Span,
+    ) -> R<Option<V>> {
+        let Some(Ty::Ref(_, ty @ Ty::Struct(sid))) = self.peek(recv) else { return Ok(None) };
+        if !ty.is_dst_struct() || !matches!(self.peek(arg), Some(Ty::Ref(_, rhs)) if rhs == ty) {
+            return Ok(None);
+        }
+        let trait_name = match method {
+            "eq" | "ne" => "PartialEq",
+            "partial_cmp" => "PartialOrd",
+            _ => "Ord",
+        };
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method);
+        if named.is_some_and(|(_, name)| name.rsplit("::").next() != Some(trait_name)) {
+            return Ok(None);
+        }
+        let derived = self.prog.derived.get(&self.prog.base_of(*sid)).is_some_and(|traits| {
+            traits.iter().any(|name| name == trait_name)
+        });
+        let [(field, Ty::Slice(_) | Ty::Str, _)] = self.prog.structs[*sid as usize].fields.as_slice() else {
+            return Ok(None);
+        };
+        if !derived {
+            return Ok(None);
+        }
+        if named.is_none() && let Some(id) = self.prog.self_method(*sid, method) {
+            let sig = &self.prog.sigs[id as usize];
+            // A separately written PartialEq<str> or PartialOrd<str>
+            // cannot take precedence for an argument of the newtype.
+            let cross_type = sig.impl_trait.as_deref().is_some_and(|name| {
+                name.split('<').next().is_some_and(|name| name.rsplit("::").next() == Some(trait_name))
+            }) && matches!(sig.params.get(1), Some(Ty::Ref(_, rhs)) if matches!(**rhs, Ty::Str | Ty::Slice(_)));
+            if !cross_type {
+                return Ok(None);
+            }
+        }
+        let borrow_field = |base: &Expr| Expr::Ref(
+            false, Box::new(Expr::Field(Box::new(paren(base.clone())), field.clone(), Default::default()))
+        );
+        let a = borrow_field(recv);
+        let b = borrow_field(arg);
+        let comparison = match method {
+            "eq" | "ne" => Expr::Binary(
+                if method == "eq" { "==" } else { "!=" }.into(), Box::new(a), Box::new(b), span
+            ),
+            _ => mcall(paren(a), method, vec![b]),
+        };
+        let comparison = self.keep_expr(comparison);
+        self.expr(comparison, expected).map(Some)
+    }
+
+    /// A comparison on a struct or enum with derived PartialEq or PartialOrd, through the argument's reference.
     #[cold]
     #[inline(never)]
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
