@@ -282,7 +282,14 @@ pub fn items(src: &str) -> Vec<StubItem> {
             continue;
         }
         let mut e = j;
+        let mut angles = 0u32;
+        let mut open = None;
         while e < n {
+            if sym(e, b'<') {
+                angles += 1;
+            } else if sym(e, b'>') && !(e > 0 && sym(e - 1, b'-')) {
+                angles = angles.saturating_sub(1);
+            }
             if sym(e, b';') {
                 break;
             }
@@ -293,7 +300,9 @@ pub fn items(src: &str) -> Vec<StubItem> {
             }
             if (sym(e, b'(') || sym(e, b'[') || sym(e, b'{')) && close[e] != usize::MAX {
                 let c = close[e];
-                if sym(e, b'{') && !semi_kind {
+                // A brace within a const argument belongs to the header.
+                if sym(e, b'{') && !semi_kind && angles == 0 {
+                    open = Some(e);
                     e = c;
                     if sym(e + 1, b';') {
                         e += 1;
@@ -321,7 +330,6 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let mut methods: Vec<String> = vec![];
         let mut open_trait: Option<String> = None;
         // (an `extern` block declares many: each fn's and static's name names the block, `libc::getpid()` reaches it)
-        let open = (j..e).find(|&q| sym(q, b'{'));
         if let Some(o) = open.filter(|&o| (j..o).any(|q| id(q, b"extern")) && !(j..o).any(|q| id(q, b"fn") || id(q, b"impl") || id(q, b"mod"))) {
             let mut q = o;
             while q + 1 < e {
@@ -387,11 +395,20 @@ pub fn items(src: &str) -> Vec<StubItem> {
                     }
                 }
                 // (for a trait impl whose target is a std type (`Vec<u8>` / `[u8; 4]` etc.), only the trait's name)
-                let has_for = (r..e).take_while(|&x| !sym(x, b'{')).any(|x| id(x, b"for"));
+                let header_end = open.unwrap_or(e);
+                let mut scan = r;
+                while scan < header_end && !id(scan, b"for") {
+                    scan = if sym(scan, b'{') && close[scan] != usize::MAX { close[scan] + 1 } else { scan + 1 };
+                }
+                let has_for = scan < header_end;
                 let mut after_for = false;
                 let mut tr_names: Vec<String> = vec![];
                 let mut ty_names: Vec<String> = vec![];
-                while r <= e && !sym(r, b'{') && !id(r, b"where") {
+                while r < header_end && !id(r, b"where") {
+                    if sym(r, b'{') && close[r] != usize::MAX {
+                        r = close[r] + 1;
+                        continue;
+                    }
                     if id(r, b"for") {
                         after_for = true;
                     } else if toks[r].0 == 0 {
@@ -550,6 +567,30 @@ mod tests {
         let src = "pub trait Check<const B: bool>: Sized {\n    fn check(self) {}\n}\nimpl Check<true> for S {}\npub struct W<T, const N: usize>([T; N]);\npub struct R<T>(pub T);\n";
         let names: Vec<String> = items(src).iter().map(|i| i.names.join("+")).collect();
         assert_eq!(names, ["Check", "Check+S", "W", "R"]);
+    }
+
+    #[test]
+    fn const_argument_blocks_stay_with_their_impl() {
+        let src = r#"
+struct Bytes<const N: usize>([u8; N]);
+trait Convert<const N: usize> {}
+impl Convert<{ 1 + 1 }> for Bytes<{ size_of::<u16>() }> {
+    fn convert() {}
+}
+impl Bytes<{ size_of::<u32>() }> {
+    const SIZE: usize = 4;
+}
+pub fn next() {}
+"#;
+        let items = items(src);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[2].names, ["Convert", "Bytes"]);
+        assert_eq!(items[2].open_trait, None);
+        assert_eq!(items[3].names, ["Bytes"]);
+        let selected = prune(src, &items, &[true, true, true, false, true]);
+        assert!(selected.contains("fn convert()") && selected.contains("pub fn next()"));
+        assert!(!selected.contains("const SIZE"));
+        assert!(crate::parse::parse_file(&selected).is_ok());
     }
 
     #[test]
