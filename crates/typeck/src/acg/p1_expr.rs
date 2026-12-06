@@ -7152,6 +7152,13 @@ impl Cx<'_> {
                             if let Some(id) = selected {
                                 return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true);
                             }
+                            if Self::slice_to_array_ref(source, *target)
+                                && self.result_of(*target, "TryFromSliceError") == Some(result)
+                            {
+                                let ne = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+                                self.lets.insert(ne as *const Expr as usize, result);
+                                return self.expr(ne, Some(result));
+                            }
                         }
                     }
                     ("From", "from") => {

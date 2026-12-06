@@ -1944,6 +1944,20 @@ impl Cx<'_> {
         let recv: &Expr = recv;
         let method = method.as_str();
         if matches!(method, "unwrap" | "expect") {
+            // The outer unwrap supplies the success type for a slice conversion.
+            if let Expr::Call(f, args) = strip_paren(recv)
+                && let (Expr::Path(None, p), [arg]) = (&**f, args.as_slice())
+                && let [prefix @ .., tr, conversion] = p.segs.as_slice()
+                && tr.name == "TryFrom" && conversion.name == "try_from"
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && (prefix.is_empty() || matches!(prefix[0].name.as_str(), "core" | "std"))
+                && !self.prog.tdb.user.contains("TryFrom")
+                && let Some(target @ Ty::Ref(_, Ty::Array(..))) = expected.or_else(|| self.peek(e))
+                && self.peek(arg).is_some_and(|source| Self::slice_to_array_ref(source, target))
+                && let Some(result) = self.result_of(target, "TryFromSliceError")
+            {
+                self.lets.insert(strip_paren(recv) as *const Expr as usize, result);
+            }
             if let (Some(t), Expr::MethodCall(r2, m2, _, a2, _)) = (expected, strip_paren(recv)) {
                 if m2 == "try_into" && a2.is_empty() {
                     // (`999.try_into().expect(..)`: 型に収まる整数リテラルなら定数)

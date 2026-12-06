@@ -7,6 +7,10 @@ use crate::parse::GArg;
 const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric", "is_whitespace", "is_lowercase", "is_uppercase", "is_control"];
 
 impl Cx<'_> {
+    pub(crate) fn slice_to_array_ref(source: Ty, target: Ty) -> bool {
+        matches!((source, target), (Ty::Ref(sm, Ty::Slice(se)), Ty::Ref(tm, Ty::Array(te, _))) if sm == tm && se == te)
+    }
+
     /// Built-in methods of arrays / slices (len / is_empty / get / get_mut / first / last / swap / contains)
     /// The instance of `Result<t, E>` (E is the name of a type in the prelude)
     pub(crate) fn result_of(&self, t: Ty, e: &str) -> Option<Ty> {
