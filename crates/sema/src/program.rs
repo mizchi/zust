@@ -945,6 +945,9 @@ pub struct Program {
     /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
     /// has_deref asks: a method probe asks it of most calls
     pub deref_types: std::sync::OnceLock<FxSet<String>>,
+    /// The traits that bound an associated type of theirs (assoc_bounds' keys), by full name and by last segment, made
+    /// the first time has_assoc_bounds asks
+    pub assoc_bound_traits: std::sync::OnceLock<(FxSet<String>, FxSet<String>)>,
     /// What prim_probe found for a method name, a receiver type and the trait the call names
     pub prim_picks: PrimPicks,
     /// The structs that are unions
@@ -2424,6 +2427,7 @@ impl Program {
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             deref_types: Default::default(),
+            assoc_bound_traits: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
             unit_structs: Default::default(),
@@ -11086,6 +11090,17 @@ impl Program {
     /// parameter whose bounds and k's mention each other (`T: From<D>`). Not through an associated type (`D::Error`),
     /// whose value an impl gives apart from D's own lifetime; a type parameter of no bound in common with k (a trait
     /// method's `Self` beside its `D: Deserializer<'de>`) is chosen apart from k's value
+    /// Whether the trait a bound names (`Serializer<..>`'s head, a path or a mangled name) bounds an associated type of
+    /// its own (`type SerializeMap: SerializeMap<..>`)
+    pub fn has_assoc_bounds(&self, head: &str) -> bool {
+        let (full, last) = self.assoc_bound_traits.get_or_init(|| {
+            let full: FxSet<String> = self.assoc_bounds.keys().map(|(t, _)| t.clone()).collect();
+            let last = full.iter().map(|t| t.rsplit("__").next().unwrap_or(t).to_string()).collect();
+            (full, last)
+        });
+        full.contains(head) || head.rsplit("::").next().is_some_and(|l| last.contains(l))
+    }
+
     pub fn ret_names_param(&self, id: u32, k: u8) -> bool {
         fn named(prog: &Program, t: Ty, depth: u32, out: &mut Vec<u8>) -> bool {
             match t {
