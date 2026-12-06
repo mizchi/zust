@@ -16903,6 +16903,9 @@ impl<T: ?Sized> From<&mut T> for NonNull<T> {
 
 // (a slice's: its length, from the pointer's pair (hashbrown's `block.len()` of what its allocator gives))
 impl<T> NonNull<[T]> {
+    pub const fn slice_from_raw_parts(data: NonNull<T>, len: usize) -> Self {
+        NonNull { p: core::ptr::slice_from_raw_parts_mut(data.p, len) }
+    }
     pub fn len(self) -> usize {
         unsafe { (&*self.p).len() }
     }
