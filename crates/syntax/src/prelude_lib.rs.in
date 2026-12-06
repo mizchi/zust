@@ -4984,6 +4984,10 @@ impl<'a, T> __VecDrain<'a, T> {
     pub fn as_slice(&self) -> &[T] {
         self.inner.as_slice()
     }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
 }
 
 impl<'a, T> Iterator for __VecDrain<'a, T> {

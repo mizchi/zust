@@ -2622,9 +2622,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains("next_back") || need.contains("rev") {
             need.insert("DoubleEndedIterator");
         }
-        if need.contains("len") {
-            need.insert("ExactSizeIterator");
-        }
     }
     // contains on arrays / slices (a prelude function that compares by PartialEq unless the elements are integers)
     if need.contains("contains") {

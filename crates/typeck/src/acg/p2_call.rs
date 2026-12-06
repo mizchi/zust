@@ -363,7 +363,20 @@ impl Cx<'_> {
             },
             _ => None,
         };
-        if copy_out.is_some() {
+        // Collecting a directly drained range moves out its items and releases
+        // the range's borrow of the source vector. The items can still borrow.
+        let drained_from = if self.bk_on()
+            && let Expr::MethodCall(recv, method, _, args, _) = e
+            && method == "collect" && args.is_empty() && !self.own_collect(recv, method)
+            && let Expr::MethodCall(vector, drain, _, _, _) = strip_paren(recv)
+            && drain == "drain"
+            && let Some((_, "__VecDrain")) = base_name(self, self.peek(recv))
+        {
+            self.bk_place(vector).map(|(place, _)| (place, self.bk.loans.len()))
+        } else {
+            None
+        };
+        if copy_out.is_some() || drained_from.is_some() {
             self.bk_frame();
         }
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
@@ -375,7 +388,15 @@ impl Cx<'_> {
         self.bk.place_mut = pm;
         // (lowered as another method call (`(&*x).m()`): its tree is this one's)
         self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
-        if let Some(u) = copy_out {
+        if let Some((place, first_loan)) = drained_from {
+            for source in self.bk.frames.pop().unwrap_or_default() {
+                if !matches!(source, borrowck::Src::Loan(loan) if loan as usize >= first_loan
+                    && self.bk.loans[loan as usize].mutable && self.bk.loans[loan as usize].place == place)
+                {
+                    self.bk.src(source);
+                }
+            }
+        } else if let Some(u) = copy_out {
             let srcs = self.bk.frames.pop().unwrap_or_default();
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
             let u = u.or_else(|| match r.as_ref().ok().map(|x| x.1) {
