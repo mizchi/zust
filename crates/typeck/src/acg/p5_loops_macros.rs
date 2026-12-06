@@ -3789,7 +3789,7 @@ impl Cx<'_> {
         }
         // `geometry::UNIT` / `crate::m::N`: look up without the module part
         if qself.is_none() && p.segs.len() >= 2 {
-            if let Some(ci) = self.prog.root_const(p) {
+            if let Some(ci) = self.prog.root_const(p).or_else(|| self.prog.std_const(p)) {
                 return Some(ci);
             }
             if let Some(q) = self.strip_mods_path(p) {

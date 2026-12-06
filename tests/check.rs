@@ -6522,3 +6522,30 @@ fn main() {}
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn result_error_conversion_keeps_real_error_borrows() {
+    let src = r#"
+struct Error<'a>(&'a str);
+fn fallback() -> Result<(), Error<'static>> {
+    let local = String::from("fallback");
+    match None::<()>.ok_or_else(|| Error(local.as_str())) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error),
+    }
+}
+fn borrowed_error() -> Result<(), Error<'static>> {
+    let local = String::from("error");
+    let result = Err::<(), _>(local.as_str());
+    match result.map_err(Error) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error),
+    }
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(src);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0373")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.line == 15 && d.msg.contains("E0515")), "{errors:?}");
+}

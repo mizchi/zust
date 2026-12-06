@@ -10,6 +10,9 @@ use std::fmt::Write;
 #[allow(dead_code)]
 mod lexer;
 
+#[path = "src/prelude_names.rs"]
+mod prelude_names;
+
 #[path = "src/macro_spans.rs"]
 #[allow(dead_code)]
 mod macro_spans;
@@ -33,6 +36,7 @@ const BOOL_PARSE: &str = "#bool::parse";
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
     println!("cargo:rerun-if-changed=src/lexer.rs");
+    println!("cargo:rerun-if-changed=src/prelude_names.rs");
     println!("cargo:rerun-if-changed=src/macro_spans.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../base/src/key.rs");
@@ -96,7 +100,16 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
             write!(out, "({x}, {y}),").unwrap();
         }
         let core_only = it.idents.iter().any(|&(a, b)| src[a as usize..b as usize].starts_with("__core_"));
+        out.push_str("], dependencies: &[");
+        write_dependencies(&mut out, &src, it);
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
+    }
+    out.push_str("];\n");
+    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[usize] = &[\n");
+    for (index, item) in items.iter().enumerate() {
+        if !matches!(item.kind, lexer::ItemKind::ImplHeader | lexer::ItemKind::TraitHeader) {
+            write!(out, "{index},").unwrap();
+        }
     }
     out.push_str("];\n");
     write_lookup_names(&mut out, lookup_names);
@@ -117,6 +130,25 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("prelude_source.rs.in"), src).unwrap();
     std::fs::write(out_dir.join("prelude_items.rs"), out).unwrap();
+}
+
+/// Store the identifiers that selection will add when it includes this item.
+fn write_dependencies(out: &mut String, src: &str, item: &lexer::SrcItem) {
+    use prelude_names::{ITER_NAMES, method_call_at};
+    let mut seen = std::collections::HashSet::new();
+    for &(start, end) in &item.idents {
+        let (start, end) = (start as usize, end as usize);
+        let name = &src[start..end];
+        let method_only = (name != "Iterator" && ITER_NAMES.contains(&name))
+            || matches!(name, "width" | "precision" | "fill" | "sign_plus");
+        if method_only && !method_call_at(src.as_bytes(), start, end) {
+            continue;
+        }
+        let name = name.strip_prefix("__core_").unwrap_or(name);
+        if seen.insert(name) {
+            write!(out, "{name:?},").unwrap();
+        }
+    }
 }
 
 /// Index prelude names by first byte and length, including the extra names checked by prelude selection.

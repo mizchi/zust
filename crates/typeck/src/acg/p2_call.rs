@@ -5703,6 +5703,28 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn is_prelude_sub_declaration(&self, id: u32) -> bool {
+        self.prog.sigs[id as usize].trait_of.as_deref() == Some("Sub")
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+    }
+
+    /// In a generic body, a predicate for the exact operands may supply `Sub`
+    /// before any concrete implementation can be selected.
+    #[cold]
+    pub(crate) fn has_structured_sub_bound(&self, lhs: Ty, rhs: Ty) -> bool {
+        if !self.prog.holds_placeholder(lhs, 0) || !self.prog.fn_preds.contains_key(&self.root) {
+            return false;
+        }
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>() else {
+            return false;
+        };
+        let mut candidates = Vec::new();
+        self.caller_pred_targs("Sub", lhs, 1, &names, &types, &mut candidates);
+        candidates.iter().any(|args| args.as_slice() == [rhs])
+    }
+
     /// A type parameter that only another one's bound names (`fn check<'r, I, T: Itble<'r, usize, I>>(cont: &T)` called
     /// with a `&(usize, usize)`), when nothing else gave it: the trait's arguments of its one impl for that parameter's
     /// type, as rustc selects the goal's only candidate (lifetimes/iterator-trait-lifetime-error-13058)
@@ -5964,7 +5986,10 @@ impl Cx<'_> {
         if sig.trait_of.is_some() {
             let m = self.prog.names[id as usize].rsplit("::").next().unwrap().to_string();
             let tr0 = sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+            let held_sub = self.is_prelude_sub_declaration(id)
+                && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs));
             let imp = match args[0] {
+                _ if held_sub => None,
                 // (the impl of the trait the call named: through `T: A`, S's `foo` from `impl B for S` is not A's,
                 // and A's default is the one when S's `impl A` does not override it)
                 // (an impl for the receiver's instance: `impl A for W<u8>`'s `foo` is not W<u16>'s)
@@ -6154,7 +6179,7 @@ impl Cx<'_> {
             }
             // (Self a type parameter's placeholder: the trait's method itself, with the trait's signature; its
             // instance is not compiled)
-            let placeholder = matches!(args[0], Ty::Struct(s) if self.prog.is_placeholder(s));
+            let placeholder = held_sub || matches!(args[0], Ty::Struct(s) if self.prog.is_placeholder(s));
             if !sig.has_body && !placeholder {
                 return err(span, format!("`{}` has no implementation for `{}`", self.prog.names[id as usize], self.prog.tn(args[0])));
             }

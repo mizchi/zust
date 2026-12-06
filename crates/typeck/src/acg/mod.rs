@@ -5225,6 +5225,13 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
+                if tr == "Sub" && m == "sub"
+                    && let [crate::parse::GArg::Ty(rhs)] = p.segs[p.segs.len() - 2].args.as_slice()
+                    && self.parse_ty(rhs).ok().is_some_and(|rhs| self.has_structured_sub_bound(t, rhs))
+                    && let Some(id) = self.prog.traits.get(tr).and_then(|decls| decls.iter().copied().find(|&id| self.is_prelude_sub_declaration(id)))
+                {
+                    return Some((id, &self.prog.sigs[id as usize]));
+                }
                 // (among impls of the trait for instances of one type, `<Box<[f32]> as FromWasmAbi>::from_abi` beside
                 // Box<[u8]>'s: the one for the type itself)
                 let key = format!("{}::{m}", self.ty_key(t));
