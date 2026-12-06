@@ -4052,12 +4052,15 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && !item.init_text.contains("Self");
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);
+        let string_view = matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty)
+            && matches!(&sig.ret, TySyn::Ref(false, result) if **result == TySyn::Str)
+            && matches!(&ow.self_ty, TySyn::Named(_) | TySyn::App(..));
         let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
         // The static's type supplies the fields of a constructor of the generic owner.
         let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
             && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
                 && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
-        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized {
+        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
