@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796599253073,
+  "lastUpdate": 1796599258067,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -261126,6 +261126,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a68765f08129ffa1992ea6dfabed6f581390f881"
         },
         "date": 1796598695330,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 72.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 81.818,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.712,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74ecba06f036b55ec82b36ddc3b39e683d50e3cf",
+          "message": "Resolve chained aliases for primitive method callbacks (#1209)\n\n* Resolve chained aliases for primitive method callbacks\n\n* Keep associated types out of primitive alias chains",
+          "timestamp": "2026-12-07T08:11:26+09:00",
+          "tree_id": "2d45eeb916986dc62c2cb1e9e6c9053f09435109",
+          "url": "https://github.com/mizchi/zust/commit/74ecba06f036b55ec82b36ddc3b39e683d50e3cf"
+        },
+        "date": 1796599257468,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
