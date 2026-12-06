@@ -1787,6 +1787,33 @@ impl Insts {
                         Ty::Ref(m, Ty::Struct(s)) if prog.closure_of_struct.contains_key(&prog.base_of(*s)) || prog.structs[*s as usize].placeholder.is_some() => {
                             if m { matches!(n, "FnMut" | "FnOnce") } else { matches!(n, "Fn" | "FnMut" | "FnOnce") }
                         }
+                        // Forward a closure over shared reborrows when its signature matches the bound's
+                        // explicitly borrowed arguments. The ordinary closure check still handles inferred arguments.
+                        Ty::Ref(false, Ty::Ref(false, inner)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {
+                            let mut inner = **inner;
+                            while let Ty::Ref(false, next) = inner {
+                                inner = *next;
+                            }
+                            (|| {
+                                let Ty::Struct(s) = inner else { return None };
+                                let cid = *prog.closure_of_struct.get(&prog.base_of(s))?;
+                                if self.fnonce_clo.contains(&cid) || prog.closures[&cid].mutated.contains(&true) {
+                                    return None;
+                                }
+                                let (_, params, ret) = parse_fn_bound(tr)?;
+                                if !params.iter().any(|p| matches!(p, TySyn::Ref(..))) {
+                                    return None;
+                                }
+                                let sig = &prog.sigs[cid as usize];
+                                let closure_args = &prog.structs[s as usize].args;
+                                let matches = |syn: &TySyn, ty| {
+                                    prog.resolve_g(syn, &gn).is_ok_and(|p| prog.subst(p, &args) == prog.subst(ty, closure_args))
+                                };
+                                Some(sig.params.len() == params.len() + 1
+                                    && params.iter().zip(&sig.params[1..]).all(|(p, &ty)| matches(p, ty))
+                                    && matches(&ret, sig.ret))
+                            })().unwrap_or(false)
+                        }
                         _ => false,
                     };
                     let unit_known = t == Ty::Unit && crate::traits::unit_judged(n);
