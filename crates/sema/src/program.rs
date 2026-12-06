@@ -15288,6 +15288,29 @@ impl Program {
         sd.variants.iter().position(|v| &v.name == vn).map(|vi| (sid, vi))
     }
 
+    /// The variant `n` of the one enum of the program's that a `use` imports it from (`use E::*;` / `use E::n;`),
+    /// when several enums have a variant of the name; None when no such enum, or more than one, is imported. (A
+    /// library's enums are named by their module path, `lc__util__over_ride__Override`, the `use` by the last segment)
+    fn imported_variant_among(&self, n: &str) -> Option<(u32, usize)> {
+        let mut found = None;
+        for sid in 0..self.structs.len() {
+            let sd = &self.structs[sid];
+            if !sd.is_enum || sd.base.is_some() || !self.struct_item.get(sid).is_some_and(|&ii| ii < self.prelude_from) {
+                continue;
+            }
+            let Some(vi) = sd.variants.iter().position(|v| v.name == n) else { continue };
+            let named = |o: &str| sd.name == o || sd.name.strip_suffix(o).is_some_and(|p| p.ends_with("__"));
+            if !self.use_leaves.iter().any(|(o, m)| (m == "*" || m == n) && named(o)) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((sid as u32, vi));
+        }
+        found
+    }
+
     /// Resolve a bare enum variant name without constructing a path.
     pub fn variant_by_name(&self, n: &str) -> Option<(u32, usize)> {
         let en = match n {
@@ -15299,8 +15322,13 @@ impl Program {
                 // (but not a struct with named fields, the prelude's iterator `Skip { .. }` or tokio's `struct
                 // Acquire<'a> { .. }`, which only names a type, never a value: `use Ord::*;`'s unit variant `Skip`,
                 // `use Ordering::*;`'s `Acquire`, is the variant)
-                let v = self.variant_names.get(n).copied().flatten();
-                let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
+                // (two enums sharing the name leave it to neither: then the one of the program's a `use` brings it
+                // in from, darling's `use self::Override::*;` beside another module's `DefaultExpression::Explicit`)
+                let v = match self.variant_names.get(n) {
+                    Some(None) => self.imported_variant_among(n),
+                    v => v.copied().flatten(),
+                };
+                let unit =v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
                 let named = |id: u32| {
                     let sd = &self.structs[id as usize];
                     !sd.fields.is_empty() && sd.fields[0].0 != "0"

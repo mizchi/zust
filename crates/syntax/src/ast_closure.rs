@@ -640,6 +640,13 @@ impl Free<'_> {
             }
             // (`stringify!(self)`: its tokens are text, no use of a variable)
             Expr::Macro(mp, ..) if mp.segs.last().is_some_and(|s| s.name == "stringify") => {}
+            // (`vec![x; n]`: its arguments are not a comma list. Read as the array `[x; n]`, so a closure's
+            // `vec![0; self.n]` captures self)
+            Expr::Macro(path, g, sp) if path.segs.last().is_some_and(|s| s.name == "vec") && macro_args_in(g, sp.at).is_none() => {
+                if let Some(body) = vec_body_in(g, sp.at) {
+                    self.expr(&body);
+                }
+            }
             Expr::Macro(path, g, sp) => {
                 if let Some(es) = macro_args_in(g, sp.at) {
                     let format_start = path.segs.last().and_then(|s| match s.name.as_str() {
