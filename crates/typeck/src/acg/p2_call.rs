@@ -6598,14 +6598,28 @@ impl Cx<'_> {
             let i = sol.iter().position(|s| s.is_none()).unwrap();
             return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
         };
+        // A generic caller can use a conditional Debug impl through its where bound.
+        // During checking the bound supplies the method even when the impl's own
+        // parameter bounds cannot be proved for the placeholders.
+        if sig.impl_trait.as_deref() == Some("Debug")
+            && let Some(receiver) = sig.self_ty.map(|ty| self.prog.subst(ty, &args))
+            && self.has_structured_bound("Debug", receiver, &[])
+            && let Some(declaration) = self.prog.traits.get("Debug").and_then(|items| {
+                items.iter().copied().find(|&method| self.prog.names[method as usize].rsplit("::").next() == Some("fmt"))
+            })
+        {
+            return self.resolve_call(declaration, arg_tys, vec![Some(receiver)], ret_hint, span);
+        }
         // trait の関数を `Tr::m(&x)` で呼んだら、実装があればそちらへ静的ディスパッチ
         if sig.trait_of.is_some() {
             let m = self.prog.names[id as usize].rsplit("::").next().unwrap().to_string();
             let tr0 = sig.trait_of.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-            let held_sub = self.is_prelude_sub_declaration(id)
-                && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs));
+            let held_debug = tr0 == Some("Debug")
+                && matches!(args.as_slice(), [receiver] if self.has_structured_bound("Debug", *receiver, &[]));
+            let from_where = held_debug || (self.is_prelude_sub_declaration(id)
+                && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs)));
             let imp = match args[0] {
-                _ if held_sub => None,
+                _ if from_where => None,
                 // (the impl of the trait the call named: through `T: A`, S's `foo` from `impl B for S` is not A's,
                 // and A's default is the one when S's `impl A` does not override it)
                 // (an impl for the receiver's instance: `impl A for W<u8>`'s `foo` is not W<u16>'s)
@@ -6689,6 +6703,9 @@ impl Cx<'_> {
             // and how many trait arguments come before the method's own generics)
             let header: std::cell::RefCell<Option<(Vec<Option<Ty>>, usize)>> = std::cell::RefCell::new(None);
             let imp = imp.or_else(|| {
+                if held_debug {
+                    return None;
+                }
                 // (the trait's own: `Program::blanket` keeps one method of each name, of whichever trait came first, so
                 // the methods of the name are looked through)
                 let tr = tr0?;
@@ -6797,7 +6814,7 @@ impl Cx<'_> {
             }
             // (Self a type parameter's placeholder: the trait's method itself, with the trait's signature; its
             // instance is not compiled)
-            let placeholder = held_sub || matches!(args[0], Ty::Struct(s) if self.prog.is_placeholder(s));
+            let placeholder = from_where || matches!(args[0], Ty::Struct(s) if self.prog.is_placeholder(s));
             if !sig.has_body && !placeholder {
                 return err(span, format!("`{}` has no implementation for `{}`", self.prog.names[id as usize], self.prog.tn(args[0])));
             }
