@@ -3475,6 +3475,11 @@ pub trait Iterator {
         }
         acc
     }
+    fn reduce<F: FnMut(Self::Item, Self::Item) -> Self::Item>(self, f: F) -> Option<Self::Item> {
+        let mut it = self;
+        let first = it.next()?;
+        Some(it.fold(first, f))
+    }
     // (as fold, until the closure's result says stop (`None`, `Err(e)`, `Break(b)`): that result then, else the last
     // value in the kind of result the closure gives. The iterator keeps what is left)
     fn try_fold<B, R: __TryStep<B>, F: FnMut(B, Self::Item) -> R>(&mut self, init: B, f: F) -> R {
