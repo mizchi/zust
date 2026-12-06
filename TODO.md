@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 14:25 UTC on `56fb651`: 187 of 273 crates build (73.8% of their downloads); 1149 errors in 80 packages.
+Survey of 2026-12-06 14:52 UTC on `992a5bf`: 187 of 273 crates build (73.8% of their downloads); 1090 errors in 80 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -25,8 +25,8 @@ Survey of 2026-12-06 14:25 UTC on `56fb651`: 187 of 273 crates build (73.8% of t
 | 2 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 2.0% | 0 |
 | 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.9% | 2 |
 | 4 | cannot find struct `…` for impl | none yet | 1.2% | 2 |
-| 5 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 1.1% | 0 |
-| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 0 |
+| 5 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 0 |
+| 6 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 1.1% | 0 |
 | 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 0 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 0 |
 | 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.8% | 2 |
@@ -39,9 +39,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 2.2% | 14 | prelude: type `UleError` |
+| T0 | [#250](https://github.com/mizchi/zust/issues/250) | 2.1% | 13 | prelude: type `UleError` |
 | T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.9% | 1 | mismatched types (to sort by cause) |
-| T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
+| T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.8% | 1 | a macro call in item position |
