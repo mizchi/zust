@@ -8412,8 +8412,8 @@ impl Cx<'_> {
             // D outlives: the new borrow is D's own lifetime, which the result cannot name; what x holds still flows
             // (the `Local` sources below). serde's `T::deserialize(&mut de)` of `fn deserialize<D: Deserializer<'de>>(d:
             // D) -> Result<Self, D::Error>` for a `T` that borrows from the input ('de, held by de), then `de.end()`)
-            let param_apart = !ref_self && matches!(pt, Ty::Param(k) if !self.prog.ret_names_param(id, k));
-            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || param_apart) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
+            let param_apart = || !ref_self && matches!(pt, Ty::Param(k) if !self.prog.ret_names_param(id, k));
+            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || param_apart()) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
             // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
             let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
             // (a call's result passed for a reference: the loans it holds live until the call too, as a `&x`
@@ -9689,11 +9689,18 @@ impl Cx<'_> {
     /// The declared result of `x.m(..)`, x of a type parameter T and m a method of one of T's bounds' traits, when it is
     /// one of Self's associated types (`Self::A`, or with `ok` the T of a `Result<Self::A, _>`): `T::A`
     pub(crate) fn gen_bound_assoc_ret(&self, e: &Expr, ok: bool, depth: u32) -> Option<Ty> {
+        if self.prog.assoc_bounds.is_empty() {
+            return None;
+        }
         let Expr::MethodCall(r, m, ..) = strip_paren(e) else { return None };
         let (Ty::Param(i) | Ty::Ref(_, &Ty::Param(i))) = self.gen_ty(r, depth + 1)? else { return None };
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
         for b in &gens.get(i as usize)?.1 {
             let head = b.split('<').next().unwrap_or(b).trim();
+            // (only a trait whose associated types have bounds of their own: those choose the methods)
+            if !self.prog.has_assoc_bounds(head) {
+                continue;
+            }
             let Some(key) = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()) else { continue };
             let Some(d) = self.prog.traits[key].iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str())) else { continue };
             let ds = &self.prog.sigs[d as usize];

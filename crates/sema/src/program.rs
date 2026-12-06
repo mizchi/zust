@@ -11122,10 +11122,6 @@ impl Program {
             }
         }
         let Some(sig) = self.sigs.get(id as usize) else { return true };
-        let mut ps = vec![];
-        if named(self, sig.ret, 0, &mut ps) || ps.contains(&k) {
-            return true;
-        }
         let Some((kn, kb)) = sig.generics.get(k as usize) else { return true };
         // (only the fn's own parameters: one of the impl's or the trait's is part of the self type, which may keep the
         // value (`v.push(&x)` of `Vec<T>`, `f.call(&x)` of `F: FnLike<&'a isize, R>`))
@@ -11137,7 +11133,11 @@ impl Program {
         if kb.iter().any(|b| b.contains('\'')) && sig.params.iter().any(|t| matches!(t, Ty::Ref(true, _))) {
             return true;
         }
-        let mentions =|bounds: &[String], name: &str| {
+        let mut ps = vec![];
+        if named(self, sig.ret, 0, &mut ps) || ps.contains(&k) {
+            return true;
+        }
+        let mentions = |bounds: &[String], name: &str| {
             bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name))
         };
         ps.iter().any(|&j| {
