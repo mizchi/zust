@@ -624,10 +624,51 @@ impl<T, E> Option<Result<T, E>> {
     }
 }
 
+pub struct __ResultIter<'a, T> {
+    inner: OptIter<&'a T>,
+}
+
+impl<'a, T> __ResultIter<'a, T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+    pub fn clone(&self) -> __ResultIter<'a, T> {
+        __ResultIter { inner: self.inner.clone() }
+    }
+}
+
+impl<'a, T> Iterator for __ResultIter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.inner.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for __ResultIter<'a, T> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for __ResultIter<'a, T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<'a, T> FusedIterator for __ResultIter<'a, T> {}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
-    pub fn iter(&self) -> OptIter<&T> {
-        OptIter { v: self.as_ref().ok() }
+    pub fn iter(&self) -> __ResultIter<'_, T> {
+        __ResultIter { inner: OptIter { v: self.as_ref().ok() } }
     }
     pub fn into_iter(self) -> OptIter<T> {
         OptIter { v: self.ok() }
@@ -20716,6 +20757,12 @@ pub struct DqIter<T> {
     n: usize,
 }
 
+impl<T> DqIter<T> {
+    pub fn clone(&self) -> Self {
+        DqIter { d: self.d, i: self.i, n: self.n }
+    }
+}
+
 impl<T> Iterator for DqIter<T> {
     type Item = &T;
     fn next(&mut self) -> Option<&T> {
@@ -20813,8 +20860,8 @@ impl<T> LinkedList<T> {
     pub fn back(&self) -> Option<&T> {
         self.d.back()
     }
-    pub fn iter(&self) -> DqIter<T> {
-        self.d.iter()
+    pub fn iter(&self) -> __LinkedListIter<'_, T> {
+        __LinkedListIter { inner: self.d.iter(), borrow: PhantomData }
     }
     pub fn into_iter(self) -> DqIntoIter<T> {
         DqIntoIter { d: self.d }
@@ -20825,6 +20872,44 @@ impl<T> LinkedList<T> {
         }
     }
 }
+
+pub struct __LinkedListIter<'a, T> {
+    inner: DqIter<T>,
+    borrow: PhantomData<&'a LinkedList<T>>,
+}
+
+impl<'a, T> __LinkedListIter<'a, T> {
+    pub fn clone(&self) -> Self {
+        __LinkedListIter { inner: self.inner.clone(), borrow: PhantomData }
+    }
+}
+
+impl<'a, T> Iterator for __LinkedListIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.inner.n - self.inner.i;
+        (remaining, Some(remaining))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for __LinkedListIter<'a, T> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for __LinkedListIter<'a, T> {
+    fn len(&self) -> usize {
+        self.inner.n - self.inner.i
+    }
+}
+
+impl<'a, T> FusedIterator for __LinkedListIter<'a, T> {}
 
 impl<T> __FromIter for LinkedList<T> {
     fn __from_iter<I: Iterator>(it: I) -> LinkedList<T> {

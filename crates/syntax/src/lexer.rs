@@ -5874,6 +5874,11 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("Drain") && words().any(|w| w == "vec") && words().any(|w| w == "Drain") {
                 return true;
             }
+            if stmt.contains("Iter") && (stmt.contains("linked_list") || stmt.contains("result"))
+                && words().any(|w| matches!(w, "linked_list" | "result")) && words().any(|w| w == "Iter")
+            {
+                return true;
+            }
             if stmt.contains("array") && (stmt.contains("IntoIter") || src.contains("array::IntoIter"))
                 && words().any(|w| w == "array")
             {
@@ -6029,6 +6034,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
+        (b"linked_list" | b"result", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"slice", b"Split") | (b"vec", b"Drain") | (b"array", b"IntoIter") | (b"std" | b"core", b"array") => NS_TYPE,

@@ -625,6 +625,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
         let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("iter", "Once") => Some("__IterOnce"),
+            ("result", "Iter") => Some("__ResultIter"),
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),
             ("hash_map", "IntoIter") => Some("HmIntoIter"),
@@ -638,6 +639,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("btree_map", "IntoValues") => Some("__BtIntoValues"),
             ("hash_set", "IntoIter") => Some("SetIntoIter"),
             ("vec_deque", "Iter") => Some("DqIter"),
+            ("linked_list", "Iter") => Some("__LinkedListIter"),
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),
             ("future", "Ready") => Some("__FutReady"),
             ("future", "Pending") => Some("__FutPending"),
