@@ -19849,6 +19849,13 @@ impl<K, V> BTreeMap<K, V> {
             None
         }
     }
+    pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
+        let (i, found) = self.bt_find(k);
+        if found { Some(self.remove_pair_at(i)) } else { None }
+    }
+    fn remove_pair_at(&mut self, index: usize) -> (K, V) {
+        (self.ks.remove(index), self.vs.remove(index))
+    }
     // (`m.get(q)` with `q: &Q` of a map keyed by a program's type K with `impl Borrow<Q> for K` (#304): acg passes the
     // impl's `borrow` as f. The keys are compared through it one by one, as HashMap's are)
     fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
@@ -19880,6 +19887,10 @@ impl<K, V> BTreeMap<K, V> {
         let i = self.__find_by_borrow(q, f)?;
         self.ks.remove(i);
         Some(self.vs.remove(i))
+    }
+    pub fn __remove_entry_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<(K, V)> {
+        let i = self.__find_by_borrow(q, f)?;
+        Some(self.remove_pair_at(i))
     }
     pub fn len(&self) -> usize {
         self.ks.len
