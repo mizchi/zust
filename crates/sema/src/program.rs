@@ -3021,37 +3021,54 @@ impl Program {
         // (and those of generic types, `impl<R> Generator for Core<R> { type Output = [u32; 64]; }`, once the generic
         // definitions are there: a field `BlockRng<Core<R8>>` of a non-generic struct, laid out next, has a field of type
         // `G::Output` (rand_core 0.10 with chacha20). Those that do not resolve yet are taken below, as before)
+        let mut pending_layout_assocs = vec![];
         for (ii, sm) in sums.iter().enumerate() {
             let of_trait = matches!(items[ii].kind, crate::lexer::ItemKind::ImplMember(h) if sums[h as usize].impl_trait.is_some());
             if sm.assocs.is_empty() || !of_trait {
                 continue;
             }
-            if mixed_editions {
-                p.edition = p.edition_of_item(ii, edition);
-            }
-            for (k, a) in sm.assocs.iter().enumerate() {
-                if early.contains(&(ii, k)) {
-                    continue;
-                }
-                let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_g(&a.value, &gn)) {
-                    let (ngen, ngat) = gat_split(&gn);
-                    let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
-                    if syn_has_assoc(&a.value) {
-                        reread.push((p.assocs.len(), ii, k));
-                    }
-                    let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
-                    let param_fn_bounds = impl_param_fn_bounds(&p, items, sums, ii, &gn, self_ty);
-                    p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
-                    if !param_fn_bounds.is_empty() {
-                        p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
-                    }
-                    p.note_assoc_regions(items, sums, ii, k);
-                    p.assoc_items.push(ii as u32);
-                    early.push((ii, k));
+            for k in 0..sm.assocs.len() {
+                if !early.contains(&(ii, k)) {
+                    pending_layout_assocs.push((ii, k));
                 }
             }
         }
+        loop {
+            let before = pending_layout_assocs.len();
+            pending_layout_assocs.retain(|&(ii, k)| {
+                if mixed_editions {
+                    p.edition = p.edition_of_item(ii, edition);
+                }
+                let a = &sums[ii].assocs[k];
+                let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+                let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_g(&a.value, &gn)) else {
+                    return true;
+                };
+                let (ngen, ngat) = gat_split(&gn);
+                let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
+                let through_alias = match &a.value {
+                    TySyn::Named(n) => p.aliases.get(n).is_some_and(|(_, ty)| syn_has_assoc(ty)),
+                    _ => false,
+                };
+                if syn_has_assoc(&a.value) || through_alias || matches!(value, Ty::Assoc(_)) {
+                    reread.push((p.assocs.len(), ii, k));
+                }
+                let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
+                let param_fn_bounds = impl_param_fn_bounds(&p, items, sums, ii, &gn, self_ty);
+                p.assocs.push(AssocDef { name: a.name.clone(), self_ty, value, ngen, ngat, trait_name, trait_args, fn_bound });
+                if !param_fn_bounds.is_empty() {
+                    p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
+                }
+                p.note_assoc_regions(items, sums, ii, k);
+                p.assoc_items.push(ii as u32);
+                early.push((ii, k));
+                false
+            });
+            if before == pending_layout_assocs.len() || pending_layout_assocs.is_empty() {
+                break;
+            }
+        }
+        p.reread_assoc_values(&reread, sums, mixed_editions, edition);
         for id in 0..sdefs.len() {
             if deferred.iter().any(|d| d.0 == id) {
                 continue;
@@ -3288,19 +3305,7 @@ impl Program {
                 p.assoc_items.push(ii as u32);
             }
         }
-        // (twice: a value may name one read again here)
-        for _ in 0..2 {
-            for &(at, ii, k) in &reread {
-                if mixed_editions {
-                    p.edition = p.edition_of_item(ii, edition);
-                }
-                let a = &sums[ii].assocs[k];
-                let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let Ok(v) = p.resolve_g(&a.value, &gn) {
-                    p.assocs[at].value = v;
-                }
-            }
-        }
+        p.reread_assoc_values(&reread, sums, mixed_editions, edition);
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
         let ambiguous_projections = {
@@ -10505,6 +10510,22 @@ impl Program {
         })
     }
 
+
+    fn reread_assoc_values(&mut self, reread: &[(usize, usize, usize)], sums: &[Summary], mixed_editions: bool, edition: u16) {
+        // (twice: a value may name one read again here)
+        for _ in 0..2 {
+            for &(at, ii, k) in reread {
+                if mixed_editions {
+                    self.edition = self.edition_of_item(ii, edition);
+                }
+                let a = &sums[ii].assocs[k];
+                let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
+                if let Ok(v) = self.resolve_g(&a.value, &gn) {
+                    self.assocs[at].value = v;
+                }
+            }
+        }
+    }
 
     fn relayout_instances(&mut self) {
         for _ in 0..8 {
