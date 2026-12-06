@@ -4547,7 +4547,7 @@ impl Cx<'_> {
     }
 
     /// `recv.borrow()` by std's Borrow impls, and the `&Q` it is: `T: Borrow<T>` and `&T: Borrow<T>` (recv itself, as
-    /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), `Vec<T>: Borrow<[T]>` (`&recv[..]`). Q is what the expected
+    /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), and arrays and vectors borrowed as slices. Q is what the expected
     /// type `&Q` says, or the bound `K: Borrow<Q>` of the function on the type parameter the receiver is declared with
     /// (equivalent's `PartialEq::eq(self, key.borrow())` of `key: &K`, with `K = String` and `Q = str`). None where a
     /// `borrow` of the program's own may be the one called (a RefCell's, `impl MyBorrow for u32`), or a Q none of these
@@ -4735,6 +4735,10 @@ impl Cx<'_> {
             x = paren(Expr::Unary("*".into(), Box::new(x), Default::default()));
             u = *i;
         }
+        let slice = |recv| (Expr::Ref(false, Box::new(Expr::Index(Box::new(recv), Box::new(Expr::Range(None, None, false)), Default::default()))), qr);
+        if matches!((base, q), (Ty::Array(element, _), Ty::Slice(target)) if element == target) {
+            return Some(slice(r));
+        }
         let Ty::Struct(sid) = base else { return None };
         let b = self.prog.base_of(sid);
         if self.prog.struct_item.get(b as usize).is_none_or(|&i| i < self.prog.prelude_from) {
@@ -4742,9 +4746,7 @@ impl Cx<'_> {
         }
         match (self.prog.structs[b as usize].name.as_str(), q) {
             ("String", Ty::Str) => Some((mcall(r, "as_str", vec![]), qr)),
-            ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => {
-                Some((Expr::Ref(false, Box::new(Expr::Index(Box::new(r), Box::new(Expr::Range(None, None, false)), Default::default()))), qr))
-            }
+            ("Vec", Ty::Slice(e)) if self.vec_fields(sid).is_some_and(|f| f.2 == *e) => Some(slice(r)),
             _ => None,
         }
     }
@@ -8436,7 +8438,17 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
                     method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
                 });
-            if top_ref || hold || ref_result || apart || fallback {
+            // A callback result that consists only of its output cannot carry
+            // the context a standard future borrow uses while polling.
+            let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
+                && fb.as_ref().is_some_and(|(params, result)| params.is_empty() && matches!(result, Ty::Param(_)) && *result == sig0.ret)
+                && !self.bk_ret_from(id, i + skip)
+            {
+                self.bk_future_poll_captures(strip_paren(a))
+            } else {
+                None
+            };
+            if top_ref || hold || ref_result || apart || fallback || poll_context.is_some() {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -8461,10 +8473,24 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart || fallback {
+            if apart || fallback || poll_context.is_some() {
                 let srcs = self.bk_frame_end_quiet();
                 if !apart {
+                    if let Some((_, pin, future)) = poll_context {
+                        let pointee = self.bk_pinned_contents(pin, future);
+                        self.bk.src(borrowck::Src::Local(pointee));
+                    }
                     for &source in &srcs {
+                        let excluded = poll_context.is_some_and(|(context, pin, _)| match source {
+                            borrowck::Src::Local(local) => local == context || local == pin,
+                            borrowck::Src::Loan(loan) => {
+                                let local = self.bk.loans[loan as usize].place.local;
+                                local == context || local == pin
+                            }
+                        });
+                        if excluded {
+                            continue;
+                        }
                         if let Some(source) = self.bk_unconfined(source) {
                             self.bk.src(source);
                         }

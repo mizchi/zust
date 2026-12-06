@@ -3,7 +3,7 @@
 //! tests/ast_consteval.rs checks that it gives the same results as the syn version for the statics of all files.
 
 use crate::parse::{Expr, Path};
-use crate::program::{It, Program, R};
+use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
 /// A reference from within data to other data
@@ -81,23 +81,30 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }
-    let Expr::Path(None, path) = expr else { return None };
-    if path.segs.iter().any(|part| !part.args.is_empty()) {
-        return None;
-    }
-    let segments = path.segs.as_slice();
-    let is_default = match segments {
-        [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
-        [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
-            && owner.name == "Default" && method.name == "default",
-        _ => false,
+    let id = match expr {
+        Expr::Macro(path, tokens, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO) => {
+            let name = tokens.strip_prefix('(')?.strip_suffix(')')?.trim();
+            let (false, name) = str_lit(name)? else { return None };
+            let name = std::str::from_utf8(&name).ok()?;
+            if !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX) { return None; }
+            *prog.index.get(name)?
+        }
+        Expr::Path(None, path) if path.segs.iter().all(|part| part.args.is_empty()) => {
+            let is_default = match path.segs.as_slice() {
+                [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
+                [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
+                    && owner.name == "Default" && method.name == "default",
+                _ => false,
+            };
+            if is_default && !prog.user_traits.contains("Default") && expected.params.is_empty()
+                && prog.implements(expected.ret, "Default")
+            {
+                return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
+            }
+            prog.fn_by_p(&crate::program::PPath::of(path), None)?
+        }
+        _ => return None,
     };
-    if is_default && !prog.user_traits.contains("Default") && expected.params.is_empty()
-        && prog.implements(expected.ret, "Default")
-    {
-        return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
-    }
-    let id = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
     let signature = &prog.sigs[id as usize];
     if !signature.is_generic() || !signature.has_body || signature.is_extern || signature.is_unsafe
         || signature.variadic || signature.trait_of.is_some()
@@ -189,7 +196,7 @@ pub fn static_place(prog: &Program, e: &Expr) -> Option<(u32, Ty, u32)> {
 /// `Type::NAME`: the associated const of that name of the named type (by the name the program keeps it under, not
 /// `Self::NAME`, a type parameter's or one of a type with arguments, whose value depends on where it is read), unless
 /// more impls have one of the name (Program::const_group). Its index and name
-fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
+pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a str)> {
     let [ty, name] = &p.segs[..] else { return None };
     if p.global || ty.name == "Self" || !ty.args.is_empty() || !name.args.is_empty() || ty.fn_args.is_some() || name.fn_args.is_some() {
         return None;
@@ -348,8 +355,60 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
             let (kind, contents) = const_string_bytes(prog, receiver, depth + 1)?;
             (kind == Str).then_some((ByteSlice, contents))
         }
+        Expr::MethodCall(receiver, name, types, args, _) if name == "as_slice" && types.is_empty() && args.is_empty() => {
+            let array = prog.const_ty_of(receiver)?;
+            if !matches!(array, Ty::Array(Ty::U8, _)) || !const_array_field_source(prog, receiver) {
+                return None;
+            }
+            let data = eval_at(prog, receiver, array, depth + 1).ok()?;
+            data.relocs.is_empty().then_some((ByteSlice, data.bytes))
+        }
+        Expr::MethodCall(receiver, name, types, args, _) if types.is_empty() && args.is_empty() => {
+            let Expr::Path(None, path) = strip_parens(receiver) else { return None };
+            let constant = &prog.consts[*prog.const_index.get(ident(path)?)? as usize];
+            let Ty::Struct(sid) = constant.ty else { return None };
+            if constant.stat.is_some() { return None; }
+            let method = prog.method(sid, name)?;
+            let signature = &prog.sigs[method as usize];
+            if !signature.has_self || !matches!(signature.params.as_slice(), [Ty::Ref(false, _)])
+                || !matches!(signature.ret, Ty::Ref(false, Ty::Str))
+            {
+                return None;
+            }
+            let (parameters, body) = prog.const_fns.get(&prog.names[method as usize])?;
+            let tail = inline_const_fn(prog, parameters, body, std::slice::from_ref(receiver.as_ref())).ok()?;
+            let (kind, contents) = const_string_bytes(prog, &tail, depth + 1)?;
+            (kind == Str).then_some((kind, contents))
+        }
+        Expr::Call(function, args) if let (Expr::Path(None, path), [bytes]) = (strip_parens(function), args.as_slice()) => {
+            let [.., owner, function] = path.segs.as_slice() else { return None };
+            if owner.name != "str" || function.name != "from_utf8_unchecked"
+                || path.segs.iter().any(|part| !part.args.is_empty())
+                || !matches!(path.segs.len(), 2) && !(path.segs.len() == 3 && matches!(path.segs[0].name.as_str(), "core" | "std"))
+                || prog.fn_by_p(&crate::program::PPath::of(path), None).is_some_and(|id| {
+                    prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+                })
+            {
+                return None;
+            }
+            let (kind, contents) = const_string_bytes(prog, bytes, depth + 1)?;
+            (kind != Str && std::str::from_utf8(&contents).is_ok()).then_some((Str, contents))
+        }
         _ => None,
     }
+}
+
+/// A value whose array bytes can be copied into the anonymous data of a string constant.
+fn const_array_field_source(prog: &Program, e: &Expr) -> bool {
+    let mut base = strip_parens(e);
+    while let Expr::Field(value, _, _) = base {
+        base = strip_parens(value);
+    }
+    let Expr::Path(None, path) = base else { return false };
+    ident(path).and_then(|name| prog.const_index.get(name)).is_some_and(|&index| {
+        let constant = &prog.consts[index as usize];
+        constant.stat.is_none() && !matches!(constant.ty, Ty::Ref(..))
+    })
 }
 
 /// Resolve the type of a standard `needs_drop::<T>()` call in a data initializer.
@@ -419,7 +478,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     }
     // (a call of a `const fn` whose body is `let`s and a tail: that tail with the parameters and lets put in)
     if let Expr::Call(f, args) = e {
-        if let Expr::Path(None, p) = &**f {
+        if let Expr::Path(None, p) = strip_parens(f) {
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
                 && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
             if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
@@ -445,11 +504,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     }
                     if (array || associated && matches!(ty, Ty::Struct(_))) && args.len() == ps.len() {
                         let Expr::Block(None, unsafe_, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
-                        if !args.is_empty() {
-                            use crate::parse::{Pat, Stmt};
-                            let mut stmts: Vec<Stmt> = ps.iter().zip(args).map(|(name, value)| {
-                                Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
-                            }).collect();
+                        use crate::parse::{Pat, Stmt};
+                        let mut stmts = instance_const_locals(prog, name, ty, p.pos);
+                        stmts.extend(ps.iter().zip(args).map(|(name, value)| {
+                            Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
+                        }));
+                        if !stmts.is_empty() {
                             stmts.extend(b.stmts);
                             b.stmts = stmts;
                         }
@@ -565,6 +625,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 Expr::MethodCall(_, name, _, _, _) if name == "as_bytes" && !mutable && matches!(inner, Ty::Slice(Ty::U8)) => {
                     const_string_bytes(prog, e, depth + 1).map(|(_, contents)| (true, contents))
                 }
+                Expr::MethodCall(..) | Expr::Call(..) if !mutable && *inner == Ty::Str => {
+                    const_string_bytes(prog, e, depth + 1).and_then(|(kind, contents)| {
+                        (kind == ConstStringKind::Str).then_some((false, contents))
+                    })
+                }
                 _ => None,
             };
             let (target, len) = match (e, *inner, lit) {
@@ -662,7 +727,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     Ok(())
                 }
                 Expr::Call(f, args) => {
-                    let Expr::Path(None, p) = &**f else {
+                    let Expr::Path(None, p) = strip_parens(f) else {
                         return Err("unsupported constant".to_string());
                     };
                     if matches!(sd.name.as_str(), "Layout" | "__p_Layout")
@@ -709,13 +774,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         return Ok(());
                     }
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
-                    // (only a constructor of this struct: a call of a const fn (`static C: (f64, u8) = m();`) is
-                    // not one, and its fields are not its arguments)
-                    // (constructor shims without a recorded const body can use their arguments as fields)
                     if vi.is_none() {
-                        let base = prog.structs[prog.base_of(sid) as usize].name.split('<').next().unwrap_or("").to_string();
-                        let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
-                        if last != base && last != "Self" && p.segs.len() < 2 {
+                        let base = prog.base_of(sid);
+                        let constructor = if matches!(&**f, Expr::Paren(_)) {
+                            // Parentheses can wrap any callable, including an unsupported const fn.
+                            let path = crate::program::PPath::of(p);
+                            prog.struct_by_p(&path, Some(base)) == Some(base) && prog.fn_by_p(&path, Some(base)).is_none()
+                        } else {
+                            // The prelude uses qualified constructor shims with no recorded const body.
+                            let name = prog.structs[base as usize].name.split('<').next().unwrap_or("");
+                            p.segs.len() >= 2 || p.segs.last().is_some_and(|seg| seg.name == name || seg.name == "Self")
+                        };
+                        if !constructor {
                             return Err("unsupported constant (a call of a function)".to_string());
                         }
                     }
@@ -842,18 +912,54 @@ fn static_const_args(prog: &Program, name: &str, args: &[Expr], depth: u32) -> R
     }).collect()
 }
 
+/// Bind the const parameters of the implementation that constructs the expected struct instance.
+fn instance_const_locals(prog: &Program, function: &str, result: Ty, at: crate::parse::Pos) -> Vec<crate::parse::Stmt> {
+    use crate::parse::{Pat, Stmt};
+    let Some(&function) = prog.index.get(function) else { return Vec::new() };
+    let sig = &prog.sigs[prog.fn_for_self_ty(function, result) as usize];
+    let Some(owner) = sig.self_ty.filter(|_| !sig.generics.is_empty()) else { return Vec::new() };
+    let mut arguments = vec![None; sig.generics.len()];
+    if !prog.match_ty_exact(owner, result, &mut arguments) {
+        return Vec::new();
+    }
+    sig.generics.iter().zip(arguments).filter_map(|((name, bounds), argument)| {
+        if bounds.as_slice() != [crate::types::CONST_GENERIC] { return None; }
+        let value = match argument? {
+            Ty::Array(Ty::Unit, n) if n < crate::types::CONST_LEN_BASE => u64::from(n),
+            Ty::ConstArg(n) => n,
+            _ => return None,
+        };
+        Some(Stmt::Let(Pat::Ident(false, false, name.clone(), None), None,
+            Some(Expr::Lit(format!("{value}usize"), at)), None, at))
+    }).collect()
+}
+
 /// A struct returned from a const block that constructs a local array for one of its fields.
 fn write_const_struct_block(prog: &Program, b: &crate::parse::Block, sid: u32, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     use crate::parse::Stmt;
     let unsupported = || "unsupported struct const fn body in a static initializer".to_string();
-    let Some((Stmt::Expr(Expr::Struct(_, values, None), false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
+    let Some((Stmt::Expr(tail, false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
     let sd = &prog.structs[sid as usize];
-    if sd.is_enum || sd.fields.len() != values.len() {
-        return Err(unsupported());
-    }
+    if sd.is_enum { return Err(unsupported()); }
+    let initializers: Vec<_> = match strip_parens(tail) {
+        Expr::Struct(_, values, None) if values.len() == sd.fields.len() => values.iter().map(|(name, value)| {
+            let field = sd.fields.iter().find(|(field, ..)| field == name).ok_or_else(unsupported)?;
+            Ok((field, value))
+        }).collect::<R<_>>()?,
+        Expr::Call(constructor, arguments) if arguments.len() == sd.fields.len()
+            && let Expr::Path(None, path) = strip_parens(constructor) =>
+        {
+            let base = prog.base_of(sid);
+            let path = crate::program::PPath::of(path);
+            if prog.struct_by_p(&path, Some(base)) != Some(base) || prog.fn_by_p(&path, Some(base)).is_some() {
+                return Err(unsupported());
+            }
+            sd.fields.iter().zip(arguments).collect()
+        }
+        _ => return Err(unsupported()),
+    };
     let mut ran_block = false;
-    for (name, field) in values {
-        let (_, ty, at) = sd.fields.iter().find(|(n, ..)| n == name).ok_or_else(unsupported)?;
+    for ((_, ty, at), field) in initializers {
         match (ty, field) {
             (Ty::Array(et, n), Expr::Path(None, p)) if et.is_int() || **et == Ty::Bool => {
                 let name = ident(p).ok_or_else(unsupported)?;
@@ -878,7 +984,7 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
 
     let ty @ Ty::Struct(sid) = prog.const_ty_of(scrutinee).or_else(|| {
         let path = match scrutinee {
-            Expr::Call(function, _) => match &**function {
+            Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
                 _ => return None,
             },
@@ -988,7 +1094,7 @@ fn const_enum_value(prog: &Program, expression: &Expr, depth: u32) -> R<Expr> {
             const_enum_value(prog, &selected, depth + 1)
         }
         Expr::Call(target, args)
-            if let Expr::Path(None, path) = &**target
+            if let Expr::Path(None, path) = strip_parens(target)
                 && let Some(name) = prog.const_fn_name(path) =>
         {
             let (parameters, body) = &prog.const_fns[name];
@@ -1195,8 +1301,9 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
             if p.segs[0].name == "f64" { f64::from_bits(u as u64) } else { f32::from_bits(u as u32) as f64 }
         }
         // (a call of a const fn returning a float: its body inlined)
-        Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if ident(p).is_some_and(|n| prog.const_fns.contains_key(n))) => {
-            let Expr::Path(None, p) = &**f else { unreachable!() };
+        Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
+            && ident(p).is_some_and(|n| prog.const_fns.contains_key(n)) =>
+        {
             let (ps, body) = &prog.const_fns[ident(p).unwrap()];
             let tail = inline_const_fn(prog, ps, body, args)?;
             eval_float(prog, &tail, depth + 1)?
@@ -1223,6 +1330,8 @@ enum CVal {
     Bool(bool),
     /// The values, their integer type when known, and whether they are booleans.
     Arr(Vec<i128>, Option<It>, bool),
+    Str(Expr),
+    Bytes(Vec<u8>),
     Record(Expr),
 }
 
@@ -1310,8 +1419,8 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             Expr::Path(None, p) => match ident(p).and_then(|n| env.iter().rev().find(|(k, _)| k == n)) {
                 Some((_, CVal::Int(x, t))) => lit(*x, *t),
                 Some((_, CVal::Bool(b))) => Expr::Lit(b.to_string(), Default::default()),
-                Some((_, CVal::Arr(..))) => return Err("unsupported array constant".to_string()),
-                Some((_, CVal::Record(record))) => record.clone(),
+                Some((_, CVal::Arr(..) | CVal::Bytes(_))) => return Err("unsupported array constant".to_string()),
+                Some((_, CVal::Record(value) | CVal::Str(value))) => value.clone(),
                 None => {
                     let ci = ident(p).and_then(|n| prog.const_index.get(n).copied()).or_else(|| assoc_const(prog, p).map(|(ci, _)| ci));
                     if ci.is_some_and(|ci| prog.consts[ci as usize].ty == Ty::Bool) {
@@ -1327,6 +1436,12 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                         let i = prog.eval_const(&put(prog, k, env)?, 0)?;
                         let x = *xs.get(usize::try_from(i).map_err(|_| "index out of bounds in constant")?).ok_or("index out of bounds in constant")?;
                         if *is_bool { boolean(x) } else { lit(x, *t) }
+                    }
+                    Some((_, CVal::Bytes(contents))) => {
+                        let index = prog.eval_const(&put(prog, k, env)?, 0)?;
+                        let byte = *contents.get(usize::try_from(index).map_err(|_| "index out of bounds in constant")?)
+                            .ok_or("index out of bounds in constant")?;
+                        lit(i128::from(byte), It::of_ty(Ty::U8))
                     }
                     _ => return Err("unsupported array constant".to_string()),
                 },
@@ -1367,8 +1482,16 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             {
                 lit(items.len() as i128, It::of_ty(Ty::Usize))
             }
+            Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty()
+                && let Expr::Path(None, p) = &**x
+                && let Some(name) = ident(p)
+                && let Some((_, CVal::Bytes(contents))) = env.iter().rev().find(|(n, _)| n == name) =>
+            {
+                lit(contents.len() as i128, It::of_ty(Ty::Usize))
+            }
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
+            Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
             Expr::Macro(p, text, sp) if ident(p) == Some("matches") => {
                 let (scrutinee, pattern, guard) = crate::ast_closure::matches_parts(text, sp.start).ok_or("invalid matches! in array constant")?;
                 let (value, ty) = eval(prog, &scrutinee, env, pattern_int_type(prog, &pattern))?;
@@ -1657,6 +1780,17 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             step(steps)?;
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
+                    if matches!(strip_parens(init), Expr::Lit(..) | Expr::Macro(..) | Expr::MethodCall(..))
+                        && let Ok(value) = put(prog, init, env)
+                        && let Some((kind, contents)) = const_string_bytes(prog, &value, 0)
+                    {
+                        let value = match kind {
+                            ConstStringKind::Str => CVal::Str(value),
+                            _ => CVal::Bytes(contents),
+                        };
+                        env.push((name.clone(), value));
+                        continue;
+                    }
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
                     let tail_ty = tail.filter(|(n, _)| *n == name).map(|(_, ty)| ty);

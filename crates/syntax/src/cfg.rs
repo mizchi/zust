@@ -31,6 +31,8 @@ pub struct CfgSet {
     pub crate_name: Option<String>,
     /// Built-in macros made public by dependencies.
     pub builtin_reexports: Vec<(Vec<String>, crate::macros::ReexportedBuiltinMacro)>,
+    /// Exported declarative macros reached under alternate names in dependencies.
+    pub macro_reexports: Vec<crate::macros::DependencyMacroReexports>,
     /// Combined source line ranges and their original starting lines.
     pub source_lines: Vec<(u32, u32)>,
 }
@@ -218,6 +220,18 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
         }
         if b == b":" && !joint(s, toks, k.wrapping_sub(1), b':') && !joint(s, toks, k, b':') {
             typed = true;
+            if k == j + 1 && toks[j].0 == 0 {
+                let mut value = k + 1;
+                if t(value) == b"async" {
+                    value += 1;
+                }
+                if t(value) == b"move" {
+                    value += 1;
+                }
+                if t(value) == b"|" && let Some(end) = closure_field_end(s, toks, k + 1) {
+                    return end;
+                }
+            }
         }
         // (generic arguments hold `,`s: a field's or a parameter's type, a turbofish `f::<A, B>()`, and a `<` right after
         //  a name, `Map<K, V>` of a tuple field. Only a `<..>` that closes: `a < b, c` is a comparison)
@@ -266,6 +280,32 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
         k += 1;
     }
     toks.len() - 1
+}
+
+/// Use the expression parser for a closure field's body and parameter separators.
+fn closure_field_end(s: &[u8], toks: &[Tok], start: usize) -> Option<usize> {
+    let mut i = start;
+    while let Some(&(kind, a, b)) = toks.get(i) {
+        if kind == 1 {
+            match &s[a..b] {
+                b"(" | b"[" | b"{" => i = matching(s, toks, i),
+                b"}" => break,
+                b";" | b")" | b"]" => return None,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let begin = toks[start].1;
+    let fields = std::str::from_utf8(&s[begin..toks.get(i)?.1]).ok()?;
+    // A leading pipe can start an or-pattern. Where the remaining fields form a
+    // struct pattern, preserve its field separators.
+    if crate::parse::parse_pat_guard(&format!("S {{ field: {fields} }}")).is_some() {
+        return None;
+    }
+    let end = begin + crate::parse::closure_field_separator(fields)?;
+    let token = toks.partition_point(|tok| tok.1 < end);
+    Some(if token == i { i - 1 } else { token })
 }
 
 /// Whether toks[k] can continue an expression after a block.
@@ -1231,6 +1271,16 @@ mod tests {
         assert_eq!(run("struct S { #[cfg(test)] a: u8, b: u8 }", &[]), "struct S { b: u8 }");
         assert_eq!(run("enum E { #[cfg(not(unix))] A { x: u8 }, B }", &[]), "enum E { B }");
         assert_eq!(run("match x { #[cfg(any(test, doc))] 1 => {} _ => 2 }", &[]), "match x { _ => 2 }");
+        assert_eq!(run("S { #[cfg(any())] f: |a, b| { a + b }, enabled: true }", &[]),
+            "S { enabled: true }");
+        assert_eq!(run("S { #[cfg(any())] f: async move |(a, b): (u8, u8), c: Map<K, V>| a + b, enabled: true }", &[]),
+            "S { enabled: true }");
+        assert_eq!(run("match s { S { #[cfg(any())] f: | 0, enabled: 1 | 2, .. } => true, _ => false }", &[]),
+            "match s { S { enabled: 1 | 2, .. } => true, _ => false }");
+        assert_eq!(run("S { #[cfg(any())] f: |a, b| a < b, enabled: 3 > 2, ..base }", &[]),
+            "S { enabled: 3 > 2, ..base }");
+        assert_eq!(run("S { #[cfg(any())] f: |a, b| -> Result<A, B> { f::<A, B>(a, b) }, enabled: true }", &[]),
+            "S { enabled: true }");
         // (an arm whose pattern has braces goes on to its body: serde_json, proc-macro2, der)
         assert_eq!(run("match x { #[cfg(test)] S::N { .. } => unreachable!(), _ => 2 }", &[]), "match x { _ => 2 }");
         assert_eq!(run("match x { #[cfg(test)] S { a, .. } => f(*a), _ => 2 }", &[]), "match x { _ => 2 }");

@@ -1189,8 +1189,11 @@ pub struct ParsedParens {
     pub patterns: Vec<usize>,
 }
 
+type ClosureRange = (Pos, std::ops::Range<usize>);
+
 pub struct Parser<'a> {
     parens: Option<Box<ParsedParens>>,
+    closure_ranges: Option<&'a mut Vec<ClosureRange>>,
     macro_spans: Option<(&'a crate::macro_spans::MacroSpans, usize)>,
     /// A macro may capture syntax and discard it. Name resolution, type checks and
     /// contextual diagnostics only apply when the transcriber emits that syntax.
@@ -1329,7 +1332,7 @@ fn parse_file_recording(
     macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, trait_member: bool,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1351,7 +1354,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1393,14 +1396,41 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
     parse_expression(src, Pos::default(), true, true, None).is_ok()
 }
 
+/// The first comma following a closure expression in a list of struct fields.
+pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
+    let toks = tokenize_source(src, true).ok()?;
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
+        return None;
+    }
+    match p.toks.get(p.i) {
+        Some(tok) if tok.text == "," => Some(tok.lo as usize),
+        None => Some(src.len()),
+        _ => None,
+    }
+}
+
 /// The iterator expression in a `for` header forbids unparenthesized struct literals.
 pub(crate) fn valid_for_iterator(src: &str) -> bool {
     parse_expression(src, Pos::default(), false, false, None).is_ok()
 }
 
 fn parse_expression(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> R<Expr> {
+    parse_recording_closures(src, base, fragment, allow_struct, macro_spans, None)
+}
+
+pub(crate) fn parse_expr_with_closure_ranges(src: &str) -> R<(Expr, Vec<ClosureRange>)> {
+    let mut ranges = Vec::new();
+    let expression = parse_recording_closures(src, Pos::default(), false, true, None, Some(&mut ranges))?;
+    for (_, range) in &mut ranges {
+        range.end = range.end.min(src.len());
+    }
+    Ok((expression, ranges))
+}
+
+fn parse_recording_closures(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, closure_ranges: Option<&mut Vec<ClosureRange>>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1420,7 +1450,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
     // The first token must be valid at the start of a `pat` macro fragment.
     if p.is_punct("..=") {
         return None;
@@ -3154,6 +3184,7 @@ impl Parser<'_> {
 
     fn closure(&mut self) -> R<Expr> {
         // (an async closure's body may `.await`; a plain closure's may not, even inside an async block)
+        let start = self.i;
         let async_at = self.pos();
         let is_async = self.eat_ident("async");
         let saved = std::mem::replace(&mut self.in_async, is_async);
@@ -3161,6 +3192,10 @@ impl Parser<'_> {
         let r = self.closure_inner();
         self.in_async = saved;
         self.in_const = saved_c;
+        if !is_async && let Ok(Expr::Closure(.., at)) = &r && let Some(ranges) = &mut self.closure_ranges {
+            let end = self.toks.get(self.i).map_or(usize::MAX, |token| token.lo as usize);
+            ranges.push((*at, self.toks[start].lo as usize..end));
+        }
         // (`async |x| body`: a closure whose call is a future of its body, `|x| __exr_async(move || body)`)
         match r {
             Ok(Expr::Closure(mv, ps, ret, body, start)) if is_async => {

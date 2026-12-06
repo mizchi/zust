@@ -2583,7 +2583,7 @@ impl Cx<'_> {
                     });
                     let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
                         .or_else(|er| err(SP, self.item_line_err(er)))?;
-                    match self.prog.resolve(&ts) {
+                    match self.resolve_body_ty(&ts) {
                         Ok(Ty::Array(_, n)) => Ok(n),
                         Ok(_) => err(SP, "array length must be a literal or a const"),
                         Err(er) => err(SP, er),

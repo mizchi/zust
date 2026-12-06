@@ -45,6 +45,20 @@ struct Rule {
     external: bool,
 }
 
+type MacroRules = HashMap<String, std::rc::Rc<[Rule]>>;
+
+/// Public aliases of an exported macro in a directly depended-on crate.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct DependencyMacroReexports {
+    pub roots: Vec<String>,
+    pub definitions: std::ops::Range<usize>,
+    pub aliases: Vec<(Vec<String>, String)>,
+}
+
+fn dependency_macro_key(start: usize, name: &str) -> String {
+    format!("{start}::{name}")
+}
+
 /// rustc's fragment specifiers
 const FRAGS: &[&str] = &["block", "expr", "expr_2021", "ident", "item", "lifetime", "literal", "meta", "pat", "pat_param", "path", "stmt", "tt", "ty", "vis"];
 
@@ -1116,7 +1130,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 /// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
 #[cold]
 #[inline(never)]
-fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&Vec<Rule>>) -> Option<String> {
+fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> Option<String> {
     let args: Vec<TokenTree> = macro_arguments(text.get(a..b)?).ok()?.into_iter().collect();
     let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
     let t = args.get(best).filter(|_| best > 0)?;
@@ -2544,8 +2558,8 @@ fn calls_only(body: &str) -> bool {
 /// `first` gets, for each name, the offset of its first definition (usize::MAX when one is `#[macro_export]`: a path
 /// to it works anywhere in the crate)
 fn collect_defs(
-    text: &mut String, macros: &mut HashMap<String, Vec<Rule>>, mut first: Option<&mut HashMap<String, usize>>,
-    crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool),
+    text: &mut String, macros: &mut MacroRules, mut first: Option<&mut HashMap<String, usize>>,
+    crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool, Option<usize>),
     mut generated_exports: Option<&mut String>,
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
@@ -2582,8 +2596,11 @@ fn collect_defs(
             }
             let ge = close[i + 3];
             let name = String::from_utf8_lossy(tk(i + 2)).into_owned();
-            let (edition, external) = origin_at(toks[i].1);
-            let rules = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition, external)?;
+            let (edition, external, dependency) = origin_at(toks[i].1);
+            let rules: std::rc::Rc<[Rule]> = parse_rules(&text[toks[i + 3].2..toks[ge].1], edition, external)?.into();
+            if let Some(start) = dependency {
+                macros.insert(dependency_macro_key(start, &name), rules.clone());
+            }
             macros.insert(name.clone(), rules);
             // `#[macro_export]` などの属性も消す (all of them: `#[macro_export] #[doc(hidden)] macro_rules! m`)
             let mut st = toks[i].1;
@@ -2976,6 +2993,7 @@ struct ModuleMacros<'a> {
     paths: HashMap<(usize, &'a str), usize>,
     exports: HashMap<usize, HashMap<String, &'a str>>,
     imports: HashMap<String, Vec<ModuleImport>>,
+    dependencies: Option<&'a DependencyMacroRoutes<'a>>,
 }
 
 struct ModuleImport {
@@ -3000,15 +3018,23 @@ struct ExportedMacroImport {
     end: usize,
     module: usize,
     public: bool,
+    absolute: bool,
     path: Vec<String>,
     alias: String,
 }
 
 #[derive(Clone, Copy)]
 enum MacroSources<'a> {
-    Exported(&'a [String]),
+    Exported {
+        names: &'a [String],
+        dependencies: Option<&'a DependencyMacroRoutes<'a>>,
+        public_only: bool,
+    },
     Standard(&'a [&'a str]),
 }
+
+type MacroModuleExports<'a> = HashMap<&'a str, String>;
+type DependencyMacroRoutes<'a> = HashMap<&'a str, HashMap<String, MacroModuleExports<'a>>>;
 
 impl<'a> MacroAliases<'a> {
     fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
@@ -3037,7 +3063,7 @@ impl<'a> MacroAliases<'a> {
             if matches!(token, "{" | "(" | "[") && close[k] != usize::MAX {
                 let module = if token == "{" && k >= 2 && tk(k - 2) == "mod" && ident(k - 1) {
                     aliases.modules.push((k + 1, close[k]));
-                    if matches!(sources, MacroSources::Exported(_)) {
+                    if matches!(sources, MacroSources::Exported { .. }) {
                         module_paths.insert((module, tk(k - 1)), k + 1);
                         module_parents.insert(k + 1, module);
                     }
@@ -3055,12 +3081,12 @@ impl<'a> MacroAliases<'a> {
                     tk(before) == "pub" || (tk(before) == ")" && (0..before).rev().find(|&open| close[open] == before)
                         .and_then(|open| open.checked_sub(1)).is_some_and(|i| tk(i) == "pub"))
                 });
-                if matches!(sources, MacroSources::Exported(_)) {
+                if let MacroSources::Exported { public_only, dependencies, .. } = sources {
                     let mut semi = k + 1;
                     while semi < end && tk(semi) != ";" {
                         semi = if close[semi] != usize::MAX { close[semi] + 1 } else { semi + 1 };
                     }
-                    if semi < end && tk(k + 1) != ":" {
+                    if semi < end && (!public_only || k > 0 && tk(k - 1) == "pub") {
                         let mut paths = Vec::new();
                         let mut self_items = Vec::new();
                         crate::lexer::use_walk_in(toks, text.as_bytes(), k + 1, semi, vec![], &mut paths, &mut self_items);
@@ -3069,7 +3095,10 @@ impl<'a> MacroAliases<'a> {
                                 && let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
                                 && alias != "_"
                             {
-                                exported_imports.push(ExportedMacroImport { start, end, module, public, path, alias });
+                                let absolute = tk(k + 1) == ":";
+                                if !absolute || dependencies.is_some() {
+                                    exported_imports.push(ExportedMacroImport { start, end, module, public, absolute, path, alias });
+                                }
                             }
                         }
                         k = semi + 1;
@@ -3144,8 +3173,8 @@ impl<'a> MacroAliases<'a> {
             }
             k += 1;
         }
-        if let MacroSources::Exported(exported) = sources {
-            aliases.resolve_exported(exported, &exported_imports, module_paths, &module_parents);
+        if let MacroSources::Exported { names, dependencies, .. } = sources {
+            aliases.resolve_exported(names, &exported_imports, module_paths, &module_parents, dependencies);
         }
         aliases
     }
@@ -3153,6 +3182,7 @@ impl<'a> MacroAliases<'a> {
     fn resolve_exported(
         &mut self, exported: &'a [String], imports: &[ExportedMacroImport],
         modules: HashMap<(usize, &'a str), usize>, parents: &HashMap<usize, usize>,
+        dependencies: Option<&'a DependencyMacroRoutes<'a>>,
     ) {
         let root = self.root;
         // Each pass resolves imports against the previous pass's module exports.
@@ -3171,6 +3201,7 @@ impl<'a> MacroAliases<'a> {
                 } else {
                     continue;
                 };
+                let dependency = path.split_first();
                 let mut start = import.module;
                 let mut path = path;
                 if path.first().is_some_and(|p| p == "crate") {
@@ -3186,10 +3217,8 @@ impl<'a> MacroAliases<'a> {
                         path = &path[1..];
                     }
                 }
-                let Some(from) = path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied()) else {
-                    continue;
-                };
-                if pass == 0 && !glob && let Some(&target) = modules.get(&(from, name)) {
+                let from = (!import.absolute).then(|| path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied())).flatten();
+                if pass == 0 && !glob && let Some(target) = from.and_then(|from| modules.get(&(from, name))).copied() {
                     module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
                         start: import.start, end: import.end, owner: import.module, target,
                     });
@@ -3206,22 +3235,35 @@ impl<'a> MacroAliases<'a> {
                         }
                     }
                 };
-                if glob {
-                    for (alias, &target) in prior.get(&from).into_iter().flatten() {
-                        add(alias, target);
+                if let Some(from) = from {
+                    if glob {
+                        for (alias, &target) in prior.get(&from).into_iter().flatten() {
+                            add(alias, target);
+                        }
+                    } else if let Some(target) = (from == root).then(|| exported.iter().find(|n| n.as_str() == name)).flatten() {
+                        add(&import.alias, target.as_str());
+                    } else if let Some(&target) = prior.get(&from).and_then(|module| module.get(name)) {
+                        add(&import.alias, target);
                     }
-                } else if let Some(target) = (from == root).then(|| exported.iter().find(|n| n.as_str() == name)).flatten() {
-                    add(&import.alias, target.as_str());
-                } else if let Some(&target) = prior.get(&from).and_then(|module| module.get(name)) {
-                    add(&import.alias, target);
+                } else if let Some((root, modules)) = dependency
+                    && let Some(routes) = dependencies.and_then(|dependencies| dependencies.get(root.as_str()))
+                        .and_then(|routes| routes.get(&modules.join("::")))
+                {
+                    if glob {
+                        for (alias, target) in routes {
+                            add(alias, target.as_str());
+                        }
+                    } else if let Some(target) = routes.get(name) {
+                        add(&import.alias, target.as_str());
+                    }
                 }
             }
             let next = next.into_iter().map(|(m, es)| {
                 (m, es.into_iter().filter_map(|(alias, (t, _))| t.map(|t| (alias, t))).collect())
             }).collect();
             if next == prior {
-                if !prior.is_empty() {
-                    self.module_macros = Some(Box::new(ModuleMacros { paths: modules, exports: prior, imports: module_imports }));
+                if !prior.is_empty() || dependencies.is_some() {
+                    self.module_macros = Some(Box::new(ModuleMacros { paths: modules, exports: prior, imports: module_imports, dependencies }));
                 }
                 for (alias, target, import, glob) in &bindings {
                     if bindings.iter().any(|(n, t, item, g)| n == alias && item.start == import.start
@@ -3273,6 +3315,12 @@ impl<'a> MacroAliases<'a> {
                 {
                     owner = import.target;
                     parts.next();
+                } else if (colons(start) || !macros.paths.contains_key(&(current, name)))
+                    && let Some(target) = macros.dependencies.and_then(|dependencies| dependencies.get(name))
+                        .and_then(|routes| routes.get(&parts.clone().skip(1).collect::<Vec<_>>().join("::")))
+                        .and_then(|routes| routes.get(token(call)))
+                {
+                    return Some(target.as_str());
                 }
             }
         }
@@ -3332,6 +3380,56 @@ impl<'a> MacroAliases<'a> {
             binding = self.names.get(binding.target)?.iter().find(|imp| imp.start == module && imp.public)?;
         }
     }
+}
+
+/// Public aliases of this crate's exported macro_rules definitions, including
+/// declarations and use items produced by expanding include! or another macro.
+pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &str) -> Vec<(Vec<String>, String)> {
+    if definitions.is_empty() || !source.contains("use") {
+        return Vec::new();
+    }
+    let tokens = crate::lexer::tokenize(definitions.as_bytes());
+    let (close, _) = brackets(definitions.as_bytes(), &tokens);
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i + 3 < tokens.len() && close[i + 3] != usize::MAX {
+        names.push(definitions[tokens[i + 2].1..tokens[i + 2].2].to_string());
+        i = close[i + 3] + 1;
+    }
+    let tokens = crate::lexer::tokenize(source.as_bytes());
+    let (close, _) = brackets(source.as_bytes(), &tokens);
+    let scope = MacroAliases::new(source, &tokens, &close, Some(crate_module), MacroSources::Exported {
+        names: &names, dependencies: None, public_only: true,
+    });
+    let Some(modules) = scope.module_macros.as_deref() else {
+        return Vec::new();
+    };
+    let mut visible = HashMap::default();
+    visible.insert(scope.root, Vec::<String>::new());
+    let mut paths: Vec<_> = modules.paths.iter().collect();
+    paths.sort_by_key(|(_, start)| **start);
+    for (&(parent, name), &start) in paths {
+        if let Some(&(_, begin, end)) = start.checked_sub(4).and_then(|index| tokens.get(index))
+            && &source[begin..end] == "pub"
+            && let Some(path) = visible.get(&parent)
+        {
+            let mut path = path.clone();
+            path.push(name.to_string());
+            visible.insert(start, path);
+        }
+    }
+    let mut aliases = Vec::new();
+    for (&module, exports) in &modules.exports {
+        let Some(path) = visible.get(&module) else { continue };
+        for (alias, target) in exports {
+            if path.is_empty() && alias == target { continue; }
+            let mut path = path.clone();
+            path.push(alias.clone());
+            aliases.push((path, target.to_string()));
+        }
+    }
+    aliases.sort();
+    aliases
 }
 
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
@@ -3484,6 +3582,19 @@ fn expand_joined(
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
     let macro_editions = cfg.map_or(&[][..], |c| c.macro_editions.as_slice());
+    let macro_reexports = cfg.map_or(&[][..], |c| c.macro_reexports.as_slice());
+    let mut dependency_routes = DependencyMacroRoutes::default();
+    for dependency in macro_reexports {
+        for root in &dependency.roots {
+            let modules = dependency_routes.entry(root.as_str()).or_default();
+            for (path, target) in &dependency.aliases {
+                let Some((alias, modules_path)) = path.split_last() else { continue };
+                let routes = modules.entry(modules_path.join("::")).or_default();
+                routes.insert(alias.as_str(), dependency_macro_key(dependency.definitions.start, target));
+            }
+        }
+    }
+    let dependency_routes = (!dependency_routes.is_empty()).then_some(&dependency_routes);
     let origin_at = |origins: &ExpansionOrigins, offset| {
         if macro_editions.is_empty() {
             return (edition, false);
@@ -3498,6 +3609,15 @@ fn expand_joined(
         macro_editions.iter().find(|&&(start, end, _)| start <= offset && offset < end)
             .map_or((edition, false), |&(_, _, edition)| (edition, true))
     };
+    let definition_at = |origins: &ExpansionOrigins, at| {
+        let (edition, external) = origin_at(origins, at);
+        let dependency = if macro_reexports.is_empty() { None } else {
+            let offset = origins.source_offset(at);
+            macro_reexports.iter().find(|dependency| dependency.definitions.contains(&offset))
+                .map(|dependency| dependency.definitions.start)
+        };
+        (edition, external, dependency)
+    };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
     origins.track_file = !source_files.is_empty();
@@ -3507,7 +3627,7 @@ fn expand_joined(
         origins.spans = Some(MacroSpans::new(edition));
     }
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
-    let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
+    let mut macros = MacroRules::default();
     let mut first: HashMap<String, usize> = HashMap::default();
     let env: &[(String, String)] = cfg.map_or(&[], |c| &c.env[..]);
     // (the outermost attribute uses before the definitions are read: an attribute macro gets its item whole, a
@@ -3521,7 +3641,7 @@ fn expand_joined(
         }
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
-    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| origin_at(&origins, at), None)?;
+    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None)?;
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -3570,7 +3690,7 @@ fn expand_joined(
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?);
+                &|at| definition_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -3581,13 +3701,15 @@ fn expand_joined(
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| origin_at(&origins, at), generated_exports.as_deref_mut())?);
+                &|at| definition_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, depth) = brackets(b, &toks);
-        let aliases = if !exported.is_empty() && text.contains("use") {
-            MacroAliases::new(&text, &toks, &close, crate_module, MacroSources::Exported(&exported))
+        let aliases = if dependency_routes.is_some() || !exported.is_empty() && text.contains("use") {
+            MacroAliases::new(&text, &toks, &close, crate_module, MacroSources::Exported {
+                names: &exported, dependencies: dependency_routes, public_only: false,
+            })
         } else {
             MacroAliases::default()
         };
@@ -3851,7 +3973,7 @@ fn expand_joined(
                     let args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
-                    for r in rules {
+                    for r in rules.iter() {
                         let mut binds = HashMap::default();
                         if match_pat(&r.pat, &args, &mut binds, r.edition) {
                             let mut body = String::new();
@@ -3890,7 +4012,7 @@ fn expand_joined(
             let Some(body) = body else {
                 // (rustc's "no rules expected `!`", at the furthest token a rule's leading literal tokens reach: the
                 // `//!` a `(#[$m:meta])` rule cannot take)
-                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules) {
+                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules.map(|rules| rules.as_ref())) {
                     return Err(e);
                 }
                 let (line, col) = pos();
@@ -4298,7 +4420,7 @@ impl ExpansionOrigins {
         }
     }
 
-    fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
+    fn has_macro(&self, text: &str, macros: &MacroRules) -> bool {
         (!self.builtin_bindings.is_empty() && self.names_builtin(text))
             || macros.keys().any(|name| text.contains(name.as_str()))
     }
@@ -4403,14 +4525,14 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     // (macro names two textual scopes define, as expand_cfg renames them)
     let mut origins = ExpansionOrigins::default();
     let mut text = rename_shadowed_macros(src, &mut origins, None, None).unwrap_or_else(|| src.to_string());
-    let mut macros: HashMap<String, Vec<Rule>> = HashMap::default();
+    let mut macros = MacroRules::default();
     // 1. 定義を集めて消す (関数の本体や `mod m { .. }` の中の定義も)
     {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut cut: Vec<(usize, usize)> = vec![];
         let std_calls = standard_code_alias_offsets(&text);
         fn collect(
-            ts: TokenStream, text: &str, macros: &mut HashMap<String, Vec<Rule>>,
+            ts: TokenStream, text: &str, macros: &mut MacroRules,
             cut: &mut Vec<(usize, usize)>, std_calls: &[usize],
         ) {
             let toks: Vec<TokenTree> = ts.into_iter().collect();
@@ -4454,7 +4576,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                         }
                     }
                 }
-                macros.insert(name.to_string(), rules);
+                macros.insert(name.to_string(), rules.into());
                 // `#[macro_export]` などの属性も消す
                 let mut st = toks[i].span().byte_range().start;
                 if i >= 2 {
@@ -4497,7 +4619,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false), None)?);
+            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None)?);
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];
@@ -4509,7 +4631,9 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         };
         let aliases = (!tokens.is_empty()).then(|| {
             let (close, _) = brackets(text.as_bytes(), &tokens);
-            MacroAliases::new(&text, &tokens, &close, None, MacroSources::Exported(&exported))
+            MacroAliases::new(&text, &tokens, &close, None, MacroSources::Exported {
+                names: &exported, dependencies: None, public_only: false,
+            })
         });
         let scope = ReferenceScope {
             depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round,
@@ -4578,7 +4702,7 @@ struct ReferenceScope<'a> {
 /// `name!(..)` / `name![..]` / `name!{..}` の呼び出し (いちばん外側だけ。中は次の周で展開する)
 fn find_calls(
     ts: TokenStream,
-    macros: &HashMap<String, Vec<Rule>>,
+    macros: &MacroRules,
     origins: &ExpansionOrigins,
     text: &str,
     std_calls: &[usize],
@@ -4621,7 +4745,7 @@ fn find_calls(
                         let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original).into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
-                        for r in rules {
+                        for r in rules.iter() {
                             let mut binds = HashMap::default();
                             if match_pat(&r.pat, &args, &mut binds, 2021) {
                                 let mut body = String::new();

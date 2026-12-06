@@ -2404,6 +2404,7 @@ impl Session {
             }
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
             let mut location_exports = vec![None; crates.len()];
+            let mut macro_aliases = vec![None; crates.len()];
             let mut defs: Vec<String> = (0..crates.len())
                 .map(|i| if need[i] { crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0) } else { String::new() })
                 .collect();
@@ -2415,6 +2416,8 @@ impl Session {
                 let dependencies = all_deps(i);
                 let mut dd = String::new();
                 let mut macro_editions = Vec::new();
+                let mut macro_reexports = Vec::new();
+                let dep_offset = text.len() + crate::macros::DEP_MACROS_MARKER.len();
                 let edition = crates[i].edition.unwrap_or(self.opts.edition);
                 // (the proc-macro crates it reaches: directly, or through the libraries that re-export their macros)
                 let mut pms: Vec<crate::pm::Lib> = vec![];
@@ -2432,6 +2435,24 @@ impl Session {
                     let dep_edition = crates[j].edition.unwrap_or(self.opts.edition);
                     if dd.len() > start {
                         macro_editions.push((start, dd.len(), dep_edition));
+                        if crates[j].lib && crates[i].deps.contains(&crates[j].name)
+                            && let Some((source, _)) = &own_v[j]
+                        {
+                            let aliases = macro_aliases[j].get_or_insert_with(|| {
+                                crate::macros::exported_macro_aliases(source, &crates[j].name, &defs[j])
+                            });
+                            if !aliases.is_empty() {
+                                let mut roots: Vec<_> = crates[i].aliases.iter()
+                                    .filter(|(_, actual)| actual == &crates[j].name)
+                                    .map(|(alias, _)| alias.clone()).collect();
+                                if roots.is_empty() && !crates[i].aliases.iter().any(|(alias, _)| alias == &crates[j].name) {
+                                    roots.push(crates[j].name.clone());
+                                }
+                                macro_reexports.push(crate::macros::DependencyMacroReexports {
+                                    roots, definitions: dep_offset + start..dep_offset + dd.len(), aliases: aliases.clone(),
+                                });
+                            }
+                        }
                     }
                     if let Some(p) = &crates[j].proc_macro {
                         match crate::pm::load(&crates[j].name, p) {
@@ -2525,6 +2546,9 @@ impl Session {
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                if !macro_reexports.is_empty() {
+                    kh.add(&macro_reexports);
+                }
                 if let Some(files) = &source_files {
                     kh.add(files);
                 }
@@ -2594,10 +2618,10 @@ impl Session {
                 } else {
                     let mut full = text.clone();
                     full.push_str(marker);
-                    let dep_offset = full.len();
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
+                    cfg.macro_reexports = macro_reexports;
                     if !builtin_reexports.is_empty() {
                         cfg.source_lines = map.segs.iter().map(|&(line, _, original)| (line, original)).collect();
                         cfg.builtin_reexports = builtin_reexports;

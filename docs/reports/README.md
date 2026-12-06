@@ -215,3 +215,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-04 | [NoCompiler on AArch64: zustc's AArch64 code, and what a macOS port would need](2026-12-04-02-nocompiler-aarch64.md) |
 | 2026-12-06 | [Survey notes: forge, and what zustc can take from it](2026-12-06-01-forge-survey.md) |
 | 2026-12-06 | [Design notes: a store of per-crate outputs shared by projects (F)](2026-12-06-02-shared-store-design.md) |
+| 2026-12-06 | [Design notes: a prepared interface of a dependency crate (rmeta)](2026-12-06-03-rmeta-design.md) |
