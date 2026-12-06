@@ -1055,7 +1055,7 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
                 let cd = prog.closure_of_struct.get(&prog.base_of(sid)).and_then(|c| prog.closures.get(c));
                 // (`by_move` is also set when every capture is by value: the `move` keyword is not known here)
                 let clo = cd.is_some_and(|cd| sd.fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))) || cd.moved.iter().any(|&m| m))
-                    || is_view(prog, sid);
+                    || is_view(prog, sid) || prog.is_async_fut(sid);
                 // (a field's trait object in a struct with no lifetime parameters, `Box<dyn PrefilterI>` / `Arc<dyn Tr>`:
                 // `'static`, as no other lifetime can be named there, which holds no reference (regex-automata's
                 // Prefilter, returned beside a borrow of a local it was made from))
