@@ -7500,6 +7500,20 @@ impl Cx<'_> {
                 }
             }
         }
+        // The standard reflexive conversion accepts a reference of the exact target type.
+        if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [method] = path.segs.as_slice()
+            && method.name == "try_from" && method.args.is_empty()
+            && !self.prog.user_traits.contains("TryFrom")
+            && (self.edition() >= 2021 || self.prog.use_names.contains("TryFrom"))
+            && let Ok(target @ Ty::Ref(..)) = self.parse_ty(owner)
+            && self.peek(arg) == Some(target)
+            && self.callee(func).is_none()
+            && let Some(result) = self.result_of(target, "Infallible")
+        {
+            let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![arg.clone()]));
+            return self.expr(ok, Some(result));
+        }
         // (#144: `Tr::m(&&s)` of an impl for references to a type parameter: Self is `&S` as the argument has it, no
         // autoderef, which the method call the rewrite below makes would do)
         if !self.prog.ref_dispatch.is_empty() {
