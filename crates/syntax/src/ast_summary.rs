@@ -2082,10 +2082,6 @@ enum FnOnceCapture {
 /// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
 /// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
 fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
-    let Expr::Closure(_, ps, _, body, _) = c else { return FnOnceCapture::None };
-    if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
-        return FnOnceCapture::None;
-    }
     let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return FnOnceCapture::None };
     // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
     let classify = |bs: &[Bound], declared_here: bool| {
@@ -2132,20 +2128,7 @@ fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
         }
         _ => FnOnceCapture::None,
     };
-    fn calls(e: &Expr, n: &str, depth: u32) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        if let Expr::Call(f, _) = e {
-            if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n) {
-                return true;
-            }
-        }
-        let mut found = false;
-        ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
-        found
-    }
-    if bounded != FnOnceCapture::None && calls(body, n, 0) { bounded } else { FnOnceCapture::None }
+    if bounded != FnOnceCapture::None && ast_closure::calls_capture(c, n) { bounded } else { FnOnceCapture::None }
 }
 
 /// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
@@ -3269,7 +3252,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let name = format!("{fname}::{{closure#{k}}}");
         let mut generics: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
         let n_parent = generics.len() as u64;
-        let ast_closure::ClosureCaptures { vars: caps, fake_reads } = local_captures
+        let ast_closure::ClosureCaptures { vars: caps, fn_params, fake_reads } = local_captures
             .remove(pos)
             .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
         let mut fields = Vec::new();
@@ -3316,7 +3299,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
-            let capture = if *mv { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            let capture = if !*mv && fn_params[i] { fn_once_capture(c, n, sig_ast) } else { FnOnceCapture::None };
             moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
             if capture == FnOnceCapture::ByValue {
                 consumed_params.push(i as u64);
@@ -3334,26 +3317,21 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             }));
         }
         let by_move = *mv || (!moved.is_empty() && moved.iter().all(|&m| m));
-        // (a capture that is the fn's parameter: its place, where the body binds the name nowhere else)
-        let rebound = |n: &str| {
-            body.stmts.iter().any(|s| match s {
-                Stmt::Let(p, _, init, _, ..) => ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|x| ast_closure::binds_name(x, n, 0)),
-                Stmt::Expr(x, _) => ast_closure::binds_name(x, n, 0),
-                _ => false,
-            })
-        };
         let has_self = sig_ast.recv_ty.is_some() as u64;
         let param_caps: Vec<u64> = caps
             .iter()
-            .map(|n| {
-                let place = if n == "self" { (has_self == 1).then_some(0) } else { sig_ast.params.iter().position(|(p, _)| pat_name(p) == Some(n.as_str())).map(|i| i as u64 + has_self) };
-                match place {
-                    Some(i) if !rebound(n) => i + 1,
-                    _ => 0,
+            .zip(fn_params)
+            .map(|(n, is_param)| {
+                if !is_param {
+                    return 0;
                 }
+                if n == "self" {
+                    return has_self;
+                }
+                sig_ast.params.iter().position(|(p, _)| pat_name(p) == Some(n.as_str()))
+                    .map_or(0, |i| i as u64 + has_self + 1)
             })
             .collect();
-        consumed_params.retain(|&i| param_caps[i as usize] != 0);
         out.push(ClosureSyn {
             name: name,
             generics: generics,
