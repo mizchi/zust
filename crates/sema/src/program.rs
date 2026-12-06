@@ -4408,8 +4408,19 @@ impl Program {
                             Ty::Struct(x) if prog.structs[prog.base_of(x) as usize].name == "Pin" => 4,
                             _ => 0,
                         };
-                        // (at the receiver, or the part sig_incompatible names)
-                        let at = (ds.has_self && ms.has_self && kind(&p, ds.params[0]) != kind(&p, ms.params[0])).then(|| "p0".to_string());
+                        // Plain `self` has the impl's complete Self type, which can itself be a receiver wrapper.
+                        let at = (ds.has_self && ms.has_self && {
+                            let declared = ds.params[0];
+                            let implemented = ms.params[0];
+                            if let Ty::Param(slot) = declared
+                                && ds.generics.get(slot as usize).is_some_and(|(name, _)| name == "Self")
+                                && let Some(self_ty) = ms.self_ty
+                            {
+                                implemented != self_ty
+                            } else {
+                                kind(&p, declared) != kind(&p, implemented)
+                            }
+                        }).then(|| "p0".to_string());
                         if let Some(at) = at.or_else(|| sig_incompatible(&p, ds, ms, tr, p.item_of[mi as usize].and_then(impl_regions), user as u32)) {
                             return Err(format!("{line}\u{6}{at}\u{6}method `{m}` has an incompatible type for trait `{tr}` (E0053)"));
                         }
