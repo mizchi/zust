@@ -10251,7 +10251,10 @@ impl Cx<'_> {
         }
         let qt = self.parse_ty(q).ok()?;
         let builtin = matches!(qt, Ty::Slice(_) | Ty::Array(..) | Ty::Str | Ty::Bool | Ty::Char) || qt.is_int() || qt.is_float();
-        if !builtin || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
+        // A derived Debug impl has no method body in the function table.
+        let derived_debug = tr.name == "Debug" && m.name == "fmt" && rest.len() == 1
+            && matches!(qt, Ty::Struct(_)) && self.prog.implements(qt, "Debug");
+        if !(builtin || derived_debug) || self.callee(&Expr::Path(Some(Box::new(q.clone())), p.clone())).is_some() {
             return None;
         }
         Some(self.ufcs_block(q, tr, m, p.pos, first, rest))
