@@ -9,5 +9,6 @@ pub use zust_typeck::*;
 pub use zust_codegen::{link, lower, minclif};
 
 pub mod session;
+pub mod store;
 #[doc(hidden)]
 pub mod testgen;

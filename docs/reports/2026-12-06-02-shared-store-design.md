@@ -169,3 +169,40 @@ Recommendation: as listed.
 Decide 0–5. The first step of the store after that is small: registry crates without a build script (and none
 below them) already have a project-independent key, so storing and restoring their `.o`, `.iface` and `.prep`
 measures the hit rate and the saving before the normalization of `OUT_DIR` and proc macros is written.
+
+## Decided, and done
+
+On 2026-12-06 the recommendations of 0–5 were taken as they are, to remove the project's paths from the keys first,
+so that later ideas of this kind (a cache in front of rustc, a store) can build on them. Done in
+[mizchi/zust#1052](https://github.com/mizchi/zust/pull/1052):
+
+- **0.** zago names a host library by what its dependencies were built from (their own hashes; for a path package,
+  its files too), the contents of its `OUT_DIR` by path relative to it (remembered by size and mtime in
+  `build/content-hashes`), and its build script's output with `OUT_DIR` written `$OUT_DIR`. A test builds a proc
+  macro whose dependency includes a file from `OUT_DIR` into two target directories, and finds the same names.
+- **3.** The fingerprints (`.fp`, `.fp2`, the expansion's key) leave the values of `OUT_DIR`, `CARGO_MANIFEST_DIR`
+  and `CARGO_MANIFEST_PATH` out when neither the crate nor a dependency names them in its text. They take a proc
+  macro by what rustc built it from (`CrateSpec::proc_macro_key`, which zago gives) in place of its dylib's path and
+  time, display names relative to the target directory, and `.fp2` the dependencies by name in place of their index
+  in the workspace.
+- **1, 2, 4, 5.** `ZUST_STORE=1` (or a directory) and `crates/core/src/store.rs`, as the store recommended. It
+  holds registry crates (`CrateSpec::shared`). It is opt-in, keeps a 2 GiB budget (`ZUST_STORE_MAX`), and adds
+  `zago store stats` and `zago store gc`. Its directories are 0700, and each file is checked against its hash.
+  Three changes from the recommendations:
+  - The key is the fast fingerprint `.fp`, not `.fp2`: it is computed before the expansion, so a hit skips the
+    expansion as well as the compilation.
+  - An entry holds `.o` and `.prep`. `.iface` is not in it: the build computes the interface hash from the text
+    before it looks up the store.
+  - A restore reads, checks and writes each file, which is a copy; there is no reflink.
+
+On the same project as above, with the store filled by another project: zustc's part of a cold build takes 1.1 s in
+place of 1.9 s, as serde_core, serde and thiserror come from the store. With kache in front of rustc as well, the
+whole build takes 2.5–2.9 s in place of 8.9 s.
+
+Known limits:
+
+- The project's own crates and path packages are not shared (question 1 (b)).
+- A crate that reads `OUT_DIR` in a way its text does not show is keyed without it: a proc macro that reads the
+  environment while it expands, or `env!(concat!("OUT", "_DIR"))`.
+- `compiler_id` is still the size and mtime of the binary. A zago rebuilt from the same source starts a new set of
+  entries.

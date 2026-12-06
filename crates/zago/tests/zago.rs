@@ -223,6 +223,32 @@ fn host_library_names_do_not_depend_on_the_target_directory() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// The store shared by projects (`ZUST_STORE`): a registry crate one project built (thiserror, whose build script
+/// writes the code it includes to OUT_DIR, and whose proc macro rustc builds) comes from the store in another
+/// project, which prints the same; the project's own crates are compiled
+#[test]
+fn registry_crates_come_from_the_store_in_another_project() {
+    let sc = Scratch::new("store");
+    let store = sc.0.join("store");
+    let m0 = fixture("thiserror/Cargo.toml");
+    let (ok, _, err) = cargo(&["fetch", "--locked"], &m0, &tdir("thiserror"));
+    assert!(ok, "cargo fetch: {err}");
+    let mut outs = vec![];
+    for p in ["a", "b"] {
+        copy_dir(&fixture("thiserror"), &sc.0.join(p));
+        let m = sc.0.join(p).join("Cargo.toml");
+        let (ok, out, err) = run(Command::new(ZAGO).args(["run", "--time", "--manifest-path"]).arg(&m).env("CARGO_TARGET_DIR", sc.0.join(p).join("target")).env("ZUST_STORE", &store));
+        assert!(ok, "zago run ({p}): {err}");
+        let from_store: Vec<&str> = err.lines().filter(|l| l.ends_with("from the store")).filter_map(|l| l.split_whitespace().next()).collect();
+        assert_eq!(from_store, if p == "a" { vec![] } else { vec!["thiserror"] }, "{p}:\n{err}");
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1]);
+    let (ok, out, err) = run(Command::new(ZAGO).args(["store", "stats"]).env("ZUST_STORE", &store));
+    assert!(ok, "{err}");
+    assert!(out.contains(": 1 entries"), "{out}");
+}
+
 /// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`
 /// (proc-macro2 does) gets zago's `proc_macro`, whose `is_available()` is false as rustc's is there, and whose types it
 /// can name

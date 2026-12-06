@@ -321,6 +321,8 @@ impl<'a> Runner<'a> {
                 cfgs,
                 env,
                 proc_macro: None,
+                proc_macro_key: None,
+                shared: false,
                 test: false,
             });
         }
@@ -342,6 +344,8 @@ impl<'a> Runner<'a> {
             cfgs,
             env,
             proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
             test: false,
         });
         let zd = dir.join("zust");
@@ -378,7 +382,7 @@ impl<'a> Runner<'a> {
     }
 
     /// What a host library rustc built was built from (its size and time if it was not built here)
-    fn artifact_id(&self, a: &Path) -> String {
+    pub fn artifact_id(&self, a: &Path) -> String {
         self.ids.borrow().get(a).cloned().unwrap_or_else(|| file_fp(a))
     }
 

@@ -189,6 +189,29 @@ anything is built:
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
 
+## The store shared by projects
+
+With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are shared between projects and target
+directories: a build puts each one's object and expansion in `$XDG_CACHE_HOME/zust/store` (`~/.cache/zust/store`),
+and a build of another project that needs the same crate takes them from there in place of expanding and compiling it
+(`--time` says `from the store`). Off by default.
+
+- The key is the crate's fingerprint: zustc (the binary's size and time), the settings, the crate's text, its
+  features, cfgs and environment, its proc macros (by what rustc built them from), and its dependencies'
+  interfaces. Nothing of the project goes in: `OUT_DIR` and `CARGO_MANIFEST_DIR` count only when the crate or a
+  dependency names them in its text (an `include!` of a file in `OUT_DIR` is expanded into the text already), and the
+  proc-macro stubs' paths are taken relative to the target directory.
+- Each file is checked against its hash when it is taken; one that does not match makes the entry a miss, and the
+  entry is removed. Files are copied, never linked. The store's directories are `0700`.
+- The store keeps within a budget, `ZUST_STORE_MAX` (2G by default): a build that added entries removes the least
+  recently used ones until it fits. `zago store stats` shows its size, `zago store gc [--max <size>]` trims it.
+- Not shared: the workspace's own crates and path packages (their panic messages name their files), proc-macro
+  stubs, and the per-function edit caches (`<crate>.cache`).
+- rustc's host libraries are not in the store: put a compiler cache in front of rustc for them (above, Build
+  scripts). With both, a cold build of a project with serde (derive) and thiserror that another project built
+  takes 2.5 s in place of 8.9 s
+  ([the design and the measurements](reports/2026-12-06-02-shared-store-design.md)).
+
 ## Checking
 
 `zago check` prepares the crates as `zago build` does (build scripts and proc macros run), then type checks each

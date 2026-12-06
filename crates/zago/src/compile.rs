@@ -295,6 +295,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             cfgs: vec![],
             env: vec![],
             proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
             test: false,
         });
     }
@@ -367,6 +369,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 cfgs: vec![],
                 env: vec![],
                 proc_macro: dylib.clone(),
+                proc_macro_key: dylib.as_ref().map(|d| bs.artifact_id(d)),
+                shared: false,
                 test: false,
             });
             if dylib.is_none() && !failed {
@@ -399,6 +403,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             cfgs,
             env,
             proc_macro: None,
+            proc_macro_key: None,
+            // (a registry package's sources do not change: its crate may come from the store shared by projects)
+            shared: pk.source.is_some(),
             test: false,
         });
     }
@@ -454,6 +461,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 cfgs,
                 env,
                 proc_macro: None,
+                proc_macro_key: None,
+                shared: false,
                 test: false,
             });
         }
@@ -559,6 +568,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     env,
                     // (`harness = false`: its own `main`; `cfg(test)` comes from `cfgs` above)
                     proc_macro: None,
+                    proc_macro_key: None,
+                    shared: false,
                     test: t.harness,
                 });
                 labels.push((crates.len() - 1, label, t.harness, t.name.clone()));
@@ -756,7 +767,8 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
 fn session_opts(o: &BuildOpts) -> R<Options> {
-    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, ..Options::default() };
+    // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
+    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), ..Options::default() };
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }
