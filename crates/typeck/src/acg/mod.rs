@@ -5194,6 +5194,7 @@ impl Cx<'_> {
                 && matches!(sig.self_ty, Some(Ty::Ref(_, Ty::Param(_)))) == blanket
                 && tr.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr))
                 && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+                && (!blanket || self.prog.impl_bounds_hold(i, t))
         };
         let n = self.prog.names.len() as u32;
         (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))

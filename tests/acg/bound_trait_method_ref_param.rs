@@ -123,6 +123,11 @@ impl WriteByte for &mut [u8] {
     fn write_byte(&mut self, byte: u8) { self[0] = byte; }
 }
 
+impl<T: WriteByte + ?Sized> WriteByte for &mut T {
+    fn append(&mut self, byte: u8) { (**self).append(byte); }
+    fn write_byte(&mut self, byte: u8) { (**self).write_byte(byte); }
+}
+
 fn encode<T: WriteByte>(out: &mut T, byte: u8) { out.append(byte); }
 
 fn main() {
