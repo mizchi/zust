@@ -803,7 +803,7 @@ impl Cx<'_> {
             Expr::Index(b, index, isp) if !matches!(&**index, Expr::Range(..)) => {
                 let isp = *isp;
                 self.index_owns = true;
-                let (base, len, elem) = self.indexable(b)?;
+                let (base, len, elem) = self.indexable_as(b, expected)?;
                 // (a place written through `IndexMut` (`v[v.len() - 1] = 1` of a Vec): the `&mut v` is taken before
                 // the index is evaluated, with no two-phase borrow)
                 let t0 = self.bk.call_temps.len();
@@ -2401,7 +2401,7 @@ impl Cx<'_> {
                 }
                 // (read by value: a program's Index, not its IndexMut)
                 let ir = std::mem::replace(&mut self.index_read, e as *const Expr as usize);
-                let p = self.place(e);
+                let p = self.place_as(e, expected);
                 self.index_read = ir;
                 if copy_out {
                     let srcs = self.bk.frames.pop().unwrap_or_default();

@@ -6232,6 +6232,45 @@ impl Cx<'_> {
         }
     }
 
+    /// The concrete arguments supplied by a bound on a generic associated type.
+    #[cold]
+    pub(crate) fn projected_bound_args(&self, projection: &crate::types::AssocTy, trait_name: &str) -> Option<Vec<Ty>> {
+        let Ty::Param(owner) = projection.base else { return None };
+        let generics = &self.prog.sigs[self.root as usize].generics;
+        let (owner_name, owner_bounds) = generics.get(owner as usize)?;
+        let owner = self.env.params.iter().find(|(name, _)| name == owner_name)?.1;
+        let short = |bound: &str| {
+            bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next().unwrap_or("").to_string()
+        };
+        let bounds = owner_bounds.iter().find_map(|bound| {
+            self.prog.assoc_bounds_of(&short(bound), &projection.name)
+        })?;
+        let environment = TyEnv {
+            self_ty: Some(owner),
+            self_sid: match owner { Ty::Struct(sid) => Some(sid), _ => None },
+            params: self.env.params.clone(),
+        };
+        let mut candidates = bounds.iter().filter_map(|bound| {
+            let name = short(bound);
+            let arguments = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+                .map(crate::program::written_type_args).unwrap_or_default();
+            let written: Vec<_> = arguments.iter().map(ToString::to_string).collect();
+            let arguments = if name == trait_name {
+                written
+            } else {
+                self.prog.super_args(&name, &written, trait_name, 0)?
+            };
+            arguments.iter().map(|argument| {
+                let ty = crate::ast_summary::ty_of_text(argument, Some(&crate::types::TySyn::Named("Self".into())))?;
+                self.prog.resolve_env_edition(&ty, &environment, self.edition()).ok()
+            }).collect::<Option<Vec<_>>>()
+        });
+        match (candidates.next(), candidates.next()) {
+            (Some(arguments), None) => Some(arguments),
+            _ => None,
+        }
+    }
+
     /// A typed argument or the callee's Self can resolve an unsuffixed literal's trait bound.
     #[cold]
     fn int_literal_type_from_bounds(&self, sig: &FnSig, sol: &[Option<Ty>], param: u8) -> Option<Ty> {
@@ -7922,7 +7961,7 @@ impl Cx<'_> {
             }
         }
         // A result type can determine the element type of an array of unsuffixed
-        // literals through a trait argument, as in V: MultiLane<A>.
+        // literals or the target of an `into()` through a result trait argument.
         if let Ty::Param(result) = sig0.ret
             && !self.prog.impl_targs.is_empty()
             && sig0.generics.get(result as usize).is_some_and(|(_, bounds)| !bounds.is_empty())
@@ -7938,19 +7977,48 @@ impl Cx<'_> {
                     && match strip_paren(arg) {
                         Expr::Array(items) => !items.is_empty() && items.iter().all(is_unsuffixed_int_lit),
                         Expr::Repeat(item, _) => is_unsuffixed_int_lit(item),
+                        Expr::MethodCall(_, method, generics, args, _) => method == "into" && generics.is_empty() && args.is_empty(),
                         _ => false,
                     }
                 {
-                    pending.push(param as usize);
+                    pending.push((param as usize, strip_paren(arg)));
                 }
             }
             if !pending.is_empty() {
                 let mut inferred = sol.clone();
                 inferred[result as usize] = Some(want);
                 self.args_from_bounds(&sig0, &mut inferred);
-                for param in pending {
-                    if matches!(inferred[param], Some(Ty::Array(item, _)) if item.is_int()) {
-                        sol[param] = inferred[param];
+                for (param, argument) in pending {
+                    let candidate = if matches!(argument, Expr::MethodCall(..)) {
+                        // For a forwarded associated result, its written bound can select
+                        // an input even if the instance has additional implementations.
+                        let declared = || {
+                            let Ty::Assoc(projection) = self.prog.sigs[self.root as usize].ret else { return None };
+                            if self.ret != want { return None; }
+                            let names: Vec<_> = sig0.generics.iter().map(|(name, _)| name.as_str()).collect();
+                            let mut candidates = sig0.generics[result as usize].1.iter().filter_map(|bound| {
+                                let (name, arguments) = crate::ast_summary::bound_args(bound)?;
+                                let [argument] = arguments.as_slice() else { return None };
+                                if self.prog.resolve_g(argument, &names).ok()? != Ty::Param(param as u8) {
+                                    return None;
+                                }
+                                let args = self.projected_bound_args(projection, &name)?;
+                                let [target] = args.as_slice() else { return None };
+                                Some(*target)
+                            });
+                            match (candidates.next(), candidates.next()) {
+                                (Some(ty), None) => Some(ty),
+                                _ => None,
+                            }
+                        };
+                        declared().or(inferred[param])
+                    } else {
+                        inferred[param].filter(|ty| matches!(ty, Ty::Array(item, _) if item.is_int()))
+                    };
+                    if let Some(ty) = candidate
+                        && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+                    {
+                        sol[param] = Some(ty);
                     }
                 }
             }
@@ -9524,8 +9592,22 @@ impl Cx<'_> {
             // (the result of a fn that returns an opaque type, `make(&s)` of `fn make(s: &S) -> impl Name`: as a value of
             // a type parameter, whose bound's method rustc calls whatever type the fn returns (OPAQUE))
             // (a declared result with no type parameter in it is that type, which no opaque type stands for)
-            Expr::Call(f, _) => {
-                let (id, _) = self.callee(f)?;
+            Expr::Call(f, args) => {
+                let (id, sig) = self.callee(f)?;
+                if let Ty::Assoc(projection) = sig.ret
+                    && let Ty::Param(owner) = projection.base
+                {
+                    let mut bindings = sig.params.iter().zip(args)
+                        .filter(|&(&parameter, _)| parameter == Ty::Param(owner))
+                        .map(|(_, argument)| self.gen_ty(argument, depth + 1));
+                    let base @ Ty::Param(_) = bindings.next().flatten()? else { return None };
+                    if bindings.all(|other| other == Some(base)) {
+                        return Some(Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy {
+                            base,
+                            name: projection.name.clone(),
+                        })));
+                    }
+                }
                 self.declared_ret(id)
             }
             // (`x.clone()` of a value of a type parameter a bound makes Clone (or Copy): a value of it, as rustc's
