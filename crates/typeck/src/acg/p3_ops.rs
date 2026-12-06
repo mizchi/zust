@@ -2561,6 +2561,12 @@ impl Cx<'_> {
                 let name = if let Some(alias) = alias_const {
                     alias
                 } else if let Some(ci) = self.const_of(e) {
+                    let ci = if matches!(p.segs.as_slice(), [owner, _] if owner.name == "Self") {
+                        let owner = self.env.self_ty.or(self.self_sid.map(Ty::Struct));
+                        self.prog.pick_const(ci, owner, None, None, Some(Ty::Usize))
+                    } else {
+                        ci
+                    };
                     self.prog.consts[ci as usize].name.clone()
                 } else {
                     ident_of(p).unwrap().to_string()
