@@ -9,6 +9,29 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn opaque_returned_closure_must_match_its_declared_signature() {
+    let source = r#"
+fn make() -> u32 { 17 }
+fn wrapped() -> impl FnMut(u32) -> u32 {
+    let n = make();
+    move |value: bool| if value { n } else { 0 }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type mismatch in closure arguments")), "{diagnostics:?}");
+
+    let eager = source.replace("let n = make();", "let n: u32 = make();");
+    let diagnostics = check(&eager);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type mismatch in closure arguments")), "{diagnostics:?}");
+
+    let wrong_return = source.replace("move |value: bool| if value { n } else { 0 }", "move |value| -> bool { n == value }");
+    let diagnostics = check(&wrong_return);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("but it returns `bool`")), "{diagnostics:?}");
+}
+
+#[test]
 fn trait_arguments_constrain_an_inferred_impl_type() {
     let source = r#"
 use std::{marker::PhantomData, mem::MaybeUninit};

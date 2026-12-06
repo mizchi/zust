@@ -3193,6 +3193,12 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        if self.user_code && self.prog.sigs[self.root as usize].is_generic()
+            && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
+            && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
+        {
+            return Err(self.at(crate::wf::pos_of(ret).unwrap_or_default(), message));
+        }
         // The return of `impl Fn` has a callable representation before opaque type inference.
         let callable_opaque = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bounds))
             if bounds.iter().any(|b| matches!(b, crate::parse::Bound::Trait(false, path)

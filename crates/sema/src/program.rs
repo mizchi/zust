@@ -1894,8 +1894,11 @@ impl Insts {
                 params: b.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
                 self_ty: sig.self_ty,
             };
-            let decl = body.3.as_ref().and_then(|t| prog.opaque_decl(t, &env));
-            let (_, r, _) = crate::ast_infer::infer_ctx(prog, body.2, &body.0, &body.1, &sig, &env, &[], decl, Some((base, 0)));
+            let (written, nested) = match body.3.as_ref() {
+                Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
+                nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
+            };
+            let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, base);
             match r.filter(|&t| !prog.has_param(t)) {
                 Some(t) => sig.ret = t,
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
@@ -11858,6 +11861,22 @@ impl Program {
             }
             _ => None,
         }
+    }
+
+    /// Check the type of a hidden callable against its declared call signature.
+    pub fn opaque_callable_error(&self, actual: Ty, declared: &crate::parse::Ty, env: &TyEnv) -> Option<String> {
+        let (params, output) = self.callable_sig(actual)?;
+        let written = crate::ast_summary::opaque_fn_type(declared)?;
+        let syn = crate::ast_types::tysyn(&written, None).ok()?;
+        let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
+        if params != expected.params {
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret: output }));
+            return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
+        }
+        (output != expected.ret).then(|| format!(
+            "expected the returned closure to return `{}`, but it returns `{}` (E0271)",
+            self.tn(expected.ret), self.tn(output),
+        ))
     }
 
     /// Whether this is the prelude's eager std::future::Ready wrapper.

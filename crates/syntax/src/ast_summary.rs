@@ -2841,6 +2841,20 @@ thread_local! {
     static ASSOC_BINDINGS: std::cell::RefCell<crate::fxhash::FxMap<String, Vec<(String, TySyn)>>> = Default::default();
 }
 
+/// The declared signature of an opaque callable, used as a hint for its hidden type.
+pub fn opaque_fn_type(ty: &PTy) -> Option<PTy> {
+    let PTy::Impl(bounds) = ty else { return None };
+    bounds.iter().find_map(|bound| {
+        let Bound::Trait(false, path) = bound else { return None };
+        let seg = path.segs.last()?;
+        if !matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+            return None;
+        }
+        let (params, ret) = seg.fn_args.as_ref()?;
+        Some(PTy::Fn(params.clone(), ret.clone().unwrap_or_else(|| Box::new(PTy::Tuple(Vec::new())))))
+    })
+}
+
 /// (kind, arguments, return value) if it is a bound of the form `Fn(A, B) -> R`
 pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     // (one that is no Fn bound is told by its first word, before the cache)
