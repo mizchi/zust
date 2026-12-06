@@ -8471,8 +8471,14 @@ impl Cx<'_> {
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
             // parameter types, as the earlier arguments solved them, pick it)
             self.fn_value_bound = match (&fb, strip_paren(a)) {
-                (Some((bps, _)), Expr::Path(None, _)) => {
+                (Some((bps, result)), Expr::Path(None, path)) => {
                     let ps: Vec<Ty> = bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect();
+                    if ps.is_empty() && exp.is_none() && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) {
+                        let ret = self.prog.partial_subst(*result, &sol);
+                        if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: vec![], ret })));
+                        }
+                    }
                     (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
                 }
                 _ => None,
