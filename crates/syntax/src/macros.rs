@@ -2757,8 +2757,10 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     while i < toks.len() {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
-            let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
-            let standard_file_import = track_file && root < toks.len() && matches!(tk(root), b"std" | b"core");
+            let standard_file_import = track_file && {
+                let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
+                root < toks.len() && matches!(tk(root), b"std" | b"core")
+            };
             while j < toks.len() && !sym(j, b';') {
                 if toks[j].0 == 0 && !(standard_file_import && tk(j) == b"file") {
                     used.push(tk(j));
@@ -3612,7 +3614,8 @@ fn expand_joined(
             let label = |k: usize| toks[k].1 > 0 && b[toks[k].1 - 1] == b'\'';
             let (_, ident_start, ident_end) = toks[i];
             let name = text.get(ident_start..ident_end).unwrap_or("");
-            let bare_stringify = name == "stringify" && !colons(i);
+            let is_stringify = name == "stringify";
+            let bare_stringify = is_stringify && !colons(i);
             let key = if bare_stringify {
                 origins.builtin_name("stringify", ident_start)
             } else if origins.track_file && name == "file" && !colons(i) {
@@ -3634,7 +3637,7 @@ fn expand_joined(
                 };
                 macros.get(aliases.binding(key, i, qualifier)?.target)
             });
-            if name == "stringify"
+            if is_stringify
                 && ((bare_stringify && rules.is_none())
                     || (i >= 3
                         && toks[i - 3].0 == 0
@@ -4698,11 +4701,8 @@ fn may_import_std_macro_alias(src: &str) -> bool {
         }
         let path = crate::cfg::trim_trivia(&src[at + 3..]);
         let path = path.strip_prefix("::").map_or(path, crate::cfg::trim_trivia);
-        let root_end = path.bytes().take_while(|&c| word(c)).count();
-        if !matches!(&path[..root_end], "std" | "core" | "alloc") {
-            return false;
-        }
-        let Some(rest) = crate::cfg::trim_trivia(&path[root_end..]).strip_prefix("::") else { return false };
+        let after_root = path.strip_prefix("std").or_else(|| path.strip_prefix("core")).or_else(|| path.strip_prefix("alloc"));
+        let Some(rest) = after_root.and_then(|tail| crate::cfg::trim_trivia(tail).strip_prefix("::")) else { return false };
         let rest = crate::cfg::trim_trivia(rest);
         if let Some(group) = rest.strip_prefix('{') {
             return group.split_once(';').is_some_and(|(items, _)| items.contains("as") || may_reference_pin_module(items));
