@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 23:01 UTC on `91e5920`: 203 of 273 crates build (79.1% of their downloads); 1066 errors in 71 packages.
+Survey of 2026-12-06 23:13 UTC on `a68765f`: 203 of 273 crates build (79.1% of their downloads); 1066 errors in 71 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -55,6 +55,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#266](https://github.com/mizchi/zust/issues/266) | 0.0% | 1 | std iterator adapters' arity (`Copied`, `Cloned`, `Map`) |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.0% | 1 | cannot infer an `impl Trait` return type |
