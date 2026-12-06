@@ -5488,6 +5488,7 @@ fn __exr_str_chars<G>(s: &str) -> Chars {
 // 本体を作る) を呼ぶ。数値・文字列の書き出しとパディング、Debug の整形はここの関数が行う
 
 // `std::fmt::Error`: a unit struct, as std's (`Err(fmt::Error)`)
+#[derive(Copy, Clone)]
 pub struct __FmtError;
 
 pub struct Formatter {
