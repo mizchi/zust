@@ -3470,8 +3470,11 @@ fn expand_joined(
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
+    let location_reexports = cfg.map_or(&[][..], |cfg| &cfg.location_reexports);
+    let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
-    let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty());
+    let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
+        || location_reexports.iter().any(|(_, builtin)| *builtin == LocationMacro::ModulePath));
     if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
         return Ok((None, true));
     }
@@ -3733,17 +3736,33 @@ fn expand_joined(
                 }
                 _ => None,
             };
+            let location_reexport = if !location_reexports.is_empty() && close[i + 2] == i + 3 && pm_bang.is_none() {
+                location_reexport_call(&toks, i, tk_str, location_reexports)
+            } else {
+                None
+            };
             if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some((start, filename)) = file_macro_expansion(
                     src, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
+                    location_reexport.filter(|&(_, macro_)| macro_ == LocationMacro::File).map(|(start, _)| start),
                 )
             {
                 reps.push((start, toks[i + 3].2, filename, Vec::new(), None));
                 i += 4;
                 continue;
             }
+            if let Some((start, LocationMacro::Line)) = location_reexport {
+                let line = location_source_line(src, &origins, toks[start].1);
+                if let Some(index) = source_lines.partition_point(|&(first, _)| first <= line).checked_sub(1) {
+                    let (first, original) = source_lines[index];
+                    reps.push((toks[start].1, toks[i + 3].2, format!("{}u32", original + line - first), Vec::new(), None));
+                    i += 4;
+                    continue;
+                }
+            }
             if track_module_path && close[i + 2] == i + 3 && pm_bang.is_none()
-                && let Some(start) = location_macro_start("module_path", &std_aliases, b, &toks, i, rules.is_none())
+                && let Some(start) = location_reexport.filter(|&(_, macro_)| macro_ == LocationMacro::ModulePath).map(|(start, _)| start)
+                    .or_else(|| location_macro_start("module_path", &std_aliases, b, &toks, i, rules.is_none()))
             {
                 let mut path = crate_name.unwrap().to_owned();
                 for &(_, _, name) in modules.iter().filter(|&&(open, end, _)| open < i && i < end) {
@@ -3991,6 +4010,7 @@ fn expand_joined(
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
                 || track_module_path && r.2.contains("module_path")
+                || location_reexports.iter().any(|(path, _)| path.last().is_some_and(|leaf| r.2.contains(leaf.as_str())))
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
@@ -4065,6 +4085,92 @@ fn expand_joined(
     Err(too_deep(src, deep, depth_limit))
 }
 
+/// Built-in macros that use the location of their invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LocationMacro {
+    File,
+    Line,
+    ModulePath,
+}
+
+/// Direct public imports of standard location macros through public modules.
+pub fn exported_location_macros(source: &str, crate_name: &str) -> Vec<(Vec<String>, LocationMacro)> {
+    if !source.contains("use") || !["file", "line", "module_path"].iter().any(|name| source.contains(name)) {
+        return Vec::new();
+    }
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let (close, _) = brackets(bytes, &tokens);
+    let token = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &source[a..b]);
+    let mut exported = Vec::new();
+    let mut modules = vec![crate_name.to_owned()];
+    let mut module_ends = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if module_ends.last() == Some(&i) {
+            module_ends.pop();
+            modules.pop();
+        }
+        if token(i) == "pub" && token(i + 1) == "mod" && token(i + 3) == "{" && close[i + 3] != usize::MAX {
+            modules.push(token(i + 2).trim_start_matches("r#").to_owned());
+            module_ends.push(close[i + 3]);
+            i += 4;
+            continue;
+        }
+        if token(i) == "pub" && token(i + 1) == "use" {
+            let start = if token(i + 2) == ":" && token(i + 3) == ":" { i + 4 } else { i + 2 };
+            let mut end = start;
+            while end < tokens.len() && token(end) != ";" {
+                end = if close[end] == usize::MAX { end + 1 } else { close[end] + 1 };
+            }
+            if end < tokens.len() && matches!(token(start), "std" | "core") {
+                let mut imports = Vec::new();
+                crate::lexer::use_walk_in(&tokens, bytes, start, end, Vec::new(), &mut imports, &mut Vec::new());
+                for (segments, alias) in imports {
+                    let [root, name] = segments.as_slice() else { continue };
+                    if !matches!(root.as_slice(), b"std" | b"core") || alias == b"_" {
+                        continue;
+                    }
+                    let builtin = match name.as_slice() {
+                        b"file" => LocationMacro::File,
+                        b"line" => LocationMacro::Line,
+                        b"module_path" => LocationMacro::ModulePath,
+                        _ => continue,
+                    };
+                    let Ok(alias) = String::from_utf8(alias) else { continue };
+                    let mut path = modules.clone();
+                    path.push(alias);
+                    exported.push((path, builtin));
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i = if close[i] == usize::MAX { i + 1 } else { close[i] + 1 };
+    }
+    exported
+}
+
+/// Look up a fully qualified invocation among the location macros exported by dependencies.
+fn location_reexport_call<'a>(
+    tokens: &[(u8, usize, usize)],
+    call: usize,
+    token: impl Fn(usize) -> &'a str,
+    reexports: &[(Vec<String>, LocationMacro)],
+) -> Option<(usize, LocationMacro)> {
+    let colons = |i: usize| i >= 2 && token(i - 2) == ":" && token(i - 1) == ":";
+    if !colons(call) {
+        return None;
+    }
+    let mut root = call;
+    while root >= 3 && colons(root) && tokens[root - 3].0 == 0 && path_seg(token(root - 3).as_bytes()) {
+        root -= 3;
+    }
+    reexports.iter().find(|(path, _)| path.len() == (call - root) / 3 + 1
+        && path.iter().zip((root..=call).step_by(3)).all(|(name, at)| name == token(at)))
+        .map(|(_, builtin)| (if colons(root) { root - 2 } else { root }, *builtin))
+}
+
 /// Resolve a built-in file macro and map its expansion to the original invocation's file.
 #[cold]
 fn file_macro_expansion<'a>(
@@ -4076,14 +4182,18 @@ fn file_macro_expansion<'a>(
     tokens: &[(u8, usize, usize)],
     call: usize,
     no_rules: bool,
+    reexport: Option<usize>,
 ) -> Option<(usize, String)> {
-    let start = location_macro_start("file", aliases, text, tokens, call, no_rules)?;
+    let start = reexport.or_else(|| location_macro_start("file", aliases, text, tokens, call, no_rules))?;
     let offset = tokens[start].1;
-    let prefix = source.get(..origins.source_offset(offset))?;
-    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
+    let line = location_source_line(source, origins, offset);
     let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
     let (_, filename) = &files[index];
     Some((offset, format!("{filename:?}")))
+}
+
+fn location_source_line(source: &str, origins: &ExpansionOrigins, offset: usize) -> u32 {
+    source.as_bytes()[..origins.source_offset(offset).min(source.len())].iter().filter(|&&byte| byte == b'\n').count() as u32 + 1
 }
 
 /// The first token of a direct or imported standard location macro invocation.
