@@ -5837,6 +5837,7 @@ impl Program {
                 Some((_, ps, _)) => ps.len() == f.params.len(),
                 None => matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
+            Ty::Ref(_, Ty::Slice(_)) if tr == "Default" => true,
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
@@ -15544,14 +15545,17 @@ impl Program {
             return None;
         }
         for s in sups {
-            let mut out: Vec<&str> = vec![];
-            for tok in s.split(' ') {
-                match tps.iter().position(|p| p == tok) {
-                    Some(i) => out.push(args.get(i)?.as_str()),
-                    None => out.push(tok),
-                }
+            let mut missing = false;
+            let rewritten = crate::parse::rewrite_tokens(s, &mut |index, tokens| {
+                let param = tps.iter().position(|param| param == &tokens[index].text)?;
+                let arg = args.get(param);
+                missing |= arg.is_none();
+                arg.cloned()
+            });
+            if missing {
+                return None;
             }
-            let text = out.join(" ");
+            let text = rewritten.as_deref().unwrap_or(s);
             let inner = text.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or(""));
             let a: Vec<String> = written_type_args(inner).iter().map(|x| x.to_string()).collect();
             let n = name_of(s);
@@ -15606,6 +15610,22 @@ impl Program {
         let key = format!("{ty}::from");
         let of_from = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == "From");
         !(self.index.get(key.as_str()).is_some_and(|&i| of_from(i)) || self.overloads.get(key.as_str()).is_some_and(|cs| cs.iter().any(|&c| of_from(c))))
+    }
+
+    /// The prelude wrapper for a built-in Box method named as a function value.
+    pub fn box_fn_value(&self, path: &crate::parse::Path) -> Option<u32> {
+        let [owner, method] = path.segs.as_slice() else { return None };
+        if owner.name != "Box" || !owner.args.is_empty() || self.struct_index.contains_key("Box") {
+            return None;
+        }
+        let wrapper = match method.name.as_str() {
+            "new" => "__exr_box_new",
+            "as_ref" => "__exr_box_as_ref",
+            "as_mut" => "__exr_box_as_mut",
+            "into_raw" => "__exr_box_into_raw",
+            _ => return None,
+        };
+        self.index.get(wrapper).copied()
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {

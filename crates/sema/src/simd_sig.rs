@@ -103,6 +103,9 @@ pub fn simd_sig(name: &str) -> Option<(Vec<SArg>, Ty)> {
     if name == "_mm_prefetch" {
         return Some((vec![pc(Ty::I8)], Ty::Unit));
     }
+    if name == "_mm256_zeroupper" {
+        return Some((vec![], Ty::Unit));
+    }
     if let Some(x) = x86_split(name) {
         return x86_sig(x);
     }

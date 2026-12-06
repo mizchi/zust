@@ -6814,6 +6814,10 @@ impl Cx<'_> {
     /// A variant's value of type t (`Some(x)`, `None`): a fresh tree, the fields' values flow into its fields; kept as
     /// a call's result (see rg_took_call)
     pub(crate) fn rg_variant(&mut self, t: Ty, vi: usize, args: &[(usize, &Expr)]) {
+        self.rg_variants(t, &[vi], args);
+    }
+
+    pub(crate) fn rg_variants(&mut self, t: Ty, variants: &[usize], args: &[(usize, &Expr)]) {
         if !self.rg_on() {
             return;
         }
@@ -6823,13 +6827,15 @@ impl Cx<'_> {
         let prog = self.prog;
         let Some(tree) = self.rg.fresh(prog, t) else { return };
         let sd = &prog.structs[sid as usize];
-        let Some(v) = sd.variants.get(vi) else { return };
-        let off: usize = sd.fields.len() + sd.variants[..vi].iter().map(|v| v.fields.len()).sum::<usize>();
-        let fts: Vec<Ty> = v.fields.iter().map(|f| f.1).collect();
-        for &(fi, ex) in args {
-            let (Some(&ft), Some(ftr)) = (fts.get(fi), self.rg.field(prog, sid, off + fi, &tree)) else { continue };
-            if let Some((vt, vtr)) = self.rt_expr(ex) {
-                self.rg.flow(prog, vt, ft, &vtr, &ftr, super::borrowck::pos(ex));
+        for &vi in variants {
+            let Some(v) = sd.variants.get(vi) else { return };
+            let off: usize = sd.fields.len() + sd.variants[..vi].iter().map(|v| v.fields.len()).sum::<usize>();
+            let fts: Vec<Ty> = v.fields.iter().map(|f| f.1).collect();
+            for &(fi, ex) in args {
+                let (Some(&ft), Some(ftr)) = (fts.get(fi), self.rg.field(prog, sid, off + fi, &tree)) else { continue };
+                if let Some((vt, vtr)) = self.rt_expr(ex) {
+                    self.rg.flow(prog, vt, ft, &vtr, &ftr, super::borrowck::pos(ex));
+                }
             }
         }
         self.rg.last_call = Some((self.rg.depth + 1, t, tree));

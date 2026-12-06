@@ -5649,7 +5649,7 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     // (or a name two of the program's traits declare, one with a blanket impl: a value of a type parameter takes its bound's)
     let bound_receiver = (!prog.bound_inherent_methods.is_empty() || !prog.multi_blanket_methods.is_empty()) && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())));
-    if !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers {
         return vec![];
     }
     let mut out = vec![];

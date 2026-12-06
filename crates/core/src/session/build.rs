@@ -1642,7 +1642,7 @@ impl Session {
     pub fn build_path(&mut self, root: &std::path::Path, display: &str, output: &std::path::Path) -> R<BuildReport> {
         let (src, map) = crate::srcmap::load_crate(root, display, &self.opts.cfg_with(&self.opts.features))?;
         let src = if self.opts.test { with_harness(&src, display, &self.opts.cfg_with(&self.opts.features)) } else { src };
-        self.ctx = CrateCtx { map: map.clone(), ..Default::default() };
+        self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name))
         let r = self.build(&src, output).map_err(|e| if map.files.len() > 1 { self.ctx.map.relocate_err(&e) } else { e });
         self.ctx = CrateCtx::default();
@@ -1770,6 +1770,7 @@ impl Session {
             test_harness: c.test,
             dep_ranges: ranges,
             dep_editions,
+            standalone_path: false,
         };
         src
     }
@@ -2356,11 +2357,21 @@ impl Session {
                         }
                     }
                 }
+                let source_files = if !pms.is_empty()
+                    || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
+                {
+                    Some(map.source_files(false).into_boxed_slice())
+                } else {
+                    None
+                };
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
+                if let Some(files) = &source_files {
+                    kh.add(files);
+                }
                 kh.add(&crates[i].deps);
                 if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
                     for &j in &dependencies {
@@ -2417,7 +2428,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text)
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none()
                 {
                     text.clone()
                 } else {
@@ -2426,6 +2437,7 @@ impl Session {
                     let dep_offset = full.len();
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
+                    cfg.source_files = source_files;
                     if track_macro_spans {
                         cfg.macro_editions = macro_editions.into_iter()
                             .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))

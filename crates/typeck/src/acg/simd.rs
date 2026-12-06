@@ -191,6 +191,14 @@ impl Cx<'_> {
             }
             return Ok(None);
         };
+        if name == "_mm256_zeroupper" {
+            if !last.args.is_empty() || !cargs.is_empty() {
+                return err(p.pos, format!("`{name}` takes no arguments"));
+            }
+            self.check_unsafe_op(name, p.pos)?;
+            // Rust defines this as a hardware performance hint with no abstract-machine effect.
+            return Ok(Some((None, Ty::Unit)));
+        }
         // (the immediate as the last argument, `_mm256_shuffle_epi32(a, 0b_00_11_10_01)`: x86's intrinsics take it so
         //  too (`#[rustc_legacy_const_generics]`, chacha20 0.10's avx2 backend), as `::<IMM>(a)`)
         if x86_split(name).is_some() && last.args.is_empty() && cargs.len() == args.len() + 1 {

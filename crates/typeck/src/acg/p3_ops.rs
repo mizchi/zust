@@ -2116,6 +2116,48 @@ impl Cx<'_> {
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
     pub(crate) fn indexable(&mut self, e: &Expr) -> R<(Value, Value, Ty)> {
+        self.indexable_as(e, None)
+    }
+
+    /// An expected element type can choose between array results of a method with
+    /// multiple implementations of the same trait.
+    #[cold]
+    fn indexed_method_result(&self, expr: &Expr, element: Ty) -> Option<Ty> {
+        let Expr::MethodCall(receiver, name, generics, args, _) = strip_paren(expr) else { return None };
+        if !generics.is_empty() || !args.is_empty() || self.prog.has_param(element) {
+            return None;
+        }
+        let Ty::Assoc(projection) = self.strip_refs(self.gen_ty(receiver, 0)?) else { return None };
+        let receiver = self.strip_refs(self.peek(receiver)?);
+        let Ty::Struct(sid) = receiver else { return None };
+        let method = self.prog.self_method(sid, name)?;
+        let overloads = self.prog.overloads.get(&self.prog.names[method as usize])?;
+        let mut results = overloads.iter().filter_map(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let trait_name = sig.impl_trait.as_deref()?;
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim().rsplit("::").next()?;
+            if !sig.has_self || sig.params.len() != 1 {
+                return None;
+            }
+            let declared = self.projected_bound_args(projection, trait_name)?;
+            let [declared] = declared.as_slice() else { return None };
+            let mut inferred = vec![None; sig.generics.len()];
+            if !self.prog.match_ty(sig.self_ty?, receiver, &mut inferred) {
+                return None;
+            }
+            let result = self.prog.partial_subst(sig.ret, &inferred);
+            match result {
+                Ty::Array(item, _) if *item == element && result == *declared => Some(result),
+                _ => None,
+            }
+        });
+        match (results.next(), results.next()) {
+            (Some(result), None) => Some(result),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<(Value, Value, Ty)> {
         // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
         // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
         if let Expr::Index(_, ix, _) = strip_paren(e) {
@@ -2204,7 +2246,8 @@ impl Cx<'_> {
             // moves its elements out))
             let fresh = own
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
-            match self.expr(e, None)? {
+            let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
+            match self.expr(e, expected)? {
                 (Some(a), t) if t.is_agg() => {
                     if fresh {
                         self.own_temp(a, t);

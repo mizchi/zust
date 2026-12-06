@@ -789,12 +789,13 @@ impl Inf<'_> {
     /// A fn named as a value (`f`, `S::new`): its fn pointer type
     fn fn_path_value(&mut self, p: &Path) -> u32 {
         // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
-        if self.fn_by(p).is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
+        let id = self.fn_by(p).or_else(|| self.prog.box_fn_value(p));
+        if id.is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
             let v = self.var();
             self.intrinsic_vals.push(v);
             return v;
         }
-        match self.fn_by(p) {
+        match id {
             Some(id) if !self.prog.sigs[id as usize].is_generic() && !self.prog.const_index.contains_key(&p.segs.last().unwrap().name) => {
                 let s = &self.prog.sigs[id as usize];
                 let f = intern_fn(FnTy { params: s.params.clone(), ret: s.ret });
@@ -815,14 +816,6 @@ impl Inf<'_> {
                 }
             }
             Some(id) => self.gen_fn_value(id, p),
-            // (`Box::new` as a value, `.map(Box::new)` (syn): the prelude's fn that calls it, Box's own being the
-            // compiler's, as acg takes it (path_value))
-            None if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "new" | "into_raw") && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key("Box") => {
-                match self.prog.index.get(if p.segs[1].name == "new" { "__exr_box_new" } else { "__exr_box_into_raw" }) {
-                    Some(&id) => self.gen_fn_value(id, p),
-                    None => self.var(),
-                }
-            }
             // (`Info::default` as a value of a type with no fn of the name (a derive's Default, std's): a `fn() -> Info`,
             // as acg takes it (path_value))
             None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
@@ -3272,6 +3265,80 @@ impl Inf<'_> {
         !self.prog.index.contains_key(n) || p.segs.len() >= 2
     }
 
+    /// A static method on an associated type can constrain its argument
+    /// expressions before the lowering resolves the call (`M::Wide::from_lanes`).
+    #[cold]
+    fn projection_call_signature(&self, path: &Path, args: &[Expr]) -> Option<(Vec<Ty>, Ty)> {
+        let [owner, _, member] = path.segs.as_slice() else { return None };
+        if path.global || !member.args.is_empty() || !self.env.params.iter().any(|(name, _)| *name == owner.name) {
+            return None;
+        }
+        let mut prefix = path.clone();
+        prefix.segs.pop();
+        let ty @ Ty::Struct(sid) = self.parse_ty(&PTy::Path(None, prefix))? else { return None };
+        let instantiate = |id: u32, sol: &[Option<Ty>]| {
+            let sig = &self.prog.sigs[id as usize];
+            if sig.has_self || sig.params.len() != args.len() {
+                return None;
+            }
+            let ret = self.prog.partial_subst(sig.ret, sol);
+            let params: Vec<_> = sig.params.iter().map(|&p| self.prog.partial_subst(p, sol)).collect();
+            let known = params.iter().chain([&ret]).all(|&t| !self.prog.has_param(t));
+            let array_lengths_fit = args.iter().zip(&params).all(|(arg, param)| {
+                match (arg, param) {
+                    (Expr::Array(items), Ty::Array(_, len)) => items.len() == *len as usize,
+                    _ => true,
+                }
+            });
+            (known && array_lengths_fit).then_some((params, ret))
+        };
+        if !self.prog.is_placeholder(sid) {
+            let id = self.prog.method(sid, &member.name)?;
+            let overloads = self.prog.overloads.get(&self.prog.names[id as usize]);
+            let mut candidates = overloads.map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id)).iter().filter_map(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                if !self.prog.match_ty(sig.self_ty?, ty, &mut sol) || !self.prog.impl_bounds_hold(id, ty) {
+                    return None;
+                }
+                instantiate(id, &sol)
+            });
+            return match (candidates.next(), candidates.next()) {
+                (Some(signature), None) => Some(signature),
+                _ => None,
+            };
+        }
+        let (parent, owning_bound, assoc) = self.prog.assoc_placeholder_of(sid)?;
+        let split = |bound: &str| bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next().unwrap_or("").to_string();
+        let bounds = self.prog.assoc_bounds_of(&split(&owning_bound), &assoc)?;
+        let env = TyEnv { self_ty: Some(Ty::Struct(parent)), self_sid: Some(parent), params: self.env.params.clone() };
+        let mut selected = None;
+        for bound in bounds {
+            let tr = split(bound);
+            let args = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+                .map(crate::program::written_type_args).unwrap_or_default();
+            for id in self.prog.dyn_methods(&tr) {
+                let sig = &self.prog.sigs[id as usize];
+                if sig.has_self || self.prog.names[id as usize].rsplit("::").next() != Some(&member.name) {
+                    continue;
+                }
+                let declaring_trait = sig.trait_of.as_deref()?;
+                let written: Vec<String> = args.iter().map(|&a| a.to_string()).collect();
+                let args = if declaring_trait == tr { written } else { self.prog.super_args(&tr, &written, declaring_trait, 0)? };
+                if args.len() + 1 != sig.generics.len() { return None; }
+                let mut sol = vec![Some(ty)];
+                for arg in args {
+                    let syn = crate::ast_summary::ty_of_text(&arg, Some(&TySyn::Named("Self".into())))?;
+                    sol.push(Some(self.prog.resolve_env_edition(&syn, &env, self.edition).ok()?));
+                }
+                let candidate = instantiate(id, &sol)?;
+                if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
+                selected = Some(candidate);
+            }
+        }
+        selected
+    }
+
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
         // (`str::trim(s)` / `str::to_string(s)`: a method of `str` by the primitive's path, the method call on s, as
         // the code generator's; what `.map(str::trim)` is written as (ctors). Not `core::str`'s functions,
@@ -3702,6 +3769,17 @@ impl Inf<'_> {
             Expr::Path(None, p) => self.fn_by(p),
             _ => None,
         };
+        if callee.is_none()
+            && let Expr::Path(None, p) = f
+            && p.segs.len() == 3
+            && let Some((params, ret)) = self.projection_call_signature(p, args)
+        {
+            for (arg, param) in args.iter().zip(params) {
+                let var = self.known(param);
+                self.expr_for_param(arg, Some(var));
+            }
+            return self.known(ret);
+        }
         let generics = match f {
             Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
             _ => &[],
