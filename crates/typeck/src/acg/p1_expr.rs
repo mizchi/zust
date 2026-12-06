@@ -3783,7 +3783,9 @@ impl Cx<'_> {
             if let Some((dv, pt)) = promoted {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
-                return Ok((Some(a), Ty::Ref(false, intern(pt))));
+                let ty = Ty::Ref(false, intern(pt));
+                self.rg_promoted_ref(e, ty);
+                return Ok((Some(a), ty));
             }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {

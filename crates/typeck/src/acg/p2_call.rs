@@ -1298,10 +1298,17 @@ impl Cx<'_> {
                 && self.edition() < 2024 && self.explicit_trait.is_none() && !self.prog.has_mods
                 && let [Ty::Ref(true, future)] = self.prog.structs[sid as usize].args.as_slice()
                 && (matches!(**future, Ty::Struct(f) if self.prog.is_async_fut(f)) || self.prog.implements(**future, "Future"))
-                && matches!(self.method_pick(Ty::Struct(sid), method, None), Ok(Some((tr, step)))
-                    if step > 0 && self.prog.user_traits.contains(tr))
+                && let Ok(Some((tr, step))) = self.method_pick(Ty::Struct(sid), method, None)
+                && step > 0 && self.prog.user_traits.contains(tr)
+                && !self.parameter_bounds(recv).is_some_and(|bounds| bounds.iter().any(|bound| {
+                    bound.split('<').next().unwrap_or(bound).trim() == tr
+                }))
             {
-                return err(msp.at, "trait method `poll` will become ambiguous in Rust 2024");
+                let start = expr_start(recv);
+                let (line, column) = self.origin.diagnostic_pos(if start.line != 0 { start } else { msp.at });
+                if self.prog.denies_future_collision_at((line, column.saturating_sub(1))) {
+                    return err(msp.at, "trait method `poll` will become ambiguous in Rust 2024");
+                }
             }
             // (a method that takes this pin, of an impl for the reference it points at, `impl AsyncRead for &[u8]`'s
             //  `poll_read(self: Pin<&mut Self>, ..)`: that impl's, called with the pin)

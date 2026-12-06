@@ -3028,7 +3028,9 @@ impl Cx<'_> {
                     || (matches!(strip(x), Expr::Ref(..) | Expr::Struct(..) | Expr::Tuple(..) | Expr::Array(..)) && (self.mentions_local(x) || self.not_const(x))) =>
             {
                 let (t, tr) = match strip(x) {
-                    x if self.rg.temps.contains_key(&(x as *const Expr as usize)) => (self.rg.temps[&(x as *const Expr as usize)], vec![]),
+                    x if let Some(&t) = self.rg.temps.get(&(x as *const Expr as usize)) => {
+                        if self.bk_ty(t).1 { self.rt_expr(x)? } else { (t, vec![]) }
+                    }
                     Expr::Lit(..) => (Ty::U8, vec![]),
                     Expr::Block(_, _, b) => match b.stmts.last() {
                         Some(Stmt::Expr(tail, false)) => self.rt_expr(tail)?,
@@ -3219,8 +3221,15 @@ impl Cx<'_> {
         }
     }
 
-    /// A reference to a temporary whose value holds no region.
-    /// Mutable promotion is limited to empty arrays, including empty slice literals.
+    /// A promoted value and the references within it are backed by static storage.
+    pub(crate) fn rg_promoted_ref(&mut self, e: &Expr, t: Ty) {
+        if self.rg_on() && let Some(n) = count(self.prog, t, 0) {
+            self.rg.calls.insert(e as *const Expr as usize, (t, vec![STATIC; n]));
+        }
+    }
+
+    /// Record the storage of a temporary borrowed by reference. A mutable borrow of
+    /// temporary storage also needs a region when its stored value holds references.
     pub(crate) fn rg_temp(&mut self, e: &Expr, t: Ty, mutable: bool) {
         if !self.rg_on() {
             return;
@@ -3230,7 +3239,7 @@ impl Cx<'_> {
         // (a constant whose type needs dropping (`&Test` with `impl Drop for Test`) is not promoted either)
         let dropped = || matches!(x, Expr::Path(None, p) if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none()) && self.needs_drop(t);
         let mutable_storage = mutable && !matches!(t, Ty::Array(_, 0));
-        if self.rg.calls.contains_key(&k) || !(mutable_storage || self.not_const(x) || dropped()) || self.bk_ty(t).1 {
+        if self.rg.calls.contains_key(&k) || !mutable_storage && (!(self.not_const(x) || dropped()) || self.bk_ty(t).1) {
             return;
         }
         self.rg.temps.insert(k, t);

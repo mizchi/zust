@@ -2820,9 +2820,11 @@ impl Session {
         if named {
             let compatibility = denies("rust_2024_compatibility");
             prog.deny_deprecated_safe = compatibility || denies("deprecated_safe_2024");
-            prog.deny_future_prelude_collision = (compatibility || denies("rust_2024_prelude_collisions"))
-                && use_imports(&src, &items[..user], "future", |name| u16::from(name == "Future")) == 0
-                && use_imports(&src, &items[..user], "rust_2024", |name| u16::from(name == "Future")) == 0;
+            prog.future_collision_lints = future_collision_lints(src0, warn_denied);
+            prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
+            if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
+                prog.future_imports = lexer::future_import_scopes(src0, src0_toks.as_deref());
+            }
         }
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         for it in items[..user_src].iter().take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr) {
@@ -11949,6 +11951,13 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let hash_lints = |h: &mut KeyHasher| {
+            h.add(&lint);
+            if ii < pf && a.prog.deny_future_prelude_collision {
+                h.add(&a.prog.future_collision_lints);
+                h.add(&a.prog.future_imports);
+            }
+        };
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
         let fmt_imports_at = |item: usize| {
@@ -11997,7 +12006,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&3u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint);
+            hash_lints(&mut h);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
@@ -12080,7 +12089,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint);
+            hash_lints(&mut h);
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -12097,7 +12106,7 @@ impl Session {
         h.add(&self.cid);
         h.add(&1u8);
         h.add(&(self.opts.opt as u8));
-        h.add(&lint);
+        hash_lints(&mut h);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
@@ -12369,6 +12378,10 @@ fn leading_attrs(t: &str) -> &str {
 /// one of the item's own, before its first other token; the statement, arm or field for one inside), and its level
 /// and names (lint_attr)
 fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
+    lint_attrs_in_group(text, n, "unused")
+}
+
+fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
     let b = text.as_bytes();
     let mut out = vec![];
     let (mut i, mut outer) = (0, true);
@@ -12388,7 +12401,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
         let Some(close) = attr_close(b, at + 1) else { break };
         i = close + 1;
         let attr: String = text[at + 2..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = lint_attr(&attr, n) {
+        if let Some((level, names)) = lint_attr_in_group(&attr, n, group) {
             out.push((at, if outer { b.len() } else { scope_end(b, i) }, level, names));
         }
     }
@@ -12461,12 +12474,16 @@ fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
 /// not undone by an `allow`: a group's lets a member be allowed); and what it names, as bits: 1 n or `unused`, 2
 /// `warnings`, 4 (a level 0 that is `warn`)
 fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
+    lint_attr_in_group(attr, n, "unused")
+}
+
+fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
     // A reason is a separate meta item and its string can contain arbitrary commas.
     let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
-        .filter(|lint| *lint == n || matches!(*lint, "unused" | "warnings"))
+        .filter(|lint| *lint == n || *lint == group || *lint == "warnings")
         .collect();
     let level = match name {
         _ if lints.is_empty() => return None,
@@ -12478,6 +12495,40 @@ fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
     };
     let names = lints.iter().any(|l| *l != "warnings") as u8 | (lints.contains(&"warnings") as u8) << 1 | ((name == "warn") as u8) << 2;
     Some((level, names))
+}
+
+fn future_collision_lints(src: &str, warn_denied: bool) -> Vec<crate::lexer::UseScope> {
+    const LINT: &str = "rust_2024_prelude_collisions";
+    const GROUP: &str = "rust_2024_compatibility";
+    let Ok(items) = crate::lexer::split(src) else { return vec![] };
+    let lines: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let position = |offset| {
+        let line = lines.partition_point(|&start| start <= offset);
+        (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
+    };
+    let adjusted = |level, names| if warn_denied && names & 4 != 0 { 1 } else { level };
+    let mut scopes = vec![];
+    for item in items {
+        let text = &src[item.start..item.end];
+        if !text.contains(LINT) && !text.contains(GROUP) {
+            continue;
+        }
+        if item.kind == crate::lexer::ItemKind::InnerAttr {
+            if let Some((open, true)) = attribute_open(text.as_bytes(), 0)
+                && let Some(close) = attr_close(text.as_bytes(), open)
+            {
+                let attr: String = blank_comments(&text[open + 1..close]).chars().filter(|c| !c.is_whitespace()).collect();
+                if let Some((level, names)) = lint_attr_in_group(&attr, LINT, GROUP) && names & 1 != 0 {
+                    scopes.push(((1, 0), (u32::MAX, u32::MAX), adjusted(level, names)));
+                }
+            }
+        } else {
+            scopes.extend(lint_attrs_in_group(text, LINT, GROUP).into_iter().filter_map(|(start, end, level, names)| {
+                (names & 1 != 0).then(|| (position(item.start + start), position(item.start + end), adjusted(level, names)))
+            }));
+        }
+    }
+    scopes
 }
 
 /// The end of the statement, arm or field that starts at `i`: its `;` or `,`, the end of the block it ends with

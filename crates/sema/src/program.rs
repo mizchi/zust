@@ -853,7 +853,7 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
-    pub fmt_scopes: Vec<crate::lexer::FmtScope>,
+    pub fmt_scopes: Vec<crate::lexer::UseScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
@@ -907,8 +907,10 @@ pub struct Program {
     /// `#![deny(deprecated_safe_2024)]`: before edition 2024, a safe call of `env::set_var` / `env::remove_var` is the
     /// lint's error
     pub deny_deprecated_safe: bool,
-    /// Diagnose a `poll` call whose trait selection changes with the Rust 2024 prelude.
+    /// At least one scope denies the Rust 2024 prelude collision lint.
     pub deny_future_prelude_collision: bool,
+    pub future_collision_lints: Vec<crate::lexer::UseScope>,
+    pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
     /// the names of the methods of numbers / bool / char that take `&mut self` (`impl Inc for i32 { fn inc(&mut
@@ -2067,6 +2069,20 @@ impl Program {
         }).unwrap_or(self.fmt_imports)
     }
 
+    pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
+        let mut deny = false;
+        for &(start, end, level) in &self.future_collision_lints {
+            if start <= position && position < end {
+                deny = level != 0;
+                if level == 2 {
+                    break;
+                }
+            }
+        }
+        deny && self.future_imports.iter().rev().find(|&&(start, end, _)| start <= position && position < end)
+            .is_none_or(|&(_, _, imports)| imports == 0)
+    }
+
     /// trait_scopes at item ii: the traits of a colliding name in scope there (the innermost scope around its source
     /// line). None when no trait name collides
     pub fn traits_at_item(&self, ii: u32) -> Option<&[String]> {
@@ -2322,6 +2338,8 @@ impl Program {
             deny_late_bound_args: false,
             deny_deprecated_safe: false,
             deny_future_prelude_collision: false,
+            future_collision_lints: vec![],
+            future_imports: vec![],
             must_use_fns: vec![],
             prim_mut_methods: HashSet::default(),
             primitive_binary_operators: Vec::new(),

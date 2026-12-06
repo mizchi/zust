@@ -480,25 +480,8 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
         _ => return,
     };
     for a in args {
-        direct_arg(prog, a, out);
+        extended_refs(prog, a, out);
     }
-}
-
-/// direct_ref of an argument, also of a block's tail: `gimme({ let v = 22; &(v,) })` passes what the tail borrows,
-/// which is not extended (it is not the `let`'s own value). (Not for the `let`'s value: `let s = { ..; &(v,) };`
-/// extends it to the `let`'s block, not the inner one it is made in)
-fn direct_arg(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
-    let mut e = a;
-    while let Expr::Paren(p) = e {
-        e = p;
-    }
-    if let Expr::Block(_, _, b) = e {
-        if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
-            direct_arg(prog, t, out);
-        }
-        return;
-    }
-    extended_refs(prog, a, out);
 }
 
 /// A value a call makes (not a place, not a constant rustc would promote): `f()`, `x.m()`, `vec![..]`
@@ -707,6 +690,11 @@ pub fn extended_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>) {
                 extended_refs(prog, &f.1, out);
             }
         }
+        Expr::Block(_, _, block) => {
+            if let Some(tail) = block_tail(block) {
+                extended_refs(prog, tail, out);
+            }
+        }
         _ => {}
     }
 }
@@ -724,8 +712,11 @@ pub fn direct_ref(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
         // A mutable reference to a block's value borrows a temporary even
         // when its tail is a unit struct. Empty arrays can be promoted.
         let block_temp = *mutable && matches!(strip(x), Expr::Block(_, _, block)
-            if block.stmts.last().is_some_and(|stmt| matches!(stmt, crate::parse::Stmt::Expr(tail, false)
-                if !matches!(strip(tail), Expr::Array(items) if items.is_empty()))));
+            if block_tail(block).is_some_and(|tail| match strip(tail) {
+                Expr::Array(items) => !items.is_empty(),
+                Expr::Repeat(value, count) => runtime_value(prog, value) || prog.eval_const(count, 0) != Ok(0),
+                _ => true,
+            }));
         if block_temp || made_temp(prog, x) {
             out.push(&**x as *const Expr as usize);
             out.push(strip(x) as *const Expr as usize);

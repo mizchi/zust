@@ -12,6 +12,10 @@ fn value(pinned: Pin<&mut Item<'_>>) -> u8 {
     pinned.1
 }
 
+fn identity<T>(value: T) -> T {
+    value
+}
+
 fn main() {
     let drops = Cell::new(0);
     {
@@ -29,4 +33,6 @@ fn main() {
         println!("{}", *x);
     }
     println!("{}", stringify!(core::pin::pin!(9)));
+    let empty = identity(&mut { [0u8; 0] });
+    assert_eq!(empty.len(), 0);
 }
