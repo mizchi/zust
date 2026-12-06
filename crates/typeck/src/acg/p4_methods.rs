@@ -1394,8 +1394,14 @@ impl Cx<'_> {
                 self.libc_call(f, &[dst, src, bytes]);
                 (None, Ty::Unit)
             }
-            // (`p.drop_in_place()`, as `ptr::drop_in_place(p)`: the drop glue of what p points to; a sized pointee)
-            "drop_in_place" if !matches!(elem, Ty::Slice(_) | Ty::Str) && !elem.is_fat() => {
+            // The receiver carries the metadata if the pointee itself is unsized.
+            "drop_in_place" if matches!(pt, Ty::Ptr(true, _)) => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                if !args.is_empty() {
+                    return err(span.at, format!("this method takes 0 arguments but {} arguments were supplied (E0061)", args.len()));
+                }
                 self.drop_in_place(p, elem);
                 (None, Ty::Unit)
             }
