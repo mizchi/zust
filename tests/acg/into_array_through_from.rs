@@ -20,15 +20,25 @@ struct Other;
 impl From<Other> for [u8; 1] {
     fn from(_: Other) -> Self { [9] }
 }
+impl Clone for Data<u8, One> {
+    fn clone(&self) -> Self { Self(self.0) }
+}
+impl Copy for Data<u8, One> {}
+impl std::ops::Deref for Data<u8, One> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
 trait State: Sized { type Count: Size; fn bytes(&self) -> Serialized<Self>; }
 type Serialized<T> = Data<u8, <T as State>::Count>;
 impl State for u8 {
     type Count = One;
     fn bytes(&self) -> Serialized<Self> { self.to_le_bytes().into() }
 }
+fn read(data: &Serialized<u8>) -> u8 { u8::from_le_bytes((*data).into()) }
 fn main() {
     let v = 7u8.bytes();
     let b: [u8; 1] = v.into();
+    assert_eq!(read(&v), 7);
     let other: [u8; 1] = Other.into();
     println!("{} {}", b[0], other[0]);
 }
