@@ -6722,6 +6722,33 @@ fn main() {}
 }
 
 #[test]
+fn debug_delegation_uses_the_receiver_where_bound() {
+    let source = r#"
+use std::fmt;
+
+struct Inner<T>(T);
+impl<T: fmt::Debug> fmt::Debug for Inner<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Inner").field(&self.0).finish()
+    }
+}
+
+struct Outer<T> { inner: Inner<T> }
+impl<T> fmt::Debug for Outer<T> where Inner<T>: fmt::Debug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        core::fmt::Debug::fmt(&self.inner, f)
+    }
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let unbounded = source.replace(" where Inner<T>: fmt::Debug", "");
+    let errors = Session::new(Options::default()).check(&unbounded);
+    assert!(errors.iter().any(|error| error.msg.contains("E0277") && error.msg.contains("Debug")), "{errors:?}");
+}
+
+#[test]
 fn boxed_futures_keep_borrows_from_async_captures() {
     let source = r#"
 use std::future::Future;
