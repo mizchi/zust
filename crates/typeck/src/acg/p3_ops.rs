@@ -2128,7 +2128,9 @@ impl Cx<'_> {
                     let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
                     return err(expr_start(e), format!("cannot borrow data in an `{n}` as mutable (E0596)"));
                 }
-                if self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+                let base = self.prog.base_of(sid);
+                if self.prog.deref_to_seq.contains(&base)
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
                     && self.prog.method(sid, "deref").is_some()
                     && self.prog.method(sid, "deref_mut").is_none()
                 {
