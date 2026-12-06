@@ -1410,9 +1410,8 @@ fn box_fn_value(src: &str) -> bool {
     })
 }
 
-/// Whether the source has a path `Box::from` in any spelling the parser takes: spaces around `::`, a turbofish
-/// (`Box::<[u8]>::from`). Comments are not told apart (a match there only selects a few names more)
-fn box_from_path(src: &str) -> bool {
+/// Whether the source has a type's `from` path, optionally with a turbofish or spaces around `::`.
+fn type_from_path(src: &str, owner: &str) -> bool {
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
@@ -1450,11 +1449,12 @@ fn box_from_path(src: &str) -> bool {
     };
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let colons = |i: usize| (b.get(i) == Some(&b':') && b.get(i + 1) == Some(&b':')).then_some(i + 2);
-    for (k, _) in src.match_indices("Box") {
-        if k > 0 && word(b[k - 1]) || b.get(k + 3).is_some_and(|&c| word(c)) {
+    for (k, _) in src.match_indices(owner) {
+        let end = k + owner.len();
+        if k > 0 && word(b[k - 1]) || b.get(end).is_some_and(|&c| word(c)) {
             continue;
         }
-        let Some(mut i) = colons(ws(k + 3)) else { continue };
+        let Some(mut i) = colons(ws(end)) else { continue };
         i = ws(i);
         if b.get(i) == Some(&b'<') {
             // (to its closing `>`, past comments (`<[u8 /* > */]>`); none: no turbofish, no path)
@@ -2344,7 +2344,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_boxstr_into_boxed_bytes");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && box_from_path(sc.src) {
+    if sc.has("Box") && type_from_path(sc.src, "Box") {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
@@ -3524,6 +3524,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut fmt_write = false;
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
+    // An alias to Option can call `Alias::from` even when `Option::from` does not appear verbatim.
+    let written_option_from = sc.has("Option") && sc.has("from") && (type_from_path(sc.src, "Option")
+        || user_items.iter().any(|item| {
+            let mut idents = item.idents.iter().map(|&(a, b)| &user_src[a as usize..b as usize]);
+            matches!(idents.find(|word| matches!(*word, "type" | "use" | "fn" | "struct" | "enum")), Some("type" | "use"))
+                && idents.any(|word| word == "Option")
+        }));
     // (the fmt traits of `{:b}` / `{:x}` / `{:e}` .. that the program names: the helper codegen calls for each)
     let mut fmt_radix = 0u8;
     let mut as_mut_gate = false;
@@ -3538,9 +3545,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
+        let option_from = need.contains("Option") && (need.contains("into") || need.contains("From") || written_option_from);
+        if option_from {
+            changed |= need.insert("__option_from");
+            changed |= need.insert("from");
+        }
         // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
         // (Waker's `impl<W: Wake> From<Arc<W>>`, whose `from` any other `from` wanted brings)
-        if !include_from && (need.contains("TryLockError") || need.contains("Poll") || need.contains("Waker") && need.contains("from")) {
+        if !include_from && (option_from || need.contains("TryLockError") || need.contains("Poll") || need.contains("Waker") && need.contains("from")) {
             include_from = true;
             op_impls.push("From");
             changed = true;
