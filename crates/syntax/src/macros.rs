@@ -47,12 +47,12 @@ struct Rule {
 
 type MacroRules = HashMap<String, std::rc::Rc<[Rule]>>;
 
-/// The public root aliases of a directly depended-on crate.
+/// Public aliases of an exported macro in a directly depended-on crate.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct DependencyMacroReexports {
     pub roots: Vec<String>,
     pub definitions: std::ops::Range<usize>,
-    pub aliases: Vec<(String, String)>,
+    pub aliases: Vec<(Vec<String>, String)>,
 }
 
 fn dependency_macro_key(start: usize, name: &str) -> String {
@@ -3033,7 +3033,8 @@ enum MacroSources<'a> {
     Standard(&'a [&'a str]),
 }
 
-type DependencyMacroRoutes<'a> = HashMap<&'a str, HashMap<&'a str, String>>;
+type MacroModuleExports<'a> = HashMap<&'a str, String>;
+type DependencyMacroRoutes<'a> = HashMap<&'a str, HashMap<String, MacroModuleExports<'a>>>;
 
 impl<'a> MacroAliases<'a> {
     fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
@@ -3200,7 +3201,7 @@ impl<'a> MacroAliases<'a> {
                 } else {
                     continue;
                 };
-                let dependency = if let [name] = path { Some(name.as_str()) } else { None };
+                let dependency = path.split_first();
                 let mut start = import.module;
                 let mut path = path;
                 if path.first().is_some_and(|p| p == "crate") {
@@ -3244,7 +3245,9 @@ impl<'a> MacroAliases<'a> {
                     } else if let Some(&target) = prior.get(&from).and_then(|module| module.get(name)) {
                         add(&import.alias, target);
                     }
-                } else if let Some(routes) = dependency.and_then(|name| dependencies?.get(name))
+                } else if let Some((root, modules)) = dependency
+                    && let Some(routes) = dependencies.and_then(|dependencies| dependencies.get(root.as_str()))
+                        .and_then(|routes| routes.get(&modules.join("::")))
                 {
                     if glob {
                         for (alias, target) in routes {
@@ -3312,9 +3315,9 @@ impl<'a> MacroAliases<'a> {
                 {
                     owner = import.target;
                     parts.next();
-                } else if parts.clone().count() == 1
-                    && (colons(start) || !macros.paths.contains_key(&(current, name)))
+                } else if (colons(start) || !macros.paths.contains_key(&(current, name)))
                     && let Some(target) = macros.dependencies.and_then(|dependencies| dependencies.get(name))
+                        .and_then(|routes| routes.get(&parts.clone().skip(1).collect::<Vec<_>>().join("::")))
                         .and_then(|routes| routes.get(token(call)))
                 {
                     return Some(target.as_str());
@@ -3381,7 +3384,7 @@ impl<'a> MacroAliases<'a> {
 
 /// Public aliases of this crate's exported macro_rules definitions, including
 /// declarations and use items produced by expanding include! or another macro.
-pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &str) -> Vec<(String, String)> {
+pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &str) -> Vec<(Vec<String>, String)> {
     if definitions.is_empty() || !source.contains("use") {
         return Vec::new();
     }
@@ -3398,11 +3401,33 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
     let scope = MacroAliases::new(source, &tokens, &close, Some(crate_module), MacroSources::Exported {
         names: &names, dependencies: None, public_only: true,
     });
-    let Some(root) = scope.module_macros.as_deref().and_then(|modules| modules.exports.get(&scope.root)) else {
+    let Some(modules) = scope.module_macros.as_deref() else {
         return Vec::new();
     };
-    let mut aliases: Vec<_> = root.iter().filter(|(alias, target)| alias.as_str() != **target)
-        .map(|(alias, target)| (alias.clone(), target.to_string())).collect();
+    let mut visible = HashMap::default();
+    visible.insert(scope.root, Vec::<String>::new());
+    let mut paths: Vec<_> = modules.paths.iter().collect();
+    paths.sort_by_key(|(_, start)| **start);
+    for (&(parent, name), &start) in paths {
+        if let Some(&(_, begin, end)) = start.checked_sub(4).and_then(|index| tokens.get(index))
+            && &source[begin..end] == "pub"
+            && let Some(path) = visible.get(&parent)
+        {
+            let mut path = path.clone();
+            path.push(name.to_string());
+            visible.insert(start, path);
+        }
+    }
+    let mut aliases = Vec::new();
+    for (&module, exports) in &modules.exports {
+        let Some(path) = visible.get(&module) else { continue };
+        for (alias, target) in exports {
+            if path.is_empty() && alias == target { continue; }
+            let mut path = path.clone();
+            path.push(alias.clone());
+            aliases.push((path, target.to_string()));
+        }
+    }
     aliases.sort();
     aliases
 }
@@ -3561,8 +3586,10 @@ fn expand_joined(
     let mut dependency_routes = DependencyMacroRoutes::default();
     for dependency in macro_reexports {
         for root in &dependency.roots {
-            let routes = dependency_routes.entry(root.as_str()).or_default();
-            for (alias, target) in &dependency.aliases {
+            let modules = dependency_routes.entry(root.as_str()).or_default();
+            for (path, target) in &dependency.aliases {
+                let Some((alias, modules_path)) = path.split_last() else { continue };
+                let routes = modules.entry(modules_path.join("::")).or_default();
                 routes.insert(alias.as_str(), dependency_macro_key(dependency.definitions.start, target));
             }
         }
