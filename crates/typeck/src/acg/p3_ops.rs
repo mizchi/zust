@@ -743,7 +743,7 @@ impl Cx<'_> {
         // addresses of the pairs that hold them)
         if lt.is_fat() && matches!(lt, Ty::Ptr(..)) && lt == rt && is_cmp(op) {
             // (pointers cannot be compared in a `const fn`, as below for thin ones)
-            if self.user_code && self.prog.names.get(self.root as usize).is_some_and(|n| self.prog.const_fns.contains_key(n)) {
+            if self.user_code && self.const_fn {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }
@@ -976,7 +976,7 @@ impl Cx<'_> {
                 }
             }
             // (pointers cannot be compared in a `const fn`: their addresses are not known during const eval)
-            if matches!(lt, Ty::Ptr(..) | Ty::Fn(_)) && self.user_code && self.prog.names.get(self.root as usize).is_some_and(|n| self.prog.const_fns.contains_key(n)) {
+            if matches!(lt, Ty::Ptr(..) | Ty::Fn(_)) && self.user_code && self.const_fn {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }

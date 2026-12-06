@@ -4047,8 +4047,9 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     };
     if !ow.is_trait && ow.impl_trait.is_none() {
         let simple_owner = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_));
+        let scalar_receiver = !sig.is_unsafe && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
         let specialized = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::App(..))
-            && !sig.has_self && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)
+            && (!sig.has_self || scalar_receiver) && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int() || ty == Ty::Bool)
             && !item.init_text.contains("Self");
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);

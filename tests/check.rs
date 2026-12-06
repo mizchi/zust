@@ -483,6 +483,52 @@ fn trait_object_alias_needs_indirection_in_a_return_type() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn array_lengths_check_const_constructor_literals_before_wrapping() {
+    let source = r#"
+struct Word<T>(T);
+impl<T> Word<T> { const fn new(value: T) -> Self { Self(value) } }
+impl Word<u8> { const fn size(&self) -> usize { self.0 as usize } }
+struct Buffer([u8; Word::new(256).size()]);
+fn main() { let _ = Buffer([]); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    let rejected = session.check(source);
+    assert!(rejected.iter().any(|d| d.msg.contains("literal out of range for `u8`")), "{rejected:?}");
+    let allowed = session.check(&format!("#![allow(overflowing_literals)]\n{source}"));
+    assert!(allowed.is_empty(), "{allowed:?}");
+    let rejected = session.check(source);
+    assert!(rejected.iter().any(|d| d.msg.contains("literal out of range for `u8`")), "{rejected:?}");
+    let unsafe_method = source.replace("const fn size", "const unsafe fn size").replace("256", "0");
+    assert!(!session.check(&unsafe_method).is_empty());
+}
+
+#[test]
+fn specialized_const_methods_cannot_compare_pointers() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let errors = session.check(r#"
+struct Pair<T>(*const T, *const [T]);
+impl Pair<u8> {
+    const fn same_thin(&self) -> bool { self.0 == self.0 }
+    const fn same_fat(&self) -> bool { self.1 == self.1 }
+    fn runtime(&self) -> bool { self.0 == self.0 }
+}
+fn main() {}
+"#);
+    let lines: Vec<_> = errors.iter().filter(|d| d.msg.contains("pointers cannot be reliably compared")).map(|d| d.line).collect();
+    assert_eq!(lines, [4, 5], "{errors:?}");
+
+    let closure = session.check(r#"
+struct Pair<T>(*const T);
+impl Pair<u8> {
+    const fn comparison() -> fn(*const u8, *const u8) -> bool { |a, b| a == b }
+}
+fn main() {}
+"#);
+    assert!(closure.is_empty(), "{closure:?}");
+}
+
 /// A kept program is built again when an impl moves to the line of another: the build reports an unbounded blanket
 /// impl and another impl of its trait (E0119) unless they are on one line (a macro's expansion; a later check finds
 /// that one)
