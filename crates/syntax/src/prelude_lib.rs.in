@@ -22295,6 +22295,13 @@ fn __exr_str_split_at<G>(s: &str, mid: usize) -> (&str, &str) {
     (__exr_sub::<()>(s.as_ptr(), mid), __exr_sub::<()>(unsafe { s.as_ptr().add(mid) }, s.len() - mid))
 }
 
+fn __exr_str_split_at_checked<G>(s: &str, mid: usize) -> Option<(&str, &str)> {
+    if !__exr_str_is_char_boundary::<()>(s, mid) {
+        return None;
+    }
+    Some((__exr_sub::<()>(s.as_ptr(), mid), __exr_sub::<()>(unsafe { s.as_ptr().add(mid) }, s.len() - mid)))
+}
+
 /// `s.get(a..b)`: the part of the string in the range's bounds (the lowering gives them, an inclusive end plus one),
 /// None where it is out of the string or not at char boundaries
 fn __exr_str_get<G>(s: &str, a: usize, b: usize) -> Option<&str> {
@@ -23399,6 +23406,10 @@ fn __exr_char_len_utf8<G>(c: char) -> usize {
     } else {
         4
     }
+}
+
+fn __exr_char_len_utf16<G>(c: char) -> usize {
+    if (c as u32) < 0x10000 { 1 } else { 2 }
 }
 
 // 大文字 / 小文字の 1 文字 (ASCII・Latin-1・ギリシャ文字・キリル文字)
