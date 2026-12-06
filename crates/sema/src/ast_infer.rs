@@ -5115,18 +5115,18 @@ impl Inf<'_> {
                 let e = self.known(Ty::Struct(eb));
                 self.adt(rb, vec![t, e])
             }
-            "get" | "get_mut" if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) => {
-                let sl = self.with(Shape::Slc(el));
-                let rr = self.with(Shape::Ref(n == "get_mut", sl));
-                self.option_of(rr)
-            }
-            "get" | "get_mut" | "first" | "last" | "first_mut" | "last_mut" => {
-                for a in avs {
-                    let k = self.known(Ty::Usize);
-                    self.unify(a, k);
-                }
-                let rr = self.with(Shape::Ref(n.ends_with("_mut"), el));
-                self.option_of(rr)
+            "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "first" | "last" | "first_mut" | "last_mut" => {
+                let target = if matches!(args.first(), Some(Expr::Range(..))) || avs.first().is_some_and(|&a| self.is_range_value(a)) {
+                    self.with(Shape::Slc(el))
+                } else {
+                    for a in avs {
+                        let k = self.known(Ty::Usize);
+                        self.unify(a, k);
+                    }
+                    el
+                };
+                let reference = self.with(Shape::Ref(n.ends_with("_mut"), target));
+                if matches!(n, "get_unchecked" | "get_unchecked_mut") { reference } else { self.option_of(reference) }
             }
             "swap" | "truncate" | "rotate_left" | "rotate_right" => {
                 for a in avs {
