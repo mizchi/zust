@@ -2037,6 +2037,12 @@ impl Session {
         let mut deferred_unused: Option<String> = None;
         for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
             if let Some(e) = &sm.adt_err {
+                if let Some(name) = e.strip_prefix("parameter `").and_then(|s| s.strip_suffix("` is never used"))
+                    && sm.adt_generics.iter().any(|parameter| parameter == name)
+                    && adt_projects_self(sm, &sums)
+                {
+                    continue;
+                }
                 if e.starts_with("parameter `") && e.ends_with("is never used") && adt_hr_shorthand(sm, src.get(it.start..it.end).unwrap_or("")) {
                     deferred_unused.get_or_insert_with(|| format!("{}:1: {e}", it.line));
                     continue;
@@ -21062,6 +21068,37 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
 /// A struct's or an enum's field is an associated type of one of its parameters by its name alone (`I::A`) whose
 /// bound names a lifetime a `for<..>` of the item declares (`I: for<'x> Foo<&'x isize>`): text, the item's. As
 /// hr_assoc_error reads it, before the program's traits are known
+/// An associated type can constrain an ADT's parameters through its own `Self` type,
+/// including through aliases such as `Block<Self>`.
+fn adt_projects_self(sm: &Summary, definitions: &[Summary]) -> bool {
+    use crate::types::TySyn;
+    fn any_type(ty: &TySyn, test: &dyn Fn(&TySyn) -> bool) -> bool {
+        test(ty) || match ty {
+            TySyn::Ref(_, t) | TySyn::Ptr(_, t) | TySyn::Array(t, _) | TySyn::Slice(t) | TySyn::Assoc(t, _) => any_type(t, test),
+            TySyn::App(_, arguments) | TySyn::Tuple(arguments) | TySyn::FnPtr(arguments) => arguments.iter().any(|t| any_type(t, test)),
+            _ => false,
+        }
+    }
+    let projects = |adt: &str, ty: &TySyn| {
+        let is_self = |ty: &TySyn| matches!(ty, TySyn::App(name, _) if name == adt);
+        any_type(ty, &|ty| match ty {
+            TySyn::Assoc(owner, _) => any_type(owner, &is_self),
+            TySyn::App(name, arguments) if name != adt && arguments.iter().any(|arg| any_type(arg, &is_self)) => {
+                definitions.iter().flat_map(|item| &item.aliases).any(|(alias, parameters, definition)| {
+                    alias == name && arguments.iter().zip(parameters).any(|(arg, parameter)| {
+                        any_type(arg, &is_self) && any_type(definition, &|ty| {
+                            matches!(ty, TySyn::Assoc(owner, _) if any_type(owner, &|ty| matches!(ty, TySyn::Named(name) if name == parameter)))
+                        })
+                    })
+                })
+            }
+            _ => false,
+        })
+    };
+    sm.structs.iter().any(|(name, fields)| fields.iter().any(|(_, ty)| projects(name, ty)))
+        || sm.enums.iter().any(|(name, variants)| variants.iter().flat_map(|variant| &variant.fields).any(|(_, ty)| projects(name, ty)))
+}
+
 fn adt_hr_shorthand(sm: &Summary, text: &str) -> bool {
     adt_shorthand_param(sm) && text.contains("for") && adt_generic_bounds(text).is_some_and(|g| g.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('\''))))
 }
