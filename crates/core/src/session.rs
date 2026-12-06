@@ -2805,7 +2805,7 @@ impl Session {
         // comment, which the blanked copy keeps the positions of)
         // (the copy only for a source that names one: this runs on every check)
         let lints = ["deprecated_safe_2024", "rust_2024_compatibility", "rust_2024_prelude_collisions"];
-        let named = lints.iter().any(|l| lint_src.contains(l));
+        let named = lint_src.contains("2024") && lints.iter().any(|l| lint_src.contains(l));
         let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
         let denies = |lint: &str| {
             code.match_indices(lint).any(|(i, _)| {
