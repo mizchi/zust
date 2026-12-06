@@ -1396,6 +1396,20 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
     parse_expression(src, Pos::default(), true, true, None).is_ok()
 }
 
+/// The first comma following a closure expression in a list of struct fields.
+pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
+    let toks = tokenize_source(src, true).ok()?;
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+    if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
+        return None;
+    }
+    match p.toks.get(p.i) {
+        Some(tok) if tok.text == "," => Some(tok.lo as usize),
+        None => Some(src.len()),
+        _ => None,
+    }
+}
+
 /// The iterator expression in a `for` header forbids unparenthesized struct literals.
 pub(crate) fn valid_for_iterator(src: &str) -> bool {
     parse_expression(src, Pos::default(), false, false, None).is_ok()
