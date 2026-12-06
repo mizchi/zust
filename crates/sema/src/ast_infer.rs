@@ -3251,17 +3251,20 @@ impl Inf<'_> {
                 },
                 None => {
                     let mut fv = if adapters.is_empty() { bv } else { self.expr(it) };
+                    // (`iter` / `iter_mut` take the collection itself as their receiver, not the reference to it)
+                    let owner = fv;
                     if adapters.is_empty() && let Some(mutable) = by_ref {
                         fv = self.with(Shape::Ref(mutable, fv));
                     }
                     let user_into = match self.resolve(fv) {
                         Some(t @ Ty::Ref(mutable, Ty::Struct(sid))) => self.prog.trait_fn_for("IntoIterator", "into_iter", t)
-                            .or_else(|| by_ref.and_then(|_| self.prog.method(*sid, if mutable { "iter_mut" } else { "iter" }))),
-                        Some(Ty::Struct(sid)) if self.prog.method(sid, "next").is_none() => self.prog.method(sid, "into_iter"),
+                            .map(|id| (id, fv))
+                            .or_else(|| by_ref.and_then(|_| self.prog.method(*sid, if mutable { "iter_mut" } else { "iter" })).map(|id| (id, owner))),
+                        Some(Ty::Struct(sid)) if self.prog.method(sid, "next").is_none() => self.prog.method(sid, "into_iter").map(|id| (id, fv)),
                         _ => None,
                     };
-                    if let Some(id) = user_into {
-                        fv = self.apply_recv(Some(id), vec![], fv);
+                    if let Some((id, recv)) = user_into {
+                        fv = self.apply_recv(Some(id), vec![], recv);
                     }
                     let itv = match self.assoc_var(fv, "Item") {
                         Some(v) => v,
