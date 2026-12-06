@@ -411,7 +411,7 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
 
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, ret, root, gen_params, ordered);
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, None), root, gen_params, ordered);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -426,8 +426,25 @@ pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
 
 /// Infer the types within a constant initializer, with its own local bindings and expected type.
 pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
-    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], want, None, &[], false);
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false);
     (inferred, margs, texts)
+}
+
+/// Infer an opaque return while using its declared associated type equalities.
+pub fn infer_opaque_return(
+    prog: &Program,
+    decl: &crate::parse::FnSig,
+    body: &Block,
+    sig: &FnSig,
+    env: &TyEnv,
+    expected: Option<Ty>,
+    root: u32,
+) -> Option<Ty> {
+    infer_block(
+        prog, decl.recv.is_some(), &decl.params, body,
+        (&sig.params, &sig.generics), env, &[], (expected, decl.ret.as_ref()),
+        Some((root, 0)), &[], false,
+    ).0.1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,7 +456,7 @@ fn infer_block(
     (param_types, generics): (&[Ty], &[(String, Vec<String>)]),
     env: &TyEnv,
     extra: &[(String, Ty)],
-    ret: Option<Ty>,
+    (ret, opaque): (Option<Ty>, Option<&PTy>),
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
     ordered_arguments: bool,
@@ -580,6 +597,9 @@ fn infer_block(
     let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
+    if let Some(written) = opaque {
+        s.constrain_opaque_return(ret, written);
+    }
     s.finish_box_try_into();
     s.finish_unsize();
     s.finish_late_bounds();
@@ -927,6 +947,101 @@ impl Inf<'_> {
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
         self.int_lit_by_preds(id, &pv);
         self.known_g(ret, &mut pv)
+    }
+
+    fn constrain_opaque_return(&mut self, var: u32, written: &PTy) {
+        use crate::parse::Bound;
+        let root = self.find(var);
+        match written {
+            PTy::Impl(bounds) => {
+                for bound in bounds {
+                    let Bound::Trait(false, trait_path) = bound else { continue };
+                    let Some(seg) = trait_path.segs.last() else { continue };
+                    let names = seg.args.iter().filter_map(|arg| match arg {
+                        GArg::Bind(name, ty) => Some((name, ty)),
+                        _ => None,
+                    });
+                    let mut trait_args = Vec::new();
+                    for arg in &seg.args {
+                        match arg {
+                            GArg::Bind(..) | GArg::Lifetime(_) => {}
+                            GArg::Const(value) => {
+                                let Some(value) = self.prog.eval_const(value, 0).ok().and_then(|v| u32::try_from(v).ok()) else { break };
+                                trait_args.push(Ty::Array(intern(Ty::Unit), value));
+                            }
+                            GArg::Ty(ty) => {
+                                let arg = self.ty_var(ty);
+                                let Some(ty) = self.resolve(arg).filter(|_| self.known_in_full(arg, 0)) else { break };
+                                trait_args.push(ty);
+                            }
+                        }
+                    }
+                    let count = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_))).count();
+                    if trait_args.len() != count {
+                        continue;
+                    }
+                    for (name, ty) in names {
+                        if let Some(assoc) = self.opaque_assoc_var(var, &seg.name, &trait_args, name) {
+                            let expected = self.ty_var(ty);
+                            self.unify(assoc, expected);
+                        }
+                    }
+                }
+            }
+            PTy::Path(None, path) => {
+                let Some(seg) = path.segs.last() else { return };
+                let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
+                if self.prog.struct_index.get(&seg.name) != Some(&base) {
+                    return;
+                }
+                let args = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_)));
+                let vars = self.adt_vars_of(start, len);
+                for (arg, var) in args.zip(vars) {
+                    if let GArg::Ty(ty) = arg {
+                        self.constrain_opaque_return(var, ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keep unresolved receiver arguments rigid while matching the impl, then
+    /// reconnect the selected associated type to their inference variables.
+    fn opaque_assoc_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
+        let root = self.find(var);
+        let mut params = Vec::new();
+        let receiver = match self.shape[root as usize]? {
+            Shape::Adt(base, start, len) => {
+                // Keep the temporary parameters distinct from parameters in the impl
+                // patterns. An identical symbolic type would bypass pattern binding.
+                let impl_params = self.prog.assocs.iter()
+                    .filter(|a| a.trait_name == tr && a.name == name)
+                    .map(|a| a.ngen)
+                    .max()
+                    .unwrap_or_default();
+                params.resize(impl_params, None);
+                let mut args = Vec::new();
+                for arg in self.adt_vars_of(start, len) {
+                    if self.known_in_full(arg, 0) {
+                        args.push(self.resolve(arg)?);
+                    } else {
+                        let arg = self.find(arg);
+                        let id = params.iter().position(|slot| *slot == Some(arg)).unwrap_or_else(|| {
+                            params.push(Some(arg));
+                            params.len() - 1
+                        });
+                        let id = u8::try_from(id).ok().filter(|&i| i < crate::program::HOLE)?;
+                        args.push(Ty::Param(id));
+                    }
+                }
+                Ty::Struct(self.prog.instantiate(base, args).ok()?)
+            }
+            _ if self.known_in_full(var, 0) => self.resolve(var)?,
+            _ => return None,
+        };
+        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
+        Some(self.known_g(assoc, &mut params))
     }
 
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
