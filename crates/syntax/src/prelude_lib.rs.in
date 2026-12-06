@@ -1815,6 +1815,15 @@ fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     unsafe { Some((&*s.as_ptr(), core::slice::from_raw_parts(s.as_ptr().add(1), s.len() - 1))) }
 }
 
+fn __exr_slice_split_first_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let first = s.as_mut_ptr();
+    unsafe { Some((&mut *first, core::slice::from_raw_parts_mut(first.add(1), len - 1))) }
+}
+
 fn __exr_slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     let n = s.len();
     if n == 0 {
@@ -1973,6 +1982,32 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let chunks = len / N;
+    let split = chunks * N;
+    let ptr = s.as_ptr();
+    unsafe {
+        (core::slice::from_raw_parts(ptr as *const [T; N], chunks), core::slice::from_raw_parts(ptr.add(split), len - split))
+    }
+}
+
+fn __exr_slice_as_chunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [[T; N]], &mut [T]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let chunks = len / N;
+    let split = chunks * N;
+    let ptr = s.as_mut_ptr();
+    unsafe {
+        (core::slice::from_raw_parts_mut(ptr as *mut [T; N], chunks), core::slice::from_raw_parts_mut(ptr.add(split), len - split))
+    }
 }
 
 pub struct ChunksMut<T> {
