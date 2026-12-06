@@ -1274,6 +1274,14 @@ impl Cx<'_> {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
         }
+        // A derived comparison can apply at the receiver's own type, before autoderef.
+        if let [arg] = margs.as_slice()
+            && gargs.is_empty()
+            && matches!(method.as_str(), "eq" | "ne" | "partial_cmp" | "cmp")
+            && let Some(result) = self.derived_unsized_newtype_cmp(recv, method, arg, expected, msp)?
+        {
+            return Ok(result);
+        }
         if let Some(r) = self.rhs_cmp_method(e)? {
             return Ok(r);
         }
@@ -2515,12 +2523,6 @@ impl Cx<'_> {
                 _ => mcall(r, "push_str", vec![mcall(paren(a.clone()), "as_str", vec![])]),
             };
             return self.expr(&e, expected);
-        }
-        if let [arg] = margs.as_slice()
-            && matches!(method, "eq" | "ne" | "partial_cmp" | "cmp")
-            && let Some(result) = self.derived_unsized_newtype_cmp(recv, method, arg, expected, msp)?
-        {
-            return Ok(result);
         }
         // (`a.eq(&b)` / `a.lt(&b)` .. of a type whose PartialEq / PartialOrd is derived: the comparison `a == b`, which the
         // derive gives; not when the type has a method of the name)
@@ -4751,12 +4753,10 @@ impl Cx<'_> {
         self.body(&body, sig)
     }
 
-    /// `a.eq(&b)` (and ne / lt / le / gt / ge) with a's type a struct or enum whose PartialEq (PartialOrd for the
-    /// orderings) is derived and which has no method of the name: `a == b` (b the argument through its `&`)
-    #[cold]
-    #[inline(never)]
     /// A comparison derived for a newtype over a slice or str uses the
     /// field's fat reference, including its metadata.
+    #[cold]
+    #[inline(never)]
     fn derived_unsized_newtype_cmp(
         &mut self,
         recv: &Expr,
@@ -4813,6 +4813,9 @@ impl Cx<'_> {
         self.expr(comparison, expected).map(Some)
     }
 
+    /// A comparison on a struct or enum with derived PartialEq or PartialOrd, through the argument's reference.
+    #[cold]
+    #[inline(never)]
     fn derived_cmp_method(&mut self, recv: &Expr, method: &str, arg: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
         let Some(rt) = self.peek(recv) else { return Ok(None) };
         let referent = self.strip_refs(rt);

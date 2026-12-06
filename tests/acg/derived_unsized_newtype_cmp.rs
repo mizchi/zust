@@ -11,6 +11,14 @@ mod bytes {
         }
     }
 
+    impl std::ops::Deref for Bytes {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
     impl PartialEq<str> for Bytes {
         fn eq(&self, other: &str) -> bool {
             self.eq(Self::of(other.as_bytes()))
@@ -22,6 +30,12 @@ mod bytes {
             self.partial_cmp(Self::of(other.as_bytes()))
         }
     }
+
+    impl PartialEq<Bytes> for str {
+        fn eq(&self, other: &Bytes) -> bool {
+            Bytes::of(self.as_bytes()).eq(other)
+        }
+    }
 }
 
 fn main() {
@@ -30,4 +44,5 @@ fn main() {
     let equal = bytes::Bytes::of(b"abc");
     println!("{} {:?}", v.eq("abc"), v.partial_cmp("abd"));
     println!("{} {} {:?}", v.eq(equal), v.ne(longer), longer.cmp(v));
+    println!("{} {}", PartialEq::<bytes::Bytes>::eq("abc", v), v.len());
 }
