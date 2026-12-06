@@ -957,6 +957,19 @@ mod tests {
     }
 
     #[test]
+    fn module_enum_glob_recognizes_only_unshadowed_matches() {
+        let src = "enum Other { Head } mod m { use self::E::*; enum E { Head } fn f(value: E) -> bool { matches!(value, r#Head) } }";
+        let out = qualify_glob_variants(src, &mut vec![]).unwrap();
+        assert!(out.contains("matches!(value, self::E::r#Head)"), "{out}");
+
+        let raw_macro = "macro_rules! r#matches { (Head) => { true }; } enum Other { Head } mod m { use self::E::*; enum E { Head } fn f() -> bool { matches!(Head) } }";
+        assert!(qualify_glob_variants(raw_macro, &mut vec![]).is_none());
+
+        let qualified = "enum Other { Head } mod m { mod std { pub(crate) use crate::my_macro as matches; } use self::E::*; enum E { Head } fn f() -> bool { std::matches!(Head) } }";
+        assert!(qualify_glob_variants(qualified, &mut vec![]).is_none());
+    }
+
+    #[test]
     fn module_enum_glob_preserves_other_globs_and_shorthand_bindings() {
         for wildcard in ["use crate::other::B::*;", "use crate::other::{B::*};", "use {crate::other::B::*};"] {
             let src = format!("mod other {{ pub enum B {{ X }} }} mod m {{ use self::E::*; {wildcard} enum E {{ X }} fn f() -> E {{ X }} }}");
@@ -2384,6 +2397,18 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
     let colons = |k: usize| k + 1 < toks.len() && is_sym(k, b':') && is_sym(k + 1, b':') && toks[k].2 == toks[k + 1].1;
+    let ident_start = |k: usize| {
+        if k >= 2 && is_id(k - 2, b"r") && is_sym(k - 1, b'#')
+            && toks[k - 2].2 == toks[k - 1].1 && toks[k - 1].2 == toks[k].1
+        {
+            k - 2
+        } else {
+            k
+        }
+    };
+    let after_raw_prefix = |k: usize| {
+        if k + 2 < toks.len() && ident_start(k + 2) == k { k + 2 } else { k }
+    };
     // (each bracket's match, and the innermost `{` around each token)
     let mut close = vec![usize::MAX; toks.len()];
     let mut brace_of = vec![usize::MAX; toks.len()];
@@ -2542,14 +2567,21 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
     let mut kept: Vec<(usize, usize, Option<&[u8]>)> = vec![];
     let mut macro_tokens = Vec::new();
     let mut item_macro_scopes = Vec::new();
+    let local_matches = explicit.iter().any(|&(_, name)| name == b"matches")
+        || (0..toks.len().saturating_sub(2)).any(|k| is_id(k, b"macro_rules") && is_sym(k + 1, b'!') && is_id(after_raw_prefix(k + 2), b"matches"));
     // (a module's body: only one inside the glob's block, not the module the glob itself is in)
     let mut inner_mods: Vec<(usize, usize)> = vec![];
     for k in 0..toks.len().saturating_sub(2) {
         if toks[k].0 == 0 && is_sym(k + 1, b'!') {
             let definition = is_id(k, b"macro_rules");
-            let open = if definition { k + 3 } else { k + 2 };
+            let open = if definition { after_raw_prefix(k + 2) + 1 } else { k + 2 };
             if open < toks.len() && matches!(s[toks[open].1], b'(' | b'[' | b'{') && close[open] != usize::MAX {
-                macro_tokens.push((open, close[open]));
+                let start = ident_start(k);
+                let qualified = start >= 2 && colons(start - 2);
+                // An unshadowed `matches!` takes a Rust expression and pattern that see the glob.
+                if !is_id(k, b"matches") || qualified || local_matches {
+                    macro_tokens.push((open, close[open]));
+                }
                 let scope = brace_of[k];
                 if !definition && scope != usize::MAX && scope >= 2 && is_id(scope - 2, b"mod") {
                     item_macro_scopes.push(scope);
@@ -2631,17 +2663,18 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
-            let after_path = k >= 2 && colons(k - 2);
-            let def = k >= 1 && [&b"enum"[..], b"struct", b"fn", b"const", b"static", b"type", b"trait", b"mod", b"union"].iter().any(|w| is_id(k - 1, w));
+            let start = ident_start(k);
+            let after_path = start >= 2 && colons(start - 2);
+            let def = start >= 1 && [&b"enum"[..], b"struct", b"fn", b"const", b"static", b"type", b"trait", b"mod", b"union"].iter().any(|w| is_id(start - 1, w));
             let next_colon = k + 1 < toks.len() && (is_sym(k + 1, b':') || is_sym(k + 1, b'!'));
-            if after_path || def || next_colon || (k >= 1 && is_sym(k - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
+            if after_path || def || next_colon || (start >= 1 && is_sym(start - 1, b'.')) || enum_bodies.iter().any(|&(a, b)| a < k && k < b) {
                 continue;
             }
             if decl.is_some() {
-                let type_position = matches!(tok(k - 1), b"dyn" | b"impl" | b"as" | b":" | b"<" | b"&" | b"+")
-                    || (k >= 2 && is_sym(k - 2, b'-') && is_sym(k - 1, b'>'))
+                let type_position = matches!(tok(start - 1), b"dyn" | b"impl" | b"as" | b":" | b"<" | b"&" | b"+")
+                    || (start >= 2 && is_sym(start - 2, b'-') && is_sym(start - 1, b'>'))
                     || (k + 1 < toks.len() && is_sym(k + 1, b'<'));
-                if type_position || (toks[k].1 > 0 && s[toks[k].1 - 1] == b'\'')
+                if type_position || (toks[start].1 > 0 && s[toks[start].1 - 1] == b'\'')
                     || macro_tokens.iter().any(|&(a, b)| a < k && k < b)
                     || unknown_glob_scopes.iter().any(|&a| o <= a && a < k && k < close[a])
                     || shorthand_names.contains(&tok(k))
@@ -2670,15 +2703,14 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
     if path_of.is_empty() {
         return None;
     }
-    let mut at: Vec<(usize, &[u8])> = path_of.into_iter().collect();
+    let mut at: Vec<(usize, &[u8])> = path_of.into_iter().map(|(token, path)| (toks[ident_start(token)].1, path)).collect();
     at.sort_by_key(|x| x.0);
     if let Some(spans) = spans {
-        spans.rewrite(at.iter().map(|&(token, path)| (toks[token].1, toks[token].1, path.len())));
+        spans.rewrite(at.iter().map(|&(start, path)| (start, start, path.len())));
     }
     let mut out = Vec::with_capacity(s.len() + at.len() * 16);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
-    for (k, path) in at {
-        let p = toks[k].1;
+    for (p, path) in at {
         out.extend_from_slice(&s[last..p]);
         while scanned < out.len() {
             if out[scanned] == b'\n' {
