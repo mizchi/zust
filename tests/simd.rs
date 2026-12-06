@@ -106,6 +106,7 @@ fn simd_errors() {
         ("let v = _mm_set1_ps(1.0); let x = [0i32; 4]; unsafe { _mm_storeu_ps(x.as_mut_ptr(), v) };", "takes `*mut f32`"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4294967297>(a);", "too large"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4>(a);", "out of range"),
+        ("let a = _mm_set1_epi32(1); let _ = _mm_insert_epi32::<4>(a, 5);", "out of range"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_extractf128_ps::<0>(a);", "_mm_extractf128_ps"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<BIG>(a); } const BIG: usize = 4294967297; fn f() {", "too large"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_dp_ps::<256>(a, a);", "out of range"),

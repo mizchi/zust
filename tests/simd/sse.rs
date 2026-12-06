@@ -71,6 +71,8 @@ fn run() {
     let x16 = _mm_setr_epi16(1, -2, 32767, -32768, 1000, -1000, 255, -256);
     let y16 = _mm_set_epi16(3, 2, 1, -1, 1000, 30000, -255, 256);
     h("set_epi32", _mm_set_epi32(1, 2, 3, 4));
+    h("insert_epi32 low", _mm_insert_epi32::<0>(x, -123));
+    h("insert_epi32 high", _mm_insert_epi32(x, 987, 3));
     h("set_epi64x", _mm_set_epi64x(-1, 2));
     h("set1_epi64x", _mm_set1_epi64x(0x1234_5678_9abc_def0));
     h("set1_epi16", _mm_set1_epi16(-3));

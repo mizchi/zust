@@ -269,6 +269,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "blendv" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub" => vs(3),
         "movemask" | "testz" => to(if x.op == "testz" { 2 } else { 1 }, Ty::I32),
         "extract" => to(1, if x.suffix == "epi64" { Ty::I64 } else { Ty::I32 }),
+        "insert" if x.bits == 128 && x.suffix == "epi32" => Some((vec![V(128), S(Ty::I32)], Ty::V128)),
         "cvtss" if x.suffix == "f32" => to(1, Ty::F32),
         "cvtsd" if x.suffix == "f64" => to(1, Ty::F64),
         "cvtsi32" if x.bits == 128 && x.suffix == "si128" => Some((vec![S(Ty::I32)], Ty::Vec(128))),
