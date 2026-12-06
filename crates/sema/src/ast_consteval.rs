@@ -445,11 +445,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     }
                     if (array || associated && matches!(ty, Ty::Struct(_))) && args.len() == ps.len() {
                         let Expr::Block(None, unsafe_, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
-                        if !args.is_empty() {
-                            use crate::parse::{Pat, Stmt};
-                            let mut stmts: Vec<Stmt> = ps.iter().zip(args).map(|(name, value)| {
-                                Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
-                            }).collect();
+                        use crate::parse::{Pat, Stmt};
+                        let mut stmts = instance_const_locals(prog, name, ty, p.pos);
+                        stmts.extend(ps.iter().zip(args).map(|(name, value)| {
+                            Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
+                        }));
+                        if !stmts.is_empty() {
                             stmts.extend(b.stmts);
                             b.stmts = stmts;
                         }
@@ -847,18 +848,54 @@ fn static_const_args(prog: &Program, name: &str, args: &[Expr], depth: u32) -> R
     }).collect()
 }
 
+/// Bind the const parameters of the implementation that constructs the expected struct instance.
+fn instance_const_locals(prog: &Program, function: &str, result: Ty, at: crate::parse::Pos) -> Vec<crate::parse::Stmt> {
+    use crate::parse::{Pat, Stmt};
+    let Some(&function) = prog.index.get(function) else { return Vec::new() };
+    let sig = &prog.sigs[prog.fn_for_self_ty(function, result) as usize];
+    let Some(owner) = sig.self_ty.filter(|_| !sig.generics.is_empty()) else { return Vec::new() };
+    let mut arguments = vec![None; sig.generics.len()];
+    if !prog.match_ty_exact(owner, result, &mut arguments) {
+        return Vec::new();
+    }
+    sig.generics.iter().zip(arguments).filter_map(|((name, bounds), argument)| {
+        if bounds.as_slice() != [crate::types::CONST_GENERIC] { return None; }
+        let value = match argument? {
+            Ty::Array(Ty::Unit, n) if n < crate::types::CONST_LEN_BASE => u64::from(n),
+            Ty::ConstArg(n) => n,
+            _ => return None,
+        };
+        Some(Stmt::Let(Pat::Ident(false, false, name.clone(), None), None,
+            Some(Expr::Lit(format!("{value}usize"), at)), None, at))
+    }).collect()
+}
+
 /// A struct returned from a const block that constructs a local array for one of its fields.
 fn write_const_struct_block(prog: &Program, b: &crate::parse::Block, sid: u32, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     use crate::parse::Stmt;
     let unsupported = || "unsupported struct const fn body in a static initializer".to_string();
-    let Some((Stmt::Expr(Expr::Struct(_, values, None), false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
+    let Some((Stmt::Expr(tail, false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
     let sd = &prog.structs[sid as usize];
-    if sd.is_enum || sd.fields.len() != values.len() {
-        return Err(unsupported());
-    }
+    if sd.is_enum { return Err(unsupported()); }
+    let initializers: Vec<_> = match strip_parens(tail) {
+        Expr::Struct(_, values, None) if values.len() == sd.fields.len() => values.iter().map(|(name, value)| {
+            let field = sd.fields.iter().find(|(field, ..)| field == name).ok_or_else(unsupported)?;
+            Ok((field, value))
+        }).collect::<R<_>>()?,
+        Expr::Call(constructor, arguments) if arguments.len() == sd.fields.len()
+            && let Expr::Path(None, path) = strip_parens(constructor) =>
+        {
+            let base = prog.base_of(sid);
+            let path = crate::program::PPath::of(path);
+            if prog.struct_by_p(&path, Some(base)) != Some(base) || prog.fn_by_p(&path, Some(base)).is_some() {
+                return Err(unsupported());
+            }
+            sd.fields.iter().zip(arguments).collect()
+        }
+        _ => return Err(unsupported()),
+    };
     let mut ran_block = false;
-    for (name, field) in values {
-        let (_, ty, at) = sd.fields.iter().find(|(n, ..)| n == name).ok_or_else(unsupported)?;
+    for ((_, ty, at), field) in initializers {
         match (ty, field) {
             (Ty::Array(et, n), Expr::Path(None, p)) if et.is_int() || **et == Ty::Bool => {
                 let name = ident(p).ok_or_else(unsupported)?;
@@ -1229,6 +1266,8 @@ enum CVal {
     Bool(bool),
     /// The values, their integer type when known, and whether they are booleans.
     Arr(Vec<i128>, Option<It>, bool),
+    Str(Expr),
+    Bytes(Vec<u8>),
     Record(Expr),
 }
 
@@ -1316,8 +1355,8 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             Expr::Path(None, p) => match ident(p).and_then(|n| env.iter().rev().find(|(k, _)| k == n)) {
                 Some((_, CVal::Int(x, t))) => lit(*x, *t),
                 Some((_, CVal::Bool(b))) => Expr::Lit(b.to_string(), Default::default()),
-                Some((_, CVal::Arr(..))) => return Err("unsupported array constant".to_string()),
-                Some((_, CVal::Record(record))) => record.clone(),
+                Some((_, CVal::Arr(..) | CVal::Bytes(_))) => return Err("unsupported array constant".to_string()),
+                Some((_, CVal::Record(value) | CVal::Str(value))) => value.clone(),
                 None => {
                     let ci = ident(p).and_then(|n| prog.const_index.get(n).copied()).or_else(|| assoc_const(prog, p).map(|(ci, _)| ci));
                     if ci.is_some_and(|ci| prog.consts[ci as usize].ty == Ty::Bool) {
@@ -1333,6 +1372,12 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                         let i = prog.eval_const(&put(prog, k, env)?, 0)?;
                         let x = *xs.get(usize::try_from(i).map_err(|_| "index out of bounds in constant")?).ok_or("index out of bounds in constant")?;
                         if *is_bool { boolean(x) } else { lit(x, *t) }
+                    }
+                    Some((_, CVal::Bytes(contents))) => {
+                        let index = prog.eval_const(&put(prog, k, env)?, 0)?;
+                        let byte = *contents.get(usize::try_from(index).map_err(|_| "index out of bounds in constant")?)
+                            .ok_or("index out of bounds in constant")?;
+                        lit(i128::from(byte), It::of_ty(Ty::U8))
                     }
                     _ => return Err("unsupported array constant".to_string()),
                 },
@@ -1372,6 +1417,13 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
                 && let Some((_, CVal::Arr(items, ..))) = env.iter().rev().find(|(n, _)| n == name) =>
             {
                 lit(items.len() as i128, It::of_ty(Ty::Usize))
+            }
+            Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty()
+                && let Expr::Path(None, p) = &**x
+                && let Some(name) = ident(p)
+                && let Some((_, CVal::Bytes(contents))) = env.iter().rev().find(|(n, _)| n == name) =>
+            {
+                lit(contents.len() as i128, It::of_ty(Ty::Usize))
             }
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
@@ -1663,6 +1715,17 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
             step(steps)?;
             match st {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, name, None), ty, Some(init), None, _) => {
+                    if matches!(strip_parens(init), Expr::Lit(..) | Expr::MethodCall(..))
+                        && let Ok(value) = put(prog, init, env)
+                        && let Some((kind, contents)) = const_string_bytes(prog, &value, 0)
+                    {
+                        let value = match kind {
+                            ConstStringKind::Str => CVal::Str(value),
+                            _ => CVal::Bytes(contents),
+                        };
+                        env.push((name.clone(), value));
+                        continue;
+                    }
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
                     let tail_ty = tail.filter(|(n, _)| *n == name).map(|(_, ty)| ty);
