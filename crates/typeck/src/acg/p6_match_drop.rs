@@ -3984,8 +3984,12 @@ impl Cx<'_> {
     /// name (bound at loc) is a capture of the closure being lowered, held by value
     pub(crate) fn is_value_cap(&self, name: &str, loc: Loc) -> bool {
         // (the capture's binding is the first of that name: a later `let` shadows it)
-        let first = self.scopes.iter().flat_map(|s| s.iter()).find(|b| b.0 == name).map(|b| b.1);
-        first == Some(loc) && self.caps.iter().any(|c| c.0 == name && !c.2)
+        self.first_binding(name) == Some(loc) && self.caps.iter().any(|c| c.0 == name && !c.2)
+    }
+
+    /// The loc of the outermost binding of name (in a closure's body, a capture's)
+    pub(crate) fn first_binding(&self, name: &str) -> Option<Loc> {
+        self.scopes.iter().flat_map(|s| s.iter()).find(|b| b.0 == name).map(|b| b.1)
     }
 
     pub(crate) fn mark_moved_loc(&mut self, loc: Loc) {

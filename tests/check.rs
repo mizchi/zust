@@ -6762,3 +6762,21 @@ fn placeholder_projection_bound_on_one_supertrait_path_is_kept() {
         assert!(errors.is_empty(), "{both}: {errors:?}");
     }
 }
+
+#[test]
+fn fnonce_parameter_rebound_only_by_an_earlier_top_level_let() {
+    // A by-value `FnOnce` parameter called from two closures is moved into the first. An `if let` binding of the same
+    // name before them, or a `let` after them, does not change what they capture; a top-level `let` before them does.
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for body in [
+        "if let Some(f) = o { return f; } let c = || f(); let d = || f(); c() + d()",
+        "let c = || f(); let d = || f(); let f = o.unwrap_or(0); c() + d() + f",
+    ] {
+        let src = format!("fn run(f: impl FnOnce() -> u8, o: Option<u8>) -> u8 {{ {body} }}\nfn main() {{ println!(\"{{}}\", run(|| 1, None)); }}\n");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains("use of moved value: `f`")), "{body}: {errors:?}");
+    }
+    let src = "fn run(f: impl FnOnce() -> u8) -> u8 { let mut f = Some(f); let c = || f.take().map_or(0, |g| g()); let mut c = c; c() }\nfn main() { println!(\"{}\", run(|| 1)); }\n";
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+}

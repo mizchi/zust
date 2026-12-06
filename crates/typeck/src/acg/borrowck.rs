@@ -1068,11 +1068,24 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
                     };
                     shape && prog.adt_regions.get(&prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
                 };
+                // (a program's struct / enum with no lifetime parameter: a reference in it is `'static` or comes
+                // through a type argument, as no other lifetime can be named there (tokio's `Core`, whose tasks'
+                // headers hold a `&'static Vtable`, drained out of a local Vec and returned). Not the prelude's, whose
+                // views are written without lifetimes)
+                let user = || {
+                    let b = prog.base_of(sid);
+                    prog.struct_item.get(b as usize).is_some_and(|&i| i < prog.prelude_from)
+                        && prog.adt_regions.get(&b).is_none_or(|r| r.lts.is_empty())
+                };
                 let r = clo
                     || sd.symbolic
-                    || sd.fields.iter().any(|f| !static_dyn(f.1) && go(prog, f.1, seen, memo))
-                    || sd.variants.iter().any(|v| v.fields.iter().any(|f| go(prog, f.1, seen, memo)))
-                    || sd.args.iter().any(|&a| go(prog, a, seen, memo));
+                    || if user() {
+                        sd.args.iter().any(|&a| go(prog, a, seen, memo))
+                    } else {
+                        sd.fields.iter().any(|f| !static_dyn(f.1) && go(prog, f.1, seen, memo))
+                            || sd.variants.iter().any(|v| v.fields.iter().any(|f| go(prog, f.1, seen, memo)))
+                            || sd.args.iter().any(|&a| go(prog, a, seen, memo))
+                    };
                 seen.pop();
                 memo.push((sid, r));
                 r

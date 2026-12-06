@@ -1830,7 +1830,10 @@ impl Cx<'_> {
                     }
                     if let Expr::Path(_, rp) = strip_paren(root) {
                         if let Some(id) = ident_of(rp) {
-                            if let Some(c) = self.caps.iter().find(|c| c.0 == id) {
+                            // (the capture's binding, the first of its name: not a later `let` that shadows it, `let f =
+                            // f.take().unwrap(); c.with(f)` of tokio's with_scheduler)
+                            let shadowed = || self.lookup(id).map(|b| b.0) != self.first_binding(id);
+                            if let Some(c) = self.caps.iter().find(|c| c.0 == id).filter(|_| !shadowed()) {
                                 // Taking out of a capture held by value (FnOnce): save it and make the environment's side "empty" (0)
                                 // (the environment is still dropped, but a 0 Vec / String / Box frees nothing). Also a field of it
                                 // (`let t = s.1;`, the 2021 edition's capture of `s.1` by value): that field is emptied, and dropping the
