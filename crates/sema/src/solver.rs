@@ -1962,7 +1962,9 @@ impl Solver<'_> {
     fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32]) -> bool {
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0)) {
+        if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0))
+            || !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0))
+        {
             return false;
         }
         let mut candidates = self.prog.impl_targs[tr].iter().filter(|(st, params, _)| {
