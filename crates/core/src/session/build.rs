@@ -544,7 +544,7 @@ impl ObjectGraph {
             for (_, r) in &d.relocs {
                 match r {
                     DRef::Anon(inner) => data.push(inner),
-                    DRef::Static(c) => statics.push(*c),
+                    DRef::Static(c, _) => statics.push(*c),
                     DRef::Func(f) => functions.push(*f),
                     DRef::Vtable(vt) if !self.vtables.contains_key(vt) => {
                         let entries = acg::static_vtable(&a.prog, insts, &a.inl, *vt)?;
@@ -700,7 +700,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         n
     };
     // (anonymous data that points to more of it, by its bytes and the names of what it points to)
-    let mut anon_ptr: HashMap<(Vec<u8>, Vec<(u32, String)>), String> = HashMap::default();
+    let mut anon_ptr: HashMap<(Vec<u8>, Vec<(u32, String, i64)>), String> = HashMap::default();
     let mut todo: Vec<u32> = vec![];
     for u in &placed {
         for r in &blobs[u].relocs {
@@ -767,9 +767,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let mut rs = vec![];
             for (off, r) in dv.relocs {
                 match r {
-                    crate::ast_consteval::DRef::Static(c) => {
+                    crate::ast_consteval::DRef::Static(c, addend) => {
                         todo.push(c);
-                        rs.push((off, static_name(c), 0));
+                        rs.push((off, static_name(c), addend as i64));
                     }
                     crate::ast_consteval::DRef::Anon(inner) => {
                         *nested += 1;
@@ -807,13 +807,13 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         for (k, d) in blob.datas.iter().enumerate() {
             // (data pointing to data: what it points to is before it, so it has its name. And to fns, statics and
             // vtables, by theirs)
-            let mut rs: Vec<(u32, String)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone())).collect();
+            let mut rs: Vec<(u32, String, i64)> = blob.data_relocs.iter().filter(|r| r.0 as usize == k).map(|r| (r.1, data_names[r.2 as usize].clone(), 0)).collect();
             rs.extend(blob.data_syms.iter().filter(|r| r.0 as usize == k).map(|r| {
-                (r.1, match r.2 {
-                    DataSym::Func(f) => fname(f),
-                    DataSym::Static(c) => static_name(c),
-                    DataSym::Vtable(v) => vt_names[v as usize].clone(),
-                })
+                match r.2 {
+                    DataSym::Func(f) => (r.1, fname(f), 0),
+                    DataSym::Static(c, addend) => (r.1, static_name(c), addend as i64),
+                    DataSym::Vtable(v) => (r.1, vt_names[v as usize].clone(), 0),
+                }
             }));
             if rs.is_empty() {
                 data_names.push(anon_data(d, &mut datas));
@@ -821,7 +821,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             }
             let n = anon_ptr.entry((d.clone(), rs)).or_insert_with_key(|(_, rs)| {
                 let n = format!(".Lxp{}", datas.len());
-                datas.push((n.clone(), d.clone(), rs.iter().map(|(o, t)| (*o, t.clone(), 0)).collect(), false));
+                datas.push((n.clone(), d.clone(), rs.clone(), false));
                 n
             });
             data_names.push(n.clone());
@@ -1020,9 +1020,10 @@ fn data_key(b: &Blob, k: u32, key: &mut Vec<u8>) {
                 key.push(0);
                 key.extend_from_slice(&f.to_le_bytes());
             }
-            DataSym::Static(c) => {
+            DataSym::Static(c, addend) => {
                 key.push(1);
                 key.extend_from_slice(&c.to_le_bytes());
+                key.extend_from_slice(&addend.to_le_bytes());
             }
             DataSym::Vtable(v) => {
                 key.push(2);
@@ -1103,7 +1104,8 @@ mod data_key_tests {
         assert_ne!(f3, key(&with(vec![(0, 0, DataSym::Func(4))], vec![]), 0));
         assert_ne!(f3, key(&with(vec![(0, 8, DataSym::Func(3))], vec![]), 0));
         // (the same number as a fn, a static and a vtable's index)
-        let s3 = key(&with(vec![(0, 0, DataSym::Static(3))], vec![]), 0);
+        let s3 = key(&with(vec![(0, 0, DataSym::Static(3, 0))], vec![]), 0);
+        assert_ne!(s3, key(&with(vec![(0, 0, DataSym::Static(3, 8))], vec![]), 0));
         let v0 = key(&with(vec![(0, 0, DataSym::Vtable(0))], vec![vec![3]]), 0);
         assert!(f3 != s3 && f3 != v0 && s3 != v0);
         // (a vtable is its slots, whatever its index in the blob)

@@ -281,9 +281,12 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
             // (tagged as a relocation's target is)
             match t {
                 DataSym::Func(f) => put_func(out, f, prog, insts),
-                DataSym::Static(ci) => {
-                    out.push(4);
+                DataSym::Static(ci, addend) => {
+                    out.push(if addend == 0 { 4 } else { 9 });
                     put_bytes(out, prog.consts[ci as usize].name.as_bytes());
+                    if addend != 0 {
+                        put_uv(out, addend as u64);
+                    }
                 }
                 DataSym::Vtable(k) => {
                     out.push(5);
@@ -429,7 +432,8 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let (d, o) = (r.uv()? as u32, r.uv()? as u32);
         let tag = r.u8()?;
         let t = match tag {
-            4 => DataSym::Static(*prog.const_index.get(get_name(&mut r)?)?),
+            4 => DataSym::Static(*prog.const_index.get(get_name(&mut r)?)?, 0),
+            9 => DataSym::Static(*prog.const_index.get(get_name(&mut r)?)?, r.uv()? as u32),
             5 => DataSym::Vtable(r.uv()? as u32),
             _ => DataSym::Func(get_func(&mut r, tag, prog, insts)?),
         };
