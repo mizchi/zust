@@ -4071,6 +4071,7 @@ fn selects_split_terminator_only_for_its_callers() {
 /// Find array literals and declared arrays used as receivers of `into_iter`.
 fn has_array_iteration_syntax(src: &str) -> bool {
     // Avoid tokenizing a whole crate just for calls on unrelated collections.
+    let mut receivers = Vec::new();
     let could_iterate_array = src.match_indices("into_iter").any(|(at, name)| {
         let prefix = src[..at].trim_end();
         let Some(before_dot) = prefix.strip_suffix('.') else {
@@ -4083,12 +4084,21 @@ fn has_array_iteration_syntax(src: &str) -> bool {
         }
         let prefix = receiver.trim_end_matches(|c: char| c == '_' || c.is_alphanumeric());
         let name = &receiver[prefix.len()..];
-        !name.is_empty() && src.match_indices(name).any(|(at, name)| {
-            let tail = src[at + name.len()..].trim_start();
-            tail.strip_prefix(['=', ':']).is_some_and(|after| after.trim_start().starts_with('['))
-        })
+        if !name.is_empty() && !receivers.contains(&name) {
+            receivers.push(name);
+        }
+        false
     });
-    if !could_iterate_array {
+    // Scan only opening brackets, so short receiver names do not match the
+    // many unrelated identifiers in the source.
+    if !could_iterate_array && (receivers.is_empty() || !src.match_indices('[').any(|(at, _)| {
+        let Some(declaration) = src[..at].trim_end().strip_suffix(['=', ':']) else {
+            return false;
+        };
+        let prefix = declaration.trim_end();
+        let before = prefix.trim_end_matches(|c: char| c == '_' || c.is_alphanumeric());
+        receivers.contains(&&prefix[before.len()..])
+    })) {
         return false;
     }
     let tokens = crate::lexer::tokenize(src.as_bytes());
