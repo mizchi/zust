@@ -3685,7 +3685,7 @@ impl Cx<'_> {
             if local {
                 // (reaching the place again is no access of the program's)
                 let on = std::mem::replace(&mut self.bk.on, false);
-                let pl = self.place_inner(e);
+                let pl = self.place_inner(e, None);
                 self.bk.on = on;
                 if let Ok(Place::Mem(a, o, t)) = pl {
                     if self.needs_drop(t) && self.zeroable(t) {

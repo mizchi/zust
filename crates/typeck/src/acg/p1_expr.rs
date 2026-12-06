@@ -404,6 +404,10 @@ impl Cx<'_> {
     // --- place (lvalue) ---------------------------------------------------
 
     pub(crate) fn place(&mut self, e: &Expr) -> R<Place> {
+        self.place_as(e, None)
+    }
+
+    fn place_as(&mut self, e: &Expr, expected: Option<Ty>) -> R<Place> {
         if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
         } else if let Some(ne) = self.range_value_index(e) {
             let ne: &Expr = self.keep_expr(ne);
@@ -411,7 +415,7 @@ impl Cx<'_> {
         }
         let outer = self.bk.place_depth == 0;
         self.bk.place_depth += 1;
-        let r = self.place_inner(e).map_err(|m| self.at(err_pos(e), m));
+        let r = self.place_inner(e, expected).map_err(|m| self.at(err_pos(e), m));
         self.bk.place_depth -= 1;
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
@@ -428,9 +432,9 @@ impl Cx<'_> {
         r
     }
 
-    pub(crate) fn place_inner(&mut self, e: &Expr) -> R<Place> {
+    pub(crate) fn place_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<Place> {
         match e {
-            Expr::Paren(p) => self.place(p),
+            Expr::Paren(p) => self.place_as(p, expected),
             Expr::Path(..) if self.const_generic(e).is_some() => {
                 let n = self.const_generic(e).unwrap();
                 let t = self.const_generic_ty(e).unwrap_or(Ty::Usize);
@@ -663,7 +667,15 @@ impl Cx<'_> {
                     return r;
                 }
                 // `*b` does not move b
-                let (v, t) = self.read_no_move(x)?;
+                let (v, t) = if let Some(pointee) = expected
+                    && let Expr::Cast(_, target) = strip_paren(x)
+                    && let crate::parse::Ty::Ptr(mutable, inner) = &**target
+                    && matches!(**inner, crate::parse::Ty::Infer)
+                {
+                    self.expr(x, Some(Ty::Ptr(*mutable, intern(pointee))))?
+                } else {
+                    self.read_no_move(x)?
+                };
                 match (v, t) {
                     // (`match *x { [a, b] => .. }` with x: &[T]: the slice itself, as a place that holds its fat pointer;
                     // patterns on it bind by value)
@@ -3680,7 +3692,11 @@ impl Cx<'_> {
             } else {
                 None
             };
-            let pl = self.place(rexpr);
+            let pointee = match expected {
+                Some(Ty::Ref(_, inner)) => Some(*inner),
+                _ => None,
+            };
+            let pl = self.place_as(rexpr, pointee);
             if let Some(ir) = ir {
                 self.index_read = ir;
             }
