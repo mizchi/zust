@@ -6722,6 +6722,31 @@ fn main() {}
 }
 
 #[test]
+fn boxed_futures_keep_borrows_from_async_captures() {
+    let source = r#"
+use std::future::Future;
+fn from_closure() -> Box<dyn Future<Output = u32>> {
+    let x = 31;
+    Box::new((async || x)())
+}
+fn from_block() -> Box<dyn Future<Output = u32>> {
+    let x = 32;
+    Box::new(async { x })
+}
+fn owned() -> Box<dyn Future<Output = u32>> {
+    let x = 33;
+    Box::new(async move { x })
+}
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for line in [5, 9] {
+        assert!(errors.iter().any(|error| error.line == line && error.msg.contains("E0373")), "{errors:?}");
+    }
+}
+
+#[test]
 fn result_error_conversion_keeps_real_error_borrows() {
     let src = r#"
 struct Error<'a>(&'a str);
