@@ -328,6 +328,8 @@ struct Inf<'p> {
     box_try_into: Vec<(u32, u32)>,
     /// Vec element variables and the result variables of their Into calls.
     vec_box_conversions: Vec<(u32, u32)>,
+    /// Unsuffixed integer receivers and the result variables of their Into calls.
+    int_into_conversions: Vec<(u32, u32)>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
     /// gives the operand's, it is the fn's (finish_try_errs)
@@ -529,6 +531,7 @@ fn infer_block(
         into_of: vec![],
         box_try_into: vec![],
         vec_box_conversions: vec![],
+        int_into_conversions: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
         char_try_into: vec![],
@@ -622,6 +625,7 @@ fn infer_block(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    s.finish_int_into_conversions();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -1359,6 +1363,38 @@ impl Inf<'_> {
                 _ => continue,
             };
             self.unify(element, target);
+        }
+    }
+
+    /// A destination with one integer conversion supplies the type of an unsuffixed receiver.
+    fn finish_int_into_conversions(&mut self) {
+        for (receiver, result) in std::mem::take(&mut self.int_into_conversions) {
+            let root = self.find(receiver) as usize;
+            if self.shape[root].is_some() || !self.int_lit[root] {
+                continue;
+            }
+            let Some(target @ Ty::Struct(sid)) = self.resolve(result) else { continue };
+            if self.prog.impl_targs.get("Into").into_iter().flatten().any(|(source, arguments, generics)| {
+                (source.is_int() || self.prog.has_param(*source)) && matches!(arguments.as_slice(), [result]
+                    if self.prog.match_ty_exact(*result, target, &mut vec![None; *generics]))
+            }) {
+                continue;
+            }
+            let name = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
+            let mut candidates = self.prog.index.get(&name).into_iter().chain(self.prog.overloads.get(&name).into_iter().flatten())
+                .filter_map(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    let [input] = sig.params.as_slice() else { return None };
+                    if sig.impl_trait.as_deref() != Some("From") || !input.is_int() {
+                        return None;
+                    }
+                    let mut solved = vec![None; sig.generics.len()];
+                    (self.prog.match_ty_exact(sig.self_ty?, target, &mut solved) && self.prog.impl_bounds_hold(id, target)).then_some(*input)
+                });
+            if let Some(input) = candidates.next() && candidates.all(|other| other == input) {
+                let known = self.known(input);
+                self.unify(receiver, known);
+            }
         }
     }
 
@@ -4287,6 +4323,11 @@ impl Inf<'_> {
             let receiver = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             let root = self.find(receiver);
+            if self.shape[root as usize].is_none() && self.int_lit[root as usize] && self.prog.impl_targs.contains_key("From") {
+                let result = self.method_call_rest(recv, n, tf, args, expected);
+                self.int_into_conversions.push((receiver, result));
+                return result;
+            }
             if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
                 && self.is_vec(base) && self.prog.self_method(base, n).is_none()
             {
