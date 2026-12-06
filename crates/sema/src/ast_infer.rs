@@ -296,6 +296,8 @@ struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
     pending: Vec<(*const Expr, Vec<u32>, u32)>,
+    /// Method calls whose opaque returns may resolve after argument closure inference.
+    pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
     /// parse し直したマクロの引数など。後回しにしたクロージャ (pending) が指すので推論の終わりまで持っておく
     keep: Vec<Vec<Expr>>,
     /// 次の apply_recv に渡すメソッド呼び出しの turbofish
@@ -503,6 +505,7 @@ fn infer_block(
         edition,
         s: Solver::new(prog, env),
         pending: vec![],
+        pending_opaque: vec![],
         keep: vec![],
         turbofish: None,
         clo_root,
@@ -1104,7 +1107,14 @@ impl Inf<'_> {
         self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
         self.int_lit_by_preds(id, &pv);
         self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        if ret == Ty::Param(crate::program::HOLE) && let Some(ty) = self.opaque_call_return(id, &pv) {
+            self.late_bounds(id, pv);
+            return self.known(ty);
+        }
         let r = self.known_g(ret, &mut pv);
+        if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 && prog.opaque_generic.contains_key(&id) {
+            self.pending_opaque.push((id, pv.clone(), r));
+        }
         if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
             self.bound_hints.push((id, pv.clone()));
         }
@@ -1928,6 +1938,7 @@ impl Inf<'_> {
         }
         let call = matches!(e, Expr::Call(..) | Expr::MethodCall(..));
         let mark = self.pending.len();
+        let opaque_mark = self.pending_opaque.len();
         if call {
             self.defer += 1;
         }
@@ -1961,6 +1972,15 @@ impl Inf<'_> {
         if call {
             self.defer -= 1;
             self.finish_closures(mark);
+            for (id, mut args, result) in self.pending_opaque.split_off(opaque_mark) {
+                let prog = self.prog;
+                let sig = &prog.sigs[id as usize];
+                self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut args);
+                if let Some(ty) = self.opaque_call_return(id, &args) {
+                    let concrete = self.known(ty);
+                    self.unify(result, concrete);
+                }
+            }
         }
         if matches!(
             e,

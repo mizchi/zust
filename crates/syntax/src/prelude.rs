@@ -3130,6 +3130,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
+        if sc.any("qualified_ref_try_from", &|source| source.contains("try_from")
+            && source.split('<').skip(1).any(|tail| tail.trim_start().starts_with('&')))
+        {
+            need.insert("Infallible");
+        }
         // (`char`'s widening conversions use Infallible, its narrowing ones use TryFromCharError)
         if sc.has("char") || sc.has("'") {
             need.extend(["TryFromCharError", "Infallible"]);
