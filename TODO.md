@@ -17,35 +17,35 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 22:34 UTC on `e480135`: 200 of 273 crates build (78.2% of their downloads); 1077 errors in 72 packages.
+Survey of 2026-12-06 23:01 UTC on `91e5920`: 203 of 273 crates build (79.1% of their downloads); 1066 errors in 71 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.3% | 2 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 2 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.2% | 2 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.2% | 2 |
 | 3 | build: unsupported enum match in a constant | none yet | 1.1% | 3 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 0 |
-| 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 0 |
-| 6 | cannot find struct | none yet | 0.8% | 1 |
-| 7 | macro `…` is not supported | none yet | 0.8% | 0 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 0 |
+| 5 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 0 |
+| 6 | macro `…` is not supported | none yet | 0.9% | 0 |
+| 7 | cannot find struct | none yet | 0.8% | 1 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
-| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.6% | 0 |
-| 10 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
-| 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.6% | 1 |
-| 12 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.5% | 0 |
+| 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
+| 10 | prelude: type `NonZero` | [#250](https://github.com/mizchi/zust/issues/250) | 0.5% | 1 |
+| 11 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.5% | 0 |
+| 12 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.3% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 1 | E0277: std impls the prelude lacks, found as a bound |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.2% | 1 | mismatched types (to sort by cause) |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.2% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
+| T2 | [#661](https://github.com/mizchi/zust/issues/661) | 1.0% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.8% | 5 | prelude: type `NonZero` |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
-| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.6% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.2% | 1 | x86_64 intrinsics zustc lacks |
@@ -54,13 +54,13 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.0% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.0% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: build: unsupported enum match in a constant (1.1%); cannot find struct (0.8%); macro `…` is not supported (0.8%); closure may outlive the current function, but it borrows `…`… (0.6%); lifetime may not live long enough (`…` must outlive `…`) (0.5%).
+No issue yet, the next to file: build: unsupported enum match in a constant (1.1%); macro `…` is not supported (0.9%); cannot find struct (0.8%); closure may outlive the current function, but it borrows `…`… (0.5%); unsupported expression in constant (0.4%).
 
 <!-- /crate-priorities -->
 
