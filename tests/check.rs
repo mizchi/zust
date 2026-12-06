@@ -2,6 +2,13 @@
 use zustc::{Options, Session};
 
 #[test]
+fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
+    let source = include_str!("acg/spaced_bound_method_calls.rs");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
