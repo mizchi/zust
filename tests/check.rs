@@ -6240,6 +6240,22 @@ fn closure_coherence_keeps_nested_header_parameters_generic() {
 }
 
 #[test]
+fn boxed_impl_coherence_checks_trait_arguments() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let disjoint = "trait Bound {} impl Bound for u32 {} trait Encode<T: Bound + ?Sized> {} \
+        impl<T: Bound + ?Sized> Encode<T> for T {} \
+        impl<T: Bound + ?Sized> Encode<T> for Box<T> {} \
+        impl<T: Bound + ?Sized> Encode<T> for &Box<T> {} fn main() {}";
+    let errors = session.check(disjoint);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let overlapping = "trait Encode<T> {} impl<T> Encode<u8> for T {} \
+        impl Encode<u8> for Box<u32> {} fn main() {}";
+    let errors = session.check(overlapping);
+    assert!(errors.iter().any(|diagnostic| diagnostic.msg.contains("conflicting implementations")), "{errors:?}");
+}
+
+#[test]
 fn compound_assignment_method_requires_an_import() {
     let source = "fn main() { let mut v = 7u32; v.bitand_assign(5); }";
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
