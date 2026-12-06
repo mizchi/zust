@@ -27,6 +27,12 @@ pub struct CfgSet {
     pub macro_editions: Vec<(usize, usize, u16)>,
     /// The source file name at each starting line of the expansion input.
     pub source_files: Option<Box<[(u32, String)]>>,
+    /// The name of the crate containing built-in location macros.
+    pub crate_name: Option<String>,
+    /// Named location macros made public by dependencies.
+    pub location_reexports: Vec<(Vec<String>, crate::macros::LocationMacro)>,
+    /// Combined source line ranges and their original starting lines.
+    pub source_lines: Vec<(u32, u32)>,
 }
 
 impl CfgSet {

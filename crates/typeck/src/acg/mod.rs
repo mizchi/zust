@@ -5401,8 +5401,8 @@ impl Cx<'_> {
             Some(i) => self.prog.fn_of_path_self(i, p, &self.env),
             // (`S::f()` where f is a default fn of a trait S implements)
             None => {
-                let t = self.path_self_ty(p)?;
-                let i = by_ty(t, &p.segs[1].name)?;
+                let i = self.path_self_ty(p).and_then(|t| by_ty(t, &p.segs[1].name))
+                    .or_else(|| self.prog.inferred_default_constructor(p).map(|(_, id)| id))?;
                 self.prog.sigs[i as usize].trait_of.as_ref()?;
                 i
             }

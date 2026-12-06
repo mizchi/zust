@@ -7294,7 +7294,7 @@ impl Program {
                 let fit = |i: u32| match self.sigs[i as usize].self_ty {
                     Some(st) => {
                         let mut sol = vec![None; self.sigs[i as usize].generics.len()];
-                        self.match_ty(st, t, &mut sol)
+                        self.match_ty(st, t, &mut sol) && self.impl_sized_args_fit(i, &sol)
                     }
                     None => false,
                 };
@@ -7369,6 +7369,26 @@ impl Program {
     /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
     pub fn impl_default_method(&self, sid: u32, name: &str) -> Option<u32> {
         self.default_method_inner(sid, name, true)
+    }
+
+    /// A trait's default constructor through an owner whose generic arguments are inferred.
+    pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
+        let [owner, method] = path.segs.as_slice() else { return None };
+        if path.global || !owner.args.is_empty() || !method.args.is_empty() {
+            return None;
+        }
+        let &base = self.struct_index.get(&owner.name)?;
+        if self.structs[base as usize].generics.is_empty() {
+            return None;
+        }
+        let mut candidates = self.impls.iter().filter(|(sid, _)| *sid == base)
+            .filter_map(|(_, tr)| self.traits.get(tr)).flatten().copied().filter(|&id| {
+                let sig = &self.sigs[id as usize];
+                sig.has_body && !sig.has_self && sig.ret == Ty::Param(0)
+                    && self.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+            });
+        let id = candidates.next()?;
+        candidates.all(|other| other == id).then_some((base, id))
     }
 
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool) -> Option<u32> {

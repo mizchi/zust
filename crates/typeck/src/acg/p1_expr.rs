@@ -4290,7 +4290,7 @@ impl Cx<'_> {
         let mut g = cd.n_parent + cd.captures.len();
         let mut pslots = vec![];
         for (i, p) in inputs.iter().enumerate() {
-            if p.1.is_some() {
+            if p.1.as_ref().is_some_and(|ty| !crate::ast_summary::has_infer(ty)) {
                 continue;
             }
             pslots.push((i, g));
@@ -4354,6 +4354,13 @@ impl Cx<'_> {
             }
             if let Some(&(_i, _)) = pslots.iter().find(|(_, g)| sol[*g].is_none()) {
                 return err(SP, "cannot infer the type of this closure parameter; add a type annotation");
+            }
+        }
+        for &(i, g) in &pslots {
+            let (Some(written), Some(resolved)) = (&inputs[i].1, sol[g]) else { continue };
+            let written = self.parse_ty(written)?;
+            if !prog.fits_holes(written, resolved, 0) {
+                return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", prog.tn(written), prog.tn(resolved))));
             }
         }
         // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
@@ -5454,10 +5461,16 @@ impl Cx<'_> {
             // (of one name in `impl dyn O` and in `impl Ext for dyn O`, the others are overloads: a named trait's
             // takes its impl's, an unnamed call the inherent one, as rustc's lookup does)
             let key = format!("__dyn_{base}::{name}");
-            let cands: Vec<u32> = match self.prog.overloads.get(&key) {
+            let candidates = |key: &str| match self.prog.overloads.get(key) {
                 Some(cs) => cs.clone(),
-                None => self.prog.index.get(&key).copied().into_iter().collect(),
+                None => self.prog.index.get(key).copied().into_iter().collect(),
             };
+            let mut cands = candidates(&key);
+            if let Some(tr @ ("Debug" | "Display")) = named.as_deref().and_then(|n| n.rsplit("::").next())
+                && name == "fmt"
+            {
+                cands.extend(candidates(&format!("__dyn_{base}::<{tr}>::{name}")));
+            }
             // (of `impl dyn Error`, `impl dyn Error + Send` ..: the one for this object, its auto traits too)
             let own_obj = |c: u32| match self.prog.sigs[c as usize].params.first() {
                 Some(Ty::Ref(_, Ty::Dyn(d)) | Ty::Box(Ty::Dyn(d))) => **d == *tr_full,
@@ -7771,6 +7784,19 @@ impl Cx<'_> {
                     None => self.path_self_ty(p),
                 }
                 .filter(|&t| !self.prog.has_param(t));
+            }
+        }
+        if self.seg_self.is_none()
+            && self.prog.sigs[id as usize].trait_of.is_some()
+            && let Expr::Path(None, path) = &**func
+            && let Some((base, declaration)) = self.prog.inferred_default_constructor(path)
+            && declaration == id
+        {
+            let owner = |ty: &Ty| matches!(ty, Ty::Struct(sid) if self.prog.base_of(*sid) == base)
+                && !self.prog.has_param(*ty) && !has_hole(self.prog, *ty);
+            self.seg_self = expected.filter(owner).or_else(|| self.peek(c).filter(owner));
+            if self.seg_self.is_none() {
+                return Err(self.at(path.pos, format!("cannot infer the type arguments for `{}`", self.prog.structs[base as usize].name)));
             }
         }
         // (with no expected type, from the type inference record: the Self of `x = Tr::dec(r)?`)

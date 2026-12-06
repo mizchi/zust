@@ -324,6 +324,7 @@ struct Inf<'p> {
     box_try_into: Vec<(u32, u32)>,
     /// Vec element variables and the result variables of their Into calls.
     vec_box_conversions: Vec<(u32, u32)>,
+    extend_map_items: Vec<(u32, u32)>,
     /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
     /// gives the operand's, it is the fn's (finish_try_errs)
     try_errs: Vec<(u32, u32)>,
@@ -523,6 +524,7 @@ fn infer_block(
         into_of: vec![],
         box_try_into: vec![],
         vec_box_conversions: vec![],
+        extend_map_items: vec![],
         try_errs: vec![],
         char_try_into: vec![],
         ptr_casts: vec![],
@@ -615,6 +617,9 @@ fn infer_block(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    for (item, element) in std::mem::take(&mut s.extend_map_items) {
+        s.extend_map_item(item, element);
+    }
     for (pv, xv) in std::mem::take(&mut s.ptr_casts) {
         let p = s.find(pv);
         if s.shape[p as usize].is_some() || s.int_lit[p as usize] || s.float_lit[p as usize] {
@@ -3797,6 +3802,15 @@ impl Inf<'_> {
             _ => None,
         };
         if callee.is_none()
+            && let Expr::Path(None, path) = f
+            && let Some((base, id)) = self.prog.inferred_default_constructor(path)
+        {
+            let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
+            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+            let owner = self.adt(base, parameters);
+            return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
+        }
+        if callee.is_none()
             && let Expr::Path(None, p) = f
             && p.segs.len() == 3
             && let Some((params, ret)) = self.projection_call_signature(p, args)
@@ -3912,7 +3926,6 @@ impl Inf<'_> {
 
     fn closure(&mut self, c: &Expr) -> u32 {
         let Expr::Closure(_, ps, ret, _, _) = c else { return self.var() };
-        let st = self.adt_args.len() as u32;
         let n = ps.len() as u32;
         let expected = match self.aggregate_type(c) {
             Some(Ty::Fn(ft)) if ft.params.len() == ps.len() => Some(ft),
@@ -3922,7 +3935,8 @@ impl Inf<'_> {
         for (i, (_, t)) in ps.iter().enumerate() {
             let v = match t {
                 Some(t) => match self.parse_ty(t) {
-                    Some(t) => self.known(t),
+                    Some(ty) if crate::ast_summary::has_infer(t) => self.known_g(ty, &mut vec![]),
+                    Some(ty) => self.known(ty),
                     None => self.var(),
                 },
                 None => match expected { Some(ft) => self.known(ft.params[i]), None => self.var() },
@@ -3937,6 +3951,7 @@ impl Inf<'_> {
             None => match expected { Some(ft) => self.known(ft.ret), None => self.var() },
         };
         let all: Vec<u32> = vs.iter().copied().chain([rv]).collect();
+        let st = self.adt_args.len() as u32;
         self.adt_args.extend(all);
         // (クロージャの struct を後で解けるように、キャプチャの型変数を覚えておく)
         if self.clo_ctx.is_none() {
@@ -3961,7 +3976,7 @@ impl Inf<'_> {
             if let Some(&fid) = self.prog.closure_by.get(&(*root, k)) {
                 if let Some(cd) = self.prog.closures.get(&fid) {
                     let caps: Option<Vec<u32>> = cd.captures.iter().map(|n| self.lookup(n)).collect();
-                    let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.is_none()).map(|(i, _)| i).collect();
+                    let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
                     }
@@ -5285,6 +5300,15 @@ impl Inf<'_> {
                     // / `v.extend(iter::repeat(0).take(n))` on a `Vec<u8>` are u8s, as `I: IntoIterator<Item = T>` says)
                     if let (Some(ev), true) = (elem, known_elem) {
                         self.extend_literal_items(avs[0], ev);
+                    }
+                    if let Some(element) = elem
+                        && let Some(item) = self.map_item(avs[0])
+                    {
+                        if known_elem {
+                            self.extend_map_item(item, element);
+                        } else {
+                            self.extend_map_items.push((item, element));
+                        }
                     }
                     return self.known(Ty::Unit);
                 }

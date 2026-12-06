@@ -1,0 +1,4 @@
+metadata_paths
+metadata_paths::outer metadata_paths::outer metadata_paths::outer
+metadata_paths::outer::inner
+local macro metadata_paths

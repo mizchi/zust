@@ -2485,6 +2485,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if need.contains("collect") && sc.has("PathBuf") {
+            need.insert("__pathbuf_from_iter");
+        }
+        if sc.has("components") || sc.has("Component") || sc.has("Components")
+            || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
+        {
+            need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
+                         "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
+        }
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)
     for (m, f) in [
@@ -2683,7 +2692,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["Iterator", "next"]);
     }
     if need.contains("split_terminator") {
-        need.extend(["SplitTerminator", "Iterator", "next"]);
+        need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
@@ -3088,8 +3097,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("ManuallyDrop") || sc.has("AssertUnwindSafe") || sc.has("LazyCell") {
         need.extend(["Deref", "deref", "deref_mut"]);
     }
-    if sc.has("Pin") {
+    if sc.has("Pin") || need.contains("Pin") {
         need.extend(["Deref", "deref", "deref_mut"]);
+        if sc.has("from") || sc.has("into") || sc.has("From") || sc.has("Into") || sc.has("?") {
+            need.extend(["__pin_from_box", "from"]);
+        }
     }
     // (the one-thread mpsc channel is a shared queue; one scan: a program using the channel imports or names
     // `mpsc`)
@@ -3294,8 +3306,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if weak_default {
         need.extend(["default", "Default", "__weak_default"]);
     }
+    let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
+        && (need.contains("Default") || need.contains("default"));
+    if lock_default {
+        need.extend(["__lock_default", "default"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher") || weak_default;
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)
@@ -3374,6 +3391,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("as_deref") {
         need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+    }
+    if need.contains("__pin_from_box") {
+        op_impls.push("From");
     }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");

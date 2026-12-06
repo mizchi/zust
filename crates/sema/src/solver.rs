@@ -918,6 +918,28 @@ impl Solver<'_> {
         }
     }
 
+    /// The output of the standard iterator's `map` adapter, even before its type is known.
+    pub fn map_item(&mut self, adapter: u32) -> Option<u32> {
+        let root = self.find(adapter);
+        let Some(Shape::Adt(base, ..)) = self.shape[root as usize] else { return None };
+        (crate::prelude::unrenamed(&self.prog.structs[base as usize].name) == "Map"
+            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+            .then(|| self.assoc_var(adapter, "Item")).flatten()
+    }
+
+    /// A known `extend` element also constrains a `map` callback's output.
+    pub fn extend_map_item(&mut self, item: u32, element: u32) {
+        let Some(ty) = self.resolve(element) else { return };
+        let root = self.find(item);
+        let item = match self.shape[root as usize] {
+            Some(Shape::Ref(false, inner)) if !matches!(ty, Ty::Ref(..)) => inner,
+            _ => item,
+        };
+        if !self.known_in_full(item, 0) {
+            self.unify(item, element);
+        }
+    }
+
     /// `v.extend(arg)` with v's element known (ev): where the argument's items (an iterator's Item, a collection's,
     /// an array's or a `&[..]`'s elements, also by reference: std's `Extend<&T>`) still have a literal's type in
     /// them, that is the element's there. Nothing else is learned here: an item of another kind is the call's to

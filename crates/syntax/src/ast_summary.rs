@@ -3289,8 +3289,8 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut params = Vec::new();
         for (i, (_, t)) in cps.iter().enumerate() {
             match t {
-                Some(t) => params.push(tysyn(t, self_ty)?),
-                None => {
+                Some(t) if !has_infer(t) => params.push(tysyn(t, self_ty)?),
+                _ => {
                     let g = format!("__P{i}");
                     params.push(TySyn::Named(g.clone()));
                     generics.push(g);
@@ -3426,7 +3426,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             }
         }
         for (i, (_, t)) in tps.iter().enumerate() {
-            if t.is_none() {
+            if t.as_ref().is_none_or(has_infer) {
                 match bargs.get(i) {
                     Some(t) => args.push(t.clone()),
                     None => return err("closure has more parameters than the bound"),
@@ -4041,10 +4041,15 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
         _ => format!("{}::{}", ow.base, fs.name),
     };
-    if !ow.is_trait && ow.impl_trait.is_none() && ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_)) {
+    if !ow.is_trait && ow.impl_trait.is_none() {
+        let simple_owner = ow.generics.is_empty() && matches!(&ow.self_ty, TySyn::Named(_));
         let bool_method = matches!(sig.params.first(), Some(TySyn::Ref(false, t)) if **t == ow.self_ty)
             && sig.ret == TySyn::Prim(Ty::Bool);
-        if !sig.has_self || bool_method {
+        // The static's type supplies the fields of a constructor of the generic owner.
+        let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
+            && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
+                && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
+        if (simple_owner && (!sig.has_self || bool_method)) || generic_constructor {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }

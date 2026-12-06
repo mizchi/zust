@@ -584,11 +584,16 @@ impl ObjectGraph {
     fn read_static(&mut self, a: &Analysis, insts: &Mutex<Insts>, ci: u32, statics: &mut Vec<u32>, functions: &mut Vec<u32>) -> R<()> {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
-        let value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
-        let mut data = vec![&value];
+        let mut value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
+        let mut data = vec![&mut value];
         while let Some(d) = data.pop() {
-            for (_, r) in &d.relocs {
+            for (_, r) in &mut d.relocs {
                 match r {
+                    DRef::FuncInst(base, arguments) => {
+                        let id = insts.lock().unwrap().request(&a.prog, *base, std::mem::take(arguments))?;
+                        functions.push(id);
+                        *r = DRef::Func(id);
+                    }
                     DRef::Anon(inner) => data.push(inner),
                     DRef::Static(c, _) => statics.push(*c),
                     DRef::Func(f) => functions.push(*f),
@@ -810,7 +815,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             static_name: &dyn Fn(u32) -> String,
             fname: &dyn Fn(u32) -> String,
             vtable: &mut dyn FnMut(crate::ast_consteval::StaticVtable, &mut Vec<DataDef>) -> String,
-        ) {
+        ) -> R<()> {
             let mut rs = vec![];
             for (off, r) in dv.relocs {
                 match r {
@@ -821,14 +826,16 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     crate::ast_consteval::DRef::Anon(inner) => {
                         *nested += 1;
                         let n = format!(".Lxn{}", *nested);
-                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable);
+                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable)?;
                         rs.push((off, n, 0));
                     }
                     crate::ast_consteval::DRef::Vtable(vt) => rs.push((off, vtable(vt, datas), 0)),
                     crate::ast_consteval::DRef::Func(f) => rs.push((off, fname(f), 0)),
+                    crate::ast_consteval::DRef::FuncInst(..) => return Err("unresolved generic function in static initializer".into()),
                 }
             }
             datas.push((name, dv.bytes, rs, false));
+            Ok(())
         }
         let symbol = static_name(ci);
         // A zago executable and its separately compiled libraries share the native thread runtime.
@@ -840,7 +847,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             shared_thread_statics.push(symbol.clone());
         }
         let n0 = datas.len();
-        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
         // (a library's statics are exported)
         if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
             if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
@@ -1703,6 +1710,8 @@ fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
     crate::cfg::CfgSet {
         edition: c.edition.unwrap_or(opts.edition),
         test_harness: c.test || opts.test,
+        crate_name: Some(c.env.iter().find(|(key, _)| key == "CARGO_CRATE_NAME")
+            .map_or_else(|| c.name.clone(), |(_, value)| value.clone())),
         ..opts.cfg_of(&c.features, &c.cfgs, &c.env)
     }
 }
@@ -2394,6 +2403,7 @@ impl Session {
                 }
             }
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
+            let mut location_exports = vec![None; crates.len()];
             let mut defs: Vec<String> = (0..crates.len())
                 .map(|i| if need[i] { crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0) } else { String::new() })
                 .collect();
@@ -2483,7 +2493,27 @@ impl Session {
                         }
                     }
                 }
-                let source_files = if !pms.is_empty()
+                let mut location_reexports = Vec::new();
+                if text.contains('!') || dd.contains('!') {
+                    for &j in &dependencies {
+                        if !crates[j].lib {
+                            continue;
+                        }
+                        let exports = location_exports[j].get_or_insert_with(|| {
+                            let (source, _) = loaded[j].as_ref().unwrap();
+                            crate::macros::exported_location_macros(unwrap_workspace_lib(source, &crates[j]), &crates[j].name)
+                        });
+                        for (path, builtin) in exports {
+                            location_reexports.push((path.clone(), *builtin));
+                            for (alias, _) in crates[i].aliases.iter().filter(|(_, actual)| *actual == crates[j].name) {
+                                let mut renamed = path.clone();
+                                renamed[0] = alias.clone();
+                                location_reexports.push((renamed, *builtin));
+                            }
+                        }
+                    }
+                }
+                let source_files = if !pms.is_empty() || !location_reexports.is_empty()
                     || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
                 {
                     Some(map.source_files(false).into_boxed_slice())
@@ -2497,6 +2527,10 @@ impl Session {
                 kh.add(&dd);
                 if let Some(files) = &source_files {
                     kh.add(files);
+                }
+                if !location_reexports.is_empty() {
+                    kh.add(&location_reexports);
+                    kh.add(&map.segs);
                 }
                 kh.add(&crates[i].deps);
                 if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
@@ -2554,7 +2588,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none()
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
                 {
                     text.clone()
                 } else {
@@ -2564,6 +2598,10 @@ impl Session {
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
+                    if !location_reexports.is_empty() {
+                        cfg.source_lines = map.segs.iter().map(|&(line, _, original)| (line, original)).collect();
+                        cfg.location_reexports = location_reexports;
+                    }
                     if track_macro_spans {
                         cfg.macro_editions = macro_editions.into_iter()
                             .map(|(start, end, edition)| (dep_offset + start, dep_offset + end, edition))
