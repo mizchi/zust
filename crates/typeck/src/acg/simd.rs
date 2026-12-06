@@ -222,7 +222,7 @@ impl Cx<'_> {
                 "cmp" => 31,
                 "prefetch" => 7,
                 "extractf128" | "extracti128" | "insertf128" | "inserti128" => 1,
-                "insert" => 3,
+                "insert" => if x.suffix == "epi64" { 1 } else { 3 },
                 "extract" => u32::MAX,
                 // (a blend's bits are its lanes': blend_pd 2, blend_ps / blend_epi32 / _mm256_blend_pd 4;
                 // blend_epi16's 8 bits are each 128-bit half's)
