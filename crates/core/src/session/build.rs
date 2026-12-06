@@ -2403,7 +2403,9 @@ impl Session {
                 }
                 let marker = crate::macros::DEP_MACROS_MARKER;
                 let mut spans = None;
-                let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty() {
+                let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
+                    && !crate::macros::may_use_pin_module(&text)
+                {
                     text.clone()
                 } else {
                     let mut full = text.clone();

@@ -5667,9 +5667,38 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
 }
 
 /// Source range and visible formatting traits in a lexical scope.
-pub type FmtScope = ((u32, u32), (u32, u32), u8);
+pub type UseScope = ((u32, u32), (u32, u32), u8);
 
-pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<FmtScope> {
+pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
+            3
+        } else if let [.., module, name] = path && module == b"fmt" {
+            match name.as_slice() { b"Display" => 1, b"Debug" => 2, _ => 0 }
+        } else {
+            0
+        }
+    })
+}
+
+pub fn future_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        let Some(root) = path.first() else { return 0 };
+        if !matches!(root.as_slice(), b"std" | b"core") {
+            return 0;
+        }
+        let future_module = |name: &[u8]| matches!(name, b"future" | b"rust_2024");
+        u8::from(if binding == b"*" {
+            path.last().is_some_and(|name| future_module(name))
+        } else {
+            matches!(path, [.., module, name] if future_module(module) && name == b"Future")
+        })
+    })
+}
+
+fn trait_import_scopes(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, mask: impl Fn(&[Vec<u8>], &[u8]) -> u8,
+) -> Vec<UseScope> {
     let bytes = src.as_bytes();
     let own;
     let tokens = match tokens {
@@ -5688,7 +5717,7 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
         (1 + before as u32, src[start..offset].chars().count() as u32)
     };
     let end_of_source = (1 + newlines.len() as u32, u32::MAX);
-    let mut scopes: Vec<FmtScope> = vec![((1, 0), end_of_source, 0)];
+    let mut scopes: Vec<UseScope> = vec![((1, 0), end_of_source, 0)];
     let mut parents = vec![None];
     let mut stack = vec![0usize];
     let mut i = 0;
@@ -5710,15 +5739,7 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
                 let mut imports = vec![];
                 use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
                 for (path, binding) in imports {
-                    if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
-                        scopes[scope].2 |= 3;
-                    } else if let [.., module, name] = path.as_slice() && module == b"fmt" {
-                        scopes[scope].2 |= match name.as_slice() {
-                            b"Display" => 1,
-                            b"Debug" => 2,
-                            _ => 0,
-                        };
-                    }
+                    scopes[scope].2 |= mask(&path, &binding);
                 }
                 i = end;
             }

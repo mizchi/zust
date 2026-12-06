@@ -480,25 +480,8 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
         _ => return,
     };
     for a in args {
-        direct_arg(prog, a, out);
+        collect_refs(prog, a, out, true);
     }
-}
-
-/// direct_ref of an argument, also of a block's tail: `gimme({ let v = 22; &(v,) })` passes what the tail borrows,
-/// which is not extended (it is not the `let`'s own value). (Not for the `let`'s value: `let s = { ..; &(v,) };`
-/// extends it to the `let`'s block, not the inner one it is made in)
-fn direct_arg(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
-    let mut e = a;
-    while let Expr::Paren(p) = e {
-        e = p;
-    }
-    if let Expr::Block(_, _, b) = e {
-        if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
-            direct_arg(prog, t, out);
-        }
-        return;
-    }
-    direct_ref(prog, a, out);
 }
 
 /// A value a call makes (not a place, not a constant rustc would promote): `f()`, `x.m()`, `vec![..]`
@@ -684,8 +667,14 @@ fn is_ctor_path(prog: &Program, f: &Expr) -> bool {
 
 /// The temporaries a `let`'s initializer borrows that the `let` extends: `&e` (direct_ref) as the initializer or
 /// within its extending expressions, the arguments of a tuple struct's or a variant's constructor, the fields of a
-/// tuple, array or struct literal, a block's tail (`let x = Some((&temp(), W(&temp())));`)
+/// tuple, array or struct literal (`let x = Some((&temp(), W(&temp())));`). Block tails of let initializers
+/// receive their extension when lowering the block itself.
 pub fn extended_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>) {
+    collect_refs(prog, e, out, false);
+}
+
+/// Function arguments can carry borrows through block tails nested in their fields.
+fn collect_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>, block_tails: bool) {
     let mut x = e;
     while let Expr::Paren(p) | Expr::Cast(p, _) = x {
         x = p;
@@ -694,18 +683,21 @@ pub fn extended_refs(prog: &Program, e: &Expr, out: &mut Vec<usize>) {
         Expr::Ref(..) => direct_ref(prog, x, out),
         Expr::Call(f, a) if is_ctor_path(prog, f) => {
             for y in a {
-                extended_refs(prog, y, out);
+                collect_refs(prog, y, out, block_tails);
             }
         }
         Expr::Tuple(xs) | Expr::Array(xs) => {
             for y in xs {
-                extended_refs(prog, y, out);
+                collect_refs(prog, y, out, block_tails);
             }
         }
         Expr::Struct(_, fs, None) => {
             for f in fs {
-                extended_refs(prog, &f.1, out);
+                collect_refs(prog, &f.1, out, block_tails);
             }
+        }
+        Expr::Block(_, _, block) if block_tails && let Some(tail) = block_tail(block) => {
+            collect_refs(prog, tail, out, block_tails);
         }
         _ => {}
     }
@@ -720,8 +712,16 @@ pub fn direct_ref(prog: &Program, a: &Expr, out: &mut Vec<usize>) {
         }
         e
     }
-    if let Expr::Ref(_, x) = strip(a) {
-        if made_temp(prog, x) {
+    if let Expr::Ref(mutable, x) = strip(a) {
+        // A mutable reference to a block's value borrows a temporary even
+        // when its tail is a unit struct. Empty arrays can be promoted.
+        let block_temp = *mutable && matches!(strip(x), Expr::Block(_, _, block)
+            if block_tail(block).is_some_and(|tail| match strip(tail) {
+                Expr::Array(items) => !items.is_empty(),
+                Expr::Repeat(value, count) => runtime_value(prog, value) || prog.eval_const(count, 0) != Ok(0),
+                _ => true,
+            }));
+        if block_temp || made_temp(prog, x) {
             out.push(&**x as *const Expr as usize);
             out.push(strip(x) as *const Expr as usize);
         }
