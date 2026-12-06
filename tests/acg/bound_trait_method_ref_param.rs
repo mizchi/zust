@@ -113,6 +113,33 @@ mod s {
         }
     }
 }
+
+trait WriteByte {
+    fn append(&mut self, byte: u8) { self.write_byte(byte); }
+    fn write_byte(&mut self, byte: u8);
+}
+
+impl WriteByte for &mut [u8] {
+    fn write_byte(&mut self, byte: u8) { self[0] = byte; }
+}
+
+impl<T: WriteByte + ?Sized> WriteByte for &mut T {
+    fn append(&mut self, byte: u8) { (**self).append(byte); }
+    fn write_byte(&mut self, byte: u8) { (**self).write_byte(byte); }
+}
+
+fn encode<T: WriteByte>(out: &mut T, byte: u8) { out.append(byte); }
+
+trait TakeSlice {
+    fn take(self) -> usize;
+}
+
+impl<E> TakeSlice for &mut [E] {
+    fn take(self) -> usize { self.len() }
+}
+
+fn consume<T: TakeSlice>(out: T) -> usize { out.take() }
+
 fn main() {
     let n = 5u32;
     let mut m = 6u32;
@@ -133,4 +160,8 @@ fn main() {
     println!("{:?} {:?} {:?}", q::Adapter(&5u8).span(), q::Adapter(&5u8).both(), q::Adapter(&q::Q).both());
     println!("{:?} {:?} {:?}", q::first(&[&5u8]), q::first(&[&5u32, &6]), q::first(&[7u32]));
     println!("{:?} {:?}", q::second([&5u8, &6]), q::second([&5u32, &6]));
+    let mut bytes = [0u8; 2];
+    encode(&mut &mut bytes[..], 9);
+    println!("{:?}", bytes);
+    println!("{}", consume(&mut bytes[..]));
 }
