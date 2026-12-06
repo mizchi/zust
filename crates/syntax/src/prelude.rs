@@ -2014,6 +2014,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let btree_map = sc.has("btree_map");
     if btree_map {
         need.extend(["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"]);
+        if need.contains("Keys") || need.contains("Values") {
+            need.extend(["__BtProjection", "Iterator", "next"]);
+        }
     }
     for (m, tys) in [
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),

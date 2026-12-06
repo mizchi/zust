@@ -5879,6 +5879,11 @@ fn renames_std(src: &str) -> bool {
             {
                 return true;
             }
+            if stmt.contains("btree_map") && words().any(|w| w == "btree_map")
+                && words().any(|w| matches!(w, "Keys" | "Values"))
+            {
+                return true;
+            }
             // (the brace-first form too, `use {std::rc::Weak};`: the pass reads the tree exactly)
             if words().any(|w| w == "process" || w == "Weak") {
                 return true;
@@ -6024,6 +6029,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"slice", b"Split") | (b"vec", b"Drain") | (b"array", b"IntoIter") | (b"std" | b"core", b"array") => NS_TYPE,
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
         (b"rc" | b"sync", b"Weak") => NS_TYPE,
+        (b"btree_map", b"Keys" | b"Values") => NS_TYPE,
         (b"sync", b"atomic") => NS_TYPE,
         (b"atomic", b"spin_loop_hint") => NS_VALUE,
         _ => 0,
