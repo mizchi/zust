@@ -16808,6 +16808,12 @@ impl<'a, T: ?Sized> Pin<&'a T> {
         Pin { pointer: f(self.pointer) }
     }
 }
+impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
+    fn from(pointer: Box<T>) -> Self {
+        Pin { pointer }
+    }
+}
+
 impl<T: ?Sized> Pin<Box<T>> {
     pub fn as_mut(&mut self) -> Pin<&mut T> {
         Pin { pointer: &mut *self.pointer }
