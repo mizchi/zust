@@ -342,6 +342,12 @@ impl<T: ?Sized, E> Result<Box<T>, E> {
     }
 }
 
+impl<T> From<T> for Option<T> {
+    fn from(value: T) -> Self {
+        Some(value)
+    }
+}
+
 impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
