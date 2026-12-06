@@ -5395,6 +5395,10 @@ pub fn trait_scopes_with(src: &str, has_mod: bool) -> Vec<(u32, u32, Vec<String>
 
 /// trait_scopes_with, with src's tokens (`tokenize(src)`) when the caller has them already
 pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, usize)]>) -> Vec<(u32, u32, Vec<String>)> {
+    trait_scopes_for_crate(src, has_mod, src_toks, None)
+}
+
+pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>) -> Vec<(u32, u32, Vec<String>)> {
     if !has_mod || !src.contains("trait") {
         return vec![];
     }
@@ -5503,11 +5507,12 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
         }
         best
     };
+    let root_path: Vec<Vec<u8>> = root_module.into_iter().map(|name| name.as_bytes().to_vec()).collect();
     let resolve = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         let mut base: Vec<Vec<u8>> = if from == usize::MAX { vec![] } else { mods[from].0.clone() };
         let mut rest = segs;
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
-            base.clear();
+            base.clone_from(&root_path);
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
@@ -5523,7 +5528,7 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
             if let Some(m) = mod_of_path(&rel) {
                 return Some(m);
             }
-            base.clear();
+            base.clone_from(&root_path);
         }
         base.extend(rest.iter().cloned());
         mod_of_path(&base)

@@ -132,6 +132,42 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
 }
 
 #[test]
+fn same_named_reference_traits_resolve_in_library_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "reference_trait_scope",
+        &[
+            ("ws.txt", "lib views views.rs edition=2021\nbin app app.rs views edition=2021\n"),
+            ("views.rs", r#"
+mod first {
+    pub trait Sealed { fn view(self) -> u8; }
+    impl Sealed for &str { fn view(self) -> u8 { 1 } }
+    pub fn run(text: &str) -> u8 { text.view() }
+}
+
+mod second {
+    pub trait Sealed { fn view(self) -> u16; }
+    impl Sealed for &str { fn view(self) -> u16 { 2 } }
+    impl Sealed for String { fn view(self) -> u16 { self.as_str().view() } }
+    pub fn run(text: String) -> u16 { text.view() }
+}
+
+mod imported {
+    use crate::second::Sealed;
+    pub fn run(text: &str) -> u16 { text.view() }
+}
+
+pub fn run() -> (u8, u16, u16) {
+    (first::run("one"), second::run(String::from("two")), imported::run("three"))
+}
+"#),
+            ("app.rs", "fn main() { println!(\"{:?}\", views::run()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "(1, 2, 2)\n");
+}
+
+#[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
