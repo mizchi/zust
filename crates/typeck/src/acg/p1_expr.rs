@@ -6693,6 +6693,15 @@ impl Cx<'_> {
 
     fn call_in(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Call(function, args) = c
+            && let Expr::Path(None, path) = &**function
+            && let Some((input, output)) = self.prog.signedness_cast_path(path)
+        {
+            let [arg] = args.as_slice() else { return err(path.pos, "integer cast takes one argument"); };
+            let (value, ty) = self.expr(arg, Some(input))?;
+            self.same(path.pos, ty, input)?;
+            return Ok((value, if ty == Ty::Never { ty } else { output }));
+        }
+        if let Expr::Call(function, args) = c
             && let (Expr::Path(Some(ty), path), [arg]) = (&**function, args.as_slice())
             && let crate::parse::Ty::Slice(item) = &**ty
             && let [method] = path.segs.as_slice()

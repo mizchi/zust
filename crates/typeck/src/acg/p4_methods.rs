@@ -1392,6 +1392,12 @@ impl Cx<'_> {
         if !INT_BUILTINS.contains(&name.as_str()) {
             return Ok(None);
         }
+        if matches!((name.as_str(), t.signed()), ("cast_signed", true) | ("cast_unsigned", false)) {
+            return Ok(None);
+        }
+        if matches!(name.as_str(), "cast_signed" | "cast_unsigned") && !args.is_empty() {
+            return err(SP, format!("`{name}` takes no arguments"));
+        }
         // (a bool's or char's are `min` / `max` and the ASCII ones: another of the names is a trait's method the program
         // implements for it, `true.saturating_mul(3)` with `impl Sat for bool`)
         // (a char's `try_into` an integer is std's `TryFrom<char>` for u8 / u16 (and the widening ones): its code point)
@@ -1453,6 +1459,8 @@ impl Cx<'_> {
                 .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, x, (hi - lo) as i64)
         };
         let r: V = match name.as_str() {
+            "cast_unsigned" => (Some(a), crate::ast_infer::unsigned_of(t)),
+            "cast_signed" => (Some(a), crate::ast_infer::signed_of(t)),
             "wrapping_add" => {
                 let b = arg(self, 0, t)?;
                 (Some(self.b.ins().iadd(a, b)), t)
@@ -2229,7 +2237,7 @@ impl Cx<'_> {
 
 /// The integer methods int_method builds in (std's inherent ones: before a trait's method of the name, by path too)
 pub(crate) const INT_BUILTINS: &[&str] = &[
-    "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
+    "cast_signed", "cast_unsigned", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",

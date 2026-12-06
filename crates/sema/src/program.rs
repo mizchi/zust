@@ -6707,9 +6707,6 @@ impl Program {
                     "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10", "midpoint", "reverse_bits", "overflowing_div",
                     "overflowing_rem", "wrapping_div", "wrapping_rem", "saturating_mul", "saturating_div", "checked_next_power_of_two",
                     "checked_next_multiple_of", "checked_isqrt", "checked_div_euclid", "checked_rem_euclid", "wrapping_div_euclid", "wrapping_rem_euclid",
-                    // (not `cast_signed`, `saturating_add_signed` and the like, which the compiler does not lower: a
-                    // trait's method of the name is the program's, #360; `wrapping_add_signed` / `checked_add_signed`
-                    // are, an unsigned integer's)
                     "is_multiple_of", "checked_neg",
                     "wrapping_neg", "overflowing_neg", "leading_ones", "trailing_ones", "abs_diff", "isqrt",
                 ];
@@ -6719,8 +6716,8 @@ impl Program {
                     Ty::Char => CHAR.contains(&m) || helper("__exr_char_"),
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
-                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg");
-                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
+                        let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned");
+                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two" | "cast_signed");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -7970,6 +7967,24 @@ impl Program {
         prim
     }
 
+    pub fn signedness_cast_path(&self, path: &crate::parse::Path) -> Option<(Ty, Ty)> {
+        let (receiver, method) = match path.segs.as_slice() {
+            [receiver, method] if !path.global => (receiver, method),
+            [root, module, receiver, method] if matches!(root.name.as_str(), "std" | "core") && module.name == "primitive" => (receiver, method),
+            _ => return None,
+        };
+        if !receiver.args.is_empty() || !method.args.is_empty() {
+            return None;
+        }
+        let ty = Ty::prim(&receiver.name).filter(|t| t.is_int())?;
+        let result = match method.name.as_str() {
+            "cast_unsigned" if ty.signed() => crate::ast_infer::unsigned_of(ty),
+            "cast_signed" if !ty.signed() => crate::ast_infer::signed_of(ty),
+            _ => return None,
+        };
+        Some((ty, result))
+    }
+
     /// `Word::from_ne_bytes(..)` with `type Word = u64;`: the path through the primitive, `u64::from_ne_bytes`, for a
     /// call whose first segment is an alias of one (#265); not a type parameter of env's of that name
     /// (`fn make<Word: Default>() -> Word { Word::default() }`), which is the instance's type
@@ -8433,6 +8448,18 @@ impl Program {
                     _ => Err("wrong number of arguments in a constant call".into()),
                 }
             }
+            Expr::Call(function, args)
+                if let (Expr::Path(None, path), [arg]) = (&**function, args.as_slice())
+                    && let Some((input, output)) = self.signedness_cast_path(path)
+            => {
+                let from = It::of_ty(input).unwrap();
+                let to = It::of_ty(output).unwrap();
+                let (value, inferred) = eval(arg, depth + 1, Some(from))?;
+                if inferred.is_some_and(|ty| ty != from) {
+                    return Err(format!("expected `{}` for integer cast", from.name()));
+                }
+                Ok((to.wrap(value), Some(to)))
+            }
             // (a call of a `const fn` with integer arguments: its body with the parameters bound)
             Expr::Call(f, args) if let Expr::Path(None, p) = &**f
                 && let Some(name) = self.const_fn_name(p)
@@ -8845,6 +8872,14 @@ impl Program {
                         let ut = It { signed: false, ..t.unwrap() };
                         (ut.wrap(v.unsigned_abs() as i128), Some(ut))
                     }
+                    ("cast_unsigned", []) if t.is_some_and(|it| it.signed) => {
+                        let dst = It { signed: false, ..t.unwrap() };
+                        (dst.wrap(v), Some(dst))
+                    }
+                    ("cast_signed", []) if t.is_some_and(|it| !it.signed && it.bits > 1) => {
+                        let dst = It { signed: true, ..t.unwrap() };
+                        (dst.wrap(v), Some(dst))
+                    }
                     ("count_ones", []) => (u.count_ones() as i128, u32t),
                     ("count_zeros", []) => ((bits - u.count_ones()) as i128, u32t),
                     ("trailing_zeros", []) => (u.trailing_zeros().min(bits) as i128, u32t),
@@ -9048,6 +9083,8 @@ impl Program {
             },
             Expr::MethodCall(recv, m, ..) => match m.as_str() {
                 "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "ilog2" | "ilog10" => Some(It::U32),
+                "cast_unsigned" => self.static_ty(recv).filter(|t| t.signed).map(|t| It { signed: false, ..t }),
+                "cast_signed" => self.static_ty(recv).filter(|t| !t.signed && t.bits > 1).map(|t| It { signed: true, ..t }),
                 "pow" | "min" | "max" | "abs" => self.static_ty(recv),
                 _ => None,
             },
