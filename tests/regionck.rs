@@ -3053,6 +3053,16 @@ fn part16_guard_tail_temporaries() {
     assert_eq!(check("use std::cell::RefCell;\nfn main() {\n    let c = RefCell::new(vec![1]);\n    let n = c.borrow().len();\n    let g = c.borrow();\n    let m = g[0];\n    drop(g);\n    c.borrow_mut().push(2);\n    let t = {\n        let d = RefCell::new(5);\n        let v = *d.borrow();\n        v\n    };\n    println!(\"{} {} {}\", n, m, t);\n}\n"), vec![]);
 }
 
+#[test]
+fn mutable_method_on_a_field_behind_pin_borrows_the_pin() {
+    let source = |param: &str| format!("#![deny(unused_mut)]\nuse std::pin::Pin;\nstruct Counter(u8);\nimpl Counter {{ fn next(&mut self) {{ self.0 += 1; }} }}\nstruct Wrap<'a>(&'a mut Counter);\nfn advance({param}) {{\n    pin.0.next();\n}}\nfn main() {{}}\n");
+    assert!(check(&source("mut pin: Pin<&mut Wrap<'_>>")).is_empty());
+    let d = check(&source("pin: Pin<&mut Wrap<'_>>"));
+    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("cannot borrow `pin` as mutable"), "{d:?}");
+    let d = check(&source("pin: Pin<&Wrap<'_>>"));
+    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("E0596"), "{d:?}");
+}
+
 /// A block's value that holds what one of its locals holds (`{ let x = 1; let y = &x; y }`, or a call's result through
 /// a local, `f(a, b)` of `let f = &shorten_lifetime;`, nll/promoted-bounds.rs) used after the block: x does not live
 /// long enough (E0597). It was checked only when a `let` took a tail that borrowed directly (`{ let x = 1; &x }`), as

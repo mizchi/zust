@@ -3810,7 +3810,19 @@ impl Cx<'_> {
                 }
             }
             let bk_recv_ty = if self.bk.shared_recv == e as *const Expr as usize { Ty::Ref(false, intern(st)) } else { recv_ty };
-            let ev = self.bk_recv_ev(recv, bk_recv_ty, flows);
+            // The field reached through Pin's DerefMut borrows the pin itself, even if the field holds an &mut.
+            let ev = if matches!(bk_recv_ty, Ty::Ref(true, _))
+                && let Expr::Field(base, field, _) = strip_paren(recv)
+                && let Some(pin @ Ty::Struct(sid)) = self.peek(base).map(|ty| self.strip_refs(ty))
+                && self.prog.is_prelude_pin(sid) && self.prog.field(sid, field).is_none()
+            {
+                if matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(false, _))) {
+                    return err(msp.start, "cannot borrow data in dereference of a shared `Pin` as mutable (E0596)");
+                }
+                self.bk_recv_ev(base, Ty::Ref(true, intern(pin)), flows)
+            } else {
+                self.bk_recv_ev(recv, bk_recv_ty, flows)
+            };
             // (a receiver written as a borrow (`(&mut x).with(|v| x = ..)`): its loan lasts while the arguments are
             // evaluated, when they name x)
             if ev.is_none() {
