@@ -24514,6 +24514,38 @@ impl Default for SipHasher {
     fn default() -> SipHasher { SipHasher::new() }
 }
 
+// (`std::hash::BuildHasherDefault<H>`: the hasher of a map that builds an `H::default()` (rustc's
+// `FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>`). A map keeps it but hashes by its builtin hash)
+pub struct BuildHasherDefault<H> {
+    _h: PhantomData<H>,
+}
+
+impl<H> BuildHasherDefault<H> {
+    pub fn new() -> BuildHasherDefault<H> {
+        BuildHasherDefault { _h: PhantomData }
+    }
+    pub fn default() -> BuildHasherDefault<H> {
+        BuildHasherDefault { _h: PhantomData }
+    }
+    pub fn clone(&self) -> BuildHasherDefault<H> {
+        BuildHasherDefault { _h: PhantomData }
+    }
+}
+
+
+impl<H> Debug for BuildHasherDefault<H> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("BuildHasherDefault")
+    }
+}
+
+impl<H: Default + Hasher> BuildHasher for BuildHasherDefault<H> {
+    type Hasher = H;
+    fn build_hasher(&self) -> H {
+        H::default()
+    }
+}
+
 impl Hasher for SipHasher {
     fn write(&mut self, msg: &[u8]) { self.0.__write::<true>(msg); }
     fn finish(&self) -> u64 { self.0.__finish::<true>() }

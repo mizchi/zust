@@ -115,9 +115,10 @@ impl Cx<'_> {
         }
         let item = self.prog.assoc_of(t, "Item");
         let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        // (a map's key and value: its first two arguments, before a HashMap's hasher)
         let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
             if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
-                if self.prog.structs[sid as usize].args.as_slice() == [**k, **v]));
+                if self.prog.structs[sid as usize].args.get(..2) == Some(&[**k, **v][..])));
         self.bind("__exr_ext".into(), t, v);
         self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
         let r = Expr::Paren(receiver.clone());
