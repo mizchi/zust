@@ -7643,6 +7643,13 @@ impl Program {
                         Some(Ty::Param(i)) => (CONST_LEN_BASE + i as u32) as u64,
                         // (inside an instance: N is an array type carrying the length / a type argument `[(); N]` of length N)
                         Some(Ty::Array(Ty::Unit, m)) => m as u64,
+                        _ if c.contains("Self") && let Some(owner) = names("Self").filter(|&ty| !self.has_param(ty)) => {
+                            let name = self.tn(owner);
+                            let written = crate::parse::rewrite_tokens(c, &mut |i, tokens| {
+                                (tokens[i].text == "Self").then(|| name.clone())
+                            });
+                            self.const_usize(written.as_deref().unwrap_or(c))?
+                        }
                         _ => self.const_usize(c)?,
                     },
                 };
