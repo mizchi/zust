@@ -1497,6 +1497,8 @@ pub struct Owned {
     pub depth: usize,
     /// the offset of the part of loc this owns (a part of a local partly moved out of, split_moved), else 0
     pub off: i32,
+    /// Whether a let initializer can extend this temporary into its block.
+    pub extendable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
