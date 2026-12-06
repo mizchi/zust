@@ -2606,7 +2606,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["Iterator", "next"]);
     }
     if need.contains("split_terminator") {
-        need.extend(["SplitTerminator", "Iterator", "next"]);
+        need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
     }
     // `s.rsplit("::")` (an iterator that splits from the end)
     if need.contains("rsplit") {
