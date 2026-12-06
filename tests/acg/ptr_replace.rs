@@ -11,5 +11,9 @@ fn main() {
     let address = &raw mut data;
     let first = unsafe { core::ptr::replace(address, String::from("second")) };
     let second = unsafe { ptr_replace(address, String::from("third")) };
-    println!("{first} {second} {data} {}", ptr::replace(40));
+    let third = {
+        use core::ptr;
+        unsafe { ptr::replace(address, String::from("fourth")) }
+    };
+    println!("{first} {second} {third} {data} {}", ptr::replace(40));
 }
