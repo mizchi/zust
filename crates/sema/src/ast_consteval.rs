@@ -1050,6 +1050,7 @@ fn subst(e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         },
         Expr::Path(..) | Expr::Lit(..) => e.clone(),
         Expr::Paren(x) => Expr::Paren(r(x)?),
+        Expr::Ref(false, x) => Expr::Ref(false, r(x)?),
         Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
         Expr::Binary(op, a, b, sp) => Expr::Binary(op.clone(), r(a)?, r(b)?, *sp),
         Expr::Cast(x, t) => Expr::Cast(r(x)?, t.clone()),
