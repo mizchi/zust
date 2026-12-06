@@ -3,7 +3,56 @@
 // Any` bound (also `?Sized`: str and slices are Any, `<str as Any>::type_id`), and an Instant before the
 // clock's origin (`now - 10 years`), which std's signed seconds can hold, `-=` and an elapsed f64 (#250)
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Payload(u16);
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+trait IntoAny {
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync>;
+}
+
+impl<T: Any + Send + Sync> IntoAny for T {
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+fn forward(value: Box<dyn IntoAny>) -> Box<dyn IntoAny> {
+    value
+}
+
+fn take<T: Any>(source: Option<Box<dyn IntoAny>>) -> Option<T> {
+    source.and_then(|value| forward(value).into_any().downcast().ok().map(|boxed| *boxed))
+}
+
+fn boxed_downcast() {
+    let plain: Box<dyn Any> = Box::new(4u8);
+    let send: Box<dyn Any + Send> = Box::new(6u8);
+    println!("{} {}", *plain.downcast::<u8>().unwrap(), *send.downcast::<u8>().unwrap());
+
+    let object: Box<dyn Any + Send + Sync> = Box::new(Payload(42));
+    let object = object.downcast::<u16>().unwrap_err();
+    assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+    let value = object.downcast::<Payload>().unwrap();
+    println!("{}", value.0);
+    drop(value);
+    println!("{}", DROPS.load(Ordering::Relaxed));
+
+    let source: Box<dyn IntoAny> = Box::new(Payload(51));
+    let value = take::<Payload>(Some(source)).unwrap();
+    println!("{}", value.0);
+    drop(value);
+    println!("{}", DROPS.load(Ordering::Relaxed));
+}
 
 fn show(x: &dyn std::any::Any) -> bool {
     x.is::<u8>()
@@ -45,4 +94,5 @@ fn main() {
     let past = now.checked_sub(ten);
     println!("{} {:?}", past.is_some(), past.map(|p| now.duration_since(p) == ten));
     println!("{}", past.map_or(false, |p| p < now));
+    boxed_downcast();
 }

@@ -5158,10 +5158,11 @@ impl Inf<'_> {
                 if !self.prog.has_param(ret) {
                     return self.known(ret);
                 }
-                // (the method's own parameters from its turbofish, the last ones: `x.make::<u8>()`)
+                // The method's own parameters come last. Leave those without a turbofish as inference variables
+                // so a later use can constrain the result, as in `value.downcast().ok().map(|boxed| *boxed)`.
                 let tys: Vec<&PTy> = tf.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
                 let ng = sol.len();
-                if !tys.is_empty() && tys.len() <= ng {
+                if tys.len() <= ng {
                     let mut pv: Vec<Option<u32>> = vec![None; ng];
                     for (i, t) in sol.into_iter().enumerate() {
                         pv[i] = t.map(|t| self.known(t));

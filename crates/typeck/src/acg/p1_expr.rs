@@ -5454,10 +5454,10 @@ impl Cx<'_> {
     /// `recv.m(..)` through the vtable of `dyn tr`. `recv_ty` is the receiver's type as evaluated, when the caller has
     /// it: a `&mut self` method through a shared `&dyn` / `*const dyn` is E0596
     pub(crate) fn dyn_method_call(&mut self, fat: Value, tr: &str, mc: &Expr) -> R<V> {
-        self.dyn_method_call_on(fat, tr, mc, None, None)
+        self.dyn_method_call_on(fat, tr, mc, None, None, None)
     }
 
-    pub(crate) fn dyn_method_call_on(&mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, expected: Option<Ty>) -> R<V> {
+    pub(crate) fn dyn_method_call_on(&mut self, fat: Value, tr: &str, mc: &Expr, recv_ty: Option<Ty>, recv_temp: Option<StackSlot>, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(_, name, _, margs, span) = mc else { return err(SP, "internal: expected a method call") };
         let tr_full = tr;
         let (trn, targs) = self.dyn_trait_args(tr);
@@ -5500,9 +5500,18 @@ impl Cx<'_> {
             };
             if let Some(id) = pick {
                 let s = &self.prog.sigs[id as usize];
-                // (`self: Box<Self>` of a boxed object, std's `<dyn Error>::downcast`: the box moves into the call)
+                // `self: Box<Self>` consumes the boxed object, including a temporary from a method chain.
                 if let (true, Some(Ty::Box(Ty::Dyn(_))), Some(bt @ Ty::Box(Ty::Dyn(_))), Expr::MethodCall(recv_e, _, gargs, ..)) = (s.has_self, s.params.first(), recv_ty, mc) {
-                    self.mark_moved(recv_e);
+                    if let Some(flag) = recv_temp {
+                        self.clear_flag(flag);
+                    } else {
+                        if matches!(self.peek(recv_e), Some(Ty::Ref(..))) {
+                            return err(expr_start(recv_e), "cannot move a boxed trait object out of a reference (E0507)");
+                        }
+                        self.drop_move_check(recv_e)?;
+                        self.mark_moved(recv_e);
+                        self.bk_acc(recv_e, borrowck::Acc::Move);
+                    }
                     let tmp = self.temp_fresh(bt);
                     self.copy(tmp, fat, bt);
                     let args: Vec<&Expr> = margs.iter().collect();
@@ -5622,8 +5631,12 @@ impl Cx<'_> {
                 if let Some(rt @ Ty::Ref(..)) = self.peek(recv) {
                     return err(SP, format!("no method named `{name}` found for reference `{}` in the current scope", self.prog.tn(rt)));
                 }
-                if is_place_expr(recv) {
+                if let Some(flag) = recv_temp {
+                    self.clear_flag(flag);
+                } else if is_place_expr(recv) {
+                    self.drop_move_check(recv)?;
                     self.mark_moved(recv);
+                    self.bk_acc(recv, borrowck::Acc::Move);
                 }
             }
         }
@@ -7046,7 +7059,7 @@ impl Cx<'_> {
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
         let method = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
-        self.dyn_method_call_on(value, name, method, Some(ty), expected).map(Some)
+        self.dyn_method_call_on(value, name, method, Some(ty), None, expected).map(Some)
     }
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
