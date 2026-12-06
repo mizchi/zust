@@ -1,0 +1,34 @@
+# tests/ui tests rustc itself does not pass under bench/rust_ui.py (rust-lang/rust 1.100.0, 0ef1bc386; rustc 1.100.1 (20ddd0171 2026-11-25)):
+# the harness is not compiletest (stable rustc, no -Zui-testing or nightly flags). zustc's pass rate is also
+# reported over the tests not listed here. bench/rust_ui.py --compiler rustc --write-rustc-failing
+fail	check-pass	attributes/cfg-attr-feature-gate-and-rustc-dummy.rs
+wrong-line	compile-fail	attributes/export/crate-type.rs
+wrong-line	compile-fail	borrowck/move-error-snippets.rs
+fail	compile-fail	cfg/suggest-alternative-name-on-target.rs
+fail	compile-fail	compiletest-self-test/ui-test-missing-annotations-detection.rs
+wrong-line	compile-fail	conditional-compilation/cfg-arg-invalid-7.rs
+wrong-line	compile-fail	entry-point/imported_main_conflict.rs
+wrong-line	compile-fail	lifetimes/conflicting-bounds.rs
+crash	compile-fail	parallel-rustc/default-trait-shadow-cycle-issue-151358.rs
+wrong-line	compile-fail	parallel-rustc/variances-cycle-ice-154560.rs
+wrong-line	compile-fail	parser/circular_modules_main.rs
+wrong-line	compile-fail	parser/issues/circular-module-with-doc-comment-issue-97589/circular-module-with-doc-comment-issue-97589.rs
+wrong-line	compile-fail	parser/issues/issue-10636-1.rs
+wrong-line	compile-fail	parser/issues/issue-10636-2.rs
+wrong-line	compile-fail	parser/issues/issue-108242-semicolon-recovery.rs
+wrong-line	compile-fail	parser/issues/issue-58856-1.rs
+wrong-line	compile-fail	parser/issues/issue-58856-2.rs
+wrong-line	compile-fail	parser/issues/issue-60075.rs
+wrong-line	compile-fail	parser/issues/issue-62895.rs
+wrong-line	compile-fail	parser/macro/macro-mismatched-delim-brace-paren.rs
+wrong-line	compile-fail	parser/parser-recovery-2.rs
+wrong-line	compile-fail	parser/unclosed_delim_mod.rs
+crash	compile-fail	query-system/query-cycle-printing-issue-151358.rs
+crash	compile-fail	resolve/query-cycle-issue-124901.rs
+wrong-line	compile-fail	resolve/token-error-correct-2.rs
+wrong-line	compile-fail	resolve/token-error-correct-3.rs
+wrong-line	compile-fail	resolve/token-error-correct-4.rs
+wrong-line	compile-fail	resolve/token-error-correct.rs
+wrong-line	compile-fail	suggestions/constrain-suggest-ice.rs
+fail	run-pass	match/issue-26996.rs
+fail	run-pass	match/issue-27021.rs

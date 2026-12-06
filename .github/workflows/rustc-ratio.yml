@@ -1,0 +1,64 @@
+name: rustc ratio
+
+# Once a week (and by hand): how many times faster zustc is than rustc / cargo on the same runner, on generated code
+# and on real crates (bench/rustc_ratio.py: gen1000, bench/deps_bench.py, bench/scenarios.py). A ratio below its floor
+# in bench/rustc_ratio.txt fails the run. Then each floor goes up to 80% of what was measured when that is higher, in a
+# commit on main that skips CI: a floor never goes down, so the lead zustc has is kept, and where it is behind (a
+# ratio below 1) it does not fall further. The KPI workflow holds zustc to its own past; this holds it to rustc.
+on:
+  schedule:
+    - cron: "23 19 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: rustc-ratio
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ratio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wild
+        run: command -v wild || cargo install --locked wild-linker@0.11.0
+      - name: Build zustc and zago
+        run: cargo build --release -p zustc -p zago
+      - name: Measure
+        run: python3 bench/rustc_ratio.py measure --out out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check the floors
+        run: |
+          echo >> "$GITHUB_STEP_SUMMARY"
+          python3 bench/rustc_ratio.py check bench/rustc_ratio.txt --head out/rustc_ratio.json | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rustc-ratio
+          path: out/rustc_ratio.json
+      # (only main writes, and only when every ratio is at or above its floor)
+      - name: Raise the floors
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3 4; do
+            git fetch -q origin main
+            git reset -q --hard FETCH_HEAD
+            python3 bench/rustc_ratio.py raise bench/rustc_ratio.txt --head out/rustc_ratio.json --sha "${GITHUB_SHA::8}" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            if git diff --quiet -- bench/rustc_ratio.txt; then exit 0; fi
+            git commit -q -m "rustc ratio: floors measured on ${GITHUB_SHA::7} [skip ci]" bench/rustc_ratio.txt
+            if git push -q origin HEAD:main; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "::warning::could not push bench/rustc_ratio.txt (main moved on); the next run raises the floors"

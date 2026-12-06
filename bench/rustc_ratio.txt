@@ -1,0 +1,37 @@
+# The least each ratio of rustc's time (or size) to zustc's may be, as bench/rustc_ratio.py measures it on one machine:
+# above 1, zustc is ahead; below 1, it is behind (and the floor keeps it from falling further). The `rustc ratio`
+# workflow fails below a floor, then raises each floor to 80% of what it measured when that is higher; a floor never
+# goes down. Lower one only on purpose, in a pull request that says why. The floors hold in the `env` they were
+# measured in: in another one nothing is checked, and the next run on main sets them anew.
+# metric	floor (rustc / zustc)	commit measured
+env	rustc 1.100.1 (20ddd0171 2026-11-25) | 4 CPUs Intel(R) Xeon(R) Processor @ 2.30GHz
+base64 app	1.77	local
+base64 body	2.23	local
+base64 cold	2.70	local
+base64 generic	2.25	local
+base64 no-op	4.60	local
+deps app-body	2.91	local
+deps cold	1.94	local
+deps low-body	10.84	local
+deps low-sig	6.73	local
+deps noop	6.24	local
+gen1000 cold	3.77	local
+gen1000 disk	22.86	local
+gen1000 edit	7.69	local
+gen1000 no-op	17.05	local
+gen1000 peak RSS	2.23	local
+hashbrown app	0.56	local
+hashbrown body	1.05	local
+hashbrown cold	1.40	local
+hashbrown generic	0.92	local
+hashbrown no-op	1.19	local
+rand app	0.32	local
+rand body	0.63	local
+rand cold	0.55	local
+rand generic	0.71	local
+rand no-op	1.11	local
+syn app	0.44	local
+syn body	0.43	local
+syn cold	0.61	local
+syn generic	0.47	local
+syn no-op	0.38	local
