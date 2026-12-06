@@ -897,7 +897,7 @@ impl Options {
             env: env.to_vec(),
             edition: self.edition,
             macro_editions: Vec::new(),
-            source_files: Vec::new(),
+            source_files: None,
         }
     }
 }
@@ -1249,7 +1249,7 @@ impl Session {
         cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
         if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
-            cfg.source_files = self.ctx.map.source_files(true);
+            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
         }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));

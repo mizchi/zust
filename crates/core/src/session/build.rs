@@ -2360,17 +2360,17 @@ impl Session {
                 let source_files = if !pms.is_empty()
                     || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
                 {
-                    map.source_files(false)
+                    Some(map.source_files(false).into_boxed_slice())
                 } else {
-                    Vec::new()
+                    None
                 };
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 kh.add(&self.cid);
                 kh.add(&text);
                 kh.add(&dd);
-                if !source_files.is_empty() {
-                    kh.add(&source_files);
+                if let Some(files) = &source_files {
+                    kh.add(files);
                 }
                 kh.add(&crates[i].deps);
                 if !defs[i].is_empty() || !dd.is_empty() || !pms.is_empty() {
@@ -2428,7 +2428,7 @@ impl Session {
                 let mut spans = track_macro_spans.then(|| crate::macro_spans::MacroSpans::new(edition));
                 let mut generated_exports = String::new();
                 let exp = if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_empty()
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none()
                 {
                     text.clone()
                 } else {

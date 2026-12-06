@@ -3399,7 +3399,7 @@ fn expand_with_alias_hint(
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src)
-        && cfg.is_none_or(|cfg| cfg.source_files.is_empty())
+        && cfg.is_none_or(|cfg| cfg.source_files.is_none())
     {
         return Ok((None, true));
     }
@@ -3465,7 +3465,7 @@ fn expand_joined(
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
-    let source_files = cfg.map_or(&[][..], |cfg| cfg.source_files.as_slice());
+    let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
     if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() {
         return Ok((None, true));
     }
