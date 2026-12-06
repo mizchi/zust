@@ -7118,12 +7118,13 @@ impl Cx<'_> {
                         sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
                     };
                     // An unsuffixed literal must take an integer RHS even if inference
-                    // recorded the receiver's struct type for the entire compound assignment.
+                    // recorded the receiver's struct type for the operand.
                     if let [arg] = rest
                         && is_unsuffixed_int_lit(arg)
                         && self.peek(arg).is_none_or(|t| !t.is_int())
                         && let Some(tr) = base(first)
-                        && crate::program::op_assign_trait_bit(tr) != 0
+                        && (crate::program::op_assign_trait_bit(tr) != 0
+                            || matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"))
                         && all.iter().all(|&c| base(c) == Some(tr))
                     {
                         let rhs = |c: u32| self.prog.sigs[c as usize].params.get(1).copied();
