@@ -163,6 +163,13 @@ pub unsafe fn __core_read<T>(p: *const T) -> T {
 pub unsafe fn __core_write<T>(p: *mut T, v: T) {
     unsafe { p.write(v) }
 }
+pub unsafe fn __core_ptr_replace<T>(dest: *mut T, src: T) -> T {
+    unsafe {
+        let old = dest.read();
+        dest.write(src);
+        old
+    }
+}
 // (`ptr::swap`: of two raw pointers, which may be the same. Not `mem::swap`'s two `&mut`, which the borrow check
 // would take for two unique borrows (`ptr::swap(test, test)`))
 pub unsafe fn __core_ptr_swap<T>(a: *mut T, b: *mut T) {
@@ -1422,6 +1429,9 @@ impl<T> Vec<T> {
     }
     // Codegen lowers `v.drain(a..b)` to the two range bounds.
     // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_to_end(&mut self, lo: usize) -> __VecDrain<'_, T> {
+        self.__drain(lo, self.len())
+    }
     pub fn __drain_incl(&mut self, lo: usize, e: usize) -> __VecDrain<'_, T> {
         if e == usize::MAX {
             panic!("range end index {} out of range for slice of length {}", e, self.len);
@@ -2064,6 +2074,10 @@ pub struct ChunksMut<T> {
 
 impl<T> Iterator for ChunksMut<T> {
     type Item = &mut [T];
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<&mut [T]> {
         let left = self.len - self.i;
         if left == 0 || (self.exact && left < self.n) {
@@ -2077,6 +2091,12 @@ impl<T> Iterator for ChunksMut<T> {
 }
 
 impl<T> ChunksMut<T> {
+    pub fn len(&self) -> usize {
+        let left = self.len - self.i;
+        let whole = left / self.n;
+        whole + usize::from(!self.exact && left % self.n != 0)
+    }
+
     /// (`chunks_exact_mut(n)`'s elements past the last whole chunk)
     pub fn into_remainder(self) -> &mut [T] {
         let k = self.len - self.len % self.n;
@@ -3316,6 +3336,9 @@ impl String {
         self.__drain(lo, hi)
     }
     // (`s.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
+    pub fn __drain_to_end(&mut self, lo: usize) -> StrDrain {
+        self.__drain(lo, self.len())
+    }
     pub fn __drain_incl(&mut self, lo: usize, e: usize) -> StrDrain {
         if e == usize::MAX {
             panic!("range end index {} out of range for slice of length {}", e, self.vec.len);
@@ -4191,6 +4214,10 @@ pub struct Zip<A, B> {
     b: B,
 }
 
+pub fn __core_zip<A: IntoIterator, B: IntoIterator>(a: A, b: B) -> Zip<A::IntoIter, B::IntoIter> {
+    Zip { a: a.into_iter(), b: b.into_iter() }
+}
+
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -4646,6 +4673,13 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
     fn len(&self) -> usize { self.iter.len() }
 }
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Zip<A, B> {
+    fn len(&self) -> usize {
+        let a = self.a.len();
+        let b = self.b.len();
+        if a < b { a } else { b }
+    }
+}
 impl<I: ExactSizeIterator, T: Copy> ExactSizeIterator for Copied<I, T> {
     fn len(&self) -> usize {
         self.iter.len()
@@ -4779,6 +4813,12 @@ pub struct RangeFrom<T> {
     pub start: T,
 }
 
+impl<T: PartialOrd> RangeFrom<T> {
+    pub fn contains(&self, x: &T) -> bool {
+        self.start <= *x
+    }
+}
+
 impl<T: Copy + Ord> Iterator for RangeFrom<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
@@ -4794,7 +4834,7 @@ pub struct RangeTo<T> {
     pub end: T,
 }
 
-impl<T: Copy + Ord> RangeTo<T> {
+impl<T: PartialOrd> RangeTo<T> {
     pub fn contains(&self, x: &T) -> bool {
         *x < self.end
     }
@@ -4805,7 +4845,7 @@ pub struct RangeToInclusive<T> {
     pub end: T,
 }
 
-impl<T: Copy + Ord> RangeToInclusive<T> {
+impl<T: PartialOrd> RangeToInclusive<T> {
     pub fn contains(&self, x: &T) -> bool {
         *x <= self.end
     }
@@ -4814,13 +4854,16 @@ impl<T: Copy + Ord> RangeToInclusive<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RangeFull;
 
-impl<T: Copy + Ord> Range<T> {
+impl<T: PartialOrd> Range<T> {
     pub fn contains(&self, x: &T) -> bool {
         self.start <= *x && *x < self.end
     }
     pub fn is_empty(&self) -> bool {
         !(self.start < self.end)
     }
+}
+
+impl<T: Copy + Ord> Range<T> {
     pub fn next_back(&mut self) -> Option<T> {
         if self.start < self.end {
             self.end = self.end - 1;
@@ -4837,13 +4880,16 @@ pub struct RangeInclusive<T> {
     pub done: bool,
 }
 
-impl<T: Copy + Ord> RangeInclusive<T> {
+impl<T: PartialOrd> RangeInclusive<T> {
     pub fn contains(&self, x: &T) -> bool {
-        self.start <= *x && *x <= self.end
+        !self.done && self.start <= *x && *x <= self.end
     }
     pub fn is_empty(&self) -> bool {
         self.done || !(self.start <= self.end)
     }
+}
+
+impl<T: Copy + Ord> RangeInclusive<T> {
     pub fn next_back(&mut self) -> Option<T> {
         if self.done || self.start > self.end {
             return None;
@@ -5402,6 +5448,7 @@ pub struct Formatter {
     align: u8,
     zero: bool,
     plus: bool,
+    minus: bool,
     alt: bool,
     prec: usize,
     has_prec: bool,
@@ -5572,6 +5619,12 @@ impl Formatter {
     pub fn sign_plus(&self) -> bool {
         self.plus
     }
+    pub fn sign_minus(&self) -> bool {
+        self.minus
+    }
+    pub fn sign_aware_zero_pad(&self) -> bool {
+        self.zero
+    }
     pub fn width(&self) -> Option<usize> {
         if self.width > 0 { Some(self.width) } else { None }
     }
@@ -5667,6 +5720,7 @@ fn __exr_formatter<G>(buf: &mut String) -> Formatter {
         align: 0,
         zero: false,
         plus: false,
+        minus: false,
         alt: false,
         prec: 0,
         has_prec: false,
@@ -5691,6 +5745,7 @@ fn __exr_fmt_spec<G>(
     f.zero = flags & 1 != 0;
     f.plus = flags & 2 != 0;
     f.alt = flags & 4 != 0;
+    f.minus = flags & 8 != 0;
     f.prec = prec;
     f.has_prec = has_prec;
     f.radix = radix;
@@ -7348,6 +7403,9 @@ impl<T> MaybeUninit<T> {
     // (a bitwise copy of the value, which stays where it is: the caller must not use both, as std's)
     pub unsafe fn assume_init_read(&self) -> T {
         unsafe { (&self.value as *const T).read() }
+    }
+    pub unsafe fn assume_init_drop(&mut self) {
+        unsafe { self.as_mut_ptr().drop_in_place() }
     }
     pub unsafe fn assume_init_mut(&mut self) -> &mut T {
         &mut self.value
@@ -16323,27 +16381,33 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
 // (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
 // it polls where it stands). Also what `Pin<Box<dyn Future<Output = T>>>` is: a future of T behind a pointer)
 pub struct __AsyncFut<T> {
-    f: Option<Box<dyn FnOnce() -> T>>,
+    f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
 impl<T> Future for __AsyncFut<T> {
     type Output = T;
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
-        let f = unsafe { self.get_unchecked_mut() }.f.take().expect("`async fn` resumed after completion");
-        Poll::Ready(f())
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        (unsafe { self.get_unchecked_mut() }.f)(cx)
     }
 }
 unsafe impl<T> Send for __AsyncFut<T> {}
 unsafe impl<T> Sync for __AsyncFut<T> {}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
-    __AsyncFut { f: Some(Box::new(f)) }
+    let mut f = Some(f);
+    __AsyncFut { f: Box::new(move |_cx: &mut Context<'_>| {
+        let f = f.take().expect("`async fn` resumed after completion");
+        Poll::Ready(f())
+    }) }
 }
 // (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
 pub fn __exr_async_args<A, T, F: FnOnce(A) -> T>(a: A, f: F) -> __AsyncFut<T> {
     __exr_async(move || f(a))
 }
-// (`Box::pin(fut)` where a `Pin<Box<dyn Future<Output = T>>>` is wanted: fut polled where it stands at the first poll)
+// Poll a converted future once per call, with the caller's context and a stable address for its state.
 pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
-    __exr_async(move || __exr_await(f))
+    let mut f = Box::new(f);
+    __AsyncFut { f: Box::new(move |cx: &mut Context<'_>| {
+        Future::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx)
+    }) }
 }
 // (`Box::pin(x)`)
 pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
@@ -16492,6 +16556,12 @@ pub struct TypeId {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NonNull<T> {
     p: *mut T,
+}
+
+impl<T: ?Sized> Pointer for NonNull<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.p, f)
+    }
 }
 
 // (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
@@ -16945,7 +17015,6 @@ impl<T> Deref for MutexGuard<T> {
     }
 }
 
-// (as RwLockWriteGuard's: `g.drain(..)` / `g.sort()` of a guard's Vec through `&mut *g`)
 impl<T> MutexGuard<T> {
     pub fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.p }
@@ -18136,6 +18205,13 @@ impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
 }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 ^ o.0; }
+}
 // (`-Wrapping(x)`: 0 - x, wrapping; the zero is x - x)
 impl<T: __WrapSat + Copy> Neg for Wrapping<T> {
     type Output = Wrapping<T>;
@@ -19091,6 +19167,12 @@ impl<K, V> HashMap<K, V> {
     pub fn into_iter(self) -> HmIntoIter<K, V> {
         HmIntoIter { m: self, i: 0 }
     }
+    pub fn into_keys(self) -> HmIntoKeys<K, V> {
+        HmIntoKeys { it: self.into_iter() }
+    }
+    pub fn into_values(self) -> HmIntoValues<K, V> {
+        HmIntoValues { it: self.into_iter() }
+    }
 }
 
 impl<K, V> Drop for HashMap<K, V> {
@@ -19361,6 +19443,52 @@ pub struct HmIntoIter<K, V> {
     m: HashMap<K, V>,
     i: usize,
 }
+
+pub struct HmIntoKeys<K, V> {
+    it: HmIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for HmIntoKeys<K, V> {
+    type Item = K;
+    fn next(&mut self) -> Option<K> {
+        match self.it.next() {
+            Some((key, _)) => Some(key),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.it.m.len, Some(self.it.m.len))
+    }
+}
+
+impl<K, V> ExactSizeIterator for HmIntoKeys<K, V> {
+    fn len(&self) -> usize { self.it.m.len }
+}
+
+impl<K, V> FusedIterator for HmIntoKeys<K, V> {}
+
+pub struct HmIntoValues<K, V> {
+    it: HmIntoIter<K, V>,
+}
+
+impl<K, V> Iterator for HmIntoValues<K, V> {
+    type Item = V;
+    fn next(&mut self) -> Option<V> {
+        match self.it.next() {
+            Some((_, value)) => Some(value),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.it.m.len, Some(self.it.m.len))
+    }
+}
+
+impl<K, V> ExactSizeIterator for HmIntoValues<K, V> {
+    fn len(&self) -> usize { self.it.m.len }
+}
+
+impl<K, V> FusedIterator for HmIntoValues<K, V> {}
 
 impl<K, V> Iterator for HmIntoIter<K, V> {
     type Item = (K, V);

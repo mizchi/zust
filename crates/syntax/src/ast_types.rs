@@ -58,6 +58,7 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
     match e {
         Expr::Lit(t, _) if t == "true" || t == "false" => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit((t == "true") as u64))),
         Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u64(t) {
+            Some(n) if n >= u64::from(crate::types::CONST_LEN_BASE) => Ok(TySyn::Prim(Ty::ConstArg(n))),
             Some(n) => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n))),
             None => Err("bad const argument".to_string()),
         },
@@ -70,7 +71,7 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
         }
         // (integer const expression `{ u128::MAX_STR_LEN - 16 }`: its text replaces a const name; Program evaluates it)
         e => match const_expr_text(e) {
-            Some(t) => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Const(t))),
+            Some(t) => Ok(TySyn::ConstExpr(t)),
             None => Err("const arguments must be a literal or a name".to_string()),
         },
     }
@@ -629,6 +630,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),
             ("hash_map", "IntoIter") => Some("HmIntoIter"),
+            ("hash_map", "IntoKeys") => Some("HmIntoKeys"),
+            ("hash_map", "IntoValues") => Some("HmIntoValues"),
             ("hash_map", "Keys") => Some("HmKeys"),
             ("hash_map", "Values") => Some("HmValues"),
             ("hash_map", "ValuesMut") => Some("HmValuesMut"),

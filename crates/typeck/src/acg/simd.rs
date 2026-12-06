@@ -123,6 +123,9 @@ impl Cx<'_> {
                     // (and the name must be declared `const` where the function says: a type parameter given
                     // `[(); 1]` has the same value)
                     Ty::Array(e, n) if *e == Ty::Unit && self.const_param(&p.segs[0].name) => return Ok(n),
+                    Ty::ConstArg(n) if self.const_param(&p.segs[0].name) => {
+                        return u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1));
+                    }
                     _ => return err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
                 }
             }
@@ -143,6 +146,7 @@ impl Cx<'_> {
         }
         match self.resolve_body_ty(&ts).or_else(|er| err(SP, er))? {
             Ty::Array(_, n) => Ok(n),
+            Ty::ConstArg(n) => u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1)),
             _ => err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
         }
     }
@@ -203,7 +207,7 @@ impl Cx<'_> {
             // (the const argument: a predicate, a lane, a shift, a half)
             let imm = if matches!(
                 x.op,
-                "cmp" | "extract" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
+                "cmp" | "extract" | "insert" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
                     | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch"
             ) || (x.op == "shuffle" && x.suffix != "epi8")
                 || crate::simd_sig::x86_gather(x).is_some()
@@ -218,6 +222,7 @@ impl Cx<'_> {
                 "cmp" => 31,
                 "prefetch" => 7,
                 "extractf128" | "extracti128" | "insertf128" | "inserti128" => 1,
+                "insert" => 3,
                 "extract" => u32::MAX,
                 // (a blend's bits are its lanes': blend_pd 2, blend_ps / blend_epi32 / _mm256_blend_pd 4;
                 // blend_epi16's 8 bits are each 128-bit half's)
@@ -757,6 +762,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
             // (i8 / i16 lanes zero-extended to i32, as pextrb / pextrw)
             if lb < 32 { m.uextend(Type::I32, e) } else { e }
         }
+        "insert" => m.simd(int, VOp::Replace(imm as u8), v),
         "cvtss" | "cvtsd" | "cvtsi128" | "cvtsi256" => m.simd(sh, VOp::Extract(0), v),
         "cvtsi32" | "cvtsi64" => {
             let lane = if x.op == "cvtsi32" { Lane::I32 } else { Lane::I64 };

@@ -1,0 +1,1 @@
+in static `VALUE`: cannot move out of a raw pointer (E0507)

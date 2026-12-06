@@ -1,30 +1,14 @@
 use std::sync::Mutex;
 
-struct Shared {
-    cores: Mutex<Vec<Box<u32>>>,
-    want: usize,
-}
-
-// (a MutexGuard's Vec drained, sorted and taken through the guard's `deref_mut`)
-fn shutdown(s: &Shared, core: Box<u32>) -> u32 {
-    let mut cores = s.cores.lock().unwrap();
-    cores.push(core);
-    if cores.len() != s.want {
-        return 0;
-    }
-    cores.sort();
-    let mut sum = 0;
-    for c in cores.drain(..) {
-        sum = sum * 10 + *c;
-    }
-    sum
-}
-
 fn main() {
-    let s = Shared { cores: Mutex::new(vec![]), want: 3 };
-    println!("{}", shutdown(&s, Box::new(3)));
-    println!("{}", shutdown(&s, Box::new(1)));
-    println!("{}", shutdown(&s, Box::new(2)));
-    let left: Vec<u32> = s.cores.lock().unwrap().drain(..).map(|b| *b).collect();
-    println!("{:?}", left);
+    let mutex = Mutex::new(vec![1u8, 2, 3, 4]);
+    let drained: Vec<_> = mutex.lock().unwrap().drain(..2).map(|value| {
+        assert!(mutex.try_lock().is_err());
+        value
+    }).collect();
+    let drained_again: Vec<_> = (*mutex.lock().unwrap()).drain(1..=1).map(|value| {
+        assert!(mutex.try_lock().is_err());
+        value
+    }).collect();
+    println!("{drained:?} {drained_again:?} {:?}", mutex.lock().unwrap().as_slice());
 }

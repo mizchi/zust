@@ -2075,6 +2075,15 @@ impl Cx<'_> {
         Some(d)
     }
 
+    pub(crate) fn builtin_string(&self, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if self.std_struct_name(sid) == "String")
+    }
+
+    pub(crate) fn is_string_deref(&self, e: &Expr) -> bool {
+        matches!(strip_paren(e), Expr::Unary(op, inner, _) if op == "*"
+            && self.peek(inner).is_some_and(|t| self.builtin_string(t)))
+    }
+
     /// The trait method that takes `*x` to an unsized place, with its return type.
     pub(crate) fn unsized_deref_method(&self, e: &Expr, mutable: bool) -> Option<(&'static str, &'static str, Ty)> {
         self.unsized_deref_of(self.peek(e)?, mutable)
@@ -2491,7 +2500,9 @@ impl Cx<'_> {
                 let Some(Lit::Int(i)) = lit::lit(l) else { unreachable!() };
                 i.base10_digits().parse::<u32>().or_else(|er| err(SP, er))
             }
-            Expr::Path(..) if self.const_generic(e).is_some() => Ok(self.const_generic(e).unwrap()),
+            Expr::Path(..) if let Some(n) = self.const_generic(e) => {
+                u32::try_from(n).map_err(|_| "array length exceeds the supported range".into())
+            }
             // (E0435: a local where a constant goes, `let n = 3; [0; n]`, at its name)
             Expr::Path(None, p) if self.user_code && self.const_of(e).is_none() && ident_of(p).is_some_and(|n| self.lookup(n).is_some()) => {
                 Err(self.at(p.pos, "attempt to use a non-constant value in a constant (E0435)".to_string()))

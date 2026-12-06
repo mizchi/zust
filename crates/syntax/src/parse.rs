@@ -4069,7 +4069,7 @@ impl Parser<'_> {
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
         let r = self.where_clause_inner(g);
-        desugar_assoc_type_bounds(g);
+        desugar_assoc_type_bounds(g, false);
         r
     }
 
@@ -4388,7 +4388,8 @@ impl Parser<'_> {
                 }
             }
         }
-        self.where_clause(&mut g)?;
+        self.where_clause_inner(&mut g)?;
+        desugar_assoc_type_bounds(&mut g, true);
         // (an `async fn`'s result is a future of what it returns (`__AsyncFut<T>`, its body kept until polled: see
         //  async_body))
         let ret = if quals.iter().any(|q| q == "async") { Some(async_fut_ty(ret.unwrap_or(Ty::Tuple(vec![])), self.pos())) } else { ret };
@@ -4700,7 +4701,8 @@ impl Parser<'_> {
                 } else {
                     (None, first)
                 };
-                self.where_clause(&mut g)?;
+                self.where_clause_inner(&mut g)?;
+                desugar_assoc_type_bounds(&mut g, true);
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
             }
@@ -4974,18 +4976,20 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
 /// bound without them (`A: Iterator`) and a predicate of each on its projection (`<A as Iterator>::Item: Copy`), as
 /// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
 /// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
-fn desugar_assoc_type_bounds(g: &mut Generics) {
-    // (`Item = impl Copy` is parsed as `Item: Copy` is: only the one written with `:` is a bound, and the other stays
-    // an error in generics)
-    fn has_atb(s: &Seg) -> bool {
-        s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(s, n)))
+fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
+    // `Item = impl Copy` has the same constraint as `Item: Copy` in an
+    // inline generic bound on a function or an impl.
+    fn has_atb(s: &Seg, inline_opaque: bool) -> bool {
+        s.args.iter().any(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if inline_opaque || bind_is_bound(s, n)))
     }
-    let atb = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(has_atb)));
-    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs))) && !g.preds.iter().any(|(_, bs)| atb(bs)) {
+    let atb = |bs: &[Bound], opaque| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.last().is_some_and(|s| has_atb(s, opaque))));
+    if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, bs, _) if atb(bs, inline_opaque)))
+        && !g.preds.iter().any(|(_, bs)| atb(bs, false))
+    {
         return;
     }
     // (the predicates a bound's associated type bounds make, the bound left without them)
-    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32) {
+    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32, inline_opaque: bool) {
         // (the names that more than one of the bounds bounds)
         let mut seen: Vec<&str> = vec![];
         let mut shared: Vec<String> = vec![];
@@ -4993,7 +4997,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
             let Bound::Trait(_, p) = b else { continue };
             let Some(last) = p.segs.last() else { continue };
             let mut mine: Vec<&str> = last.args.iter().filter_map(|a| match a {
-                GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n) => Some(n.as_str()),
+                GArg::Bind(n, Ty::Impl(_)) if inline_opaque || bind_is_bound(last, n) => Some(n.as_str()),
                 _ => None,
             }).collect();
             mine.dedup();
@@ -5008,11 +5012,11 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
         for b in bs.iter_mut() {
             let Bound::Trait(_, p) = b else { continue };
             let Some(last) = p.segs.last_mut() else { continue };
-            if !has_atb(last) {
+            if !has_atb(last, inline_opaque) {
                 continue;
             }
             let mut moved = vec![];
-            let bounds: Vec<bool> = last.args.iter().map(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if bind_is_bound(last, n))).collect();
+            let bounds: Vec<bool> = last.args.iter().map(|a| matches!(a, GArg::Bind(n, Ty::Impl(_)) if inline_opaque || bind_is_bound(last, n))).collect();
             let mut k = 0;
             last.args.retain(|a| {
                 k += 1;
@@ -5027,7 +5031,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
             // (the segment's text, what the summaries read, without them: the other arguments as written, `(u8,)` and
             // `3` too)
             let names: Vec<String> = moved.iter().map(|m| m.0.clone()).collect();
-            last.text = text_without_bounds(&last.text, &names);
+            last.text = text_without_bounds(&last.text, &names, inline_opaque);
             for (n, mut ibs) in moved {
                 let qualified = shared.contains(&n);
                 let assoc = Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n };
@@ -5044,7 +5048,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
                     }
                 };
                 if depth < 4 {
-                    split(&q, &mut ibs, out, depth + 1);
+                    split(&q, &mut ibs, out, depth + 1, inline_opaque);
                 }
                 out.push((q, ibs));
             }
@@ -5054,18 +5058,18 @@ fn desugar_assoc_type_bounds(g: &mut Generics) {
     for gp in g.params.iter_mut() {
         if let GParam::Ty(n, bs, _) = gp {
             let subject = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
-            split(&subject, bs, &mut extra, 0);
+            split(&subject, bs, &mut extra, 0, inline_opaque);
         }
     }
     for (t, bs) in g.preds.iter_mut() {
-        split(t, bs, &mut extra, 0);
+        split(t, bs, &mut extra, 0, false);
     }
     g.preds.extend(extra);
 }
 
 /// A segment's text without its arguments that bound the associated types names (`Tr<(u8,), Item: Copy>` as
 /// `Tr<(u8,)>`): the others as written
-fn text_without_bounds(t: &str, names: &[String]) -> String {
+fn text_without_bounds(t: &str, names: &[String], inline_opaque: bool) -> String {
     let Some(open) = t.find('<') else { return t.to_string() };
     let Some(inner) = t[open + 1..].trim_end().strip_suffix('>') else { return t.to_string() };
     let b = inner.as_bytes();
@@ -5092,10 +5096,16 @@ fn text_without_bounds(t: &str, names: &[String]) -> String {
         let rest = a[n..].trim_start();
         let rest = if rest.starts_with('<') { rest.find('>').map_or("", |e| rest[e + 1..].trim_start()) } else { rest };
         rest.starts_with(':') && !rest.starts_with("::")
+            || inline_opaque && rest.strip_prefix('=').is_some_and(impl_value)
     };
     let kept: Vec<&str> = args.into_iter().filter(|a| !is_bound(a)).map(str::trim).filter(|a| !a.is_empty()).collect();
     let name = t[..open].trim_end();
     if kept.is_empty() { name.to_string() } else { format!("{name}<{}>", kept.join(", ")) }
+}
+
+fn impl_value(text: &str) -> bool {
+    text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()).strip_prefix("impl")
+        .is_some_and(|tail| tail.chars().next().is_some_and(|c| !c.is_alphanumeric() && c != '_'))
 }
 
 /// Whether segment s writes its argument for associated type n as a bound (`Item: Copy`), not as a binding

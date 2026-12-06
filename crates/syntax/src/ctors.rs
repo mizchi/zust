@@ -227,8 +227,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         if next_ok
             && last == k + 3
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
-            && (crate::types::Ty::prim(&ty).is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
-                && PRIM_UNARY.contains(&name.as_str())
+            && (PRIM_UNARY.contains(&name.as_str())
+                && crate::types::Ty::prim(&ty).or_else(|| alias_of(s, &toks, &ty).and_then(|alias| crate::types::Ty::prim(&alias)))
+                    .is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
                 // (`str`'s, `.map(str::len)` / `.map(str::trim)`)
                 || ty == "str" && STR_UNARY.contains(&name.as_str()))
         {

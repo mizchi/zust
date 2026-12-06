@@ -7,6 +7,10 @@ use crate::parse::GArg;
 const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric", "is_whitespace", "is_lowercase", "is_uppercase", "is_control"];
 
 impl Cx<'_> {
+    pub(crate) fn slice_to_array_ref(source: Ty, target: Ty) -> bool {
+        matches!((source, target), (Ty::Ref(sm, Ty::Slice(se)), Ty::Ref(tm, Ty::Array(te, _))) if sm == tm && se == te)
+    }
+
     /// Built-in methods of arrays / slices (len / is_empty / get / get_mut / first / last / swap / contains)
     /// The instance of `Result<t, E>` (E is the name of a type in the prelude)
     pub(crate) fn result_of(&self, t: Ty, e: &str) -> Option<Ty> {
@@ -269,11 +273,27 @@ impl Cx<'_> {
                         Some(e) => (**e).clone(),
                         None => Expr::Lit("0usize".to_string(), crate::parse::Pos::default()),
                     };
-                    // (a receiver other than a local is evaluated once: bound first, its `len()` and `__drain` then of
-                    // the binding. A value, `make(&mut n).drain(..)`, by value; a place, `v[next(&mut i)].drain(..)`,
-                    // borrowed mutably)
+                    // Evaluate the receiver once, including a place such as `v[next(&mut i)]`.
                     let local = matches!(strip_paren(r), Expr::Path(None, p) if p.segs.len() == 1);
-                    let place = matches!(strip_paren(r), Expr::Path(..) | Expr::Field(..) | Expr::Index(..) | Expr::Unary(..));
+                    let temporary_place = self.temp_root(r).is_some();
+                    if !is_place_expr(r) || temporary_place {
+                        // Preserve the receiver's temporaries through the enclosing statement.
+                        let (method, args) = match (rg_end, *rg_closed) {
+                            (Some(end), true) => ("__drain_incl", vec![lo, (**end).clone()]),
+                            (Some(end), false) => ("__drain", vec![lo, (**end).clone()]),
+                            (None, _) => ("__drain_to_end", vec![lo]),
+                        };
+                        let receiver = Box::new(r.clone());
+                        let direct = self.bk.direct.len();
+                        if direct != 0 {
+                            borrowck::copy_marks(r, &receiver, &mut self.bk.direct, 0);
+                        }
+                        let receiver = if temporary_place { Box::new(Expr::Ref(true, receiver)) } else { receiver };
+                        let call = self.keep_expr(Expr::MethodCall(receiver, method.into(), vec![], args, Default::default()));
+                        let result = self.expr(call, None).map(Some);
+                        self.bk.direct.truncate(direct);
+                        return result;
+                    }
                     let recv: Expr = if local { Expr::Paren(Box::new(r.clone())) } else { path_expr("__exr_drain_recv") };
                     // (`..=e`: the inclusive end as it is, `__drain_incl` checks it against usize::MAX before the + 1)
                     let (m, hi): (&str, Expr) = match (rg_end, *rg_closed) {
@@ -301,7 +321,7 @@ impl Cx<'_> {
                         }
                     }
                     let mut stmts = vec![];
-                    let (lo, hi) = if !local && place && fields_of_var(self, r) {
+                    let (lo, hi) = if !local && fields_of_var(self, r) {
                         let mut bind = |n: &str, e: Expr| {
                             if matches!(e, Expr::Lit(..)) || rg_end.is_none() && n == "__exr_drain_hi" {
                                 return e;
@@ -317,8 +337,8 @@ impl Cx<'_> {
                     let e: Expr = if local {
                         call
                     } else {
-                        let init = if place { Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone())))) } else { r.clone() };
-                        stmts.push(Stmt::Let(Pat::Ident(false, !place, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default()));
+                        let init = Expr::Ref(true, Box::new(Expr::Paren(Box::new(r.clone()))));
+                        stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_drain_recv".to_string(), None), None, Some(init), None, Default::default()));
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
@@ -839,6 +859,12 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
+        let mc_recv = if self.is_string_deref(mc_recv) {
+            self.keep_expr(Expr::Ref(mutable, Box::new(mc_recv.clone())))
+        } else {
+            mc_recv
+        };
         let (v, mut t) = if mc_name == "char_indices" && self.bk_on() {
             // Keep loans created by the string view on which char_indices is called.
             let mark = self.bk.direct.len();
@@ -853,7 +879,6 @@ impl Cx<'_> {
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };
-        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
         // `&&&str` etc.: follow down to the fat reference (the address of where it is stored)
         while let Ty::Ref(m, i) = t {
             if mutable && !m {
@@ -1139,6 +1164,33 @@ impl Cx<'_> {
         let args: Vec<&Expr> = mc_args.iter().collect();
         let name = mc_name.to_string();
         Ok(Some(match name.as_str() {
+            "replace" if matches!(pt, Ty::Ptr(true, _)) => {
+                if !mc_tf.is_empty() {
+                    return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+                }
+                let [value] = args.as_slice() else {
+                    return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
+                };
+                self.check_unsafe_op("replace", span.at)?;
+                if self.prog.maybe_unsized(elem) {
+                    return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(elem)));
+                }
+                let (new, ty) = self.expr(value, Some(elem))?;
+                if ty == Ty::Never {
+                    return Ok(Some((None, Ty::Never)));
+                }
+                self.same(span.at, ty, elem)?;
+                let place = Place::Mem(p, 0, elem);
+                let old = if elem.is_agg() {
+                    let old = self.temp(elem);
+                    self.copy(old, p, elem);
+                    Some(old)
+                } else {
+                    self.read(place).0
+                };
+                self.write(place, new);
+                (old, elem)
+            }
             "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset" => {
                 let it = if name.contains("offset") {
                     Ty::Isize

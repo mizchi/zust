@@ -2,6 +2,147 @@
 use zustc::{Options, Session};
 
 #[test]
+fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
+    let source = include_str!("acg/spaced_bound_method_calls.rs");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_arguments_constrain_an_inferred_impl_type() {
+    let source = r#"
+use std::{marker::PhantomData, mem::MaybeUninit};
+
+trait PointsTo<T> {}
+struct Shared<T>(MaybeUninit<T>);
+impl<T> PointsTo<T> for Shared<T> {}
+
+struct Slot<T>(PhantomData<T>);
+impl<T> Slot<T> {
+    fn store<P: PointsTo<T>>(&self, _: P) {}
+}
+
+fn populate<T>(slot: &Slot<T>) {
+    let value = Shared(MaybeUninit::uninit());
+    slot.store(value);
+}
+
+fn main() {
+    populate(&Slot::<u8>(PhantomData));
+}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ambiguous = source
+        .replace("impl<T> PointsTo<T> for Shared<T> {}", "impl<T> PointsTo<T> for Shared<T> {}\nimpl PointsTo<u8> for Shared<u16> {}")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u8>)");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `T`")), "{diagnostics:?}");
+
+    let literal = source
+        .replace("struct Shared<T>(MaybeUninit<T>);", "struct Shared<T>(T);")
+        .replace("fn populate<T>(slot: &Slot<T>)", "fn populate(slot: &Slot<u32>)")
+        .replace("Shared(MaybeUninit::uninit())", "Shared(9)")
+        .replace("Slot::<u8>(PhantomData)", "Slot::<u32>(PhantomData)");
+    let diagnostics = check(&literal);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_arguments_constrain_bare_integer_literals() {
+    let source = r#"
+trait Sample {}
+impl Sample for u32 {}
+impl Sample for i32 {}
+trait SampleBorrow<X: Sample> { fn get(&self) -> &X; }
+impl<X: Sample> SampleBorrow<X> for X { fn get(&self) -> &X { self } }
+impl<X: Sample> SampleBorrow<X> for &X { fn get(&self) -> &X { self } }
+
+struct Uniform<X>(X);
+impl<X: Sample + Copy> Uniform<X> {
+    fn new<B: SampleBorrow<X>>(value: B) -> Uniform<X> { Uniform(*value.get()) }
+    fn sample(&self) -> X { self.0 }
+}
+fn main() {
+    let uniform = Uniform::new(42);
+    let value = uniform.sample();
+    let result: u32 = value;
+    println!("{result}");
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_candidates_use_the_same_type_variable() {
+    let source = r#"
+struct Shared<T>(std::mem::MaybeUninit<T>);
+trait Pick<X> { fn pick(&self); }
+impl Pick<Shared<u8>> for Shared<u8> { fn pick(&self) {} }
+impl Pick<Shared<u16>> for Shared<u8> { fn pick(&self) {} }
+fn consume<P: Pick<P>>(_: P) {}
+fn main() {
+    consume(Shared(std::mem::MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_applies_the_impl_bound() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T> {}
+trait Marker { fn marker(&self); }
+impl Marker for MaybeUninit<u32> { fn marker(&self) {} }
+struct Wrap<T>(T);
+impl<T: Marker> Choice<u8> for Wrap<T> {}
+fn choose<R: Choice<u8>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_argument_inference_preserves_omitted_defaults() {
+    let source = r#"
+use std::mem::MaybeUninit;
+trait Choice<T, U = u8> { fn marker(&self); }
+struct Wrap<T>(MaybeUninit<T>);
+impl Choice<u16, u8> for Wrap<u32> { fn marker(&self) {} }
+fn choose<R: Choice<u16>>(_: R) {}
+fn main() {
+    choose(Wrap(MaybeUninit::uninit()));
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn nested_shared_closure_requires_fn() {
+    let source = r#"
+fn accept<F: Fn(&str) -> usize>(_: F) {}
+fn main() {
+    let mut value = String::new();
+    let append = |part: &str| {
+        value.push_str(part);
+        value.len()
+    };
+    accept(&&append);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("only implements the `FnMut` trait") || d.msg.contains("only implements `FnMut`")), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
@@ -323,10 +464,12 @@ const BAD: u8 = runtime();
 const fn bad() -> u8 {
     runtime()
 }
+fn hidden() { return; let _ = const { runtime() }; }
+const fn untaken() -> u8 { if false { runtime() } else { 7 } }
 fn main() { let _ = const { runtime() }; }
 "#);
-    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
-    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6]) {
+    assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
+    for (diagnostic, line) in diagnostics.iter().zip([2, 4, 6, 7, 8]) {
         assert_eq!(diagnostic.line, line, "{diagnostic:?}");
         assert!(diagnostic.msg.contains("cannot call non-const function `runtime`"), "{diagnostic:?}");
         assert!(diagnostic.msg.ends_with("(E0015)"), "{diagnostic:?}");
@@ -336,7 +479,16 @@ fn main() { let _ = const { runtime() }; }
 const fn id<T>(value: T) -> T { value }
 const GOOD: u8 = id(7u8);
 const fn make_fn() -> fn() -> u8 { || runtime() }
-fn main() { let _ = (GOOD, make_fn()()); }
+const fn after_loop(x: u8) -> u8 {
+    if false {
+        loop {}
+        #[allow(unreachable_code)]
+        runtime()
+    } else {
+        x
+    }
+}
+fn main() { let _ = (GOOD, make_fn()(), after_loop(7)); }
 "#);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -4921,10 +5073,9 @@ fn associated_type_bounds_in_generics_and_trait_arguments_they_do_not_give() {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
         s.check(src).into_iter().map(|d| (d.line, d.msg)).collect::<Vec<_>>()
     };
-    // (`A: Iterator<Item: Copy>` in a trait's or a type alias's generics is an associated type bound, not a written
-    // `impl Trait`, which stays an error there)
+    // Traits accept associated type bounds, but still reject nested `impl Trait` in their generics.
     assert!(errs("trait Case<A: Iterator<Item: Copy>> {}\nfn main() {}\n").is_empty());
-    assert_eq!(errs("trait Foo {}\nfn f<T: Iterator<Item = impl Foo>>() {}\nfn main() {}\n").first().map(|e| e.0), Some(2));
+    assert_eq!(errs("trait Foo {}\ntrait Case<A: Iterator<Item = impl Foo>> {}\nfn main() {}\n").first().map(|e| e.0), Some(2));
     // (a bound that gives one of the program's traits too few or too many generic arguments: E0107 at the trait's
     // name; an associated type's bound or binding is no argument, a default lets one out)
     let e = errs("trait Trait<Type> {\n    type Type;\n    fn one(&self, val: impl Trait<Type: Default>);\n}\nfn main() {}\n");
@@ -5484,15 +5635,16 @@ fn derive_names_are_macros_not_glob_items() {
     assert_eq!(first(src).map(|d| (d.0, d.2)), Some((8, "cannot find derive macro `Foo` in this scope".to_string())), "{src}");
 }
 
-/// `impl Trait` in a generic parameter's bound is rejected; an associated type bound naming the raw identifier
-/// `r#impl` is no `impl` (CodeRabbit on #224)
+/// Inline bounds on functions can bind an associated type to `impl Trait`.
+/// Struct generics still reject that syntax.
 #[test]
 fn impl_in_generics_but_not_a_raw_identifier() {
     let first = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
         s.check(src).first().map(|d| d.msg.clone())
     };
-    assert_eq!(first("fn f<T: Iterator<Item = impl Copy>>() {}\nfn main() {}\n").as_deref(), Some("`impl Trait` is not allowed in generics"));
+    assert_eq!(first("fn f<T: Iterator<Item = impl Copy>>() {}\nfn main() {}\n"), None);
+    assert_eq!(first("struct S<T: Iterator<Item = impl Copy>>(T);\nfn main() {}\n").as_deref(), Some("`impl Trait` is not allowed in generics"));
     assert_eq!(first("trait r#impl {}\nfn f<T: Iterator<Item: r#impl>>() {}\nfn main() {}\n"), None);
 }
 

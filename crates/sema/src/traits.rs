@@ -1347,6 +1347,7 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
     match t {
         S::Prim(Ty::Unit) => "()".into(),
         S::Prim(Ty::Never) => "!".into(),
+        S::Prim(Ty::ConstArg(n)) => n.to_string(),
         S::Prim(p) => format!("{p:?}").to_lowercase(),
         S::Str => "str".into(),
         S::Infer => "_".into(),
@@ -1357,6 +1358,7 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
         S::Slice(x) => format!("[{}]", ty_text(x, depth + 1)),
         S::Array(x, ArrLen::Lit(k)) => format!("[{}; {k}]", ty_text(x, depth + 1)),
         S::Array(x, ArrLen::Const(c)) => format!("[{}; {}]", ty_text(x, depth + 1), last(c)),
+        S::ConstExpr(text) => format!("{{{text}}}"),
         S::Tuple(xs) if xs.len() == 1 => format!("({},)", ty_text(&xs[0], depth + 1)),
         S::Tuple(xs) => format!("({})", list(xs)),
         S::Dyn(d) => format!("dyn {d}"),

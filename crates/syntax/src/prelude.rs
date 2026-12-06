@@ -403,11 +403,11 @@ fn impls_cmp_trait(src: &str) -> bool {
 
 /// Whether the source seems to use an unbounded range such as `(1..)` as a value (whether `..)` appears)
 fn open_range(src: &str) -> bool {
-    // `(1..)` / `(start..)`: only an identifier or digits between `(` and `..)`
+    // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
     let b = src.as_bytes();
     src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
         let mut k = i;
-        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
+        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
             k -= 1;
         }
         k < i && k > 0 && b[k - 1] == b'('
@@ -1738,6 +1738,31 @@ fn mentions_std_env(src: &str) -> bool {
     false
 }
 
+/// Whether a use tree imports all the traits re-exported by the Unix prelude.
+fn imports_unix_prelude(src: &str) -> bool {
+    if !src.contains("prelude") || !src.contains('*') {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let is = |i, kind, text: &[u8]| tokens.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
+    for i in 0..tokens.len() {
+        if !is(i, 0, b"use") {
+            continue;
+        }
+        let end = (i + 1..tokens.len()).find(|&k| is(k, 1, b";")).unwrap_or(tokens.len());
+        let mut imports = vec![];
+        crate::lexer::use_walk(&tokens, bytes, i + 1, end, vec![], &mut imports);
+        if imports.iter().any(|(path, local)| {
+            local == b"*" && matches!(path.as_slice(), [root, os, unix, prelude]
+                if root == b"std" && os == b"os" && unix == b"unix" && prelude == b"prelude")
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -1885,7 +1910,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
                 // or as Formatter's path, `fmt::Formatter::align(f)`)
                 let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus") && !fmt_member() {
+                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
                     continue;
                 }
                 // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
@@ -2018,9 +2043,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend(["__BtProjection", "Iterator", "next"]);
         }
     }
+    let hash_map = sc.has("hash_map");
     for (m, tys) in [
         ("vec_deque", &["VecDeque", "DqIter", "DqIntoIter"][..]),
-        ("hash_map", &["HashMap"][..]),
         ("hash_set", &["HashSet", "HmSetIter", "SetIntoIter", "HashMap"][..]),
     ] {
         if sc.has(m) {
@@ -2050,6 +2075,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if hash_map {
+        need.insert("HashMap");
+        for (std, own) in [("IntoKeys", "HmIntoKeys"), ("IntoValues", "HmIntoValues")] {
+            if need.contains(std) {
+                need.insert(own);
+            }
+        }
+    }
+    if need.contains("len") && ["HmIntoKeys", "HmIntoValues", "into_keys", "into_values"].iter().any(|n| need.contains(n))
+        && need.contains("HashMap")
+    {
+        need.insert("ExactSizeIterator");
+    }
     if need.contains("partition_point") {
         need.insert("__exr_slice_partition_point");
     }
@@ -2075,6 +2113,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("into_iter");
         need.insert("iter");
         need.insert("iter_mut");
+    }
+    // A macro-expanded impl can use zip before its name enters the item index.
+    if sc.has_text("zip")
+        && crate::lexer::may_have_module_function(user_src, "iter", "zip")
+        && has_module_function(user_src, b"iter", b"zip")
+    {
+        // Core helpers are indexed by the name without `__core_`.
+        need.extend(["zip", "core", "IntoIterator", "Iterator", "next"]);
     }
     // (`arr.into_iter()` on an array variable is `arr.iter().copied()`, which codegen writes without the name)
     if need.contains("into_iter") {
@@ -2151,6 +2197,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`__core_ptr_swap`, whose definition is looked up as `ptr_swap`)
     if ptr_path && sc.has("ptr::swap") {
         need.insert("ptr_swap");
+    }
+    if need.contains("replace") && sc.has("ptr") {
+        need.insert("ptr_replace");
     }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
     // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
@@ -2288,6 +2337,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`std::process::ExitStatus` / `Output` named without a Command: neither word is a prelude item's name, so the
     // source's text tells)
     let process_name = sc.has("process");
+    if need.contains("Command") && !need.contains("CommandExt") && sc.has("unix")
+        && sc.any("unix_prelude_import", &imports_unix_prelude)
+    {
+        need.insert("CommandExt");
+    }
+
     if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
@@ -2644,7 +2699,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
     }
     if need.contains("drain") {
-        need.extend(["__drain", "__drain_incl", "IntoIter", "Iterator"]);
+        need.extend(["__drain", "__drain_incl", "__drain_to_end", "IntoIter", "Iterator"]);
     }
     // (VecDeque::drain takes any range of usize, as a value: a Vec's or a String's is lowered by its bounds)
     if need.contains("drain") && need.contains("VecDeque") {
@@ -2738,6 +2793,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("String") && (need.contains("escape_debug") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
+    }
+    // Explicit dereference of an owned String can yield a str place without an `&*` expression.
+    if need.contains("String") && sc.has("*") {
+        need.extend(["as_str", "as_mut_str"]);
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
     // to_string_lossy: acg calls it on `s.as_str()` (#256))
@@ -2914,10 +2973,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             range_len = true;
         }
     }
-    // Owning BTreeMap iterators also implement ExactSizeIterator through adapters such as Map. Selecting
-    // those impls for an implicit `len` call does not require the independent range implementations.
-    let btree_len_only = btree_into_len && !need.contains("ExactSizeIterator");
-    if btree_len_only {
+    // Select the trait for implicit `len` calls on iterator adapters without also selecting range impls.
+    let zip_len = need.contains("len") && (need.contains("zip") || need.contains("Zip"));
+    let adapter_len_only = (btree_into_len || zip_len) && !need.contains("ExactSizeIterator");
+    if adapter_len_only {
         need.insert("ExactSizeIterator");
     }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
@@ -3359,6 +3418,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut dur_ops = false;
     let mut nonnull_from = false;
     let mut wrap_ops = false;
+    let mut wrap_xor = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
@@ -3476,6 +3536,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
+        if !wrap_xor && need.contains("Wrapping") && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
+            wrap_xor = true;
+            changed = true;
+            op_impls.extend(["BitXor", "BitXorAssign"]);
+            need.extend(["bitxor", "bitxor_assign"]);
+        }
         // (NonNull's `impl From<&T>`: the trait's declaration, where NonNull comes only now, by another prelude
         // item's body (VecDeque's `as_slices`), and a `from` is wanted by a third's (a pointer's `{:?}`). It was
         // "cannot find trait `From`")
@@ -3498,7 +3564,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             let (it, name, core_only) = &all[i];
             // The implicitly selected ExactSizeIterator impls all define `len`. Its default uses
             // Iterator's declaration of `size_hint`, even if the program needs no iterator's override.
-            let hint_declaration = btree_len_only && matches!(it.kind, ItemKind::TraitMember(_))
+            let hint_declaration = adapter_len_only && matches!(it.kind, ItemKind::TraitMember(_))
                 && name.as_deref() == Some("size_hint");
             // (most items are wanted only by their name: one lookup decides them before the gates below)
             if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
@@ -3557,7 +3623,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
                     let wanted = need.contains(tn)
-                        || (tn == "__range_len" && !btree_len_only && need.contains("ExactSizeIterator"));
+                        || (tn == "__range_len" && !adapter_len_only && need.contains("ExactSizeIterator"));
                     if !wanted {
                         continue;
                     }
@@ -3719,7 +3785,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if wanted {
                 chosen[i] = true;
                 changed = true;
-                let declaration_only = btree_len_only && !need.contains("size_hint")
+                let declaration_only = adapter_len_only && !need.contains("size_hint")
                     && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
                         if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
                 need.extend(it.dependencies.iter().copied());

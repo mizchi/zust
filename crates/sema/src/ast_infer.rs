@@ -4542,6 +4542,13 @@ impl Inf<'_> {
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
         let mut root = self.find(rv);
+        if n == "replace" && let [value] = args
+            && let Some(Shape::Ptr(true, elem)) = self.shape[root as usize]
+        {
+            let value = self.expr(value);
+            self.unify(elem, value);
+            return elem;
+        }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
             return self.seq_method(r, el, n, args);
         }

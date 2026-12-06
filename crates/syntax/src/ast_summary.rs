@@ -2082,10 +2082,6 @@ enum FnOnceCapture {
 /// type parameter (or an `impl Trait`) bounded by `FnOnce` and by neither `Fn` nor `FnMut`: the call takes it by value,
 /// so the closure holds it by value, as rustc infers (`self.get_or_try_init(|| Ok(f()))` of once_cell)
 fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
-    let Expr::Closure(_, ps, _, body, _) = c else { return FnOnceCapture::None };
-    if ps.iter().any(|(p, _)| pat_name(p) == Some(n)) {
-        return FnOnceCapture::None;
-    }
     let Some((_, ty)) = sig.params.iter().find(|(p, _)| pat_name(p) == Some(n)) else { return FnOnceCapture::None };
     // (not a `Copy` one: calling it copies it, which a borrow does (`F: FnOnce() + Copy`))
     let classify = |bs: &[Bound], declared_here: bool| {
@@ -2132,33 +2128,7 @@ fn fn_once_capture(c: &Expr, n: &str, sig: &PSig) -> FnOnceCapture {
         }
         _ => FnOnceCapture::None,
     };
-    fn calls(e: &Expr, n: &str, depth: u32) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        if let Expr::Call(f, _) = e {
-            if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n) {
-                return true;
-            }
-        }
-        let mut found = false;
-        ast_closure::each_child_pub(e, &mut |x| found = found || calls(x, n, depth + 1));
-        found
-    }
-    if bounded != FnOnceCapture::None && calls(body, n, 0) { bounded } else { FnOnceCapture::None }
-}
-
-/// Whether e holds the closure at pos
-fn has_closure_at(e: &Expr, pos: crate::parse::Pos, depth: u32) -> bool {
-    if depth > 256 {
-        return false;
-    }
-    if matches!(e, Expr::Closure(.., p) if *p == pos) {
-        return true;
-    }
-    let mut found = false;
-    ast_closure::each_child_pub(e, &mut |x| found = found || has_closure_at(x, pos, depth + 1));
-    found
+    if bounded != FnOnceCapture::None && ast_closure::calls_capture(c, n) { bounded } else { FnOnceCapture::None }
 }
 
 /// A signature whose parameters' and result's `Self::X` paths held by value are made `_` (whose regions are not read),
@@ -3004,14 +2974,25 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
     let ItemKind::Type(_, _, _, Some(PTy::Impl(bs))) = &it.kind else { return out };
     let Some(Bound::Trait(_, p)) = bs.first() else { return out };
     let Some(last) = p.segs.last() else { return out };
+    // The caller can resolve Self against the owner of this bound.
+    let self_ty = TySyn::Named("Self".into());
     for a in &last.args {
         if let crate::parse::GArg::Bind(n, t) = a {
-            if let Ok(ts) = tysyn(t, None) {
+            if let Ok(ts) = tysyn(t, Some(&self_ty)) {
                 out.push((n.clone(), ts));
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn assoc_bindings_preserve_self() {
+    assert_eq!(
+        assoc_bindings("Sampler<Item = Self>"),
+        [("Item".into(), TySyn::Named("Self".into()))],
+    );
 }
 
 // ---------------------------------------------------------------- Closure lifting
@@ -3225,6 +3206,12 @@ fn syn_mangle(t: &TySyn, out: &mut String) {
             out.push('_');
             syn_mangle(i, out);
         }
+        TySyn::ConstExpr(text) => {
+            out.push('A');
+            name(text, out);
+            out.push('_');
+            syn_mangle(&TySyn::Prim(Ty::Unit), out);
+        }
         TySyn::App(n, xs) => {
             name(n, out);
             out.push_str("_L");
@@ -3276,7 +3263,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let name = format!("{fname}::{{closure#{k}}}");
         let mut generics: Vec<String> = sig.generics.iter().map(|g| g.0.clone()).collect();
         let n_parent = generics.len() as u64;
-        let ast_closure::ClosureCaptures { vars: caps, fake_reads } = local_captures
+        let ast_closure::ClosureCaptures { vars: caps, fn_params, fake_reads } = local_captures
             .remove(pos)
             .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
         let mut fields = Vec::new();
@@ -3317,33 +3304,13 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             self_ty: sig.self_ty.clone(),
             ..Default::default()
         };
-        // (a capture that is the fn's parameter: its place, where the body binds the name nowhere else)
-        let rebound = |n: &str| {
-            body.stmts.iter().any(|s| match s {
-                Stmt::Let(p, _, init, _, ..) => ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|x| ast_closure::binds_name(x, n, 0)),
-                Stmt::Expr(x, _) => ast_closure::binds_name(x, n, 0),
-                _ => false,
-            })
-        };
-        // (a parameter that a top-level `let` before the closure binds again, `let mut f = Some(f);`: the closure
-        // captures that binding, not the parameter. Not a later `let`, nor a binding inside a statement's pattern)
-        let at = |p: crate::parse::Pos| (p.line, p.col);
-        let rebound_before = |n: &str| {
-            body.stmts.iter().any(|s| match s {
-                Stmt::Let(p, _, init, _, lp) => {
-                    ast_closure::pat_binds_name_pub(p, n) && at(*lp) < at(*pos) && !init.as_ref().is_some_and(|x| has_closure_at(x, *pos, 0))
-                }
-                _ => false,
-            })
-        };
         let assigns = ast_closure::assigns_capture(c, &caps);
         let mut moved: Vec<bool> = Vec::new();
         let mut consumed_params = Vec::new();
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
-            // (not a parameter the body binds again, `let mut f = Some(f);`: the closure captures that binding)
-            let capture = if *mv || rebound_before(n) { FnOnceCapture::None } else { fn_once_capture(c, n, sig_ast) };
+            let capture = if !*mv && fn_params[i] { fn_once_capture(c, n, sig_ast) } else { FnOnceCapture::None };
             moved.push(*mv || (ast_closure::moves_capture(c, &[n.clone()]) && !assigns) || capture != FnOnceCapture::None);
             if capture == FnOnceCapture::ByValue {
                 consumed_params.push(i as u64);
@@ -3364,15 +3331,18 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let has_self = sig_ast.recv_ty.is_some() as u64;
         let param_caps: Vec<u64> = caps
             .iter()
-            .map(|n| {
-                let place = if n == "self" { (has_self == 1).then_some(0) } else { sig_ast.params.iter().position(|(p, _)| pat_name(p) == Some(n.as_str())).map(|i| i as u64 + has_self) };
-                match place {
-                    Some(i) if !rebound(n) => i + 1,
-                    _ => 0,
+            .zip(fn_params)
+            .map(|(n, is_param)| {
+                if !is_param {
+                    return 0;
                 }
+                if n == "self" {
+                    return has_self;
+                }
+                sig_ast.params.iter().position(|(p, _)| pat_name(p) == Some(n.as_str()))
+                    .map_or(0, |i| i as u64 + has_self + 1)
             })
             .collect();
-        consumed_params.retain(|&i| param_caps[i as usize] != 0);
         out.push(ClosureSyn {
             name: name,
             generics: generics,
@@ -5161,7 +5131,7 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
     }
 }
 
-/// Header predicates on an associated type or a generic ADT (`A::Item: Copy`, `Wrapper<A>: Convert<B>`).
+/// Header predicates on a type other than a generic parameter.
 /// `owner_of` carries these predicates to the members of the impl or trait.
 fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
     let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
@@ -5170,6 +5140,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         let tr = match t {
             PTy::Path(None, p) if !p.global && matches!(p.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty() && s.fn_args.is_none()) => String::new(),
             PTy::Path(None, p) if p.segs.iter().any(|seg| !seg.args.is_empty()) => String::new(),
+            PTy::Path(None, p) if matches!(p.segs.as_slice(), [s] if !param(&s.name) && s.fn_args.is_none() && !s.name.starts_with('\'')) => String::new(),
             PTy::Path(None, p) => {
                 let [a, _] = p.segs.as_slice() else { continue };
                 if p.global || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) {

@@ -12,6 +12,10 @@ impl Enc for TySyn {
                 out.push(35);
                 (*b as u64).enc(out);
             }
+            TySyn::Prim(Ty::ConstArg(n)) => {
+                out.push(36);
+                n.enc(out);
+            }
             TySyn::Prim(t) => out.push(TYS.iter().position(|x| x == t).unwrap() as u8),
             TySyn::Ref(m, i) => {
                 out.push(20 + *m as u8);
@@ -39,6 +43,10 @@ impl Enc for TySyn {
                 out.push(26);
                 (**i).enc(out);
                 c.enc(out);
+            }
+            TySyn::ConstExpr(text) => {
+                out.push(37);
+                text.enc(out);
             }
             TySyn::Slice(i) => {
                 out.push(27);
@@ -82,6 +90,8 @@ impl Enc for TySyn {
             33 => TySyn::Assoc(Box::new(TySyn::dec(r)?), String::dec(r)?),
             34 => TySyn::Infer,
             35 => TySyn::Prim(Ty::Vec(u16::try_from(u64::dec(r)?).ok()?)),
+            36 => TySyn::Prim(Ty::ConstArg(u64::dec(r)?)),
+            37 => TySyn::ConstExpr(String::dec(r)?),
             _ => return None,
         })
     }

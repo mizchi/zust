@@ -404,6 +404,10 @@ impl Cx<'_> {
     // --- place (lvalue) ---------------------------------------------------
 
     pub(crate) fn place(&mut self, e: &Expr) -> R<Place> {
+        self.place_as(e, None)
+    }
+
+    fn place_as(&mut self, e: &Expr, expected: Option<Ty>) -> R<Place> {
         if !crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
         } else if let Some(ne) = self.range_value_index(e) {
             let ne: &Expr = self.keep_expr(ne);
@@ -411,7 +415,7 @@ impl Cx<'_> {
         }
         let outer = self.bk.place_depth == 0;
         self.bk.place_depth += 1;
-        let r = self.place_inner(e).map_err(|m| self.at(err_pos(e), m));
+        let r = self.place_inner(e, expected).map_err(|m| self.at(err_pos(e), m));
         self.bk.place_depth -= 1;
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
@@ -428,9 +432,9 @@ impl Cx<'_> {
         r
     }
 
-    pub(crate) fn place_inner(&mut self, e: &Expr) -> R<Place> {
+    pub(crate) fn place_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<Place> {
         match e {
-            Expr::Paren(p) => self.place(p),
+            Expr::Paren(p) => self.place_as(p, expected),
             Expr::Path(..) if self.const_generic(e).is_some() => {
                 let n = self.const_generic(e).unwrap();
                 let t = self.const_generic_ty(e).unwrap_or(Ty::Usize);
@@ -631,6 +635,10 @@ impl Cx<'_> {
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
+                } else if self.peek(x).is_some_and(|t| self.builtin_string(t)) {
+                    let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
+                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    Some(Expr::Unary("*".into(), call, Default::default()))
                 } else {
                     self.user_deref(x)
                 };
@@ -659,7 +667,15 @@ impl Cx<'_> {
                     return r;
                 }
                 // `*b` does not move b
-                let (v, t) = self.read_no_move(x)?;
+                let (v, t) = if let Some(pointee) = expected
+                    && let Expr::Cast(_, target) = strip_paren(x)
+                    && let crate::parse::Ty::Ptr(mutable, inner) = &**target
+                    && matches!(**inner, crate::parse::Ty::Infer)
+                {
+                    self.expr(x, Some(Ty::Ptr(*mutable, intern(pointee))))?
+                } else {
+                    self.read_no_move(x)?
+                };
                 match (v, t) {
                     // (`match *x { [a, b] => .. }` with x: &[T]: the slice itself, as a place that holds its fat pointer;
                     // patterns on it bind by value)
@@ -1852,33 +1868,18 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    // A field moved out of a temporary (`f().0`): no drop of the whole temporary; only the other fields drop here
-                    // (fields cannot move out of a type that implements Drop, so dropping field by field is fine)
+                    // A field moved out of a temporary leaves the other fields owned until their normal drop scope.
                     if let (Expr::Field(..), Place::Mem(a, o, t), Some(v)) = (strip_paren(e), p, r.0) {
-                        if let Some(tm) = self.temps.iter().rev().find(|tm| tm.loc == Loc::Ptr(a)).map(|tm| (tm.flag, tm.ty)) {
-                            if let Ty::Struct(sid) = tm.1 {
-                                let fields = self.prog.structs[sid as usize].fields.clone();
-                                if !self.prog.structs[sid as usize].is_enum && fields.iter().any(|f| f.2 as i32 == o) {
-                                    let v = if t.is_agg() {
-                                        let tmp = self.temp(t);
-                                        self.copy(tmp, v, t);
-                                        tmp
-                                    } else {
-                                        v
-                                    };
-                                    self.clear_flag(tm.0);
-                                    for (_, ft, off) in fields {
-                                        if off as i32 != o && self.needs_drop(ft) {
-                                            let fa = self.addr_plus(a, off as i32);
-                                            self.drop_in_place(fa, ft);
-                                        }
-                                    }
-                                    return Ok((Some(v), t));
-                                }
-                            }
+                        if self.split_temp_field(e, p) {
+                            let v = if t.is_agg() {
+                                let tmp = self.temp(t);
+                                self.copy(tmp, v, t);
+                                tmp
+                            } else {
+                                v
+                            };
+                            return Ok((Some(v), t));
                         }
-                    }
-                    if let (Expr::Field(..), Place::Mem(a, o, t), Some(v)) = (strip_paren(e), p, r.0) {
                         if self.zeroable(t) {
                             // Moving only a field: save the value and make the original "empty" (0).
                             // The owner is still dropped (a 0 Box frees nothing, a 0 Option is None)
@@ -1935,6 +1936,9 @@ impl Cx<'_> {
                 // (`*slice` as a value: its size is not known; only a place (a pattern, `&*s`) can be one)
                 if p.ty().is_unsized() {
                     return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time", self.prog.tn(p.ty())));
+                }
+                if self.prog.const_array_pointer_element(x).is_some() && !self.prog.implements(p.ty(), "Copy") {
+                    return err(expr_start(e), "cannot move out of a raw pointer (E0507)");
                 }
                 // (a `&mut` a `let` with no type written is initialized from (`let y = unsafe { *p };`): moved, not
                 // reborrowed)
@@ -2903,7 +2907,10 @@ impl Cx<'_> {
                     return Err(self.at(at, "attempt to use a non-constant value in a constant (E0435)".into()));
                 }
                 let saved = std::mem::replace(&mut self.const_initializer, true);
+                // An inline const is checked independently of the enclosing expression.
+                let outer_dead = std::mem::take(&mut self.dead_stmt);
                 let result = self.block(b, expected);
+                self.dead_stmt = outer_dead;
                 self.const_initializer = saved;
                 result
             }
@@ -3613,7 +3620,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -3673,7 +3680,11 @@ impl Cx<'_> {
             } else {
                 None
             };
-            let pl = self.place(rexpr);
+            let pointee = match expected {
+                Some(Ty::Ref(_, inner)) => Some(*inner),
+                _ => None,
+            };
+            let pl = self.place_as(rexpr, pointee);
             if let Some(ir) = ir {
                 self.index_read = ir;
             }
@@ -3786,11 +3797,13 @@ impl Cx<'_> {
             if let Some((dv, pt)) = promoted {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
-                return Ok((Some(a), Ty::Ref(false, intern(pt))));
+                let ty = Ty::Ref(false, intern(pt));
+                self.rg_promoted_ref(e, ty);
+                return Ok((Some(a), ty));
             }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
-            self.rg_temp(rexpr, t);
+            self.rg_temp(rexpr, t, m);
         }
         let a = match (v, t) {
             (Some(a), t) if t.is_agg() => a,
@@ -4404,7 +4417,32 @@ impl Cx<'_> {
                         let (name, lt) = (l.name.clone(), l.ty);
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
+                        let mutable = lo.mutable;
                         let (copy, refs) = self.bk_ty(lt);
+                        // Before edition 2021 the whole reference is captured even when
+                        // the closure only copies scalar fields through it.
+                        if self.edition() < 2021 && fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
+                            && let Expr::Closure(_, _, _, body, _) = c
+                        {
+                            let mut paths = Vec::new();
+                            self.bk_cap_paths(body, &name, &mut paths);
+                            if !paths.is_empty() && paths.iter().all(|(place, ty, mode, _)| {
+                                let [borrowck::Proj::Shr | borrowck::Proj::Deref(false), fields @ ..] = place.proj.as_slice() else { return false };
+                                if place.local != local || fields.is_empty() || *mode != borrowck::CapMode::Use
+                                    || ty.is_none_or(|ty| self.bk_ty(ty) != (true, false))
+                                {
+                                    return false;
+                                }
+                                let fields: Option<Vec<_>> = fields.iter().map(|p| match p {
+                                    borrowck::Proj::Field(field) => Some(field.clone()),
+                                    _ => None,
+                                }).collect();
+                                fields.is_some_and(|fields| crate::ast_closure::value_uses_only(c, &name, &fields))
+                            }) {
+                                self.bk.confined.insert(ln, sid);
+                                continue;
+                            }
+                        }
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
                         // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|
@@ -6395,7 +6433,7 @@ impl Cx<'_> {
                 // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
                 let boxed_env = callee_boxes == 1 && !callee_refs;
                 let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false);
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
                         self.clear_flag(o.flag);
@@ -7153,7 +7191,14 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None);
+                            }
+                            if Self::slice_to_array_ref(source, *target)
+                                && self.result_of(*target, "TryFromSliceError") == Some(result)
+                            {
+                                let ne = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+                                self.lets.insert(ne as *const Expr as usize, result);
+                                return self.expr(ne, Some(result));
                             }
                         }
                     }
@@ -7478,9 +7523,11 @@ impl Cx<'_> {
             let n = p.segs.len();
             // (`<i32 as Foo<i32>>::get`: the segment before the fn is the trait, not the self type)
             let trait_seg = qs.is_some() && n == 2;
-            if let (true, Some(q)) = (trait_seg, qs) {
-                // (Self is the qualified type, when it is known: `<&'static u32 as Bazoom<_>>::method`)
+            if let Some(q) = qs {
+                // The type fixes Self for both `<[u8]>::make` and `<[u8] as Tr>::make`.
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+            }
+            if trait_seg {
                 // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
                 // for S`, which overrides `get`, and `impl Get<u8> for S {}`, the path found the other impl's method:
                 // the trait's is called instead (its default for `u8`))
@@ -7678,7 +7725,7 @@ impl Cx<'_> {
             kept = true;
         }
         let id = chosen;
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None);
         if kept {
             self.keep_overload.set(None);
         }

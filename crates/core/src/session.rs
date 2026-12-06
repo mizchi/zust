@@ -2037,6 +2037,12 @@ impl Session {
         let mut deferred_unused: Option<String> = None;
         for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
             if let Some(e) = &sm.adt_err {
+                if let Some(name) = e.strip_prefix("parameter `").and_then(|s| s.strip_suffix("` is never used"))
+                    && sm.adt_generics.iter().any(|parameter| parameter == name)
+                    && adt_projects_self(sm, &sums)
+                {
+                    continue;
+                }
                 if e.starts_with("parameter `") && e.ends_with("is never used") && adt_hr_shorthand(sm, src.get(it.start..it.end).unwrap_or("")) {
                     deferred_unused.get_or_insert_with(|| format!("{}:1: {e}", it.line));
                     continue;
@@ -2804,10 +2810,10 @@ impl Session {
         // under `deny(warnings)`: the attribute's own parenthesis, not one that closed before the name; not in a
         // comment, which the blanked copy keeps the positions of)
         // (the copy only for a source that names one: this runs on every check)
-        let lints = ["deprecated_safe_2024", "rust_2024_compatibility"];
-        let named = lints.iter().any(|l| lint_src.contains(l));
+        let lints = ["deprecated_safe_2024", "rust_2024_compatibility", "rust_2024_prelude_collisions"];
+        let named = lint_src.contains("2024") && lints.iter().any(|l| lint_src.contains(l));
         let code = if named { crate::cfg::blank_comments(&src) } else { std::borrow::Cow::Borrowed(&src[..]) };
-        prog.deny_deprecated_safe = named && lints.iter().any(|lint| {
+        let denies = |lint: &str| {
             code.match_indices(lint).any(|(i, _)| {
                 let Some(open) = code[..i].rfind('(') else { return false };
                 if code[open..i].contains(')') {
@@ -2816,7 +2822,16 @@ impl Session {
                 let head = code[code[..open].rfind(|c: char| c == '[' || c == ',').map_or(0, |b| b + 1)..open].trim();
                 (matches!(head, "deny" | "forbid") || (head == "warn" && warn_denied)) && !in_text(i)
             })
-        });
+        };
+        if named {
+            let compatibility = denies("rust_2024_compatibility");
+            prog.deny_deprecated_safe = compatibility || denies("deprecated_safe_2024");
+            prog.future_collision_lints = future_collision_lints(src0, warn_denied);
+            prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
+            if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
+                prog.future_imports = lexer::future_import_scopes(src0, src0_toks.as_deref());
+            }
+        }
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
         for it in items[..user_src].iter().take_while(|it| it.kind == crate::lexer::ItemKind::InnerAttr) {
             let attr = &src[it.start..it.end];
@@ -11942,6 +11957,13 @@ impl Session {
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let hash_lints = |h: &mut KeyHasher| {
+            h.add(&lint);
+            if ii < pf && a.prog.deny_future_prelude_collision {
+                h.add(&a.prog.future_collision_lints);
+                h.add(&a.prog.future_imports);
+            }
+        };
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
         let fmt_imports_at = |item: usize| {
@@ -11990,7 +12012,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&3u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint);
+            hash_lints(&mut h);
             if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
             // (and the traits whose projections keep their arguments, Program::targ_traits)
             if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
@@ -12073,7 +12095,7 @@ impl Session {
             h.add(&self.cid);
             h.add(&2u8);
             h.add(&(self.opts.opt as u8));
-            h.add(&lint);
+            hash_lints(&mut h);
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
             h.add(&a.sig_key(id as u32));
@@ -12090,7 +12112,7 @@ impl Session {
         h.add(&self.cid);
         h.add(&1u8);
         h.add(&(self.opts.opt as u8));
-        h.add(&lint);
+        hash_lints(&mut h);
         if ii < pf && a.prog.variant_binding_key != 0 { h.add(&a.prog.variant_binding_key); }
         // (and the traits whose projections keep their arguments, Program::targ_traits)
         if a.prog.targ_traits_key != 0 { h.add(&a.prog.targ_traits_key); }
@@ -12362,6 +12384,10 @@ fn leading_attrs(t: &str) -> &str {
 /// one of the item's own, before its first other token; the statement, arm or field for one inside), and its level
 /// and names (lint_attr)
 fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
+    lint_attrs_in_group(text, n, "unused")
+}
+
+fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
     let b = text.as_bytes();
     let mut out = vec![];
     let (mut i, mut outer) = (0, true);
@@ -12381,7 +12407,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
         let Some(close) = attr_close(b, at + 1) else { break };
         i = close + 1;
         let attr: String = text[at + 2..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = lint_attr(&attr, n) {
+        if let Some((level, names)) = lint_attr_in_group(&attr, n, group) {
             out.push((at, if outer { b.len() } else { scope_end(b, i) }, level, names));
         }
     }
@@ -12454,12 +12480,16 @@ fn attr_close(b: &[u8], mut i: usize) -> Option<usize> {
 /// not undone by an `allow`: a group's lets a member be allowed); and what it names, as bits: 1 n or `unused`, 2
 /// `warnings`, 4 (a level 0 that is `warn`)
 fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
+    lint_attr_in_group(attr, n, "unused")
+}
+
+fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
     // A reason is a separate meta item and its string can contain arbitrary commas.
     let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
-        .filter(|lint| *lint == n || matches!(*lint, "unused" | "warnings"))
+        .filter(|lint| *lint == n || *lint == group || *lint == "warnings")
         .collect();
     let level = match name {
         _ if lints.is_empty() => return None,
@@ -12471,6 +12501,40 @@ fn lint_attr(attr: &str, n: &str) -> Option<(u8, u8)> {
     };
     let names = lints.iter().any(|l| *l != "warnings") as u8 | (lints.contains(&"warnings") as u8) << 1 | ((name == "warn") as u8) << 2;
     Some((level, names))
+}
+
+fn future_collision_lints(src: &str, warn_denied: bool) -> Vec<crate::lexer::UseScope> {
+    const LINT: &str = "rust_2024_prelude_collisions";
+    const GROUP: &str = "rust_2024_compatibility";
+    let Ok(items) = crate::lexer::split(src) else { return vec![] };
+    let lines: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let position = |offset| {
+        let line = lines.partition_point(|&start| start <= offset);
+        (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
+    };
+    let adjusted = |level, names| if warn_denied && names & 4 != 0 { 1 } else { level };
+    let mut scopes = vec![];
+    for item in items {
+        let text = &src[item.start..item.end];
+        if !text.contains(LINT) && !text.contains(GROUP) {
+            continue;
+        }
+        if item.kind == crate::lexer::ItemKind::InnerAttr {
+            if let Some((open, true)) = attribute_open(text.as_bytes(), 0)
+                && let Some(close) = attr_close(text.as_bytes(), open)
+            {
+                let attr: String = blank_comments(&text[open + 1..close]).chars().filter(|c| !c.is_whitespace()).collect();
+                if let Some((level, names)) = lint_attr_in_group(&attr, LINT, GROUP) && names & 1 != 0 {
+                    scopes.push(((1, 0), (u32::MAX, u32::MAX), adjusted(level, names)));
+                }
+            }
+        } else {
+            scopes.extend(lint_attrs_in_group(text, LINT, GROUP).into_iter().filter_map(|(start, end, level, names)| {
+                (names & 1 != 0).then(|| (position(item.start + start), position(item.start + end), adjusted(level, names)))
+            }));
+        }
+    }
+    scopes
 }
 
 /// The end of the statement, arm or field that starts at `i`: its `;` or `,`, the end of the block it ends with
@@ -12741,7 +12805,8 @@ fn syn_sendable(t: &crate::types::TySyn) -> bool {
         crate::types::TySyn::Prim(p) => crate::types::TYS.contains(p),
         crate::types::TySyn::Ref(_, i) | crate::types::TySyn::Array(i, _) | crate::types::TySyn::Slice(i) | crate::types::TySyn::Ptr(_, i) | crate::types::TySyn::Assoc(i, _) => syn_sendable(i),
         crate::types::TySyn::App(_, v) | crate::types::TySyn::Tuple(v) | crate::types::TySyn::FnPtr(v) => v.iter().all(syn_sendable),
-        crate::types::TySyn::Named(_) | crate::types::TySyn::Str | crate::types::TySyn::Dyn(_) | crate::types::TySyn::Infer => true,
+        crate::types::TySyn::Named(_) | crate::types::TySyn::Str | crate::types::TySyn::Dyn(_)
+        | crate::types::TySyn::Infer | crate::types::TySyn::ConstExpr(_) => true,
     }
 }
 
@@ -16817,7 +16882,20 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (a placeholder calls its bounds' methods as the trait declares them, which says little of the regions; a fn
         // whose body calls a method a bound's trait declares is not made: its typeck is the cost, its check little)
         let ii = p.item_of[id].unwrap_or(0) as usize;
-        let body = a.items.get(ii).and_then(|it| a.src.get(it.start..it.end)).unwrap_or("");
+        let item = a.items.get(ii);
+        let body = item.and_then(|it| a.src.get(it.start..it.end)).unwrap_or("");
+        let calls_spaced_method = |name: &str| {
+            item.is_some_and(|it| it.idents.iter().any(|&(start, end)| {
+                let (start, end) = (start as usize, end as usize);
+                if a.src.get(start..end) != Some(name) {
+                    return false;
+                }
+                let before = a.src[it.start..start].trim_end();
+                let after = a.src[end..it.end].trim_start();
+                let qualified = before.ends_with("::") || before.ends_with('.') && !before.ends_with("..");
+                qualified && after.starts_with('(')
+            }))
+        };
         // (a signature that names a lifetime or `'static` (`-> Box<dyn X + 'static>`): what its body does with the
         // associated types of its parameters' bounds may be required of those regions. Not others: checking each
         // generic fn that calls such a method costs its typeck (+4.9% of the traits KPI))
@@ -16883,9 +16961,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             // as a `Box<dyn X + 'static>`, regions/regions-close-associated-type-into-object.rs))
             decls.is_none_or(|ds| {
                 ds.iter().any(|&d| {
-                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")));
-                    let self_assoc = names_regions && matches!(p.sigs[d as usize].ret, Ty::Assoc(x) if matches!(x.base, Ty::Param(_)));
-                    called && !self_assoc && !p.sigs[d as usize].regions.as_deref().is_some_and(|r| !r.lts.is_empty())
+                    let method = &p.sigs[d as usize];
+                    // A shared borrow of a different trait parameter needs the bound's concrete argument.
+                    // Its spaced call has the same limitation when checking with placeholders.
+                    let borrows_argument = b.contains('<') && matches!((method.params.first(), method.ret),
+                        (Some(Ty::Ref(false, Ty::Param(receiver))), Ty::Ref(false, Ty::Param(result))) if receiver != result);
+                    let called = p.names[d as usize].rsplit("::").next().is_some_and(|m| {
+                        body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || borrows_argument && calls_spaced_method(m)
+                    });
+                    let self_assoc = names_regions && matches!(method.ret, Ty::Assoc(x) if matches!(x.base, Ty::Param(_)));
+                    called && !self_assoc && !method.regions.as_deref().is_some_and(|r| !r.lts.is_empty())
                 })
             })
         });
@@ -21004,6 +21089,37 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
 /// A struct's or an enum's field is an associated type of one of its parameters by its name alone (`I::A`) whose
 /// bound names a lifetime a `for<..>` of the item declares (`I: for<'x> Foo<&'x isize>`): text, the item's. As
 /// hr_assoc_error reads it, before the program's traits are known
+/// An associated type can constrain an ADT's parameters through its own `Self` type,
+/// including through aliases such as `Block<Self>`.
+fn adt_projects_self(sm: &Summary, definitions: &[Summary]) -> bool {
+    use crate::types::TySyn;
+    fn any_type(ty: &TySyn, test: &dyn Fn(&TySyn) -> bool) -> bool {
+        test(ty) || match ty {
+            TySyn::Ref(_, t) | TySyn::Ptr(_, t) | TySyn::Array(t, _) | TySyn::Slice(t) | TySyn::Assoc(t, _) => any_type(t, test),
+            TySyn::App(_, arguments) | TySyn::Tuple(arguments) | TySyn::FnPtr(arguments) => arguments.iter().any(|t| any_type(t, test)),
+            _ => false,
+        }
+    }
+    let projects = |adt: &str, ty: &TySyn| {
+        let is_self = |ty: &TySyn| matches!(ty, TySyn::App(name, _) if name == adt);
+        any_type(ty, &|ty| match ty {
+            TySyn::Assoc(owner, _) => any_type(owner, &is_self),
+            TySyn::App(name, arguments) if name != adt && arguments.iter().any(|arg| any_type(arg, &is_self)) => {
+                definitions.iter().flat_map(|item| &item.aliases).any(|(alias, parameters, definition)| {
+                    alias == name && arguments.iter().zip(parameters).any(|(arg, parameter)| {
+                        any_type(arg, &is_self) && any_type(definition, &|ty| {
+                            matches!(ty, TySyn::Assoc(owner, _) if any_type(owner, &|ty| matches!(ty, TySyn::Named(name) if name == parameter)))
+                        })
+                    })
+                })
+            }
+            _ => false,
+        })
+    };
+    sm.structs.iter().any(|(name, fields)| fields.iter().any(|(_, ty)| projects(name, ty)))
+        || sm.enums.iter().any(|(name, variants)| variants.iter().flat_map(|variant| &variant.fields).any(|(_, ty)| projects(name, ty)))
+}
+
 fn adt_hr_shorthand(sm: &Summary, text: &str) -> bool {
     adt_shorthand_param(sm) && text.contains("for") && adt_generic_bounds(text).is_some_and(|g| g.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('\''))))
 }
@@ -22169,6 +22285,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         | (p.deny_late_bound_args as u16) << 10
         | (p.deny_deprecated_safe as u16) << 11
         | (p.const_trait_impl as u16) << 12
+        | (p.deny_future_prelude_collision as u16) << 13
 }
 
 /// The attributes behind a feature gate, and the feature

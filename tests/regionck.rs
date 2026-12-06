@@ -3053,6 +3053,25 @@ fn part16_guard_tail_temporaries() {
     assert_eq!(check("use std::cell::RefCell;\nfn main() {\n    let c = RefCell::new(vec![1]);\n    let n = c.borrow().len();\n    let g = c.borrow();\n    let m = g[0];\n    drop(g);\n    c.borrow_mut().push(2);\n    let t = {\n        let d = RefCell::new(5);\n        let v = *d.borrow();\n        v\n    };\n    println!(\"{} {} {}\", n, m, t);\n}\n"), vec![]);
 }
 
+#[test]
+fn mutable_method_on_a_field_behind_pin_borrows_the_pin() {
+    let source = |param: &str| format!("#![deny(unused_mut)]\nuse std::pin::Pin;\nstruct Counter(u8);\nimpl Counter {{ fn next(&mut self) {{ self.0 += 1; }} }}\nstruct Wrap<'a>(&'a mut Counter);\nfn advance({param}) {{\n    pin.0.next();\n}}\nfn main() {{}}\n");
+    assert!(check(&source("mut pin: Pin<&mut Wrap<'_>>")).is_empty());
+    let d = check(&source("pin: Pin<&mut Wrap<'_>>"));
+    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("cannot borrow `pin` as mutable"), "{d:?}");
+    let d = check(&source("pin: Pin<&Wrap<'_>>"));
+    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("E0596"), "{d:?}");
+}
+
+#[test]
+fn drain_borrows_the_mutex_guard() {
+    for receiver in ["mutex.lock().unwrap()", "(*mutex.lock().unwrap())"] {
+        let d = check(&format!("use std::sync::Mutex;\nfn main() {{\n    let mutex = Mutex::new(vec![1u8]);\n    let drain = {receiver}.drain(..);\n    let _count = drain.count();\n}}\n"));
+        assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("E0716"), "{receiver}: {d:?}");
+    }
+    assert!(check("use std::sync::Mutex;\nfn main() {\n    let mutex = Mutex::new(vec![1u8]);\n    let mut guard = mutex.lock().unwrap();\n    let drain = guard.drain(..);\n    let _count = drain.count();\n}\n").is_empty());
+}
+
 /// A block's value that holds what one of its locals holds (`{ let x = 1; let y = &x; y }`, or a call's result through
 /// a local, `f(a, b)` of `let f = &shorten_lifetime;`, nll/promoted-bounds.rs) used after the block: x does not live
 /// long enough (E0597). It was checked only when a `let` took a tail that borrowed directly (`{ let x = 1; &x }`), as
@@ -9396,4 +9415,32 @@ fn main() {
 }
 "#;
     errors_at(src, &[(3, "temporary value dropped while borrowed")], "reference pattern");
+}
+
+#[test]
+fn rust_2018_closure_result_can_copy_through_a_captured_reference() {
+    let src = r#"
+struct Cursor<'a> { text: Option<&'a str>, offset: usize }
+impl<'a> Cursor<'a> {
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        self.text.take().map(|s| (s.as_ptr() as usize - self.offset, s))
+    }
+}
+fn main() {
+    let mut cursor = Cursor { text: Some("hello"), offset: 0 };
+    let _ = cursor.next();
+}
+"#;
+    let diagnostics = check_ed(src, 2018);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let escaping = r#"
+struct Cursor { offset: usize }
+fn bad<'a>(cursor: &mut Cursor) -> Option<&'a usize> {
+    Some(()).map(|_| &cursor.offset)
+}
+fn main() {}
+"#;
+    let diagnostics = check_ed(escaping, 2018);
+    assert!(diagnostics.iter().any(|(_, error)| error.contains("E0373") || error.contains("lifetime may not live long enough")), "{diagnostics:?}");
 }

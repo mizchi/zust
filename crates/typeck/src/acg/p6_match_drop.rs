@@ -2554,7 +2554,7 @@ impl Cx<'_> {
         }
         let flag = self.new_flag(initialized);
         let depth = self.scopes.len() - 1;
-        self.owned.push(Owned { loc, ty, flag, depth, off: 0 });
+        self.owned.push(Owned { loc, ty, flag, depth, off: 0, extendable: true });
     }
 
     /// Own the unvisited elements until the current loop's scope exits.
@@ -2582,7 +2582,7 @@ impl Cx<'_> {
             Loc::Slot(ss)
         };
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc, ty, flag, depth: self.scopes.len(), off: 0 });
+        self.temps.push(Owned { loc, ty, flag, depth: self.scopes.len(), off: 0, extendable: true });
         Some(flag)
     }
 
@@ -2838,7 +2838,7 @@ impl Cx<'_> {
             return;
         }
         let flag = self.new_flag(true);
-        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0 });
+        self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0, extendable: true });
     }
 
     /// ローカル変数 (の場所) の drop フラグ
@@ -3457,7 +3457,7 @@ impl Cx<'_> {
             while i < self.owned.len() && self.owned[i].off > off && self.parts.iter().any(|p| p.0 == f0 && p.3 == self.owned[i].flag) {
                 i += 1;
             }
-            self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off });
+            self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off, extendable: true });
         }
         self.parts.push((f0, off, t, ss));
         ss
@@ -3685,7 +3685,7 @@ impl Cx<'_> {
             if local {
                 // (reaching the place again is no access of the program's)
                 let on = std::mem::replace(&mut self.bk.on, false);
-                let pl = self.place_inner(e);
+                let pl = self.place_inner(e, None);
                 self.bk.on = on;
                 if let Ok(Place::Mem(a, o, t)) = pl {
                     if self.needs_drop(t) && self.zeroable(t) {
@@ -3718,6 +3718,53 @@ impl Cx<'_> {
             self.clear_flag(f);
         }
         Ok(())
+    }
+
+    /// Keep the remaining fields live after moving a field out of a temporary.
+    pub(crate) fn split_temp_field(&mut self, mut expr: &Expr, place: Place) -> bool {
+        let Place::Mem(base, off, ty) = place else { return false };
+        let Some(owner) = self.temps.iter().rev().find(|o| o.loc == Loc::Ptr(base) && o.off == 0 && o.extendable).copied() else {
+            return false;
+        };
+        let mut fields = Vec::new();
+        while let Expr::Field(outer, field, _) = strip_paren(expr) {
+            fields.push(field.as_str());
+            expr = outer;
+        }
+        let mut rest = Vec::new();
+        if self.temp_fields_after_move(owner.ty, 0, &fields, &mut rest) != Some((off, ty)) {
+            return false;
+        }
+        self.clear_flag(owner.flag);
+        // A borrow in the moved field's type cannot extend the rest of its former owner.
+        for (off, ty) in rest.into_iter().rev() {
+            let flag = self.new_flag(true);
+            self.temps.push(Owned { loc: owner.loc, ty, flag, depth: owner.depth, off, extendable: false });
+        }
+        true
+    }
+
+    /// Follow field names so that zero-sized siblings at the same offset remain distinct.
+    fn temp_fields_after_move(&self, ty: Ty, offset: i32, path: &[&str], rest: &mut Vec<(i32, Ty)>) -> Option<(i32, Ty)> {
+        let Some((name, inner)) = path.split_last() else { return Some((offset, ty)) };
+        let Ty::Struct(sid) = ty else { return None };
+        let sd = &self.prog.structs[sid as usize];
+        let base = self.prog.base_of(sid);
+        if sd.is_enum || ty.is_dst_struct() || self.prog.drop_impls.contains(&base)
+            || self.prog.unions.contains(&self.prog.structs[base as usize].name)
+        {
+            return None;
+        }
+        let mut moved = None;
+        for (field, ty, off) in &sd.fields {
+            let off = offset + *off as i32;
+            if field.as_str() == *name {
+                moved = Some(self.temp_fields_after_move(*ty, off, inner, rest)?);
+            } else if self.needs_drop(*ty) {
+                rest.push((off, *ty));
+            }
+        }
+        moved
     }
 
     /// A pattern moved parts out of a temporary (its flag f, `let (_, v) = pair();`, `match next() { Some((k, _)) =>
@@ -3757,7 +3804,7 @@ impl Cx<'_> {
         // (the last pushed is dropped first: the fields in their order)
         for &(off, k) in rest.iter().rev() {
             let flag = self.new_flag(true);
-            self.temps.push(Owned { loc, ty: k, flag, depth, off });
+            self.temps.push(Owned { loc, ty: k, flag, depth, off, extendable: true });
         }
         true
     }
@@ -3799,12 +3846,12 @@ impl Cx<'_> {
                 if let Some((loc, ty)) = self.lookup(id) {
                     if let Some(flag) = self.flag_of_loc(loc) {
                         self.known_var.retain(|k| k.0 != flag);
-                        self.emit_owned_drop(Owned { loc, ty, flag, depth: 0, off: 0 });
+                        self.emit_owned_drop(Owned { loc, ty, flag, depth: 0, off: 0, extendable: true });
                         // (what a partial move left of it)
                         let mut ps: Vec<(i32, Ty, StackSlot)> = self.parts.iter().filter(|p| p.0 == flag).map(|p| (p.1, p.2, p.3)).collect();
                         ps.sort_by_key(|p| p.0);
                         for (off, t, f) in ps {
-                            self.emit_owned_drop(Owned { loc, ty: t, flag: f, depth: 0, off });
+                            self.emit_owned_drop(Owned { loc, ty: t, flag: f, depth: 0, off, extendable: true });
                         }
                         return Some(flag);
                     }
@@ -3824,7 +3871,7 @@ impl Cx<'_> {
                     if let Some((loc, Ty::Box(_))) = ident_of(pp).and_then(|id| self.lookup(id)) {
                         if let Some(flag) = self.flag_of_loc(loc) {
                             let addr = self.addr_plus(a, o);
-                            self.emit_owned_drop(Owned { loc: Loc::Ptr(addr), ty: t, flag, depth: 0, off: 0 });
+                            self.emit_owned_drop(Owned { loc: Loc::Ptr(addr), ty: t, flag, depth: 0, off: 0, extendable: true });
                             return Some(flag);
                         }
                     }
@@ -3911,7 +3958,7 @@ impl Cx<'_> {
             let r = self.b.ins().stack_load(types::I8, f, 0);
             let v = self.b.ins().bor(a, r);
             self.b.ins().stack_store(v, copy, 0);
-            self.emit_owned_drop(Owned { loc, ty: pt, flag: copy, depth: 0, off });
+            self.emit_owned_drop(Owned { loc, ty: pt, flag: copy, depth: 0, off, extendable: true });
             return Some(copy);
         }
         // (in a loop the local outlives, only parts whose flags are there from before it: no flag is made there
@@ -3928,9 +3975,9 @@ impl Cx<'_> {
             self.parts.iter().filter(|p| p.0 == f && off <= p.1 && p.1 < off + size && p.3 != pf).map(|p| (p.1, p.2, p.3)).collect();
         inner.sort_by_key(|p| p.0);
         for (o, k, flag) in inner {
-            self.emit_owned_drop(Owned { loc, ty: k, flag, depth: 0, off: o });
+            self.emit_owned_drop(Owned { loc, ty: k, flag, depth: 0, off: o, extendable: true });
         }
-        self.emit_owned_drop(Owned { loc, ty: pt, flag: pf, depth: 0, off });
+        self.emit_owned_drop(Owned { loc, ty: pt, flag: pf, depth: 0, off, extendable: true });
         Some(pf)
     }
 
@@ -4078,7 +4125,7 @@ impl Cx<'_> {
         let depth = self.scopes.len() - 1;
         let first_owner = self.owned.len();
         for (i, mut owner) in ts.into_iter().enumerate().rev() {
-            if value == Some(owner.flag) || start + i >= remainder_start {
+            if owner.extendable && (value == Some(owner.flag) || start + i >= remainder_start) {
                 owner.depth = depth;
                 self.owned.push(owner);
             } else {
@@ -4092,7 +4139,10 @@ impl Cx<'_> {
     pub(crate) fn extend_temps(&mut self, t: usize) {
         let depth = self.scopes.len() - 1;
         let ts: Vec<Owned> = self.temps.drain(t.min(self.temps.len())..).collect();
-        for mut o in ts {
+        for &o in ts.iter().rev().filter(|o| !o.extendable) {
+            self.emit_owned_drop(o);
+        }
+        for mut o in ts.into_iter().filter(|o| o.extendable) {
             o.depth = depth;
             self.owned.push(o);
         }
