@@ -2035,6 +2035,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let btree_into_len = need.contains("len")
         && (btree_map || need.contains("BTreeMap"))
         && ["into_iter", "into_keys", "into_values", "__BtIntoKeys", "__BtIntoValues"].iter().any(|name| need.contains(name));
+    // Select the owning array iterator for written array iteration or an explicit standard type.
+    if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
+        || need.contains("__ArrayIntoIter")
+        || (need.contains("IntoIter") && sc.has("array") && has_module_function(sc.src, b"array", b"IntoIter"))
+    {
+        need.extend(["__ArrayIntoIter", "__exr_array_into_iter"]);
+        if need.contains("next_back") || need.contains("rev") {
+            need.insert("DoubleEndedIterator");
+        }
+        if need.contains("len") {
+            need.insert("ExactSizeIterator");
+        }
+    }
     // (`a.zip(&v)` / `a.chain([x])`: codegen makes Vec / array arguments `.iter()` / `.into_iter()`; `a.zip(dst)` with
     //  dst: &mut [T] is its `.iter_mut()`)
     if need.contains("zip") || need.contains("chain") {
@@ -2147,9 +2160,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // since most programs with a macro have such paths, and asking it of every path costs each of them)
     if sc.has("array::from_fn") || sc.has_text("array :: from_fn") {
         need.insert("__exr_array_from_fn");
-    }
-    if need.contains("into_iter") || sc.has("array::IntoIter") || sc.has_text("array :: IntoIter") {
-        need.extend(["__ArrayIntoIter", "__exr_array_into_iter", "ExactSizeIterator", "DoubleEndedIterator", "FusedIterator"]);
     }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
@@ -4056,6 +4066,54 @@ fn selects_split_terminator_only_for_its_callers() {
         let prelude = select(source, &items);
         assert_eq!(prelude.contains("impl Iterator for SplitTerminator"), expected, "{source}");
     }
+}
+
+/// Find array literals and declared arrays used as receivers of `into_iter`.
+fn has_array_iteration_syntax(src: &str) -> bool {
+    let tokens = crate::lexer::tokenize(src.as_bytes());
+    let text: Vec<_> = tokens.iter().map(|&(_, start, end)| &src[start..end]).collect();
+    let mut arrays = crate::fxhash::FxSet::default();
+    let mut array_return = false;
+    for window in text.windows(3) {
+        match window {
+            [name, "=" | ":", "["] => { arrays.insert(*name); }
+            ["-", ">", "["] => array_return = true,
+            _ => {}
+        }
+    }
+    for (i, name) in text.iter().enumerate() {
+        if *name != "into_iter" || i < 2 {
+            continue;
+        }
+        if text[i - 1] == "." {
+            let mut receiver = i - 2;
+            while text[receiver] == ")" && receiver > 0 {
+                receiver -= 1;
+            }
+            if arrays.contains(text[receiver]) || text[receiver] == "(" && array_return {
+                return true;
+            }
+            if text[receiver] == "]" {
+                let mut depth = 1;
+                for at in (0..receiver).rev() {
+                    match text[at] {
+                        "]" => depth += 1,
+                        "[" => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        if at == 0 || text[at - 1] != "!" {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if text[i - 2..i] == [":", ":"] && text.get(i + 2) == Some(&"[") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the text writes `[A; B]` with no call, block or string inside (an array type or a short repeat); a
