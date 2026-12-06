@@ -3332,6 +3332,17 @@ fn calls_of_the_fn_traits_methods() {
     assert_ne!(first("#![feature(fn_traits)]\nfn main() {\n    let f = || ();\n    f.call(());\n}\n").map(|d| d.2), e(4, 7).map(|d| d.2), "enabled");
     assert_eq!(first("trait Call { fn call(&self, _x: ()) {} }\nimpl Call for u8 {}\nfn main() {\n    1u8.call(());\n}\n"), None, "the program's");
     assert_eq!(first("trait FnLike { fn call(&self); }\nfn c<F: FnLike>(f: F) {\n    f.call();\n}\nfn main() {}\n"), None, "a trait of the program's named Fn..");
+    let wrapper = r#"
+struct Guard<F>(F);
+impl<F: FnOnce() -> u32> Guard<F> {
+    fn call(self) -> u32 { self.0() }
+}
+fn main() {
+    let guard = Guard(|| 31);
+    assert_eq!(guard.call(), 31);
+}
+"#;
+    assert_eq!(first(wrapper), None, "an inherent method of a closure wrapper");
     let handlers = r#"
         trait Handler { fn call(self) -> u8; }
         impl<F: FnOnce() -> u8> Handler for F {

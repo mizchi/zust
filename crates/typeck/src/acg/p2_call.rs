@@ -457,7 +457,8 @@ impl Cx<'_> {
         match self.peek(r).map(|t| self.strip_refs(t)) {
             Some(Ty::Struct(sid)) => {
                 let sd = &self.prog.structs[sid as usize];
-                sd.name.contains("{closure") || sd.placeholder.as_ref().is_some_and(|bs| bs.iter().any(fn_trait))
+                self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
+                    || sd.placeholder.as_ref().is_some_and(|bs| bs.iter().any(fn_trait))
             }
             Some(Ty::Fn(..)) => true,
             _ => false,
