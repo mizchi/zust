@@ -245,6 +245,7 @@ thread_local! {
     // Active only while recovering the source declaration of a failed scalar initializer.
     static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
+    static CONST_LOOP_STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -8207,7 +8208,12 @@ impl Program {
     ) -> R<T> {
         // (the untyped locals this block registers are dropped when it is done)
         let start = LAZY.with(|l| l.borrow().0);
-        let r = self.eval_block_in(b, env, depth, function_body, finish);
+        let root = CONST_LOOP_STEPS.with(|steps| {
+            if steps.get().is_some() { return false; }
+            steps.set(Some(0));
+            true
+        });
+        let r = self.eval_block_in(b, env, depth, function_body, false, finish);
         // (a local whose untyped value failed and that no use evaluated: an error if the block does not refer to it
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
@@ -8226,6 +8232,9 @@ impl Program {
             }
         }
         LAZY.with(|l| l.borrow_mut().1.retain(|&k, _| k < start));
+        if root {
+            CONST_LOOP_STEPS.with(|steps| steps.set(None));
+        }
         match (r, unused) {
             (Ok(_), Some(e)) => Err(e),
             (r, _) => r,
@@ -8263,14 +8272,17 @@ impl Program {
 
     fn eval_block_in<T>(
         &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        depth: u32, function_body: bool, statement_block: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
+        if depth > 64 {
+            return Err("constant is too deeply nested".into());
+        }
         let n = b.stmts.len();
         for (k, s) in b.stmts.iter().enumerate() {
             let value = match s {
                 Stmt::Expr(crate::parse::Expr::Return(Some(value), _), _) if function_body => Some(value.as_ref()),
-                Stmt::Expr(value, false) if k + 1 == n => Some(value),
+                Stmt::Expr(value, false) if !statement_block && k + 1 == n => Some(value),
                 _ => None,
             };
             if let Some(value) = value {
@@ -8350,9 +8362,9 @@ impl Program {
                     let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
-                // (`x = 3;` to a local: its new value)
-                Stmt::Expr(crate::parse::Expr::Assign(l, r), _) => {
-                    let crate::parse::Expr::Path(None, p) = &**l else { return Err("unsupported statement in a const fn".into()) };
+                // Assign a new scalar value to a local, using its type for a compound operation.
+                Stmt::Expr(Expr::Assign(l, r) | Expr::AssignOp(_, l, r, _), _) => {
+                    let Expr::Path(None, p) = &**l else { return Err("unsupported statement in a const fn".into()) };
                     let Some(name) = (p.segs.len() == 1).then(|| p.segs[0].name.clone()) else {
                         return Err("unsupported statement in a const fn".into());
                     };
@@ -8360,7 +8372,12 @@ impl Program {
                         return Err("unsupported statement in a const fn".into());
                     };
                     let st = env[slot].2;
-                    let x = subst_consts(r, env);
+                    let x = match s {
+                        Stmt::Expr(Expr::AssignOp(op, _, _, span), _) => {
+                            Expr::Binary(op.clone(), Box::new(subst_consts(l, env)), Box::new(subst_consts(r, env)), *span)
+                        }
+                        _ => subst_consts(r, env),
+                    };
                     self.note_refs(&x);
                     let mut failed = None;
                     let (v, t) = match self.eval_t(&x, depth, st) {
@@ -8373,6 +8390,27 @@ impl Program {
                     env[slot].1 = v;
                     env[slot].2 = st.or(t);
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
+                }
+                Stmt::Expr(Expr::While(None, condition, body), _) => {
+                    while self.const_statement_condition(condition, env, depth + 1)? {
+                        CONST_LOOP_STEPS.with(|steps| {
+                            let count = steps.get().unwrap_or(0);
+                            if count >= 65_536 {
+                                return Err("constant evaluation exceeded loop limit".to_string());
+                            }
+                            steps.set(Some(count + 1));
+                            Ok(())
+                        })?;
+                        self.eval_const_statement_block(body, env, depth + 1)?;
+                    }
+                }
+                Stmt::Expr(Expr::If(condition, yes, no), _) if statement_block => {
+                    if self.const_statement_condition(condition, env, depth + 1)? {
+                        self.eval_const_statement_block(yes, env, depth + 1)?;
+                    } else if let Some(no) = no {
+                        let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
+                        self.eval_const_statement_block(no, env, depth + 1)?;
+                    }
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
@@ -8388,7 +8426,24 @@ impl Program {
                 _ => return Err("unsupported statement in a const fn".into()),
             }
         }
-        Err("a const fn without a value".into())
+        if statement_block { finish(&Expr::Tuple(vec![])) } else { Err("a const fn without a value".into()) }
+    }
+
+    fn eval_const_statement_block(&self, block: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32) -> R<()> {
+        let locals = env.len();
+        let result = self.eval_block_in(block, env, depth, false, true, |_| Ok(()));
+        env.truncate(locals);
+        result
+    }
+
+    fn const_statement_condition(&self, condition: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32) -> R<bool> {
+        let condition = subst_consts(condition, env);
+        self.note_refs(&condition);
+        let (value, ty) = self.eval_t(&condition, depth, Some(It::BOOL))?;
+        if ty != Some(It::BOOL) {
+            return Err("constant condition must be boolean".into());
+        }
+        Ok(value != 0)
     }
 
     /// A one-segment type name's primitive integer name, through aliases (`type Lane = i32` -> "i32"); "" for another
