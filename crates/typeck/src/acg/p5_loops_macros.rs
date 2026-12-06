@@ -561,6 +561,7 @@ impl Cx<'_> {
         }
         let mut temp = None;
         let mut items = None;
+        let mut subslice_loan = None;
         if let Expr::For(_, _, fexpr, _) = f {
             // (`for x in v.iter()` / `v.iter_mut()`, through `copied` / `cloned` / `enumerate` / `rev`: a loan of v for
             // the loop, as `&v` / `&mut v`)
@@ -612,13 +613,17 @@ impl Cx<'_> {
                 }
             }
             if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr)) {
-                // (the loan only: the lowering reads x itself)
+                // A subslice's bounds and address are evaluated before the loop holds its loan.
                 let t0 = self.bk.call_temps.len();
                 if let Some(ln) = self.bk_loan_only(inner, *m) {
-                    self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+                    if matches!(strip_paren(inner), Expr::Index(_, bounds, _) if matches!(&**bounds, Expr::Range(..))) {
+                        subslice_loan = Some(ln);
+                    } else {
+                        self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+                    }
                     items = Some(self.bk_for_items(inner, ln));
                 }
-                if self.bk.call_temps.len() > t0 {
+                if subslice_loan.is_some() || self.bk.call_temps.len() > t0 {
                     temp = Some(t0);
                 }
             }
@@ -626,7 +631,7 @@ impl Cx<'_> {
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
         let st0 = self.bk.stmt_temps.len();
-        let r = self.for_inner(f);
+        let r = self.for_inner(f, subslice_loan);
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
@@ -649,7 +654,7 @@ impl Cx<'_> {
         out
     }
 
-    fn for_inner(&mut self, f: &Expr) -> R<V> {
+    fn for_inner(&mut self, f: &Expr, subslice_loan: Option<u32>) -> R<V> {
         let Expr::For(label, fpat, fexpr, fbody) = f else { unreachable!() };
         // `for p in opt.iter() { .. }` (Option, with no iterator in the prelude): a loop of at most one turn,
         // `for _ in 0..1 { if let Some(__x) = &opt { let p = __x; .. } }` (`into_iter`: the Option itself)
@@ -713,7 +718,7 @@ impl Cx<'_> {
                         let range = Expr::Range(Some(Box::new(Expr::Lit("0usize".into(), Default::default()))), Some(Box::new(Expr::Lit("1usize".into(), Default::default()))), false);
                         let lp = Expr::For(label.clone(), Box::new(Pat::Wild), Box::new(range), crate::parse::Block { stmts: vec![Stmt::Expr(iflet, false)], spos: Default::default() });
                         let lp: &Expr = self.keep_expr(lp);
-                        return self.for_inner(lp);
+                        return self.for_inner(lp, subslice_loan);
                     }
                 }
             }
@@ -928,6 +933,9 @@ impl Cx<'_> {
         } else {
             self.indexable(if sub { e } else { base_e })?
         };
+        if let Some(loan) = subslice_loan {
+            self.bk_call_temp(&[borrowck::Src::Loan(loan)], true);
+        }
         let mut mode = by_ref;
         let base_is_ref = by_ref.is_none() && matches!(self.peek(base_e), Some(Ty::Ref(..)));
         if base_is_ref {
