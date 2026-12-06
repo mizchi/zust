@@ -10496,6 +10496,12 @@ impl Program {
     }
 
     fn normalize0(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
+        // Box's Deref is built in, so there is no associated type declaration to search.
+        if name == "Target" && matches!(tr, "Deref" | "DerefMut") && !self.user_traits.contains(tr)
+            && let Ty::Box(target) = t
+        {
+            return Some(*target);
+        }
         // (a trait object's binding, of its trait or a supertrait's associated type)
         if let Some(v) = self.dyn_binding(t, Some(tr), name) {
             return Some(v);
