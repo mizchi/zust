@@ -131,6 +131,13 @@ A package's `build.rs` runs before its crates are built, as under cargo:
     its first build script to its last compiled crate, so the `OUT_DIR` a script filled is the one its crates read.
 - **rustc's builds** of the host libraries and scripts are kept while the rustc (`rustc -vV`), the sources, the
   dependencies' artifacts and the files their build scripts wrote to `OUT_DIR` are the same.
+  - A host library is named by a hash of what it is built from: its package, its features, what its dependencies
+    were built from, what its build script gave, and the contents of its `OUT_DIR`. Nothing of the target directory
+    goes in: a new target directory, or another project, gives a registry package the same name and rustc the same
+    command. So a compiler cache in front of rustc serves them: with `RUSTC` set to a script that runs
+    `kache rustc "$@"` ([kache](https://github.com/kunobi-ninja/kache)), a cold build of a project with serde
+    (derive) and thiserror takes 3.1 s in place of 8.9 s
+    ([the measurement](reports/2026-12-06-02-shared-store-design.md)).
 
 Every crate also gets cargo's variables for `env!` / `option_env!`: `CARGO_PKG_*`, `CARGO_MANIFEST_DIR`,
 `CARGO_CRATE_NAME`, and for a bin `CARGO_BIN_NAME`. `OUT_DIR` and the script's `rustc-env` come on top of those.

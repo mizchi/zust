@@ -184,6 +184,45 @@ fn proc_macros_run_like_cargo() {
     assert_eq!(got.lines().last(), Some("shared v2"), "{got}");
 }
 
+/// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script
+/// that writes to OUT_DIR, built into two target directories, gets the same names (and so the same rustc commands,
+/// which a cache in front of rustc can serve)
+#[test]
+fn host_library_names_do_not_depend_on_the_target_directory() {
+    let sc = Scratch::new("host-lib-names");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"hlapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhlpm = { path = \"hlpm\" }\n\n[workspace]\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", hlpm::answer!());\n}\n"),
+        ("hlpm/Cargo.toml", "[package]\nname = \"hlpm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n\n[dependencies]\nhldep = { path = \"../hldep\" }\n"),
+        ("hlpm/src/lib.rs", "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream {\n    hldep::VALUE.to_string().parse().unwrap()\n}\n"),
+        ("hldep/Cargo.toml", "[package]\nname = \"hldep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n"),
+        ("hldep/build.rs", "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/value.rs\"), \"pub const VALUE: u32 = 42;\").unwrap();\n}\n"),
+        ("hldep/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/value.rs\"));\n"),
+    ]);
+    let m = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &sc.0.join("cargo-target"));
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let names = |t: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(t.join("zust/debug/build/deps"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rlib") || n.ends_with(".so"))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut seen = vec![];
+    for t in ["t1", "t2"] {
+        let t = sc.0.join(t);
+        let (ok, out, err) = zago(&["run"], &m, &t);
+        assert!(ok, "zago run: {err}");
+        assert_eq!(out, "42\n");
+        seen.push(names(&t));
+    }
+    assert_eq!(seen[0].len(), 2, "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1]);
+}
+
 /// proc_macro outside a procedural macro: a crate that is no proc-macro crate and writes `extern crate proc_macro;`
 /// (proc-macro2 does) gets zago's `proc_macro`, whose `is_available()` is false as rustc's is there, and whose types it
 /// can name

@@ -73,13 +73,18 @@ pub struct Runner<'a> {
     /// the target directory: not part of a package's files, also when it is inside the package
     skip: PathBuf,
     done: BTreeMap<Node, Option<Output>>,
+    /// the files of OUT_DIRs by content
+    contents: std::cell::RefCell<Contents>,
+    /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
+    ids: std::cell::RefCell<BTreeMap<PathBuf, String>>,
 }
 
 impl<'a> Runner<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new() }
+        let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
+        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), contents, ids: Default::default() }
     }
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
@@ -372,6 +377,11 @@ impl<'a> Runner<'a> {
         art.get(&pm).cloned().ok_or_else(|| format!("`{}` was not built", self.g.pkgs[pm.0].m.name))
     }
 
+    /// What a host library rustc built was built from (its size and time if it was not built here)
+    fn artifact_id(&self, a: &Path) -> String {
+        self.ids.borrow().get(a).cloned().unwrap_or_else(|| file_fp(a))
+    }
+
     fn compile_rustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let deps_dir = self.out.join("build").join("deps");
         let art = self.host_libs_rustc(closure, outs)?;
@@ -389,7 +399,7 @@ impl<'a> Runner<'a> {
         for (e, t) in self.externs(n, DepKind::Build) {
             if let Some(a) = art.get(&t) {
                 c.arg("--extern").arg(format!("{e}={}", a.display()));
-                deps_fp.push(file_fp(a));
+                deps_fp.push(self.artifact_id(a));
             }
         }
         let (_, mut env) = crate_env(pk, "build_script_build", None);
@@ -418,15 +428,23 @@ impl<'a> Runner<'a> {
             let feats: Vec<String> = self.r.nodes[&m].features.iter().cloned().collect();
             let o = outs.get(&m).cloned().flatten();
             let externs: Vec<(String, PathBuf)> = self.externs(m, DepKind::Normal).into_iter().filter_map(|(e, t)| art.get(&t).map(|a| (e, a.clone()))).collect();
-            // (what it is built from: the compiler, the package, its features, its dependencies' artifacts (their
-            //  contents, not only their paths), what its build script gave, and the files that script wrote to OUT_DIR)
-            let deps_fp: Vec<String> = externs.iter().map(|(e, a)| format!("{e}={}", file_fp(a))).collect();
+            // (what it is built from: the compiler, the package, its features, what its dependencies were built from,
+            //  what its build script gave, and the files that script wrote to OUT_DIR, by content. Nothing of the target
+            //  directory: a new target directory, or another project, gives a registry package the same name and rustc
+            //  the same command, which a cache in front of rustc (kache, sccache) can serve)
+            let deps_fp: Vec<String> = externs.iter().map(|(e, a)| format!("{e}={}", self.artifact_id(a))).collect();
             let (cfgs, env) = crate_env(p, &lib.name, o.as_ref());
-            let out_fp = env.iter().find(|(k, _)| k == "OUT_DIR").map(|(_, d)| scan(Path::new(d), None, true).fp()).unwrap_or_default();
+            let out_dir = env.iter().find(|(k, _)| k == "OUT_DIR").map(|(_, d)| d.clone());
+            let out_fp = out_dir.as_deref().map(|d| self.contents.borrow_mut().dir_fp(Path::new(d))).unwrap_or_default();
+            let script_out = format!("{:?}", o.as_ref().map(|o| (&o.cfgs, &o.env)));
+            let script_out = match &out_dir {
+                Some(d) if !d.is_empty() => script_out.replace(d.as_str(), "$OUT_DIR"),
+                _ => script_out,
+            };
             // (debug assertions as cargo's profile has them: off in a release build, although the host code is built at
             //  opt-level 0, where rustc turns them on)
             let da = if self.release { "debug-assertions=off" } else { "debug-assertions=on" };
-            let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &format!("{externs:?}"), &deps_fp.join(","), &format!("{:?}", o.as_ref().map(|o| (&o.cfgs, &o.env))), &out_fp, da]);
+            let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &deps_fp.join(","), &script_out, &out_fp, da]);
             let pm = lib.is_proc_macro();
             let file = deps_dir.join(format!("lib{}-{h}.{}", lib.name, if pm { "so" } else { "rlib" }));
             // (rustc's dep-info: the files it read outside the package, `include_str!("../../shared.txt")`, count too)
@@ -468,8 +486,13 @@ impl<'a> Runner<'a> {
                     let _ = std::fs::remove_file(file.with_extension("fp"));
                 }
             }
+            // (a registry package's sources do not change: its name says what it is. A path package is rebuilt in place
+            //  when they do, so its files count too, and those it read outside it but not under the target directory)
+            let id = if self.g.pkgs[m.0].source.is_some() { h } else { format!("{h}|{}|{}", src_fp(&p.dir, &self.skip), outside_fp_but(&dep_info, &p.dir, Some(&self.out)).0) };
+            self.ids.borrow_mut().insert(file.clone(), id);
             art.insert(m, file);
         }
+        self.contents.borrow_mut().save();
         Ok(art)
     }
 }
@@ -692,6 +715,11 @@ fn unquote(v: &str) -> String {
 /// A file's size and modification time ("-" when it does not exist)
 /// The files rustc's dep-info (`--emit=dep-info`) lists outside the package's directory, with their sizes and times
 fn outside_fp(dep_info: &Path, pkg_dir: &Path) -> (String, u128) {
+    outside_fp_but(dep_info, pkg_dir, None)
+}
+
+/// outside_fp, without the files under `but` (OUT_DIRs: their contents count elsewhere)
+fn outside_fp_but(dep_info: &Path, pkg_dir: &Path, but: Option<&Path>) -> (String, u128) {
     let Ok(t) = std::fs::read_to_string(dep_info) else { return (String::new(), 0) };
     let dir = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
     let mut v: Vec<String> = vec![];
@@ -703,7 +731,7 @@ fn outside_fp(dep_info: &Path, pkg_dir: &Path) -> (String, u128) {
         let f = f.replace("\\ ", " ");
         let fp = Path::new(&f);
         let real = std::fs::canonicalize(fp).unwrap_or_else(|_| fp.to_path_buf());
-        if real.starts_with(&dir) || real.starts_with(pkg_dir) {
+        if real.starts_with(&dir) || real.starts_with(pkg_dir) || but.is_some_and(|b| fp.starts_with(b) || real.starts_with(b)) {
             continue;
         }
         v.push(format!("{f}={}", file_fp(fp)));
@@ -717,6 +745,105 @@ fn file_fp(p: &Path) -> String {
         Ok(m) => format!("{}:{}", m.len(), mtime(p).unwrap_or(0)),
         Err(_) => "-".into(),
     }
+}
+
+/// Files' contents by hash, remembered by path, size and modification time (`build/content-hashes`), so that a file
+/// is read again only when it changed
+struct Contents {
+    path: PathBuf,
+    loaded: bool,
+    dirty: bool,
+    /// path → (size, mtime, hash of the contents)
+    map: BTreeMap<PathBuf, (u64, u128, String)>,
+}
+
+impl Contents {
+    fn new(path: PathBuf) -> Self {
+        Contents { path, loaded: false, dirty: false, map: BTreeMap::new() }
+    }
+
+    /// A file's size and the hash of its contents ("-" if it cannot be read)
+    fn fp(&mut self, p: &Path) -> String {
+        if !self.loaded {
+            self.loaded = true;
+            for l in std::fs::read_to_string(&self.path).unwrap_or_default().lines() {
+                let mut it = l.splitn(4, '\t');
+                if let (Some(n), Some(t), Some(h), Some(f)) = (it.next(), it.next(), it.next(), it.next()) {
+                    if let (Ok(n), Ok(t)) = (n.parse(), t.parse()) {
+                        self.map.insert(PathBuf::from(f), (n, t, h.to_string()));
+                    }
+                }
+            }
+        }
+        let Ok(m) = std::fs::metadata(p) else { return "-".into() };
+        let (n, t) = (m.len(), mtime(p).unwrap_or(0));
+        if let Some((n0, t0, h)) = self.map.get(p) {
+            if (*n0, *t0) == (n, t) {
+                return format!("{n}:{h}");
+            }
+        }
+        let Ok(b) = std::fs::read(p) else { return "-".into() };
+        let h = hash_bytes(&b);
+        self.map.insert(p.to_path_buf(), (n, t, h.clone()));
+        self.dirty = true;
+        format!("{n}:{h}")
+    }
+
+    /// The files under a directory: each one's path relative to it and its contents
+    fn dir_fp(&mut self, dir: &Path) -> String {
+        let mut files = vec![];
+        list_files(dir, &mut files, 0);
+        files.sort();
+        let parts: Vec<String> = files.iter().map(|f| format!("{} {}", f.strip_prefix(dir).unwrap_or(f).display(), self.fp(f))).collect();
+        hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// Write the table if it gained entries (those of files that are gone are dropped)
+    fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.map.retain(|f, _| f.is_file());
+        let mut t = String::new();
+        for (f, (n, m, h)) in &self.map {
+            if let Some(f) = f.to_str().filter(|f| !f.contains('\n')) {
+                t.push_str(&format!("{n}\t{m}\t{h}\t{f}\n"));
+            }
+        }
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, t).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+/// Every file under a directory (symbolic links to directories are not followed)
+fn list_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if depth < 64 {
+                list_files(&e.path(), out, depth + 1);
+            }
+        } else {
+            out.push(e.path());
+        }
+    }
+}
+
+/// FNV-1a over bytes, 8 at a time, as 16 hex digits
+fn hash_bytes(b: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325 ^ b.len() as u64;
+    let mut ch = b.chunks_exact(8);
+    for c in &mut ch {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3).rotate_left(23);
+    }
+    for &x in ch.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 fn mtime(p: &Path) -> Option<u128> {

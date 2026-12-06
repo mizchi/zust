@@ -130,6 +130,12 @@ zago run
     そのままクレートの読むものになる。
 - **rustc のビルド** (ホスト向けのライブラリとスクリプト) は、rustc (`rustc -vV`)、ソース、依存の成果物、それらの
   ビルドスクリプトが `OUT_DIR` に書いたファイルが同じ間は取っておく。
+  - ホスト向けのライブラリには、何からビルドしたかのハッシュで名前を付ける: パッケージ、features、依存を何から
+    ビルドしたか、ビルドスクリプトが返したもの、`OUT_DIR` の中身。target ディレクトリのものは何も入れない: 新しい
+    target ディレクトリでも、別のプロジェクトでも、registry のパッケージは同じ名前に、rustc は同じコマンドになる。
+    だから rustc の前に置いたコンパイラキャッシュが効く: `RUSTC` を `kache rustc "$@"` を実行するスクリプトにすると
+    ([kache](https://github.com/kunobi-ninja/kache))、serde (derive) と thiserror を使うプロジェクトのコールドビルドは
+    8.9 秒から 3.1 秒になる ([測定](reports/2026-12-06-02-shared-store-design.md))。
 
 どのクレートも、`env!` / `option_env!` のために cargo の変数を受け取る: `CARGO_PKG_*`、`CARGO_MANIFEST_DIR`、
 `CARGO_CRATE_NAME`、bin なら `CARGO_BIN_NAME`。`OUT_DIR` とスクリプトの `rustc-env` はその上に加わる。
