@@ -337,7 +337,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 if !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char) {
                     let (ps, body) = &prog.const_fns[name];
                     let associated = p.segs.len() >= 2;
-                    let args_typed = associated.then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
+                    let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
+                    let args_typed = (associated || array).then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
                     let args = args_typed.as_deref().unwrap_or(args);
                     match inline_const_fn(ps, body, args) {
                         Ok(tail) => return write(prog, &tail, ty, v, off, depth + 1),
@@ -348,8 +349,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             let value = prog.const_record_value(e, depth + 1)?;
                             return write(prog, &value, ty, v, off, depth + 1);
                         }
-                        Err(error) if associated && args.len() == ps.len() && let Ty::Struct(sid) = ty => {
-                            let Expr::Block(None, _, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
+                        Err(error) if (array || associated && matches!(ty, Ty::Struct(_))) && args.len() == ps.len() => {
+                            let Expr::Block(None, unsafe_, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
                             if !args.is_empty() {
                                 use crate::parse::{Pat, Stmt};
                                 let mut stmts: Vec<Stmt> = ps.iter().zip(args).map(|(name, value)| {
@@ -358,6 +359,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                                 stmts.extend(b.stmts);
                                 b.stmts = stmts;
                             }
+                            if array {
+                                return write(prog, &Expr::Block(None, unsafe_, b), ty, v, off, depth + 1);
+                            }
+                            let Ty::Struct(sid) = ty else { unreachable!() };
                             return write_const_struct_block(prog, &b, sid, v, off, depth + 1);
                         }
                         Err(error) => return Err(error),
