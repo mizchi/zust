@@ -2890,7 +2890,9 @@ impl Program {
                 }
             }
             for n in &sm.where_types {
-                if !p.struct_index.contains_key(n) && !p.aliases.contains_key(n) && !p.traits.contains_key(n) {
+                if !p.struct_index.contains_key(n) && !p.aliases.contains_key(n) && !p.traits.contains_key(n)
+                    && crate::simd_sig::vector_name(n).is_none()
+                {
                     return Err(format!("{}:1: cannot find type `{n}` in this scope", it.line));
                 }
             }

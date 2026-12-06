@@ -1366,6 +1366,23 @@ mod d {
         assert!(out.contains("{ d__worker__read(slot) }"), "{out}");
     }
 
+    #[test]
+    fn absolute_path_after_impl_parameters() {
+        let src = r#"
+mod dep { pub trait Convert {} }
+mod app {
+    mod dep { pub trait Convert {} }
+    struct Wrapper<T>(T);
+    impl<T: Fn() -> Option<u8>> ::dep::Convert for Wrapper<T> {}
+    fn f() { let _ = <Wrapper<fn() -> Option<u8>> as ::dep::Convert>::VALUE; }
+}
+"#;
+        let crates = ["dep".into(), "app".into(), "app:dep=dep".into()];
+        let out = rename_module_collisions_in(src, &crates).unwrap();
+        assert!(out.contains("impl<T: Fn() -> Option<u8>> dep__Convert for app__Wrapper<T>"), "{out}");
+        assert!(out.contains("as dep__Convert>::VALUE"), "{out}");
+    }
+
     /// A dependency under another name (`dig:common=cc`, a renamed one, mizchi/zust#249): every module of dig sees
     /// `common` as cc (a path, `::common::..`, a `use` of an item and of a module's item, a re-export a dependent's path
     /// goes through), after its own names (a module of the library's name); the root of the source too (`:c=cc`)
@@ -7938,13 +7955,39 @@ fn rename_module_collisions_pass(
         // `re::label` is. After `=>` / `->` too, whose `>` closes no generics: a match arm's `Some(x) =>
         // ::quote::__private::RepInterp(x)`, `$crate`'s from a dependency's macro)
         let arrow = |j: usize| j >= 1 && (is_sym(j - 1, b'=') || is_sym(j - 1, b'-')) && toks[j - 1].2 == toks[j].1;
+        // `impl<T> ::dep::Trait` starts a new path after the generic parameters.
+        let after_impl_params = |end: usize| {
+            if !is_sym(end, b'>') {
+                return false;
+            }
+            let (mut angles, mut groups) = (0, 0);
+            for q in (1..=end).rev() {
+                match tok(q) {
+                    b"}" | b")" | b"]" => groups += 1,
+                    b"{" | b"(" | b"[" if groups == 0 => return false,
+                    b"{" | b"(" | b"[" => groups -= 1,
+                    _ if groups > 0 => {}
+                    b">" if !arrow(q) => angles += 1,
+                    b"<" => {
+                        angles -= 1;
+                        if angles == 0 {
+                            return is_id(q - 1, b"impl");
+                        }
+                    }
+                    b";" => return false,
+                    _ => {}
+                }
+            }
+            false
+        };
         let leading = k >= 2
             && is_sym(k - 1, b':')
             && is_sym(k - 2, b':')
             && (k == 2
                 || !(toks[k - 3].0 == 0 || (is_sym(k - 3, b'>') && !arrow(k - 3)))
                 || (toks[k - 3].0 == 0
-                    && matches!(tok(k - 3), b"as" | b"dyn" | b"impl" | b"for" | b"in" | b"return" | b"let" | b"mut" | b"ref" | b"box" | b"where" | b"use" | b"pub" | b"else" | b"match" | b"if" | b"while" | b"move" | b"break" | b"yield" | b"const" | b"static" | b"unsafe")));
+                    && matches!(tok(k - 3), b"as" | b"dyn" | b"impl" | b"for" | b"in" | b"return" | b"let" | b"mut" | b"ref" | b"box" | b"where" | b"use" | b"pub" | b"else" | b"match" | b"if" | b"while" | b"move" | b"break" | b"yield" | b"const" | b"static" | b"unsafe"))
+                || after_impl_params(k - 3));
         let prev_path = k >= 2 && is_sym(k - 1, b':') && is_sym(k - 2, b':') && !leading;
         // (impl / trait の中の関連型の定義 `type Buffer = ..;` は、同じ名前のトップレベルの型があっても変えない)
         let assoc_def = k >= 1 && is_id(k - 1, b"type") && !def_tok[k];
