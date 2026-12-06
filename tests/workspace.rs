@@ -2116,6 +2116,12 @@ macro_rules! hidden {
     () => { 41u32 };
 }
 pub use hidden as provide;
+mod internal {
+    pub use crate::hidden as call;
+}
+pub mod visible {
+    pub use super::internal::call;
+}
 "#),
             ("app.rs", r#"
 struct Baked;
@@ -2124,13 +2130,14 @@ const _: () = {
     provide!(Baked);
 };
 use ::second::provide as imported;
+use second::visible::call as nested;
 fn main() {
-    println!("{} {} {}", Baked::VALUE, second::provide!(), imported!());
+    println!("{} {} {} {} {}", Baked::VALUE, second::provide!(), imported!(), second::visible::call!(), nested!());
 }
 "#),
             ("ws.txt", "lib first first.rs\nlib second second.rs\nbin app app.rs first second\n"),
         ],
     );
-    assert_eq!(want, "31 41 41\n");
+    assert_eq!(want, "31 41 41 41 41\n");
     assert_eq!(got, want);
 }
