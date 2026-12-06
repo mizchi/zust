@@ -1631,6 +1631,23 @@ impl Cx<'_> {
         {
             let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
+                // A conversion from the original receiver is available at this
+                // probe step, before any method of the dereference target.
+                if method == "into" && gargs.is_empty() && margs.is_empty()
+                    && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
+                    && let Some(target @ Ty::Struct(_)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+                {
+                    let name = format!("{}::from", self.ty_key(target));
+                    if let Some(id) = self.trait_candidate_where(&name, "From", |id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        let mut solved = vec![None; sig.generics.len()];
+                        sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                            && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, receiver_ty, &mut solved))
+                            && self.prog.impl_sized_args_fit(id, &solved)
+                    }) {
+                        return self.call_fn(id, None, &[recv], None, Some(target), msp.start);
+                    }
+                }
                 if let Some(did) = self.prog.method(sid, "deref") {
                     let target = match self.prog.sigs[did as usize].ret {
                         Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
