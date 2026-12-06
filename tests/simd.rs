@@ -52,6 +52,9 @@ fn x86_simd_like_rustc() {
     let mut bad = vec![];
     for p in &progs {
         let n = p.file_stem().unwrap().to_string_lossy().into_owned();
+        if n == "sha1" && !std::is_x86_feature_detected!("sha") {
+            continue;
+        }
         let rbin = d.join(format!("{n}.rustc"));
         let r = Command::new("rustc").args(["-Awarnings", "--edition", "2021"]).arg(p).arg("-o").arg(&rbin).output().unwrap();
         assert!(r.status.success(), "{n}: rustc: {}", String::from_utf8_lossy(&r.stderr));
@@ -107,6 +110,7 @@ fn simd_errors() {
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4294967297>(a);", "too large"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<4>(a);", "out of range"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_insert_epi32::<4>(a, 5);", "out of range"),
+        ("let a = _mm_set1_epi32(1); let _ = _mm_sha1rnds4_epu32::<4>(a, a);", "out of range (0..=3)"),
         ("let a = _mm_set1_epi64x(1); let _ = _mm_insert_epi64::<2>(a, 5);", "out of range"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_extractf128_ps::<0>(a);", "_mm_extractf128_ps"),
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<BIG>(a); } const BIG: usize = 4294967297; fn f() {", "too large"),

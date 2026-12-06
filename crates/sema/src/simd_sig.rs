@@ -267,6 +267,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "hadd" | "hsub" | "hadds" | "hsubs" => vs(2),
         op if op.starts_with("broadcast") && op != "broadcast" => vs(1),
         "blendv" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub" => vs(3),
+        "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" if x.bits == 128 && x.suffix == "epu32" => vs(2),
         "movemask" | "testz" => to(if x.op == "testz" { 2 } else { 1 }, Ty::I32),
         "extract" => to(1, if x.suffix == "epi64" { Ty::I64 } else { Ty::I32 }),
         "insert" if x.bits == 128 && matches!(x.suffix, "epi32" | "epi64") => Some((vec![V(128), S(lt)], Ty::V128)),
