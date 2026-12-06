@@ -17,12 +17,12 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 15:49 UTC on `6e6af17`: 188 of 273 crates build (74.0% of their downloads); 1073 errors in 78 packages.
+Survey of 2026-12-06 16:15 UTC on `1be2bc6`: 189 of 273 crates build (74.4% of their downloads); 1070 errors in 78 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 2 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 2 |
+| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 2 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 2.0% | 2 |
 | 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.6% | 0 |
 | 4 | cannot find struct `…` for impl | none yet | 1.2% | 2 |
 | 5 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 0 |
@@ -30,16 +30,16 @@ Survey of 2026-12-06 15:49 UTC on `6e6af17`: 188 of 273 crates build (74.0% of t
 | 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 1.1% | 0 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
 | 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.8% | 2 |
-| 10 | build: unsupported struct / enum constant | none yet | 0.8% | 2 |
-| 11 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 |
-| 12 | macro `…` is not supported | none yet | 0.7% | 0 |
+| 10 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 0.8% | 1 |
+| 11 | macro `…` is not supported | none yet | 0.7% | 0 |
+| 12 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.7% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.1% | 1 | mismatched types (to sort by cause) |
 | T0 | [#256](https://github.com/mizchi/zust/issues/256) | 2.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 2.0% | 1 | mismatched types (to sort by cause) |
 | T1 | [#250](https://github.com/mizchi/zust/issues/250) | 1.4% | 6 | prelude: type `UleError` |
 | T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T1 | [#661](https://github.com/mizchi/zust/issues/661) | 1.1% | 1 | E0277: std impls the prelude lacks, found as a bound |
@@ -62,7 +62,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.6%); cannot find struct `…` for impl (1.2%); the parameter type `…` may not live long enough (it must out… (1.1%); build: unsupported struct / enum constant (0.8%); macro `…` is not supported (0.7%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.6%); cannot find struct `…` for impl (1.2%); the parameter type `…` may not live long enough (it must out… (1.1%); macro `…` is not supported (0.7%); cannot infer the return type of this closure; annotate it (`… (0.7%).
 
 <!-- /crate-priorities -->
 
