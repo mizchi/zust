@@ -2245,11 +2245,29 @@ impl Cx<'_> {
         }
     }
 
+    /// The place inside a box, including a box reached through references.
+    pub(crate) fn boxed_place(e: &Expr, mut ty: Ty) -> Expr {
+        let mut place = e.clone();
+        while let Ty::Ref(_, inner) = ty {
+            place = Expr::Unary("*".into(), Box::new(paren(&place)), Default::default());
+            ty = *inner;
+        }
+        Expr::Unary("*".into(), Box::new(paren(&place)), Default::default())
+    }
+
     /// Borrow a subslice through a range expression or a pair of bounds.
     pub(crate) fn slice_range(&mut self, base: &Expr, rg: &Expr, m: bool) -> R<V> {
         // `&s[a..b]` (String / &str): cuts at byte positions, panics if not on a char boundary
         let base_ty = self.peek(base);
         let bt = base_ty.map(|t| self.strip_refs(t));
+        if let Some(ty) = base_ty
+            && let Some(Ty::Box(inner @ Ty::Struct(_))) = bt
+            && self.unsized_deref_of(*inner, false).is_some()
+        {
+            let boxed = self.keep_expr(Self::boxed_place(base, ty));
+            self.lets.insert(boxed as *const Expr as usize, *inner);
+            return self.slice_range(boxed, rg, m);
+        }
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
         if matches!(base_ty, Some(Ty::Struct(_)))
@@ -2287,15 +2305,9 @@ impl Cx<'_> {
             let method = if m { "as_mut_str" } else { "as_str" };
             let ne = self.keep_expr(mcall(paren(base), method, vec![]));
             Some(self.expr(ne, Some(sref))?)
-        } else if matches!(bt, Some(Ty::Box(Ty::Str))) {
+        } else if let Some(ty) = base_ty && matches!(bt, Some(Ty::Box(Ty::Str))) {
             // Dereference any outer references, then the box, before borrowing its str.
-            let mut boxed = base.clone();
-            let mut ty = base_ty;
-            while let Some(Ty::Ref(_, inner)) = ty {
-                boxed = Expr::Unary("*".into(), Box::new(paren(&boxed)), Default::default());
-                ty = Some(*inner);
-            }
-            let str_place = Expr::Unary("*".into(), Box::new(paren(&boxed)), Default::default());
+            let str_place = Self::boxed_place(base, ty);
             let borrow = self.keep_expr(Expr::Ref(m, Box::new(str_place)));
             Some(self.expr(borrow, Some(sref))?)
         } else if bt == Some(Ty::Str) {

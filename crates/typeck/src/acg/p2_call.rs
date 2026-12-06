@@ -1540,6 +1540,18 @@ impl Cx<'_> {
                 }
             }
         }
+        if self.explicit_trait.is_none()
+            && let Some(ty) = self.peek(recv)
+            && let boxed @ Ty::Box(inner @ Ty::Struct(_)) = self.strip_refs(ty)
+            && self.prog.prim_method(boxed, method).is_none()
+            && self.unsized_deref_of(*inner, false).is_some_and(|(_, _, ty)| matches!(ty, Ty::Ref(_, Ty::Str)))
+            && self.prog.index.contains_key(&format!("__exr_str_{}", crate::prelude::str_method_name(method)))
+        {
+            let call = self.keep_expr(Expr::MethodCall(Box::new(Self::boxed_place(recv, ty)), method.clone(), gargs.clone(), margs.clone(), msp));
+            let Expr::MethodCall(place, ..) = call else { unreachable!() };
+            self.lets.insert(&**place as *const Expr as usize, *inner);
+            return self.expr(call, expected);
+        }
         // (`impl Deref<Target = [T; N]>` (or a slice, str) with no method m of its own: `t.m()` is `t.deref().m()`,
         // decided before anything is evaluated, so the user's deref runs once; only for the structs Program found such a
         // deref of)
@@ -1553,6 +1565,8 @@ impl Cx<'_> {
                         let m = if self.prog.method(sid, "deref_mut").is_some() && self.takes_mut_self(*target, method) { "deref_mut" } else { "deref" };
                         let d = Expr::MethodCall(Box::new(Expr::Paren(recv.clone())), m.to_string(), vec![], vec![], msp);
                         let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
+                        let Expr::MethodCall(deref, ..) = ne else { unreachable!() };
+                        self.lets.insert(&**deref as *const Expr as usize, Ty::Ref(m == "deref_mut", target));
                         return self.expr(ne, expected);
                     }
                 }
