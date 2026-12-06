@@ -2969,6 +2969,9 @@ impl Session {
                 continue;
             }
             // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
+            if !["fs", "env", "future", "iter"].iter().any(|m| rest.contains(m)) {
+                continue;
+            }
             let mut leaves = Vec::new();
             std_use_leaves(rest.trim_end().trim_end_matches(';'), &mut Vec::new(), &mut leaves, 0);
             for (path, local) in leaves {

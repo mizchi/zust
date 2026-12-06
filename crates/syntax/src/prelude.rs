@@ -1062,9 +1062,9 @@ fn lex_to(b: &[u8], k: &mut usize, st: &mut LexAt, i: usize) -> LexAt {
 
 /// The prelude's type names (SHADOWABLE) the program defines for itself: one pass over the bytes, the name after
 /// `struct ` / `enum ` / `trait ` / `type ` / `union ` (it replaces a search for each name: those were most of the cost
-/// of a no-op build of a large program), and the constants after `const ` / `static ` (`static mut `). `items`:
-/// user_src split into items; an impl's or a trait's associated type or constant, `type Duration = Duration;`
-/// (parking_lot's `RawMutexTimed` impls), defines no item of the program
+/// of a no-op build of a large program), and the constants of its `const` / `static` items. `items`: user_src split
+/// into items; an impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's `RawMutexTimed`
+/// impls), defines no type of the program
 pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let mut defined: Vec<&str> = vec![];
     // (whether byte i is in an impl's or a trait's member: the items are in order)
@@ -1079,25 +1079,18 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        // (not the lifetime `'static`)
-        if matches!(c, b's' | b'e' | b't' | b'u' | b'c') && (i == 0 || !is_id(b[i - 1]) && b[i - 1] != b'\'') {
+        if matches!(c, b's' | b'e' | b't' | b'u') && (i == 0 || !is_id(b[i - 1])) {
             let rest = &b[i..];
-            // (alias: a member's is not the program's; true for an associated type or constant)
+            // (alias: a member's is not the program's; true for an associated type)
             let (prefix_len, alias) = match c {
                 b's' if rest.starts_with(b"struct ") => (7, false),
                 b'e' if rest.starts_with(b"enum ") => (5, false),
                 b't' if rest.starts_with(b"trait ") => (6, false),
                 b't' if rest.starts_with(b"type ") => (5, true),
                 b'u' if rest.starts_with(b"union ") => (6, false),
-                b'c' if rest.starts_with(b"const ") => (6, true),
-                b's' if rest.starts_with(b"static mut ") => (11, true),
-                b's' if rest.starts_with(b"static ") => (7, true),
                 _ => (0, false),
             };
-            // (a constant's not in a type or a parameter list: the pointer type `*const c_void`, a const parameter
-            // `<const N: usize>` / `, const M: u8`)
-            let item_start = || !matches!(b[..i].iter().rev().find(|c| !c.is_ascii_whitespace()), Some(b'*' | b'<' | b',' | b'&' | b'('));
-            if prefix_len != 0 && (c != b'c' && !(c == b's' && rest.starts_with(b"static")) || item_start()) {
+            if prefix_len != 0 {
                 let mut a = i + prefix_len;
                 while a < b.len() && b[a] == b' ' {
                     a += 1;
@@ -1118,7 +1111,67 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
         }
         i += 1;
     }
+    // (the program's constants, `const UNIX_EPOCH` / `static OS` (`static mut`): read off its items' heads, not the
+    // bytes, where `*const c_void` and `<const N: usize>` would be found too)
+    for it in items {
+        if it.kind != ItemKind::Normal {
+            continue;
+        }
+        // (most items are fns: only one whose first word is `const` / `static` / `pub`, or that starts with an
+        // attribute or a comment, is read)
+        let first = it.idents.first().map_or("", |&(a, z)| &user_src[a as usize..z as usize]);
+        if !matches!(first, "const" | "static" | "pub") && !matches!(b.get(it.start), Some(b'#' | b'/')) {
+            continue;
+        }
+        if let Some(w) = item_constant(&user_src[it.start..it.end]) {
+            if is_shadowable(w) && !defined.contains(&w) {
+                defined.push(w);
+            }
+        }
+    }
     defined
+}
+
+/// The name a `const` / `static` item defines, from its text: past attributes, comments and a visibility.
+/// None for any other item (`const fn` too)
+fn item_constant(t: &str) -> Option<&str> {
+    let mut t = t;
+    loop {
+        t = t.trim_start();
+        if let Some(r) = t.strip_prefix("//") {
+            t = r.find('\n').map_or("", |n| &r[n..]);
+        } else if let Some(r) = t.strip_prefix("/*") {
+            t = r.find("*/").map_or("", |n| &r[n + 2..]);
+        } else if t.starts_with("#[") {
+            let mut depth = 0;
+            let end = t.char_indices().find_map(|(k, c)| {
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(k + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            })?;
+            t = &t[end..];
+        } else if let Some(r) = t.strip_prefix("pub").filter(|r| r.starts_with([' ', '\t', '\n', '('])) {
+            t = r.trim_start();
+            if let Some(r) = t.strip_prefix('(') {
+                t = &r[r.find(')')? + 1..];
+            }
+        } else {
+            break;
+        }
+    }
+    let r = t.strip_prefix("const ").or_else(|| t.strip_prefix("static "))?.trim_start();
+    let r = r.strip_prefix("mut ").map_or(r, str::trim_start);
+    let n = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len());
+    let w = &r[..n];
+    (!w.is_empty() && !matches!(w, "fn" | "unsafe" | "extern" | "async" | "_")).then_some(w)
 }
 
 /// `defined`: shadowed_defs of the program's source
@@ -3899,6 +3952,8 @@ fn shadowed_defs_take_item_constants_not_pointer_types() {
     assert!(defs("use std::ffi::c_void;\nfn f(p: *const c_void, q: &'static Location<'static>) {}\n").is_empty());
     assert!(defs("struct A<const OS: usize, const ARCH: u8>;\n").is_empty());
     assert!(defs("struct S;\nimpl S { const OS: u8 = 1; }\n").is_empty());
+    assert_eq!(defs("#[allow(dead_code)]\n/// the arch\npub(crate) const ARCH: u8 = 1;\n"), ["ARCH"]);
+    assert!(defs("const fn OS() -> u8 { 1 }\nfn f() { let p: *const u8 = std::ptr::null(); }\n").is_empty());
 }
 
 #[cfg(test)]

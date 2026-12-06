@@ -15324,6 +15324,10 @@ impl Program {
     /// when several enums have a variant of the name; None when no such enum, or more than one, is imported. (A
     /// library's enums are named by their module path, `lc__util__over_ride__Override`, the `use` by the last segment)
     fn imported_variant_among(&self, n: &str) -> Option<(u32, usize)> {
+        // (most programs import no variant: no pass over the enums for them)
+        if !self.use_leaves.iter().any(|(_, m)| m == "*" || m == n) {
+            return None;
+        }
         let mut found = None;
         for sid in 0..self.structs.len() {
             let sd = &self.structs[sid];
