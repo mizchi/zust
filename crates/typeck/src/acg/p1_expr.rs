@@ -2984,7 +2984,7 @@ impl Cx<'_> {
                 // (`&SOME_STATIC` in a constant's value: the static's address, of its own type or its array as a slice)
                 let of_static = |want: Option<Ty>| {
                     in_const
-                        && self.named_static(x).map(|ci| self.prog.consts[ci as usize].ty).is_some_and(|ty| {
+                        && crate::ast_consteval::static_place(self.prog, x).map(|(_, ty, _)| ty).is_some_and(|ty| {
                             want.is_none_or(|w| ty == w || matches!((w, ty), (Ty::Slice(a), Ty::Array(b, _)) if a == b))
                         })
                 };
@@ -3156,13 +3156,6 @@ impl Cx<'_> {
         }
     }
 
-    /// The static a constant's value names by its plain name (`&SOME_STATIC` there), as the evaluator reads it
-    fn named_static(&self, e: &Expr) -> Option<u32> {
-        let Expr::Path(None, p) = strip_paren(e) else { return None };
-        let ci = *self.prog.const_index.get(ident_of(p)?)?;
-        self.prog.consts[ci as usize].stat.is_some().then_some(ci)
-    }
-
     /// whether the constant expression e is made of parts the constant evaluator reads exactly (literals, struct /
     /// tuple / array / variant constructors, and constants that are such too): only those are promoted
     fn const_pure(&self, e: &Expr, depth: u32) -> bool {
@@ -3184,7 +3177,7 @@ impl Cx<'_> {
             // (inside a named constant's value, a static's address too: `const C: P = P { p: &SOME_STATIC }`)
             Expr::Ref(false, x) => {
                 self.const_pure(x, depth)
-                    || (depth > 0 && self.named_static(x).is_some())
+                    || (depth > 0 && crate::ast_consteval::static_place(self.prog, x).is_some())
             }
             // (a field or an element of such a constant, `&O.s.tags`: borrowed out of the promoted constant, as
             // reference rewrites it, one projection at a time)

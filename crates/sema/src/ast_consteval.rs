@@ -10,8 +10,8 @@ use crate::types::{Ty, TySyn};
 pub enum DRef {
     /// Anonymous data
     Anon(DataVal),
-    /// A static (an index into Program::consts)
-    Static(u32),
+    /// A static by its constant index, with a byte offset into its storage.
+    Static(u32, u32),
     /// a function (`static F: fn() = f;`: an index into Program::sigs)
     Func(u32),
     /// The vtable for a concrete pointee coerced to this trait object.
@@ -110,6 +110,24 @@ fn ident(p: &Path) -> Option<&str> {
         Some(&p.segs[0].name)
     } else {
         None
+    }
+}
+
+/// Finds a named static's field without materializing a separate copy of it.
+pub fn static_place(prog: &Program, e: &Expr) -> Option<(u32, Ty, u32)> {
+    match e {
+        Expr::Path(None, p) => {
+            let ci = *prog.const_index.get(ident(p)?)?;
+            let c = &prog.consts[ci as usize];
+            c.stat.map(|_| (ci, c.ty, 0))
+        }
+        Expr::Paren(x) => static_place(prog, x),
+        Expr::Field(base, field, _) => {
+            let (ci, Ty::Struct(sid), base_offset) = static_place(prog, base)? else { return None };
+            let (ty, field_offset) = prog.field(sid, field)?;
+            Some((ci, ty, base_offset.checked_add(field_offset)?))
+        }
+        _ => None,
     }
 }
 
@@ -448,18 +466,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     while let Expr::Paren(inner) = x {
                         x = inner;
                     }
-                    let named = match x {
-                        Expr::Path(None, p) => ident(p).and_then(|n| prog.const_index.get(n)).copied()
-                            .filter(|&ci| prog.consts[ci as usize].stat.is_some()),
-                        _ => None,
-                    };
+                    let named = static_place(prog, x);
                     if let Ty::Dyn(tr) = t {
                         let concrete = match named {
-                            Some(ci) => prog.consts[ci as usize].ty,
+                            Some((_, ty, _)) => ty,
                             None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
                         };
                         let data = match named {
-                            Some(ci) => DRef::Static(ci),
+                            Some((ci, _, addend)) => DRef::Static(ci, addend),
                             None => DRef::Anon(eval(prog, x, concrete)?),
                         };
                         v.relocs.push((off, data));
@@ -468,9 +482,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         v.relocs.push((off + 8, DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
                         return Ok(());
                     }
-                    if let Some(ci) = named {
-                        v.relocs.push((off, DRef::Static(ci)));
-                        if let (Ty::Slice(_), Ty::Array(_, n)) = (t, prog.consts[ci as usize].ty) {
+                    if let Some((ci, ty, addend)) = named {
+                        v.relocs.push((off, DRef::Static(ci, addend)));
+                        if let (Ty::Slice(_), Ty::Array(_, n)) = (t, ty) {
                             put_int(v, off + 8, 8, n as i128);
                         }
                         return Ok(());
@@ -633,7 +647,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             if let Some(Expr::Path(None, p)) = target {
                 if let Some(&ci) = ident(p).and_then(|id| prog.const_index.get(id)) {
                     if prog.consts[ci as usize].stat.is_some() {
-                        v.relocs.push((off, DRef::Static(ci)));
+                        v.relocs.push((off, DRef::Static(ci, 0)));
                         return Ok(());
                     }
                 }
@@ -663,7 +677,8 @@ pub fn dump(dv: &DataVal, indent: usize, out: &mut Vec<String>) {
     out.push(format!("{}align={} {hex}", " ".repeat(indent), dv.align));
     for (o, r) in &dv.relocs {
         match r {
-            DRef::Static(c) => out.push(format!("{}@{o} static {c}", " ".repeat(indent + 1))),
+            DRef::Static(c, 0) => out.push(format!("{}@{o} static {c}", " ".repeat(indent + 1))),
+            DRef::Static(c, addend) => out.push(format!("{}@{o} static {c}+{addend}", " ".repeat(indent + 1))),
             DRef::Vtable(vt) => out.push(format!("{}@{o} vtable {:?} as {}", " ".repeat(indent + 1), vt.concrete, vt.object)),
             DRef::Func(f) => out.push(format!("{}@{o} fn {f}", " ".repeat(indent + 1))),
             DRef::Anon(inner) => {

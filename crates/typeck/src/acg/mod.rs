@@ -345,8 +345,8 @@ pub struct BlobReloc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DataSym {
     Func(u32),
-    /// A static, by its constant's index
-    Static(u32),
+    /// A static by its constant index, with a byte offset into its storage.
+    Static(u32, u32),
     /// One of the Blob's vtables
     Vtable(u32),
 }
@@ -1057,7 +1057,7 @@ impl Blob {
 
     /// The statics its anonymous data points to
     pub fn data_statics(&self) -> impl Iterator<Item = u32> + '_ {
-        self.data_syms.iter().filter_map(|r| match r.2 { DataSym::Static(c) => Some(c), _ => None })
+        self.data_syms.iter().filter_map(|r| match r.2 { DataSym::Static(c, _) => Some(c), _ => None })
     }
 }
 

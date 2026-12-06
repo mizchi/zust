@@ -4139,7 +4139,7 @@ impl Cx<'_> {
             match r {
                 DRef::Anon(i) => to.push((off, self.data_index_val(i)?)),
                 DRef::Func(f) => syms.push((off, DataSym::Func(f))),
-                DRef::Static(ci) => syms.push((off, DataSym::Static(ci))),
+                DRef::Static(ci, addend) => syms.push((off, DataSym::Static(ci, addend))),
                 // (the vtable is one of this fn's, as a coercion in its body makes: `to_dyn`)
                 DRef::Vtable(vt) => {
                     let layout = if vt.function_item { (0, 1) } else { self.prog.size_align(vt.concrete) };
