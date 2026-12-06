@@ -20,7 +20,7 @@
 pub mod borrowck;
 pub mod regionck;
 pub mod clif;
-pub mod lit;
+pub use crate::lit;
 mod p1_expr;
 mod p2_call;
 mod p3_ops;

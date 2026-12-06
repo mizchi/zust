@@ -2493,7 +2493,7 @@ impl Session {
                         }
                     }
                 }
-                let mut location_reexports = Vec::new();
+                let mut builtin_reexports = Vec::new();
                 if text.contains('!') || dd.contains('!') {
                     for &j in &dependencies {
                         if !crates[j].lib {
@@ -2501,19 +2501,19 @@ impl Session {
                         }
                         let exports = location_exports[j].get_or_insert_with(|| {
                             let (source, _) = loaded[j].as_ref().unwrap();
-                            crate::macros::exported_location_macros(unwrap_workspace_lib(source, &crates[j]), &crates[j].name)
+                            crate::macros::exported_builtin_macros(unwrap_workspace_lib(source, &crates[j]), &crates[j].name)
                         });
                         for (path, builtin) in exports {
-                            location_reexports.push((path.clone(), *builtin));
+                            builtin_reexports.push((path.clone(), *builtin));
                             for (alias, _) in crates[i].aliases.iter().filter(|(_, actual)| *actual == crates[j].name) {
                                 let mut renamed = path.clone();
                                 renamed[0] = alias.clone();
-                                location_reexports.push((renamed, *builtin));
+                                builtin_reexports.push((renamed, *builtin));
                             }
                         }
                     }
                 }
-                let source_files = if !pms.is_empty() || !location_reexports.is_empty()
+                let source_files = if !pms.is_empty() || !builtin_reexports.is_empty()
                     || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
                 {
                     Some(map.source_files(false).into_boxed_slice())
@@ -2528,8 +2528,8 @@ impl Session {
                 if let Some(files) = &source_files {
                     kh.add(files);
                 }
-                if !location_reexports.is_empty() {
-                    kh.add(&location_reexports);
+                if !builtin_reexports.is_empty() {
+                    kh.add(&builtin_reexports);
                     kh.add(&map.segs);
                 }
                 kh.add(&crates[i].deps);
@@ -2598,9 +2598,9 @@ impl Session {
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
-                    if !location_reexports.is_empty() {
+                    if !builtin_reexports.is_empty() {
                         cfg.source_lines = map.segs.iter().map(|&(line, _, original)| (line, original)).collect();
-                        cfg.location_reexports = location_reexports;
+                        cfg.builtin_reexports = builtin_reexports;
                     }
                     if track_macro_spans {
                         cfg.macro_editions = macro_editions.into_iter()

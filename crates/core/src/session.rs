@@ -949,7 +949,7 @@ impl Options {
             macro_editions: Vec::new(),
             source_files: None,
             crate_name: None,
-            location_reexports: Vec::new(),
+            builtin_reexports: Vec::new(),
             source_lines: Vec::new(),
         }
     }
