@@ -593,7 +593,7 @@ const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
-    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
+    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
@@ -2663,7 +2663,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let iter_helper = found.iter().any(|f| {
         matches!(
             *f,
-            "__exr_str_char_indices" | "__exr_str_bytes" | "__exr_str_escape_debug" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
+            "__exr_str_char_indices" | "__exr_str_encode_utf16" | "__exr_str_bytes" | "__exr_str_escape_debug" | "__exr_char_to_uppercase" | "__exr_char_to_lowercase" | "__exr_char_escape_unicode" | "__exr_char_escape_default" | "__exr_char_escape_debug"
         )
     });
     // (codegen turns a char passed for a helper's &str argument into UTF-8)

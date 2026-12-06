@@ -2302,7 +2302,7 @@ impl Cx<'_> {
                     method,
                     "reverse" | "swap" | "fill" | "rotate_left" | "rotate_right" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "split_at_mut"
                 );
-                if method == "char_indices" && self.bk_on() {
+                if matches!(method, "char_indices" | "encode_utf16") && self.bk_on() {
                     // Rebuilding the call below changes the AST identity. Attach the original
                     // source loan to this call before constructing its implicit reference.
                     let mut source = strip_paren(recv);

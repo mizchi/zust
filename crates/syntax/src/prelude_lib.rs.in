@@ -22646,6 +22646,55 @@ fn __exr_str_char_indices<G>(s: &str) -> CharIndices {
 }
 
 #[derive(Clone)]
+pub struct EncodeUtf16<'a> {
+    text: &'a str,
+    index: usize,
+    trailing: u16,
+}
+
+impl<'a> Iterator for EncodeUtf16<'a> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        if self.trailing != 0 {
+            let unit = self.trailing;
+            self.trailing = 0;
+            return Some(unit);
+        }
+        if self.index == self.text.len() {
+            return None;
+        }
+        let (ch, width) = __exr_decode_at::<()>(self.text.as_ptr(), self.index);
+        self.index += width;
+        let scalar = ch as u32;
+        if scalar <= 0xFFFF {
+            return Some(scalar as u16);
+        }
+        let pair = scalar - 0x10000;
+        self.trailing = 0xDC00 | (pair as u16 & 0x03FF);
+        Some(0xD800 | ((pair >> 10) as u16))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let bytes = self.text.len() - self.index;
+        let trailing = (self.trailing != 0) as usize;
+        ((bytes + 2) / 3 + trailing, Some(bytes + trailing))
+    }
+}
+
+impl<'a> FusedIterator for EncodeUtf16<'a> {}
+
+impl<'a> Debug for EncodeUtf16<'a> {
+    fn fmt(&self, formatter: &mut Formatter) -> Result<(), __FmtError> {
+        formatter.write_str("EncodeUtf16 { .. }")
+    }
+}
+
+fn __exr_str_encode_utf16<'a, G>(text: &'a str) -> EncodeUtf16<'a> {
+    EncodeUtf16 { text, index: 0, trailing: 0 }
+}
+
+#[derive(Clone)]
 pub struct Bytes {
     ptr: *const u8,
     len: usize,
