@@ -10277,6 +10277,16 @@ pub fn __exr_path_strip_prefix<'a, P: __AsPathStr>(path: &'a str, prefix: P) -> 
     Ok(&tail[start..])
 }
 
+pub trait __PathStripPrefix {
+    fn strip_prefix<P: __AsPathStr>(&self, prefix: P) -> Result<&str, StripPrefixError>;
+}
+
+impl __PathStripPrefix for PathBuf {
+    fn strip_prefix<P: __AsPathStr>(&self, prefix: P) -> Result<&str, StripPrefixError> {
+        __exr_path_strip_prefix(self.s.as_str(), prefix)
+    }
+}
+
 pub trait __PathExt {
     fn display(&self) -> &str;
     fn is_absolute(&self) -> bool;
@@ -10453,9 +10463,6 @@ impl PathBuf {
     }
     pub fn as_path(&self) -> &str {
         self.s.as_str()
-    }
-    pub fn strip_prefix<P: __AsPathStr>(&self, prefix: P) -> Result<&str, StripPrefixError> {
-        __exr_path_strip_prefix(self.s.as_str(), prefix)
     }
     pub fn into_os_string(self) -> String {
         self.s
