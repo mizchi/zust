@@ -4431,11 +4431,18 @@ const STD_MACRO_ALIASES: &[&str] = &[
 ];
 
 fn may_use_pin_module(src: &str) -> bool {
+    may_reference_pin_module(src) && src.as_bytes().contains(&b'!')
+}
+
+fn may_reference_pin_module(src: &str) -> bool {
+    if !src.contains("pin") {
+        return false;
+    }
     src.match_indices("pin").any(|(at, _)| {
         let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         (at == 0 || !word(src.as_bytes()[at - 1]))
             && crate::cfg::trim_trivia(&src[at + 3..]).starts_with("::")
-    }) && src.as_bytes().contains(&b'!')
+    })
 }
 
 fn may_use_std_macro_alias(src: &str) -> bool {
@@ -4462,7 +4469,7 @@ fn may_import_std_macro_alias(src: &str) -> bool {
         let Some(rest) = crate::cfg::trim_trivia(&path[root_end..]).strip_prefix("::") else { return false };
         let rest = crate::cfg::trim_trivia(rest);
         if let Some(group) = rest.strip_prefix('{') {
-            return group.split_once(';').is_some_and(|(items, _)| items.contains("as") || may_use_pin_module(rest));
+            return group.split_once(';').is_some_and(|(items, _)| items.contains("as") || may_reference_pin_module(items));
         }
         let name_end = rest.bytes().take_while(|&c| word(c)).count();
         let tail = crate::cfg::trim_trivia(&rest[name_end..]);
