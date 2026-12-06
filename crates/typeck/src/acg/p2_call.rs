@@ -6608,7 +6608,7 @@ impl Cx<'_> {
         // The parameters are solved from the other arguments too, and a bound's bindings hold as well: of `impl
         // FromIterator<A> for S` and `impl FromIterator<B> for S`, `S::from_iter(v)` / `s.extend(v)` is the one whose
         // `I: IntoIterator<Item = ..>` v's Item is, which the bound's name alone does not tell)
-        let bounds_hold = |c: u32, at: Ty| {
+        let bounds_hold = |c: u32, at: Ty, prove_preds: bool| {
             let sig = &self.prog.sigs[c as usize];
             let mut sol = vec![None; sig.generics.len()];
             if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
@@ -6625,7 +6625,15 @@ impl Cx<'_> {
             sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
                 Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)),
                 _ => true,
-            })
+            }) && (!prove_preds || self.prog.fn_preds.get(&c).is_none_or(|preds| {
+                preds.iter().all(|(ty, tr, bounds)| {
+                    self.prog.pred_subject(ty, tr, sig, &names, &args).is_some_and(|subject| {
+                        bounds.iter().all(|bound| {
+                            self.prog.tdb.holds_in(self.prog, subject, bound, &names, &args) == crate::traits::Ans::Yes
+                        })
+                    })
+                })
+            }))
         };
         // (and whose other parameters take the other arguments' types: `impl Add<A> for S` / `impl Add<B> for S`, the
         // right-hand side's)
@@ -6658,7 +6666,7 @@ impl Cx<'_> {
                 // (and of the trait's impls with other arguments, `impl Tag<u8> for W` / `impl Tag<char> for W`, the one
                 // whose parameters take the arguments and whose bounds hold for them: `Tag::tag(&w, v)` with v's
                 // `IntoIterator<Item = ..>`, as for a method call below; the receiver's own type first all the same)
-                let takes = |c: u32| args_fit(c) && bounds_hold(c, at);
+                let takes = |c: u32| args_fit(c) && bounds_hold(c, at, false);
                 let found = cands
                     .iter()
                     .find(|&&c| of_tr(c) && exact(c) && takes(c))
@@ -6712,10 +6720,14 @@ impl Cx<'_> {
                         let sig = &self.prog.sigs[c as usize];
                         sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
                     };
-                    by(&|c| exact(c) && args_fit(c) && bounds_hold(c, at))
-                        .or_else(|| by(&|c| args_fit(c) && bounds_hold(c, at)))
+                    // Prefer an impl whose projected predicates actually hold when both receivers
+                    // fit. An unresolved predicate can still be used when no better impl is known.
+                    by(&|c| exact(c) && args_fit(c) && bounds_hold(c, at, true))
+                        .or_else(|| by(&|c| args_fit(c) && bounds_hold(c, at, true)))
+                        .or_else(|| by(&|c| exact(c) && args_fit(c) && bounds_hold(c, at, false)))
+                        .or_else(|| by(&|c| args_fit(c) && bounds_hold(c, at, false)))
                         .or_else(|| by(&|c| args_fit(c)))
-                        .or_else(|| by(&|c| bounds_hold(c, at)))
+                        .or_else(|| by(&|c| bounds_hold(c, at, false)))
                         .or(Some(first))
                 }
             }

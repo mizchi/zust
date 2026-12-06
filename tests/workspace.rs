@@ -1722,3 +1722,61 @@ fn main() {
     assert_eq!(want, "17 9\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn projected_bound_selects_pinned_trait_method() {
+    let (got, want) = zustc_and_rustc(
+        "pinned_trait_projection",
+        &[
+            ("streams.rs", r#"pub trait Stream {
+    fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
+}
+impl<P> Stream for std::pin::Pin<P>
+where
+    P: Unpin + std::ops::DerefMut,
+    P::Target: Stream,
+{
+    fn size_hint(&self) -> (usize, Option<usize>) { self.as_ref().size_hint() }
+}
+"#),
+            ("headers.rs", r#"pub struct Hint(pub u32);
+pub trait Body {
+    type Data;
+    fn size_hint(&self) -> Hint;
+}
+impl<P> Body for std::pin::Pin<P>
+where
+    P: Unpin + std::ops::DerefMut,
+    P::Target: Body,
+{
+    type Data = <P::Target as Body>::Data;
+    fn size_hint(&self) -> Hint { self.as_ref().size_hint() }
+}
+"#),
+            ("app.rs", r#"use headers::{Body, Hint};
+use std::pin::Pin;
+
+struct Bytes(u32);
+impl Body for Bytes {
+    type Data = u8;
+    fn size_hint(&self) -> Hint { Hint(self.0) }
+}
+struct BoxBody<D> {
+    inner: Pin<Box<dyn Body<Data = D> + Send>>,
+}
+impl<D> Body for BoxBody<D> {
+    type Data = D;
+    fn size_hint(&self) -> Hint { self.inner.size_hint() }
+}
+fn main() {
+    let boxed: Box<dyn Body<Data = u8> + Send> = Box::new(Bytes(42));
+    let body = BoxBody::<u8> { inner: unsafe { Pin::new_unchecked(boxed) } };
+    println!("{}", body.size_hint().0);
+}
+"#),
+            ("ws.txt", "lib streams streams.rs\nlib headers headers.rs\nbin app app.rs streams headers\n"),
+        ],
+    );
+    assert_eq!(want, "42\n");
+    assert_eq!(got, want);
+}
