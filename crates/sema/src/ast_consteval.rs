@@ -451,7 +451,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
                 return Ok(());
             }
-            let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
+            let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
             return write(prog, &ce, ty, v, off, depth + 1);
         }
     }

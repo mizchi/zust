@@ -432,25 +432,11 @@ fn self_paths_as(text: &str, owner: &str) -> Option<String> {
     if base.is_empty() || !base.chars().all(word) || base == "Self" {
         return None;
     }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut any = false;
-    while let Some(i) = rest.find("Self") {
-        let before = rest[..i].chars().next_back();
-        let after = &rest[i + 4..];
-        let next = after.trim_start();
-        let starts = next.starts_with("::") || next.starts_with('{') || next.starts_with('(');
-        out.push_str(&rest[..i]);
-        if before.is_none_or(|c| !word(c)) && !after.starts_with(word) && starts {
-            out.push_str(base);
-            any = true;
-        } else {
-            out.push_str("Self");
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    any.then_some(out)
+    crate::parse::rewrite_tokens(text, &mut |i, tokens| {
+        let next = tokens.get(i + 1).map(|token| token.text.as_str());
+        let path = next == Some("::") || next == Some(":") && tokens.get(i + 2).is_some_and(|token| token.text == ":");
+        (tokens[i].text == "Self" && (path || matches!(next, Some("{" | "(")))).then(|| base.to_owned())
+    })
 }
 
 /// The names of core::arch's vector type t (`Ty::Vec(128)`: `__m128i`, `__m128`, `__m128d`, `v128`), which an impl
@@ -8542,22 +8528,18 @@ impl Program {
         }))
     }
 
-    /// A constant's value and its integer type, wrapped to the type it is declared with (`const X: i8 = -1`)
-    fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
-        if depth > 64 {
-            return Err(format!("cycle while evaluating constant `{name}`"));
+    /// Parse an associated constant in the context of its declaring implementation.
+    pub(crate) fn const_initializer(&self, name: &str, text: &str) -> R<crate::parse::Expr> {
+        if !text.contains("Self") {
+            return crate::parse::parse_expr(text);
         }
-        let Some(&ci) = self.const_index.get(name) else {
-            return Err(format!("cannot find constant `{name}`"));
-        };
-        let text = &self.consts[ci as usize].expr;
         // (`Self` as a type argument in an associated const of a type without parameters, `impl Group { const WIDTH:
         //  usize = size_of::<Self>(); }` (hashbrown): that type)
         let owned;
-        let text = match self.const_self_name(name).filter(|_| text.contains("Self")) {
+        let text = match self.const_self_name(name) {
             Some(o) => {
-                owned = crate::parse::rewrite_tokens(text, &mut |k, toks| (toks[k].text == "Self" && k > 0 && toks[k - 1].text == "<").then(|| o.clone())).unwrap_or_else(|| text.clone());
-                &owned
+                owned = crate::parse::rewrite_tokens(text, &mut |k, toks| (toks[k].text == "Self" && k > 0 && toks[k - 1].text == "<").then(|| o.clone()));
+                owned.as_deref().unwrap_or(text)
             }
             None => text,
         };
@@ -8570,7 +8552,18 @@ impl Program {
             }
             None => text,
         };
-        let e = crate::parse::parse_expr(text)?;
+        crate::parse::parse_expr(text)
+    }
+
+    /// A constant's value and its integer type, wrapped to the type it is declared with (`const X: i8 = -1`)
+    fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
+        if depth > 64 {
+            return Err(format!("cycle while evaluating constant `{name}`"));
+        }
+        let Some(&ci) = self.const_index.get(name) else {
+            return Err(format!("cannot find constant `{name}`"));
+        };
+        let e = self.const_initializer(name, &self.consts[ci as usize].expr)?;
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
         let decl = It::of_ty(self.consts[ci as usize].ty);
