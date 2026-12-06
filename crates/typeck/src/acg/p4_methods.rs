@@ -146,6 +146,8 @@ impl Cx<'_> {
             "chunks_exact_mut" => Some(("__exr_slice_chunks_exact_mut", true)),
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
+            "as_chunks" => Some(("__exr_slice_as_chunks", false)),
+            "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "to_vec" => Some(("__exr_slice_to_vec", false)),
             "copy_from_slice" => Some(("__exr_slice_copy_from", true)),
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
@@ -156,6 +158,7 @@ impl Cx<'_> {
             "split_at_unchecked" => Some(("__exr_slice_split_at_unchecked", false)),
             "split_at_mut_unchecked" => Some(("__exr_slice_split_at_mut_unchecked", true)),
             "split_first" => Some(("__exr_slice_split_first", false)),
+            "split_first_mut" => Some(("__exr_slice_split_first_mut", true)),
             "split_last" => Some(("__exr_slice_split_last", false)),
             "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
@@ -453,6 +456,12 @@ impl Cx<'_> {
                 if matches!(rt, Ty::Array(..)) {
                     let flows = self.bk_on() && self.bk_ret_from(id, 0);
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
+                }
+                // Chunk and split views borrow the backing storage from any slice receiver.
+                if !matches!(rt, Ty::Array(..))
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_split_first_mut")
+                {
+                    self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
                 if vec_slice && f == "__exr_slice_split" {
