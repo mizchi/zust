@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796578045988,
+  "lastUpdate": 1796578051668,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -251050,6 +251050,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.722,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f36e59b87590a5a1e5cd61de9e6ad10e70af168a",
+          "message": "Type `for` over `&map` by the map's own iter again (fixes the Benchmark workflow) (#1124)\n\n* Type `for` over `&map` by the map's own iter again\n\nSince #930, a `for` over `&coll` whose collection has no\n`IntoIterator for &Coll` (the std HashMap / BTreeMap of the prelude) falls\nback to `iter` / `iter_mut`, but applied them to the reference instead of\nthe collection. Their `self` type did not unify with `&HashMap<K, V>`, so\nthe loop's item was left unknown, and literals assigned from its bindings\ndefaulted to i32: `best = (0, 0); for (&k, &c) in &m { best = (k, c) }`\nfailed with \"expected `i32`, found `u64`\".\n\nThat broke bench/rt/hashmap.rs, and with it every Benchmark workflow run on\nmain since #930.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* CI: check that the benchmark programs build\n\nbench/ci_bench.py builds bench/rt/*.rs only on main, in the Benchmark\nworkflow, so #930 broke it there without any pull request failing. A step\nof the CI job now builds them on every pull request.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T17:12:28Z",
+          "tree_id": "a55ceb4758c4645932aa424b2ff1ea6e3065ee42",
+          "url": "https://github.com/mizchi/zust/commit/f36e59b87590a5a1e5cd61de9e6ad10e70af168a"
+        },
+        "date": 1796578050812,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 77.419,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.801,
             "unit": "%"
           }
         ]
