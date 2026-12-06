@@ -322,6 +322,7 @@ struct Inf<'p> {
     box_try_into: Vec<(u32, u32)>,
     /// Vec element variables and the result variables of their Into calls.
     vec_box_conversions: Vec<(u32, u32)>,
+    extend_map_items: Vec<(u32, u32)>,
     /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
     /// gives the operand's, it is the fn's (finish_try_errs)
     try_errs: Vec<(u32, u32)>,
@@ -521,6 +522,7 @@ fn infer_block(
         into_of: vec![],
         box_try_into: vec![],
         vec_box_conversions: vec![],
+        extend_map_items: vec![],
         try_errs: vec![],
         char_try_into: vec![],
         ptr_casts: vec![],
@@ -613,6 +615,9 @@ fn infer_block(
     s.finish_bound_hints();
     s.finish_collects();
     s.finish_assocs();
+    for (item, element) in std::mem::take(&mut s.extend_map_items) {
+        s.extend_map_item(item, element);
+    }
     for (pv, xv) in std::mem::take(&mut s.ptr_casts) {
         let p = s.find(pv);
         if s.shape[p as usize].is_some() || s.int_lit[p as usize] || s.float_lit[p as usize] {
@@ -5283,6 +5288,15 @@ impl Inf<'_> {
                     // / `v.extend(iter::repeat(0).take(n))` on a `Vec<u8>` are u8s, as `I: IntoIterator<Item = T>` says)
                     if let (Some(ev), true) = (elem, known_elem) {
                         self.extend_literal_items(avs[0], ev);
+                    }
+                    if let Some(element) = elem
+                        && let Some(item) = self.map_item(avs[0])
+                    {
+                        if known_elem {
+                            self.extend_map_item(item, element);
+                        } else {
+                            self.extend_map_items.push((item, element));
+                        }
                     }
                     return self.known(Ty::Unit);
                 }
