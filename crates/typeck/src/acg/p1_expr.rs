@@ -7831,11 +7831,31 @@ impl Cx<'_> {
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
-            // (`<i32 as Foo<i32>>::get`: the segment before the fn is the trait, not the self type)
-            let trait_seg = qs.is_some() && n == 2;
+            let receiver_trait = match p.segs.as_slice() {
+                [owner, method] if qs.is_none() && !owner.args.is_empty() && !self.prog.struct_index.contains_key(&owner.name) => {
+                    self.prog.traits.get(&owner.name).and_then(|methods| methods.iter().copied().find(|&id| {
+                        self.prog.sigs[id as usize].has_self
+                            && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    }))
+                }
+                _ => None,
+            };
+            // Both `<S as Trait<T>>::method` and `Trait::<T>::method` supply trait arguments.
+            let trait_seg = n == 2 && (qs.is_some() || receiver_trait.is_some());
             if let Some(q) = qs {
                 // The type fixes Self for both `<[u8]>::make` and `<[u8] as Tr>::make`.
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+            } else if let Some(declaration) = receiver_trait
+                && let Some(actual) = cargs.first().and_then(|arg| self.peek(arg))
+            {
+                let signature = &self.prog.sigs[declaration as usize];
+                let mut inferred = vec![None; signature.generics.len()];
+                if let Some(&receiver) = signature.params.first()
+                    && self.prog.match_ty_exact(receiver, actual, &mut inferred)
+                {
+                    self.seg_self = inferred.first().copied().flatten()
+                        .filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty));
+                }
             }
             if trait_seg {
                 // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
@@ -7853,6 +7873,21 @@ impl Cx<'_> {
                             explicit_impl = self.trait_candidate_where(&name, &p.segs[0].name, |c| {
                                 self.prog.impl_fn_targs.get(&c) == Some(&wa) && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
+                            if receiver_trait.is_some() && explicit_impl.is_none()
+                                && self.prog.tdb.user.contains(&p.segs[0].name)
+                                && !self.prog.holds_placeholder(st, 0) && !wa.iter().any(|&ty| self.prog.holds_placeholder(ty, 0))
+                            {
+                                let answer = crate::traits::EXPLICIT_ARGS.with(|flag| {
+                                    let previous = flag.replace(true);
+                                    let answer = self.prog.tdb.holds_with(self.prog, st, &p.segs[0].name, wa.clone());
+                                    flag.set(previous);
+                                    answer
+                                });
+                                if answer == crate::traits::Ans::No {
+                                    let args = wa.iter().map(|&ty| self.prog.tn(ty)).collect::<Vec<_>>().join(", ");
+                                    return err(p.pos, format!("the trait bound `{}: {}<{args}>` is not satisfied (E0277)", self.prog.tn(st), p.segs[0].name));
+                                }
+                            }
                         }
                         if let Some(selected) = explicit_impl {
                             id = selected;
