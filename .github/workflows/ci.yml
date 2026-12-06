@@ -73,6 +73,11 @@ jobs:
           cargo test --release --workspace --doc
       - name: Compare with rustc (examples)
         run: tests/compare.sh
+      # (bench.yml's programs: one that stops building stops the Benchmark workflow on main, as #930 did for a day)
+      - name: The benchmark programs build (bench/rt)
+        run: |
+          mkdir -p out/rt
+          for f in bench/rt/*.rs; do ./target/release/zustc -O "$f" -o "out/rt/$(basename "$f" .rs)" || exit 1; done
       # (the cratebench crates' own tests, under zago test and cargo test, test by test: the crates that matched,
       # cratebench/test_passing.txt. Only their submodules are fetched)
       - name: cratebench's tests against cargo test
