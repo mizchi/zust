@@ -13770,7 +13770,7 @@ impl Program {
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
-            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_ptr_eq",
+            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq",
             "__core_ptr_swap",
         ] {
             stack.extend(self.index.get(n).copied());
@@ -15761,6 +15761,12 @@ impl Program {
                 // (`Path::to_owned` as a path, `.map(Path::to_owned)`: a PathBuf, where a `str`'s is a String (a Path
                 // is a str here, so only the path's own name tells them apart))
                 ("Path", "to_owned") if std_path_alias() => return self.index.get("str::to_path_buf").copied(),
+                ("path", "is_separator") if n == 3 && name(0) == "std"
+                    || n == 2 && !self.index.contains_key("path::is_separator")
+                        && !self.index.contains_key("path__is_separator") =>
+                {
+                    Some("__exr_path_is_separator")
+                }
                 // (an OsStr is a str: its encoded bytes are the text's own)
                 ("OsStr", "from_encoded_bytes_unchecked") if std_path_alias() => Some("__exr_os_from_bytes"),
                 // (std::os::unix::ffi::OsStrExt's `from_bytes`, by the type or by the trait, `Path::new::<OsStr>(
