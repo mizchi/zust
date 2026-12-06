@@ -18177,6 +18177,13 @@ impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
 }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 ^ o.0; }
+}
 // (`-Wrapping(x)`: 0 - x, wrapping; the zero is x - x)
 impl<T: __WrapSat + Copy> Neg for Wrapping<T> {
     type Output = Wrapping<T>;
