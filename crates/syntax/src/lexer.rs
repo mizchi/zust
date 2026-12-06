@@ -4306,9 +4306,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // Body openers whose items are moved together. Even a unique local name needs a scoped name.
     let mut lifted_anons = Vec::new();
     let mut foreign_items = LMap::default();
-    // (a top-level `const` / `static` whose initializer is a block, `const F: fn() = { fn broken() {..} broken };`: the
-    // block's items are hoisted as a fn body's are. Set at the item's keyword, until its `;`)
-    let mut init_item = false;
+    // Track the depth of a const or static declaration until its terminating semicolon.
+    let mut init_item = None;
     // (the nesting of `(` / `[`: a `;` in them (`[u8; 4]`, `[(); 1]`) ends no item)
     let mut nest = 0i32;
     let mut moves: Vec<(usize, usize)> = vec![];
@@ -4343,8 +4342,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     while k < toks.len() {
         let t = tok(k);
         if toks[k].0 == 0 {
-            if depth == 0 && matches!(t, b"const" | b"static") && k + 1 < toks.len() && !matches!(tok(k + 1), b"fn" | b"unsafe" | b"extern" | b"async") {
-                init_item = true;
+            if matches!(t, b"const" | b"static") && k + 1 < toks.len() && !matches!(tok(k + 1), b"fn" | b"unsafe" | b"extern" | b"async") {
+                let associated_const = t == b"const" && fn_bodies.is_empty() && nest == 0
+                    && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b":")
+                    && k > 0 && matches!(tok(k - 1), b"{" | b"}" | b";" | b"]" | b")" | b"pub");
+                if depth == 0 || associated_const {
+                    init_item = Some(depth);
+                }
             }
             // A name inside a top-level item's brackets is not another crate-root declaration.
             if depth == 0 && nest == 0 && matches!(t, b"fn" | b"struct" | b"enum" | b"const" | b"static" | b"union" | b"trait" | b"type") && k + 1 < toks.len() {
@@ -4675,10 +4679,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                                 k = brace_close(s, &toks, k) + 1;
                                 continue;
                             }
-                            // (another top-level const's or static's initializer block, `const F: fn() = { fn broken()
-                            // {..} broken };`, a hand-written anonymous const's too: its items go out as a fn body's do)
+                            // Hoist items from const and static initializer blocks as in function bodies.
                             None => {
-                                if init_item && depth == 0 && eq && !outer {
+                                if init_item == Some(depth) && eq && !outer {
                                     fn_bodies.push((depth, k));
                                 }
                             }
@@ -4704,8 +4707,8 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 // `fn f();` (宣言だけ) は本体なし
                 b";" if nest == 0 => {
                     pending_fn = false;
-                    if depth == 0 {
-                        init_item = false;
+                    if init_item == Some(depth) {
+                        init_item = None;
                     }
                 }
                 _ => {}
