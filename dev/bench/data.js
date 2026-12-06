@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796595903602,
+  "lastUpdate": 1796595908473,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -313255,6 +313255,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/650c60d21f0ca38bb519bd7667e5055b4bb06c3a"
         },
         "date": 1796595270752,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "46e462f18efa3eb9af004eee43fd2e66be47fd8b",
+          "message": "Keep inferred method result types through sequence autoderef (#1203)",
+          "timestamp": "2026-12-07T07:14:02+09:00",
+          "tree_id": "f19c17bffa19e6f29d91a4d05652892af62a78c9",
+          "url": "https://github.com/mizchi/zust/commit/46e462f18efa3eb9af004eee43fd2e66be47fd8b"
+        },
+        "date": 1796595907632,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
