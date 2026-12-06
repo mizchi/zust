@@ -7736,7 +7736,15 @@ impl Program {
         }
         match b {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
-            Expr::Unary(op, x, _) if op == "*" => self.const_part(x, depth + 1, pick),
+            Expr::Unary(op, x, sp) if op == "*" => {
+                if let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
+                    let (part, other, _) = pointee?;
+                    let (value, inner) = self.const_part(&part, depth + 1, pick)?;
+                    Ok((value, other || inner))
+                } else {
+                    self.const_part(x, depth + 1, pick)
+                }
+            }
             Expr::Field(x, f, _) => {
                 let (field, from_const) = self.const_field(x, f, depth + 1)?;
                 let (part, other) = self.const_part(&field, depth + 1, pick)?;
@@ -7749,6 +7757,46 @@ impl Program {
             }
             x => Ok((pick(x).ok_or("unsupported expression in constant")?, false)),
         }
+    }
+
+    /// The array and element offset of a pointer derived from a named constant array.
+    fn const_array_pointer<'a>(
+        &self, pointer: &'a crate::parse::Expr,
+    ) -> Option<(&'a crate::parse::Expr, Option<&'a crate::parse::Expr>, Ty)> {
+        use crate::parse::Expr;
+        let pointer = strip_parens(pointer);
+        let (base, index) = match pointer {
+            Expr::MethodCall(base, method, types, args, _) if method == "add" && types.is_empty() => {
+                let [index] = args.as_slice() else { return None };
+                (strip_parens(base), Some(index))
+            }
+            _ => (pointer, None),
+        };
+        let Expr::MethodCall(array, method, types, args, _) = base else { return None };
+        if method != "as_ptr" || !types.is_empty() || !args.is_empty() {
+            return None;
+        }
+        let Expr::Path(None, path) = strip_parens(array) else { return None };
+        let [name] = path.segs.as_slice() else { return None };
+        if path.global || !name.args.is_empty() {
+            return None;
+        }
+        let constant = &self.consts[*self.const_index.get(&name.name)? as usize];
+        let Ty::Array(element, _) = constant.ty else { return None };
+        constant.stat.is_none().then_some((array, index, *element))
+    }
+
+    pub(crate) fn const_array_pointee(
+        &self, pointer: &crate::parse::Expr, span: crate::parse::Span, depth: u32,
+    ) -> Option<R<(crate::parse::Expr, bool, Ty)>> {
+        let (array, index, element) = self.const_array_pointer(pointer)?;
+        let zero = crate::parse::Expr::Lit("0usize".into(), span.start);
+        Some(self.const_index_part(array, index.unwrap_or(&zero), span, depth)
+            .map(|(part, from_const, _)| (part, from_const, element)))
+    }
+
+    pub fn const_array_pointer_element(&self, pointer: &crate::parse::Expr) -> Option<Ty> {
+        self.const_array_pointer(pointer).map(|(_, _, element)| element)
     }
 
     /// Select an element from the initializer of a constant array or slice.
@@ -7948,6 +7996,26 @@ impl Program {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
                     self.note_refs(&x);
+                    // A record read from a constant array can be kept as a value for later field projection.
+                    let value = match strip_parens(&x) {
+                        crate::parse::Expr::Block(None, _, block) => match block.stmts.as_slice() {
+                            [Stmt::Expr(value, false)] => strip_parens(value),
+                            _ => &x,
+                        },
+                        value => value,
+                    };
+                    if let crate::parse::Expr::Unary(op, pointer, span) = value
+                        && op == "*"
+                        && self.const_array_pointer_element(pointer).is_some_and(|element| matches!(element, Ty::Struct(_)))
+                        && let Some(pointee) = self.const_array_pointee(pointer, *span, depth + 1)
+                    {
+                        let (element, _, element_ty) = pointee?;
+                        if !self.implements(element_ty, "Copy") {
+                            return Err("cannot move out of a raw pointer (E0507)".into());
+                        }
+                        env.push((name.clone(), 0, None, Some(element)));
+                        continue;
+                    }
                     let lt = ty.as_ref().and_then(|t| It::of_name(&self.cast_prim(t))).or_else(|| self.static_ty(&x));
                     // (with no type yet, its failing untyped value is not an error: `let x = 1 / ((!0 >> 7) + 1);` is
                     // 0 as a u8, whose use evaluates it again at that type)
@@ -8647,6 +8715,11 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                if op == "*" && let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
+                    let (part, other, element) = pointee?;
+                    let result = eval(&part, depth + 1, It::of_ty(element).or(want));
+                    return if other { result.map_err(unplaced) } else { result };
+                }
                 let (v, t) = eval(x, depth, want)?;
                 match (op.as_str(), t) {
                     ("!", Some(ty)) if ty == It::BOOL => boolean(v == 0),
@@ -8931,6 +9004,12 @@ impl Program {
                 }
             }
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
+            Expr::MethodCall(recv, m, types, args, _)
+                if m == "len" && types.is_empty() && args.is_empty()
+                    && let Some(Ty::Array(_, len)) = self.const_ty_of(recv) && len < CONST_LEN_BASE =>
+            {
+                Ok((i128::from(len), It::of_name("usize")))
+            }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
                 let bits = t.map_or(128, |it| it.bits);
@@ -9073,6 +9152,11 @@ impl Program {
         use crate::parse::Expr;
         match e {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
+            Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer_element(x),
+            Expr::Struct(path, _, _) => {
+                let sid = self.struct_by_p(&PPath::of(path), None)?;
+                (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
+            }
             Expr::Field(x, f, _) => match self.const_ty_of(x)? {
                 Ty::Struct(sid) => self.field(sid, f).map(|(ty, _)| ty),
                 _ => None,

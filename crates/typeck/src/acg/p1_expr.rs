@@ -1933,6 +1933,9 @@ impl Cx<'_> {
                 if p.ty().is_unsized() {
                     return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time", self.prog.tn(p.ty())));
                 }
+                if self.prog.const_array_pointer_element(x).is_some() && !self.prog.implements(p.ty(), "Copy") {
+                    return err(expr_start(e), "cannot move out of a raw pointer (E0507)");
+                }
                 // (a `&mut` a `let` with no type written is initialized from (`let y = unsafe { *p };`): moved, not
                 // reborrowed)
                 let mut_moved = self.bk.plain_init == e as *const Expr as usize && self.bk.level >= 2 && matches!(p.ty(), Ty::Ref(true, _));
