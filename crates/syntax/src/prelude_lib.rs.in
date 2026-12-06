@@ -10208,6 +10208,38 @@ impl __PathComponents for str {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Ancestors<'a> {
+    path: Option<&'a str>,
+}
+
+impl<'a> Iterator for Ancestors<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let path = self.path?;
+        self.path = __PathExt::parent(path);
+        Some(path)
+    }
+}
+
+impl<'a> FusedIterator for Ancestors<'a> {}
+
+fn __exr_path_trim_end(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut end = bytes.len();
+    loop {
+        while end > 0 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        if end < 2 || bytes[end - 2] != b'/' || bytes[end - 1] != b'.' {
+            break;
+        }
+        end -= 2;
+    }
+    &path[..end]
+}
+
 pub trait __PathExt {
     fn display(&self) -> &str;
     fn is_absolute(&self) -> bool;
@@ -10217,6 +10249,7 @@ pub trait __PathExt {
     fn file_stem(&self) -> Option<&str>;
     fn extension(&self) -> Option<&str>;
     fn parent(&self) -> Option<&str>;
+    fn ancestors(&self) -> Ancestors<'_>;
     fn with_extension(&self, e: &str) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
@@ -10227,6 +10260,8 @@ pub trait __PathExt {
     fn is_file(&self) -> bool;
     fn is_dir(&self) -> bool;
     fn read_dir(&self) -> Result<ReadDir, IoError>;
+    fn canonicalize(&self) -> Result<PathBuf, IoError>;
+    fn metadata(&self) -> Result<Metadata, IoError>;
     fn as_encoded_bytes(&self) -> &[u8];
 }
 
@@ -10276,15 +10311,20 @@ impl __PathExt for str {
         }
     }
     fn parent(&self) -> Option<&str> {
-        let t = self.trim_end_matches('/');
-        if t.is_empty() {
+        let path = __exr_path_trim_end(self);
+        if path.is_empty() {
             return None;
         }
-        match t.rfind('/') {
-            Some(0) => Some("/"),
-            Some(i) => Some(t[..i].trim_end_matches('/')),
-            None => Some(""),
+        let Some(split) = path.rfind('/') else { return Some("") };
+        let parent = __exr_path_trim_end(&path[..split]);
+        if parent.is_empty() && path.starts_with('/') {
+            Some(&path[..1])
+        } else {
+            Some(parent)
         }
+    }
+    fn ancestors(&self) -> Ancestors<'_> {
+        Ancestors { path: Some(self) }
     }
     fn with_extension(&self, e: &str) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
@@ -10329,6 +10369,12 @@ impl __PathExt for str {
     // (`path.read_dir()`: `fs::read_dir(path)`)
     fn read_dir(&self) -> Result<ReadDir, IoError> {
         __core_read_dir(self)
+    }
+    fn canonicalize(&self) -> Result<PathBuf, IoError> {
+        __core_canonicalize(self)
+    }
+    fn metadata(&self) -> Result<Metadata, IoError> {
+        __core_metadata(self)
     }
 }
 
@@ -10519,6 +10565,9 @@ unsafe extern "C" {
     fn __exr_link(from: *const u8, to: *const u8) -> i32;
     #[link_name = "symlink"]
     fn __exr_symlink(from: *const u8, to: *const u8) -> i32;
+}
+
+unsafe extern "C" {
     #[link_name = "realpath"]
     fn __exr_realpath(path: *const u8, resolved: *mut u8) -> *mut u8;
 }

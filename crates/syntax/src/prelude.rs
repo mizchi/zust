@@ -2488,6 +2488,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains("collect") && sc.has("PathBuf") {
             need.insert("__pathbuf_from_iter");
         }
+        if need.contains("ancestors") || need.contains("Ancestors") {
+            need.extend(["ancestors", "Ancestors", "parent", "FusedIterator"]);
+        }
         if sc.has("components") || sc.has("Component") || sc.has("Components")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
         {
