@@ -1521,6 +1521,8 @@ pub struct CloFact {
 pub struct CloRg {
     /// The parameters' codes, then the result's
     pub codes: Vec<Vec<u8>>,
+    /// Named lifetimes in the callback signature that come from the callee.
+    pub named_external_regions: Vec<u8>,
     /// Each capture's codes (None: not followed)
     pub caps: Vec<Option<Vec<u8>>>,
     /// What the function it is in knows of those of its regions: (longer, shorter)

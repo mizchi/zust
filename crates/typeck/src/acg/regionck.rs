@@ -201,6 +201,7 @@ pub struct RgSt {
     pub cap_locs: Vec<Loc>,
     pub env_r: u32,
     pub externals: Vec<u32>,
+    pub named_external: Vec<u32>,
     /// A closure's body: the regions its codes name (CLO_U: of the function it is in, related as there)
     pub clo_regs: Vec<(u8, u32)>,
     pub outer_univ: Vec<u32>,
@@ -2432,9 +2433,6 @@ impl RgSt {
             }
         }
         let mut errs: Vec<(Sp, String)> = vec![];
-        // (a closure's signature with regions from outside it, its environment's and its captures' aside: the
-        // callee's lifetimes)
-        let sig_ext = self.in_closure && self.externals.iter().any(|&e| e != self.env_r && !self.cap_regions.contains(&e));
         for (ui, &(u, ref uname)) in self.univ.iter().enumerate() {
             let i = ui + 1;
             let mut seen = vec![false; n];
@@ -2460,7 +2458,8 @@ impl RgSt {
                         // `&'b u32` next to `&'a u32` implies nothing of 'b, so `take(x, |_, _| x)` with
                         // `F: for<'b> FnOnce(&'b u32, &'a u32) -> &'b u32` returns x for every 'b)
                         let placeholder = |b: u32| {
-                            sig_ext && !self.externals.contains(&b) && !self.outer_univ.contains(&b) && b != STATIC && ix(b).is_some_and(|bj| self.externals.iter().any(|&e| ix(e).is_some_and(|ei| k[ei][bj])))
+                            !self.externals.contains(&b) && !self.outer_univ.contains(&b) && b != STATIC
+                                && ix(b).is_some_and(|bj| self.named_external.iter().any(|&e| ix(e).is_some_and(|ei| k[ei][bj])))
                         };
                         if !k[i][j] && !outside(u, y) && !outside(y, u) && !(self.outer_univ.contains(&u) && placeholder(y)) && !self.soft.contains(&u) && !self.soft.contains(&y) {
                             let other = if j == 0 { "'static".to_string() } else { self.univ[j - 1].1.clone() };
@@ -6160,6 +6159,7 @@ impl Cx<'_> {
             return;
         }
         let mut codes: Vec<Vec<u8>> = vec![];
+        let named_external_regions;
         match bound {
             Some((b, lts, tps)) => {
                 let Some(f) = crate::parse::parse_file(&format!("type __B = dyn {b};")).ok() else { return };
@@ -6186,8 +6186,10 @@ impl Cx<'_> {
                 if b.contains("fn") && inputs.iter().any(|x| x.1.as_ref().is_some_and(|t| crate::regions::has_fn_ptr(t, 0))) {
                     self.rg_closure_fn_binders(c, &bps, &lts, &b);
                 }
-                // (the result's elided regions: the one region of the inputs, as fn elision)
-                let mut ins: Vec<u8> = codes.iter().flatten().copied().filter(|&c| c != R_ELIDED && c != R_STATIC).collect();
+                // Result elision counts the lifetimes written or elided in the input syntax. Regions inherited
+                // from a type argument, such as the contents of `T` in `FnOnce(&mut T) -> &mut T`, do not count.
+                let mut ins: Vec<u8> = codes.iter().flatten().copied()
+                    .filter(|&c| c < CLO_E || cc.named.iter().any(|&(_, named)| named == c)).collect();
                 ins.sort();
                 ins.dedup();
                 cc.elided = if ins.len() == 1 { Some(ins[0]) } else { None };
@@ -6206,6 +6208,8 @@ impl Cx<'_> {
                     return;
                 }
                 codes.push(v);
+                named_external_regions = cc.named.into_iter().map(|(_, code)| code)
+                    .filter(|code| (CLO_E..CLO_U).contains(code)).collect();
             }
             // (no bound: the annotated parameters' elided regions are bound by the closure; the result's regions
             // are from outside it)
@@ -6231,10 +6235,12 @@ impl Cx<'_> {
                     return;
                 }
                 codes.push(v);
+                named_external_regions = cc.named.into_iter().map(|(_, code)| code)
+                    .filter(|code| (CLO_E..CLO_U).contains(code)).collect();
             }
         }
         let mut g = self.insts.lock().unwrap();
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, caps, known, lts, self_tree }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree }));
         g.fx_log.push(cid);
     }
 
@@ -6597,6 +6603,9 @@ impl Cx<'_> {
             trees.push((loc, t, tr));
         }
         let rtr: RT = codes[params.len()].iter().map(|&c| reg(&mut rg, c)).collect();
+        // Only named lifetimes from the callee can stand for a lifetime of the enclosing function.
+        rg.named_external = rg.clo_regs.iter().filter(|(c, _)| clo.named_external_regions.contains(c))
+            .map(|&(_, region)| region).collect();
         // (the environment is borrowed from outside)
         let env = rg.var();
         rg.univ.push((env, "'_".to_string()));
