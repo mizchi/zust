@@ -5721,7 +5721,7 @@ pub(crate) fn use_walk(
 
 /// use_walk, and the places in out of the `self` entries (`use a::m::{self};`), which bring the type namespace only:
 /// the module or the type m, not a fn m beside it
-fn use_walk_in(
+pub(crate) fn use_walk_in(
     toks: &[(u8, usize, usize)],
     s: &[u8],
     mut j: usize,

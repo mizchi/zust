@@ -2907,7 +2907,7 @@ fn std_path(b: &[u8], toks: &[(u8, usize, usize)], i: usize) -> bool {
 /// Macro imports with token spans for their lexical scopes.
 #[derive(Default)]
 struct MacroAliases<'a> {
-    names: HashMap<&'a str, Vec<MacroImport<'a>>>,
+    names: HashMap<String, Vec<MacroImport<'a>>>,
     root: usize,
     modules: Vec<(usize, usize)>,
     standard_named_modules: Vec<(&'a str, usize, usize, usize)>,
@@ -2923,6 +2923,15 @@ struct MacroImport<'a> {
     module: usize,
 }
 
+struct ExportedMacroImport {
+    start: usize,
+    end: usize,
+    module: usize,
+    public: bool,
+    path: Vec<String>,
+    alias: String,
+}
+
 #[derive(Clone, Copy)]
 enum MacroSources<'a> {
     Exported(&'a [String]),
@@ -2930,7 +2939,7 @@ enum MacroSources<'a> {
 }
 
 impl<'a> MacroAliases<'a> {
-    fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'_>) -> Self {
+    fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
         let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let ident = |k: usize| toks.get(k).is_some_and(|t| t.0 == 0);
         let mut aliases = Self::default();
@@ -2943,6 +2952,9 @@ impl<'a> MacroAliases<'a> {
         // Each group also records the start of its enclosing module. A `use`
         // in a macro's delimited arguments cannot affect the caller's scope.
         let mut scopes = vec![(start, end, start)];
+        let mut module_paths = HashMap::default();
+        let mut module_parents = HashMap::default();
+        let mut exported_imports = Vec::new();
         let mut k = start;
         while k < end {
             while scopes.last().is_some_and(|s| k >= s.1) {
@@ -2953,6 +2965,10 @@ impl<'a> MacroAliases<'a> {
             if matches!(token, "{" | "(" | "[") && close[k] != usize::MAX {
                 let module = if token == "{" && k >= 2 && tk(k - 2) == "mod" && ident(k - 1) {
                     aliases.modules.push((k + 1, close[k]));
+                    if matches!(sources, MacroSources::Exported(_)) {
+                        module_paths.insert((module, tk(k - 1)), k + 1);
+                        module_parents.insert(k + 1, module);
+                    }
                     if matches!(sources, MacroSources::Standard(_)) && standard_crate(tk(k - 1)) {
                         aliases.standard_named_modules.push((tk(k - 1), start, end, k + 1));
                     }
@@ -2963,15 +2979,37 @@ impl<'a> MacroAliases<'a> {
                 scopes.push((k + 1, close[k], module));
             }
             if token == "use" {
+                let public = k.checked_sub(1).is_some_and(|before| {
+                    tk(before) == "pub" || (tk(before) == ")" && (0..before).rev().find(|&open| close[open] == before)
+                        .and_then(|open| open.checked_sub(1)).is_some_and(|i| tk(i) == "pub"))
+                });
+                if matches!(sources, MacroSources::Exported(_)) {
+                    let mut semi = k + 1;
+                    while semi < end && tk(semi) != ";" {
+                        semi = if close[semi] != usize::MAX { close[semi] + 1 } else { semi + 1 };
+                    }
+                    if semi < end && tk(k + 1) != ":" {
+                        let mut paths = Vec::new();
+                        let mut self_items = Vec::new();
+                        crate::lexer::use_walk_in(toks, text.as_bytes(), k + 1, semi, vec![], &mut paths, &mut self_items);
+                        for (i, (path, alias)) in paths.into_iter().enumerate() {
+                            if !self_items.contains(&i)
+                                && let (Ok(path), Ok(alias)) = (path.into_iter().map(String::from_utf8).collect(), String::from_utf8(alias))
+                                && alias != "_"
+                            {
+                                exported_imports.push(ExportedMacroImport { start, end, module, public, path, alias });
+                            }
+                        }
+                        k = semi + 1;
+                        continue;
+                    }
+                }
                 let mut root = k + 1;
                 let absolute = matches!(sources, MacroSources::Standard(_)) && tk(root) == ":" && tk(root + 1) == ":";
                 if absolute {
                     root += 2;
                 }
-                let local = match sources {
-                    MacroSources::Exported(_) => tk(root) == "crate" || tk(root) == "self" && module == aliases.root,
-                    MacroSources::Standard(_) => standard_crate(tk(root)),
-                };
+                let local = matches!(sources, MacroSources::Standard(_)) && standard_crate(tk(root));
                 if !local || tk(root + 1) != ":" || tk(root + 2) != ":" {
                     k += 1;
                     continue;
@@ -2979,24 +3017,19 @@ impl<'a> MacroAliases<'a> {
                 let mut add = |name: usize, terminators: &[&str]| {
                     let macro_name = tk(name);
                     // Types and values can share an imported name with a macro.
-                    let (alias, renamed) = if tk(name + 1) == "as" && ident(name + 2) && terminators.contains(&tk(name + 3)) {
-                        (tk(name + 2), true)
+                    let alias = if tk(name + 1) == "as" && ident(name + 2) && terminators.contains(&tk(name + 3)) {
+                        tk(name + 2)
                     } else if terminators.contains(&tk(name + 1)) {
-                        (macro_name, false)
+                        macro_name
                     } else {
                         return;
                     };
                     let standard_root = match sources {
-                        MacroSources::Exported(exported) if renamed && exported.iter().any(|export| export == macro_name) => None,
                         // An import under its original name still shadows an enclosing alias.
                         MacroSources::Standard(standard) if standard.contains(&macro_name) && alias != "_" => Some(tk(root)),
                         _ => return,
                     };
-                    let public = k.checked_sub(1).is_some_and(|before| {
-                        tk(before) == "pub" || (tk(before) == ")" && (0..before).rev().find(|&open| close[open] == before)
-                            .and_then(|open| open.checked_sub(1)).is_some_and(|i| tk(i) == "pub"))
-                    });
-                    aliases.names.entry(alias).or_default().push(MacroImport { start, end, target: macro_name, standard_root, absolute, public, module });
+                    aliases.names.entry(alias.to_string()).or_default().push(MacroImport { start, end, target: macro_name, standard_root, absolute, public, module });
                 };
                 let item = root + 3;
                 if tk(item) == "{" && close[item] != usize::MAX {
@@ -3016,7 +3049,91 @@ impl<'a> MacroAliases<'a> {
             }
             k += 1;
         }
+        if let MacroSources::Exported(exported) = sources {
+            aliases.resolve_exported(exported, &exported_imports, &module_paths, &module_parents);
+        }
         aliases
+    }
+
+    fn resolve_exported(
+        &mut self, exported: &'a [String], imports: &[ExportedMacroImport],
+        modules: &HashMap<(usize, &'a str), usize>, parents: &HashMap<usize, usize>,
+    ) {
+        let root = self.root;
+        // Each pass resolves imports against the previous pass's module exports.
+        // Named imports shadow a glob, and different glob targets are ambiguous.
+        let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
+        for _ in 0..=imports.len() {
+            let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
+            let mut bindings = Vec::new();
+            for import in imports {
+                let glob = import.alias == "*";
+                let (name, path) = if glob {
+                    ("*", import.path.as_slice())
+                } else if let Some((name, path)) = import.path.split_last() {
+                    (name.as_str(), path)
+                } else {
+                    continue;
+                };
+                let mut start = import.module;
+                let mut path = path;
+                if path.first().is_some_and(|p| p == "crate") {
+                    start = root;
+                    path = &path[1..];
+                } else if path.first().is_some_and(|p| p == "self") {
+                    path = &path[1..];
+                } else if path.is_empty() {
+                    start = root;
+                } else {
+                    while path.first().is_some_and(|p| p == "super") {
+                        start = parents.get(&start).copied().unwrap_or(usize::MAX);
+                        path = &path[1..];
+                    }
+                }
+                let Some(from) = path.iter().try_fold(start, |at, p| modules.get(&(at, p.as_str())).copied()) else {
+                    continue;
+                };
+                let mut add = |alias: &str, target| {
+                    bindings.push((alias.to_string(), target, import, glob));
+                    if import.public && import.module == import.start {
+                        let entries = next.entry(import.module).or_default();
+                        let binding = entries.entry(alias.to_string()).or_insert((Some(target), glob));
+                        if binding.1 && !glob {
+                            *binding = (Some(target), false);
+                        } else if binding.1 == glob && binding.0 != Some(target) {
+                            binding.0 = None;
+                        }
+                    }
+                };
+                if glob {
+                    for (alias, &target) in prior.get(&from).into_iter().flatten() {
+                        add(alias, target);
+                    }
+                } else if let Some(target) = (from == root).then(|| exported.iter().find(|n| n.as_str() == name)).flatten() {
+                    add(&import.alias, target.as_str());
+                } else if let Some(&target) = prior.get(&from).and_then(|module| module.get(name)) {
+                    add(&import.alias, target);
+                }
+            }
+            let next = next.into_iter().map(|(m, es)| {
+                (m, es.into_iter().filter_map(|(alias, (t, _))| t.map(|t| (alias, t))).collect())
+            }).collect();
+            if next == prior {
+                for (alias, target, import, glob) in &bindings {
+                    if bindings.iter().any(|(n, t, item, g)| n == alias && item.start == import.start
+                        && (*glob && !g || glob == g && t != target))
+                    {
+                        continue;
+                    }
+                    self.names.entry(alias.clone()).or_default().push(MacroImport {
+                        start: import.start, end: import.end, target, standard_root: None,
+                        absolute: false, public: import.public, module: import.module,
+                    });
+                }
+                break;
+            }
+            prior = next;
+        }
     }
 
     fn binding(&self, name: &str, call: usize, qualifier: Option<&str>) -> Option<&MacroImport<'a>> {
@@ -3624,7 +3741,7 @@ fn expand_joined(
         };
         let again = pm_done || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
-                || aliases.names.keys().any(|name| r.2.contains(*name))
+                || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
                 || resolve_columns && r.2.contains("column")
         });
         if (again || track_aliases) && !may_have_std_aliases {
