@@ -1146,8 +1146,7 @@ pub struct Program {
     pub inst_keys: CloneMutex<FxMap<u32, Key>>,
     /// The structs / enums with an `impl Drop for S` (the base definition when generic)
     pub drop_impls: crate::fxhash::FxSet<u32>,
-    /// The structs (base ids) whose `deref` returns a reference to an array, slice or str: `t.len()` on one of them is
-    /// that target's method
+    /// Structs (base ids) whose dereference may lead to an array, slice or str.
     pub deref_to_seq: crate::fxhash::FxSet<u32>,
     /// The program's structs (base ids) with a `deref_mut`: a method call's receiver of another one reaches no
     /// program's `DerefMut`
@@ -4442,7 +4441,13 @@ impl Program {
             .names
             .iter()
             .enumerate()
-            .filter(|(i, n)| n.ends_with("::deref") && matches!(p.sigs[*i].ret, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_) | Ty::Str)))
+            .filter(|(i, n)| {
+                let sig = &p.sigs[*i];
+                n.ends_with("::deref") && (
+                    matches!(sig.ret, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_) | Ty::Str))
+                    || sig.impl_trait.as_deref() == Some("Deref") && matches!(sig.ret, Ty::Ref(_, Ty::Param(_) | Ty::Ref(..)))
+                )
+            })
             .filter_map(|(_, n)| p.struct_index.get(n.trim_end_matches("::deref")).copied())
             .collect();
         p.deref_mut_of = p
