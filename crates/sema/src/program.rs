@@ -11501,6 +11501,10 @@ impl Program {
             t if is_iter(t) => return (name == "IntoIter").then_some(t),
             Ty::Ref(true, i) if is_iter(*i) => return if name == "IntoIter" { Some(t) } else { self.assoc_of(*i, "Item") },
             Ty::Ref(m, Ty::Slice(e) | Ty::Array(e, _)) => slice_iter(m, **e)?,
+            Ty::Array(e, n) if self.struct_index.contains_key("__ArrayIntoIter") => {
+                let base = self.struct_index["__ArrayIntoIter"];
+                Ty::Struct(self.instantiate(base, vec![*e, Ty::Array(intern(Ty::Unit), n)]).ok()?)
+            }
             // (as `xs.into_iter()` of an array of no drop is lowered)
             Ty::Array(e, _) => {
                 let &c = self.struct_index.get("Copied")?;

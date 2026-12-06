@@ -4919,6 +4919,88 @@ fn __exr_slice_iter_mut<T>(s: &mut [T]) -> IterMut<T> {
     }
 }
 
+pub struct __ArrayIntoIter<T, const N: usize> {
+    storage: [MaybeUninit<T>; N],
+    front: usize,
+    back: usize,
+}
+
+fn __exr_array_into_iter<T, const N: usize>(array: [T; N]) -> __ArrayIntoIter<T, N> {
+    // MaybeUninit preserves each element's layout. Transfer ownership to the
+    // iterator, which drops only the elements it has not yielded.
+    let array = ManuallyDrop::new(array);
+    let storage = unsafe { std::mem::transmute_copy(&array) };
+    __ArrayIntoIter {
+        storage,
+        front: 0,
+        back: N,
+    }
+}
+
+impl<T, const N: usize> __ArrayIntoIter<T, N> {
+    pub fn as_slice(&self) -> &[T] {
+        let data = (self.storage.as_ptr() as *const T);
+        unsafe { std::slice::from_raw_parts(data.add(self.front), self.back - self.front) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let data = (self.storage.as_mut_ptr() as *mut T);
+        unsafe { std::slice::from_raw_parts_mut(data.add(self.front), self.back - self.front) }
+    }
+}
+
+impl<T, const N: usize> Iterator for __ArrayIntoIter<T, N> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if self.front == self.back {
+            return None;
+        }
+        let index = self.front;
+        self.front += 1;
+        Some(unsafe { (self.storage.as_ptr() as *const T).add(index).read() })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.back - self.front;
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T, const N: usize> DoubleEndedIterator for __ArrayIntoIter<T, N> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(unsafe { (self.storage.as_ptr() as *const T).add(self.back).read() })
+    }
+}
+
+impl<T, const N: usize> ExactSizeIterator for __ArrayIntoIter<T, N> {
+    fn len(&self) -> usize {
+        self.back - self.front
+    }
+}
+
+impl<T, const N: usize> FusedIterator for __ArrayIntoIter<T, N> {}
+
+impl<T: Debug, const N: usize> Debug for __ArrayIntoIter<T, N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), __FmtError> {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
+
+impl<T, const N: usize> Drop for __ArrayIntoIter<T, N> {
+    fn drop(&mut self) {
+        while self.front < self.back {
+            let index = self.front;
+            self.front += 1;
+            unsafe { std::ptr::drop_in_place((self.storage.as_mut_ptr() as *mut T).add(index)); }
+        }
+    }
+}
+
 pub struct IntoIter<T> {
     v: Vec<T>,
     i: usize,

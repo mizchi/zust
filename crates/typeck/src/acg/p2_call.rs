@@ -2256,6 +2256,28 @@ impl Cx<'_> {
         }
         // 値としての `[a, b].into_iter()`: Vec にしてから (配列の変数で要素が Copy なら iter().copied())
         if method == "into_iter" && margs.is_empty() {
+            if self.prog.index.contains_key("__exr_array_into_iter")
+                && (matches!(strip_paren(recv), Expr::Array(..) | Expr::Repeat(..)) || matches!(self.peek(recv), Some(Ty::Array(..))))
+            {
+                let inferred = self.lets.get(&(e as *const Expr as usize)).copied().or(expected);
+                let hint = match inferred {
+                    Some(Ty::Struct(iter)) if self.prog.struct_index.get("__ArrayIntoIter") == Some(&self.prog.base_of(iter)) => {
+                        match self.prog.structs[iter as usize].args.as_slice() {
+                            [element, Ty::Array(Ty::Unit, len)] => Some(Ty::Array(intern(*element), *len)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let (v, ty) = self.expr(recv, hint)?;
+                if ty == Ty::Never {
+                    return Ok((v, ty));
+                }
+                if let (Some(v), Ty::Array(element, len)) = (v, ty) {
+                    return self.call_named("__exr_array_into_iter", vec![*element, Ty::Array(intern(Ty::Unit), len)], &[(v, ty)], msp.at);
+                }
+                return err(msp.at, "expected an array for its owning iterator");
+            }
             if let Expr::Array(es) = strip_paren(recv) {
                 let inferred = self.lets.get(&(e as *const Expr as usize)).copied().or(expected);
                 let lowered: &Expr = self.keep_expr(mcall(vec_of(es), "into_iter", vec![]));
