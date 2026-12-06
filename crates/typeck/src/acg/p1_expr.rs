@@ -2900,7 +2900,10 @@ impl Cx<'_> {
                     return Err(self.at(at, "attempt to use a non-constant value in a constant (E0435)".into()));
                 }
                 let saved = std::mem::replace(&mut self.const_initializer, true);
+                // An inline const is checked independently of the enclosing expression.
+                let outer_dead = std::mem::take(&mut self.dead_stmt);
                 let result = self.block(b, expected);
+                self.dead_stmt = outer_dead;
                 self.const_initializer = saved;
                 result
             }

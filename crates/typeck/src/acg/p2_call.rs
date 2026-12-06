@@ -8716,7 +8716,8 @@ impl Cx<'_> {
             }
             self.push_arg(&mut cv, v, t);
         }
-        if self.user_code && (self.const_fn || self.const_initializer)
+        // A call after an unconditional divergence has no terminator to const-check.
+        if self.user_code && (self.const_fn || self.const_initializer) && !self.dead_stmt
             && !sig0.is_const && sig0.impl_trait.is_none() && sig0.trait_of.is_none()
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
         {
