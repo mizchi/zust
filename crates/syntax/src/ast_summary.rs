@@ -5131,7 +5131,7 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
     }
 }
 
-/// Header predicates on an associated type or a generic ADT (`A::Item: Copy`, `Wrapper<A>: Convert<B>`).
+/// Header predicates on a type other than a generic parameter.
 /// `owner_of` carries these predicates to the members of the impl or trait.
 fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
     let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
@@ -5140,6 +5140,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         let tr = match t {
             PTy::Path(None, p) if !p.global && matches!(p.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty() && s.fn_args.is_none()) => String::new(),
             PTy::Path(None, p) if p.segs.iter().any(|seg| !seg.args.is_empty()) => String::new(),
+            PTy::Path(None, p) if matches!(p.segs.as_slice(), [s] if !param(&s.name) && s.fn_args.is_none() && !s.name.starts_with('\'')) => String::new(),
             PTy::Path(None, p) => {
                 let [a, _] = p.segs.as_slice() else { continue };
                 if p.global || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) {
