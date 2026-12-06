@@ -1714,6 +1714,43 @@ impl Solver<'_> {
         self.apply_with(callee, args, skip, self_ty, vec![])
     }
 
+    /// Infer a generic function's opaque return after its instance arguments are known.
+    #[cold]
+    pub(crate) fn opaque_call_return(&mut self, id: u32, args: &[Option<u32>]) -> Option<Ty> {
+        let prog = self.prog;
+        let body = prog.opaque_generic.get(&id).filter(|_| OPAQUE_DEPTH.with(|d| d.get() < 4))?;
+        let types: Vec<Ty> = args.iter().map(|arg| arg.and_then(|var| self.resolve(var))).collect::<Option<_>>()?;
+        if types.iter().any(|&ty| prog.has_param(ty)) {
+            return None;
+        }
+        let original = &prog.sigs[id as usize];
+        let self_ty = original.self_ty.map(|ty| prog.subst(ty, &types));
+        let self_sid = match self_ty {
+            Some(Ty::Struct(sid)) => Some(sid),
+            _ => original.impl_of,
+        };
+        let sig = crate::program::FnSig {
+            params: original.params.iter().map(|&ty| prog.subst(ty, &types)).collect(),
+            self_ty,
+            impl_of: self_sid,
+            ..original.clone()
+        };
+        let env = crate::program::TyEnv {
+            self_sid,
+            self_ty,
+            params: original.generics.iter().map(|g| g.0.clone()).zip(types).collect(),
+        };
+        let (written, nested) = match body.3.as_ref() {
+            Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
+            nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
+        };
+        // Generic opaque functions can call other opaque functions, including each other.
+        OPAQUE_DEPTH.with(|d| d.set(d.get() + 1));
+        let result = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, id);
+        OPAQUE_DEPTH.with(|d| d.set(d.get() - 1));
+        result.filter(|&ty| !prog.has_param(ty))
+    }
+
     /// apply_self, with the type variables of some of the callee's generics given (a turbofish's: `id::<u32>(c)`)
     pub fn apply_with(
         &mut self,
@@ -1749,30 +1786,9 @@ impl Solver<'_> {
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
-                // (a generic fn returning `impl Trait`, with its arguments known: the type of its body for them)
-                if let Some(body) = prog.opaque_generic.get(&id).cloned().filter(|_| OPAQUE_DEPTH.with(|d| d.get() < 4)) {
-                    let ts: Vec<Option<Ty>> = pv.iter().map(|v| v.and_then(|v| self.resolve(v))).collect();
-                    if let Some(ts) = ts.into_iter().collect::<Option<Vec<Ty>>>().filter(|ts| ts.iter().all(|&t| !prog.has_param(t))) {
-                        let sig0 = &prog.sigs[id as usize];
-                        let sig = crate::program::FnSig { params: sig0.params.iter().map(|&t| prog.subst(t, &ts)).collect(), ..sig0.clone() };
-                        let env = crate::program::TyEnv {
-                            self_sid: sig.impl_of,
-                            params: sig0.generics.iter().map(|g| g.0.clone()).zip(ts.iter().copied()).collect(),
-                            self_ty: sig.self_ty,
-                        };
-                        // (bounded: generic fns returning each other's results)
-                        OPAQUE_DEPTH.with(|d| d.set(d.get() + 1));
-                        let (written, nested) = match body.3.as_ref() {
-                            Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
-                            nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
-                        };
-                        let rt = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, id);
-                        OPAQUE_DEPTH.with(|d| d.set(d.get() - 1));
-                        if let Some(t) = rt.filter(|&t| !prog.has_param(t)) {
-                            self.late_bounds(id, pv);
-                            return self.known(t);
-                        }
-                    }
+                if ret == Ty::Param(crate::program::HOLE) && let Some(ty) = self.opaque_call_return(id, &pv) {
+                    self.late_bounds(id, pv);
+                    return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
                 if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
