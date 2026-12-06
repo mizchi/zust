@@ -415,9 +415,9 @@ pub struct ConstImpl {
 }
 
 /// Associated consts such as `u32::MAX`
-/// `const _: () = { .. };` (nameless: only a compile-time check, so skipped; also a flattened module's `m___`)
+/// Anonymous constants have the name `_`, which module flattening preserves.
 fn anon_const(n: &str) -> bool {
-    n == "_" || n.ends_with("::_") || (n.len() > 3 && n.ends_with("___"))
+    n == "_" || n.ends_with("::_")
 }
 
 /// text with each `Self` that starts a path, a struct literal or a call (`Self::X`, `Self { .. }`, `Self(..)`) written
