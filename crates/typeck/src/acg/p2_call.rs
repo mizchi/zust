@@ -102,13 +102,13 @@ impl Cx<'_> {
 
     /// The key type K of `r`, a prelude `HashMap<K, _>` / `BTreeMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
-    /// (#304). Only where m is a lookup of that collection: a map's `get` / `get_mut` / `contains_key` / `remove`, a
-    /// set's `contains` / `remove`
+    /// (#304). Only where m is a lookup or removal method of that collection.
     fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
         let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
         let base = self.prog.base_of(ms);
         let lookup = match self.prog.structs[base as usize].name.as_str() {
-            "HashMap" | "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "HashMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove"),
+            "BTreeMap" => matches!(m, "get" | "get_mut" | "contains_key" | "remove" | "remove_entry"),
             "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
             _ => false,
         };
@@ -206,7 +206,7 @@ impl Cx<'_> {
         // that is a place without effects, so lowering the argument first keeps Rust's order, receiver then argument; a
         // place through an index is borrowed before the argument: `maps[i].get({ i = 1; k })` reads `maps[0]`)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
-            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
+            if g.is_empty() && a.len() == 1 && matches!(m.as_str(), "get" | "get_mut" | "contains_key" | "contains" | "remove" | "remove_entry") && !matches!(&a[0], Expr::Path(_, p) if ident_of(p).is_some_and(|n| n.starts_with("__bk_arg"))) && self.pure_place(r) {
                 if let Some((kt, fs)) = self.borrow_key_fns(r, m) {
                     // (a place through an index is taken before the argument, as the receiver is: a reference the
                     // place holds is reborrowed into a local (`&*maps[0]` of `[&a, &b]`: an argument that stores another
@@ -215,7 +215,7 @@ impl Cx<'_> {
                     // receiver is a two-phase borrow that an argument may read, only the indices are evaluated first
                     // (`maps[i].get_mut({ let _ = maps[i].len(); k })`); a Vec's `index_mut` borrows it at once)
                     let r: Box<Expr> = if place_has_index(r) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
                         let held = self.peek(r).and_then(|t| if let Ty::Ref(rm, _) = t { Some(rm) } else { None });
                         match held {
                             None if mutable && self.builtin_indexing(r) => match self.hoist_indices(r)? {
@@ -255,7 +255,7 @@ impl Cx<'_> {
                         let x = if let Expr::Ref(_, i) = &a[0] { &**i } else { &a[0] };
                         !(matches!(x, Expr::Lit(..)) || self.pure_place(x))
                     }) {
-                        let mutable = matches!(m.as_str(), "get_mut" | "remove");
+                        let mutable = matches!(m.as_str(), "get_mut" | "remove" | "remove_entry");
                         if mutable && !rm {
                             r.clone()
                         } else {
@@ -8302,7 +8302,15 @@ impl Cx<'_> {
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
             let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip)) && self.arg_apart(&sig0, pt, &fb);
-            if top_ref || hold || ref_result || apart {
+            // The fallback callable is consumed by these methods. Only loans its
+            // result may hold flow into the call result, even for recursive payload types.
+            let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
+                && !store_args.contains(&(i + skip))
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
+                    method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
+                });
+            if top_ref || hold || ref_result || apart || fallback {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -8327,8 +8335,15 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart {
+            if apart || fallback {
                 let srcs = self.bk_frame_end_quiet();
+                if !apart {
+                    for &source in &srcs {
+                        if let Some(source) = self.bk_unconfined(source) {
+                            self.bk.src(source);
+                        }
+                    }
+                }
                 self.bk_call_temp_all(&srcs);
             } else if hold && !top_ref {
                 let srcs = self.bk_frame_end();
@@ -8658,7 +8673,7 @@ impl Cx<'_> {
                 let n = self.prog.names[id as usize].as_str();
                 let (ty, m) = n.split_once("::").unwrap_or(("", n));
                 matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    && matches!(m, "get" | "get_mut" | "contains_key" | "contains" | "remove" | "get_key_value" | "take")
+                    && matches!(m, "get" | "get_mut" | "contains_key" | "contains" | "remove" | "remove_entry" | "get_key_value" | "take")
                     && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
             };
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
@@ -10159,53 +10174,69 @@ impl Cx<'_> {
         Some(self.ufcs_block(q, tr, m, p.pos, first, rest))
     }
 
-    /// `<T as Tr>::m(t, ..)` where T is a trait object of Tr (a generic fn's `T: ?Sized + Tr` given a `dyn Tr`,
-    /// dyn-clone's `<T as DynClone>::__clone_box(t, Private)`): the method call on `t`, through the object's vtable,
-    /// not a blanket impl's for every T (`impl<T: Clone> DynClone for T`, whose bound the object does not meet)
-    pub(crate) fn dyn_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> R<Option<Expr>> {
-        Ok(match self.dyn_ufcs_of(q, p, first, rest) {
-            Some((e, Some(id))) => {
-                self.check_unsafe_call(id, p.pos)?;
-                Some(e)
-            }
-            Some((e, None)) => Some(e),
-            None => None,
-        })
+    /// A qualified method on a generic object instance uses the selected trait's vtable slot.
+    #[cold]
+    pub(crate) fn dyn_ufcs(&mut self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> R<Option<&'static Expr>> {
+        let Some((call, declaration)) = self.dyn_ufcs_of(q, p, first, rest) else { return Ok(None) };
+        if let Some(id) = declaration {
+            self.check_unsafe_call(id, p.pos)?;
+        }
+        let call = self.keep_expr(call);
+        if let Some(id) = declaration
+            && let Some(trait_name) = self.prog.sigs[id as usize].trait_of.as_ref()
+            && let method @ Expr::MethodCall(..) = tail_only(strip_paren(call))
+        {
+            self.explicit_traits.insert(method as *const Expr as usize, trait_name.clone());
+        }
+        Ok(Some(call))
     }
 
-    /// dyn_ufcs's rewrite, and the trait's method when it is `unsafe`
     fn dyn_ufcs_of(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<(Expr, Option<u32>)> {
         let [.., tr, m] = &p.segs[..] else { return None };
-        // (Q a type parameter of the fn, made a trait object by its instance: a `dyn X` written there is rustc's to
-        // check as written, `<dyn X as X>::foo(&())` of a trait that is not dyn compatible is E0038)
+        // Check what the written type parameter became in this instance.
         let crate::parse::Ty::Path(None, qp) = q else { return None };
-        if qp.segs.len() != 1 || !self.generic_args.iter().any(|a| a.0 == qp.segs[0].name) && !self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == qp.segs[0].name)) {
+        let [parameter] = qp.segs.as_slice() else { return None };
+        if !self.generic_args.iter().any(|a| a.0 == parameter.name)
+            && !self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == parameter.name))
+        {
             return None;
         }
-        // (a receiver by reference: `self: Box<Self>` and other receivers by value go the way they went)
         if !matches!(self.peek(first), Some(Ty::Ref(..))) {
             return None;
         }
-        let Ty::Dyn(d) = self.parse_ty(q).ok()? else { return None };
-        // (the object's traits by their last segments, a crate's mangled `dyn_clone__DynClone` too; with the trait's
-        // arguments written, `<T as Pick<u16>>::pick`, only an object of that trait with the same ones, whose vtable is
-        // that impl's)
-        let squash = |x: &str| x.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        let names_tr = d.as_str().split('+').any(|t| {
-            let full = t.trim();
-            let t = full.split('<').next().unwrap_or("").trim();
-            let t = t.rsplit("::").next().unwrap_or(t);
-            let args = full.find('<').map(|i| squash(&full[i..])).unwrap_or_default();
-            (t == tr.name || t.rsplit("__").next() == Some(tr.name.as_str())) && (tr.args.is_empty() || tr.text.find('<').is_some_and(|i| squash(&tr.text[i..]) == args))
-        });
-        if !names_tr {
-            return None;
-        }
-        // (an `unsafe` method: the call's E0133 outside an `unsafe` block, which the method call on the object does not
-        // check)
-        let ids = self.prog.traits.get(tr.name.as_str()).or_else(|| self.prog.traits.iter().find(|(k, _)| k.rsplit("__").next() == Some(tr.name.as_str())).map(|(_, v)| v));
-        let unsafe_m = ids.and_then(|ids| ids.iter().copied().find(|&i| self.prog.sigs[i as usize].is_unsafe && self.prog.names[i as usize].rsplit("::").next() == Some(m.name.as_str())));
-        Some((self.ufcs_block(q, tr, m, p.pos, first, rest), unsafe_m))
+        let Ty::Dyn(object) = self.parse_ty(q).ok()? else { return None };
+        let base = crate::types::dyn_autos(object).0.trim();
+        let principal = base.split('<').next()?.trim();
+        let same_trait = |name: &str| name == tr.name || name.rsplit("__").next() == Some(tr.name.as_str());
+        let matches_method = |id: u32| {
+            self.prog.sigs[id as usize].has_self
+                && self.prog.sigs[id as usize].trait_of.as_deref().is_some_and(same_trait)
+                && self.prog.names[id as usize].rsplit("::").next() == Some(m.name.as_str())
+        };
+        let declaration = if same_trait(principal) {
+            // A direct generic trait has to name the same instantiation.
+            let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let args = |text: &str| text.find('<').map(|at| compact(&text[at..])).unwrap_or_default();
+            if !tr.args.is_empty() && args(&tr.text) != args(base) {
+                return None;
+            }
+            self.prog.traits.get(principal).into_iter().flatten().copied().find(|&id| matches_method(id))
+        } else {
+            // The vtable already includes the supertrait's methods. A supertrait with
+            // type arguments also needs those arguments matched before dispatch.
+            if !tr.args.is_empty() {
+                return None;
+            }
+            let methods = self.prog.dyn_methods(principal);
+            let mut candidates = methods.into_iter().filter(|&id| {
+                matches_method(id) && self.prog.sigs[id as usize].generics.len() == 1
+            });
+            match (candidates.next(), candidates.next()) {
+                (Some(id), None) => Some(id),
+                _ => return None,
+            }
+        };
+        Some((self.ufcs_block(q, tr, m, p.pos, first, rest), declaration))
     }
 
     /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):
