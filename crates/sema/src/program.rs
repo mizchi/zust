@@ -1250,6 +1250,56 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
     }
 }
 
+fn has_ambiguous_bound_projection(ty: &TySyn, ambiguous: &FxSet<String>) -> bool {
+    match ty {
+        TySyn::Assoc(base, name) => {
+            matches!(&**base, TySyn::Named(param) if param != "Self" && ambiguous.contains(name))
+                || has_ambiguous_bound_projection(base, ambiguous)
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+            has_ambiguous_bound_projection(inner, ambiguous)
+        }
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => args.iter().any(|ty| has_ambiguous_bound_projection(ty, ambiguous)),
+        _ => false,
+    }
+}
+
+/// Retain the bound's trait on an unqualified parameter projection in a signature.
+fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>) {
+    match ty {
+        TySyn::Assoc(base, name) => {
+            qualify_bound_projections(p, base, generics, ambiguous);
+            if let TySyn::Named(param) = &**base
+                && param != "Self" && ambiguous.contains(name)
+                && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
+            {
+                let mut owners = bounds.iter().filter_map(|b| {
+                    let (tr, args) = crate::ast_summary::bound_args(b)?;
+                    (p.assoc_bounds.contains_key(&(tr.clone(), name.clone())) || tr == "Future" && name == "Output").then_some((tr, args))
+                });
+                if let Some((tr, args)) = owners.next() && owners.next().is_none() {
+                    if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let parts = std::iter::once((**base).clone()).chain(args).collect();
+                        **base = TySyn::Tuple(parts);
+                        *name = format!("{}{tr}#{name}", crate::ast_types::TARGS_PREFIX);
+                    } else {
+                        *name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                    }
+                }
+            }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+            qualify_bound_projections(p, inner, generics, ambiguous);
+        }
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
+            for ty in args {
+                qualify_bound_projections(p, ty, generics, ambiguous);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Substitute the associated type's type and const parameters.
 fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
@@ -3226,6 +3276,19 @@ impl Program {
         }
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let ambiguous_projections = {
+            let mut owners = FxMap::default();
+            let mut ambiguous = FxSet::default();
+            for a in &p.assocs {
+                if !a.name.starts_with('#')
+                    && *owners.entry(a.name.as_str()).or_insert(a.trait_name.as_str()) != a.trait_name
+                    && !ambiguous.contains(a.name.as_str())
+                {
+                    ambiguous.insert(a.name.clone());
+                }
+            }
+            ambiguous
+        };
         // 3. Functions
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
@@ -3409,14 +3472,22 @@ impl Program {
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
                 }
+                let bound_projections = !ambiguous_projections.is_empty() && !ss.generics.is_empty()
+                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(|ty| has_ambiguous_bound_projection(ty, &ambiguous_projections));
                 let ss_own;
-                let ss = if own.is_empty() {
+                let ss = if own.is_empty() && !bound_projections {
                     ss
                 } else {
-                    let st = ss.self_ty.clone().unwrap();
                     let mut c = ss.clone();
-                    c.params = c.params.iter().map(|t| own_assoc_syn(t, &st, &own, 0)).collect();
-                    c.ret = own_assoc_syn(&c.ret, &st, &own, 0);
+                    if !own.is_empty() && let Some(st) = &ss.self_ty {
+                        c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
+                        c.ret = own_assoc_syn(&c.ret, st, &own, 0);
+                    }
+                    if bound_projections {
+                        for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
+                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections);
+                        }
+                    }
                     ss_own = c;
                     &ss_own
                 };
@@ -7414,7 +7485,8 @@ impl Program {
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
-                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || (self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1) => {
+                        Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX)
+                            || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
                         _ => n.to_string(),
