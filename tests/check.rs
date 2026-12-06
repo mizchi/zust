@@ -4693,7 +4693,7 @@ fn std_function_and_macro_reexports_in_check_and_build() {
     let source = dir.join("main.rs");
     let crates = [zustc::session::CrateSpec {
         name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, edition: None, exe: Some("app".into()),
-        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     }];
     for (path, name, conflict) in [
         ("std::fmt::write", "write", false),
@@ -4724,7 +4724,7 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
     std::fs::create_dir_all(&dir).unwrap();
     let spec = |name: &str, lib| zustc::session::CrateSpec {
         name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib, edition: None,
-        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, test: false,
+        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], proc_macro: None, proc_macro_key: None, shared: false, test: false,
     };
     let helper = spec("helper", true);
     std::fs::write(&helper.root, "pub fn write() {} pub mod platform { pub fn write() {} } pub use crate::platform as api;").unwrap();

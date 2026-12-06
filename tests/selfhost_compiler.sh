@@ -21,10 +21,10 @@ src="$out/compiler_main.rs"
 python3 tests/selfhost/build_compiler.py "$out" > "$src"
 
 echo "Building stage 1 with the Cargo-built zustc (minclif)"
-"$seed" --edition=2024 --backend=minclif --no-cache -j "$jobs" -O "$src" -o "$out/stage1"
+"$seed" --edition=2024 --backend=minclif --no-cache --keep-obj -j "$jobs" -O "$src" -o "$out/stage1"
 
 echo "Building stage 2 with stage 1"
-"$out/stage1" --edition=2024 --no-cache -j "$jobs" -O "$src" -o "$out/stage2"
+"$out/stage1" --edition=2024 --no-cache --keep-obj -j "$jobs" -O "$src" -o "$out/stage2"
 if ! cmp "$out/stage1.o" "$out/stage2.o"; then
   echo "FAIL: stage 2 did not reproduce the stage 1 object" >&2
   exit 1
@@ -50,8 +50,8 @@ for f in tests/probe/*.rs examples/*.rs tests/acg/*.rs; do
   n=$(basename "$f" .rs)
   a="$out/cc/r/$n"; b="$out/cc/c/$n"
   ra=0; rb=0
-  "$out/reference" --no-cache "$f" -o "$a" 2> "$a.err" || ra=$?
-  "$out/stage1" --no-cache "$f" -o "$b" 2> "$b.err" || rb=$?
+  "$out/reference" --no-cache --keep-obj "$f" -o "$a" 2> "$a.err" || ra=$?
+  "$out/stage1" --no-cache --keep-obj "$f" -o "$b" 2> "$b.err" || rb=$?
   if [ "$ra" -ne 0 ] || [ "$rb" -ne 0 ]; then
     if [ "$ra" -ne "$rb" ] || ! cmp -s "$a.err" "$b.err"; then
       echo "DIFF $n: build status or diagnostics differ"; fail=1
@@ -74,7 +74,7 @@ echo "compiled by both compilers: $same same, $diff_o .o differ, $diff_run outpu
 
 echo "Bootstrapping through Cranelift"
 "$seed" --edition=2024 --backend=cranelift --no-cache -j "$jobs" -O "$src" -o "$out/cranelift"
-"$out/cranelift" --edition=2024 --no-cache -j "$jobs" -O "$src" -o "$out/cranelift-stage2"
+"$out/cranelift" --edition=2024 --no-cache --keep-obj -j "$jobs" -O "$src" -o "$out/cranelift-stage2"
 if ! cmp "$out/stage2.o" "$out/cranelift-stage2.o"; then
   echo "FAIL: the Cranelift-built compiler emitted a different object" >&2
   exit 1

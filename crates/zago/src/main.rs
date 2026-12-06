@@ -16,6 +16,8 @@ commands:
             of its own, all at once: `zago test [filter] [-- libtest args]`
   metadata  the package graph as JSON, as `cargo metadata --format-version 1` writes it
   clean     remove target/zust
+  store     the store of registry crates' outputs shared by projects (ZUST_STORE, below):
+            `zago store stats`, `zago store gc [--max <size>]` (512M, 4G; default ZUST_STORE_MAX)
 
 options:
   --manifest-path <Cargo.toml>   the package (default: the nearest Cargo.toml)
@@ -36,11 +38,34 @@ options:
   after `--` (test): <filter>, --exact, --skip <s>, --ignored, --include-ignored, --list, --test-threads <n>
     (--nocapture, --show-output are accepted: a failure's output is always shown)
   ZAGO_TEST_TIMEOUT=<secs> (300) stops a test, ZAGO_TEST_SLOW=<secs> (60) marks it slow
+  ZUST_STORE=1 (or a directory) shares the outputs of registry crates between projects, in
+    $XDG_CACHE_HOME/zust/store (~/.cache/zust/store); ZUST_STORE_MAX=<size> (2G) is its budget
   --locked / --offline / --frozen are accepted: zago always uses Cargo.lock as it is and never downloads";
 
 fn die(m: &str) -> ! {
     eprintln!("error: {m}");
     std::process::exit(1)
+}
+
+/// `zago store stats` / `zago store gc [--max <size>]`
+fn store_cmd(args: Vec<String>) {
+    let Some(st) = zust_core::store::Store::from_env() else { die("no store: set ZUST_STORE=1 (or a directory)") };
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["stats"] => {
+            let u = st.stats();
+            println!("{}: {} entries, {:.1} MiB of {:.1} MiB", st.dir.display(), u.entries, mib(u.bytes), mib(st.max));
+        }
+        ["gc"] | ["gc", "--max", _] => {
+            let max = match args.get(2) {
+                Some(m) => zust_core::store::parse_size(m).unwrap_or_else(|| die(&format!("`{m}` is not a size (512M, 4G)"))),
+                None => st.max,
+            };
+            let u = st.gc(max);
+            println!("removed {} entries ({:.1} MiB): {} entries, {:.1} MiB left", u.removed, mib(u.freed), u.entries, mib(u.bytes));
+        }
+        _ => die(&format!("usage: zago store stats | zago store gc [--max <size>]\n\n{USAGE}")),
+    }
 }
 
 fn main() {
@@ -56,6 +81,10 @@ fn main() {
             std::process::exit(2)
         }
     };
+    if cmd == "store" {
+        store_cmd(args.collect());
+        return;
+    }
     let mut manifest: Option<PathBuf> = None;
     let mut o = BuildOpts::default();
     let mut filter: Option<String> = None;

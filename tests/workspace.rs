@@ -302,6 +302,8 @@ fn exe_moved_between_crates_relinks() {
         cfgs: vec![],
         env: vec![],
         proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
         test: false,
     };
     let mut s = zustc::session::Session::new(zustc::session::Options::default());
@@ -447,6 +449,8 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
         cfgs: vec![],
         env: vec![],
         proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
         test: false,
     };
     let out = dir.join("t");
@@ -1168,6 +1172,8 @@ fn main() {
         cfgs: vec![],
         env: vec![],
         proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
         test: false,
     };
     let out = dir.join("t");
@@ -1246,6 +1252,8 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
             cfgs: vec![],
             env: vec![],
             proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
             test: false,
         };
         let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
@@ -1284,6 +1292,8 @@ fn check_workspace_with_overlay_and_only() {
         cfgs: vec![],
         env: vec![],
         proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
         test: false,
     };
     let crates = [spec("dep", "dep/lib.rs", true, &[]), spec("app", "app/main.rs", false, &["dep"])];
@@ -1401,6 +1411,8 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
         cfgs: vec![],
         env: vec![],
         proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
         test: false,
     };
     let mut s = zustc::session::Session::new(zustc::session::Options::default());

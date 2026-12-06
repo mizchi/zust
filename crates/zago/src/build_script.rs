@@ -73,13 +73,23 @@ pub struct Runner<'a> {
     /// the target directory: not part of a package's files, also when it is inside the package
     skip: PathBuf,
     done: BTreeMap<Node, Option<Output>>,
+    /// the files of OUT_DIRs by content
+    contents: std::cell::RefCell<Contents>,
+    /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
+    ids: std::cell::RefCell<BTreeMap<PathBuf, String>>,
+    /// the store shared by projects (`ZUST_STORE`): rustc's host libraries of registry packages, by their names
+    pub store: Option<zust_core::store::Store>,
+    /// `--time`: says which host libraries came from the store
+    pub time: bool,
+    stored: std::cell::Cell<bool>,
 }
 
 impl<'a> Runner<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new() }
+        let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
+        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
@@ -316,6 +326,8 @@ impl<'a> Runner<'a> {
                 cfgs,
                 env,
                 proc_macro: None,
+                proc_macro_key: None,
+                shared: false,
                 test: false,
             });
         }
@@ -337,6 +349,8 @@ impl<'a> Runner<'a> {
             cfgs,
             env,
             proc_macro: None,
+            proc_macro_key: None,
+            shared: false,
             test: false,
         });
         let zd = dir.join("zust");
@@ -372,6 +386,34 @@ impl<'a> Runner<'a> {
         art.get(&pm).cloned().ok_or_else(|| format!("`{}` was not built", self.g.pkgs[pm.0].m.name))
     }
 
+    /// The host libraries of several proc-macro crates at once (their build scripts first): one graph, built in waves
+    pub fn prebuild_proc_macros(&mut self, pms: &[Node]) -> R<()> {
+        fn visit(s: &Runner, m: Node, out: &mut Vec<Node>) {
+            if out.contains(&m) {
+                return;
+            }
+            for (_, t) in s.edges(m, DepKind::Normal) {
+                visit(s, t, out);
+            }
+            out.push(m);
+        }
+        let mut closure = vec![];
+        for &pm in pms {
+            visit(self, pm, &mut closure);
+        }
+        let mut outs: BTreeMap<Node, Option<Output>> = BTreeMap::new();
+        for &m in &closure {
+            let o = self.run(m)?;
+            outs.insert(m, o);
+        }
+        self.host_libs_rustc(&closure, &outs).map(|_| ())
+    }
+
+    /// What a host library rustc built was built from (its size and time if it was not built here)
+    pub fn artifact_id(&self, a: &Path) -> String {
+        self.ids.borrow().get(a).cloned().unwrap_or_else(|| file_fp(a))
+    }
+
     fn compile_rustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let deps_dir = self.out.join("build").join("deps");
         let art = self.host_libs_rustc(closure, outs)?;
@@ -379,7 +421,7 @@ impl<'a> Runner<'a> {
         let rd = dir.join("rustc");
         mkdir(&rd)?;
         let exe = rd.join("build-script-build");
-        let mut c = Command::new(rustc());
+        let mut c = rustc_command(self.g.pkgs[n.0].member);
         c.args(["--crate-name", "build_script_build", "--edition", &pk.edition, "--crate-type", "bin", "--emit=link", "--cap-lints", "allow", "-C", "opt-level=0", "-o"]).arg(&exe);
         c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
         for f in &self.r.nodes[&n].features {
@@ -389,7 +431,7 @@ impl<'a> Runner<'a> {
         for (e, t) in self.externs(n, DepKind::Build) {
             if let Some(a) = art.get(&t) {
                 c.arg("--extern").arg(format!("{e}={}", a.display()));
-                deps_fp.push(file_fp(a));
+                deps_fp.push(self.artifact_id(a));
             }
         }
         let (_, mut env) = crate_env(pk, "build_script_build", None);
@@ -412,66 +454,196 @@ impl<'a> Runner<'a> {
         let deps_dir = self.out.join("build").join("deps");
         mkdir(&deps_dir)?;
         let mut art: BTreeMap<Node, PathBuf> = BTreeMap::new();
-        for &m in closure {
-            let p = &self.g.pkgs[m.0].m;
-            let lib = p.lib.as_ref().ok_or_else(|| format!("`{}` has no library", p.name))?;
-            let feats: Vec<String> = self.r.nodes[&m].features.iter().cloned().collect();
-            let o = outs.get(&m).cloned().flatten();
-            let externs: Vec<(String, PathBuf)> = self.externs(m, DepKind::Normal).into_iter().filter_map(|(e, t)| art.get(&t).map(|a| (e, a.clone()))).collect();
-            // (what it is built from: the compiler, the package, its features, its dependencies' artifacts (their
-            //  contents, not only their paths), what its build script gave, and the files that script wrote to OUT_DIR)
-            let deps_fp: Vec<String> = externs.iter().map(|(e, a)| format!("{e}={}", file_fp(a))).collect();
-            let (cfgs, env) = crate_env(p, &lib.name, o.as_ref());
-            let out_fp = env.iter().find(|(k, _)| k == "OUT_DIR").map(|(_, d)| scan(Path::new(d), None, true).fp()).unwrap_or_default();
-            // (debug assertions as cargo's profile has them: off in a release build, although the host code is built at
-            //  opt-level 0, where rustc turns them on)
-            let da = if self.release { "debug-assertions=off" } else { "debug-assertions=on" };
-            let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &format!("{externs:?}"), &deps_fp.join(","), &format!("{:?}", o.as_ref().map(|o| (&o.cfgs, &o.env))), &out_fp, da]);
-            let pm = lib.is_proc_macro();
-            let file = deps_dir.join(format!("lib{}-{h}.{}", lib.name, if pm { "so" } else { "rlib" }));
-            // (rustc's dep-info: the files it read outside the package, `include_str!("../../shared.txt")`, count too)
-            let dep_info = deps_dir.join(format!("{}-{h}.d", lib.name));
-            let local_fp = || format!("{}|{}", src_fp(&p.dir, &self.skip), outside_fp(&dep_info, &p.dir).0);
-            let fresh = file.is_file() && (self.g.pkgs[m.0].source.is_some() || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
-            if !fresh {
-                let mut c = Command::new(rustc());
-                c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
-                c.args(["-C", "opt-level=0", "-C", da, "-C", &format!("metadata={h}"), "-C", &format!("extra-filename=-{h}"), "--out-dir"]).arg(&deps_dir);
-                c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
-                for f in &feats {
-                    c.args(["--cfg", &format!("feature=\"{f}\"")]);
-                }
-                if pm {
-                    c.args(["--extern", "proc_macro"]);
-                }
-                for (e, a) in &externs {
-                    c.arg("--extern").arg(format!("{e}={}", a.display()));
-                }
-                for (k, v) in &cfgs {
-                    c.args(["--cfg", &match v {
-                        Some(v) => format!("{k}=\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
-                        None => k.clone(),
-                    }]);
-                }
-                c.envs(env.iter().map(|(k, v)| (k, v))).current_dir(&p.dir).arg(&lib.path);
-                // (the sources as they were when rustc started: a file saved while it ran leaves the artifact stale, so
-                //  its fingerprint is not written and the next build builds it again)
-                // (and the files outside the package that rustc read: none of them saved after it started)
-                let before = src_fp(&p.dir, &self.skip);
-                let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-                run_rustc(c, &format!("`{} v{}`", p.name, p.version))?;
-                let after = src_fp(&p.dir, &self.skip);
-                let (outside, newest) = outside_fp(&dep_info, &p.dir);
-                if before == after && newest <= started {
-                    let _ = std::fs::write(file.with_extension("fp"), format!("{before}|{outside}"));
-                } else {
-                    let _ = std::fs::remove_file(file.with_extension("fp"));
+        // (in waves: those whose dependencies are built, at once, up to the jobs; rustc's processes run side by side)
+        let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)).max(1);
+        let mut pending: Vec<Node> = closure.to_vec();
+        while !pending.is_empty() {
+            let in_closure = |t: &Node| closure.contains(t);
+            let (ready, rest): (Vec<Node>, Vec<Node>) = pending.iter().partition(|&&m| self.externs(m, DepKind::Normal).iter().all(|(_, t)| !in_closure(t) || art.contains_key(t)));
+            if ready.is_empty() {
+                return Err(format!("a cycle among the host libraries of `{}`", self.g.pkgs[pending[0].0].m.name));
+            }
+            pending = rest;
+            let mut plans: Vec<HostBuild> = vec![];
+            for &m in &ready {
+                plans.push(self.plan_host_lib(m, outs, &art, &deps_dir)?);
+            }
+            // (the builds, a batch of at most `jobs` at once)
+            let mut runs: Vec<(usize, Command)> = plans.iter_mut().enumerate().filter_map(|(i, b)| b.cmd.take().map(|c| (i, c))).collect();
+            while !runs.is_empty() {
+                let batch: Vec<(usize, Command)> = runs.drain(..jobs.min(runs.len())).collect();
+                let results: Vec<(usize, R<()>)> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = batch
+                        .into_iter()
+                        .map(|(i, c)| {
+                            let what = plans[i].what.clone();
+                            sc.spawn(move || (i, run_rustc(c, &what)))
+                        })
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap_or_else(|_| (usize::MAX, Err("rustc: a thread panicked".into())))).collect()
+                });
+                for (i, r) in results {
+                    r?;
+                    plans[i].built = true;
+                    // (a registry package's library, for the other projects: its name says all it was built from)
+                    if let (Some(st), true) = (&self.store, plans[i].shared) {
+                        if st.put_files(&host_key(&plans[i].h), &[("lib", &plans[i].file, true)]) {
+                            self.stored.set(true);
+                        }
+                    }
                 }
             }
-            art.insert(m, file);
+            for b in plans {
+                let m = b.m;
+                let p = &self.g.pkgs[m.0].m;
+                if b.built {
+                    let after = src_fp(&p.dir, &self.skip);
+                    let (outside, newest) = outside_fp(&b.dep_info, &p.dir);
+                    if b.before == after && newest <= b.started {
+                        let _ = std::fs::write(b.file.with_extension("fp"), format!("{}|{outside}", b.before));
+                    } else {
+                        let _ = std::fs::remove_file(b.file.with_extension("fp"));
+                    }
+                }
+                // (a registry package's sources do not change: its name says what it is. A path package is rebuilt in
+                //  place when they do, so its files count too, and those it read outside it but not under the target
+                //  directory)
+                let id = if self.g.pkgs[m.0].source.is_some() { b.h } else { format!("{}|{}|{}", b.h, src_fp(&p.dir, &self.skip), outside_fp_but(&b.dep_info, &p.dir, Some(&self.out)).0) };
+                self.ids.borrow_mut().insert(b.file.clone(), id);
+                art.insert(m, b.file);
+            }
+        }
+        self.contents.borrow_mut().save();
+        if let (Some(st), true) = (&self.store, self.stored.take()) {
+            st.gc(st.max);
         }
         Ok(art)
     }
+
+    /// How host library m is built: its name and file, and the rustc command if it is not fresh
+    fn plan_host_lib(&self, m: Node, outs: &BTreeMap<Node, Option<Output>>, art: &BTreeMap<Node, PathBuf>, deps_dir: &Path) -> R<HostBuild> {
+        let p = &self.g.pkgs[m.0].m;
+        let lib = p.lib.as_ref().ok_or_else(|| format!("`{}` has no library", p.name))?;
+        let feats: Vec<String> = self.r.nodes[&m].features.iter().cloned().collect();
+        let o = outs.get(&m).cloned().flatten();
+        let externs: Vec<(String, PathBuf)> = self.externs(m, DepKind::Normal).into_iter().filter_map(|(e, t)| art.get(&t).map(|a| (e, a.clone()))).collect();
+        // (what it is built from: the compiler, the package, its features, what its dependencies were built from,
+        //  what its build script gave, and the files that script wrote to OUT_DIR, by content. Nothing of the target
+        //  directory: a new target directory, or another project, gives a registry package the same name and rustc
+        //  the same command, which a cache in front of rustc (kache, sccache) can serve)
+        let deps_fp: Vec<String> = externs.iter().map(|(e, a)| format!("{e}={}", self.artifact_id(a))).collect();
+        let (cfgs, env) = crate_env(p, &lib.name, o.as_ref());
+        let out_dir = env.iter().find(|(k, _)| k == "OUT_DIR").map(|(_, d)| d.clone());
+        let out_fp = out_dir.as_deref().map(|d| self.contents.borrow_mut().dir_fp(Path::new(d))).unwrap_or_default();
+        let script_out = format!("{:?}", o.as_ref().map(|o| (&o.cfgs, &o.env)));
+        let script_out = match &out_dir {
+            Some(d) if !d.is_empty() => script_out.replace(d.as_str(), "$OUT_DIR"),
+            _ => script_out,
+        };
+        // (debug assertions as cargo's profile has them: off in a release build, although the host code is built at
+        //  opt-level 0, where rustc turns them on)
+        let da = if self.release { "debug-assertions=off" } else { "debug-assertions=on" };
+        let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &deps_fp.join(","), &script_out, &out_fp, da]);
+        let pm = lib.is_proc_macro();
+        let file = deps_dir.join(format!("lib{}-{h}.{}", lib.name, if pm { "so" } else { "rlib" }));
+        // (rustc's dep-info: the files it read outside the package, `include_str!("../../shared.txt")`, count too)
+        let dep_info = deps_dir.join(format!("{}-{h}.d", lib.name));
+        let local_fp = || format!("{}|{}", src_fp(&p.dir, &self.skip), outside_fp(&dep_info, &p.dir).0);
+        let registry = self.g.pkgs[m.0].source.is_some();
+        let mut fresh = file.is_file() && (registry || local_fp() == std::fs::read_to_string(file.with_extension("fp")).unwrap_or_default());
+        // (a registry package's library another project built: the same name is the same file, as the path of the
+        //  target directory is remapped. The remapping is of source names, not of values: a library that may keep a
+        //  path under the target directory as a string (`env!("OUT_DIR")` outside an `include!`, a `rustc-env` of
+        //  its build script naming it) is not shared, as the name leaves that path out)
+        let shared = || {
+            let target = self.out.to_string_lossy();
+            registry && !o.as_ref().is_some_and(|o| o.env.iter().any(|(_, v)| v.contains(&*target))) && !out_dir.as_ref().is_some_and(|_| out_dir_as_value(&p.dir, p.build.as_deref()))
+        };
+        let shared = self.store.is_some() && !fresh && shared();
+        if shared {
+            if let Some(st) = &self.store {
+                fresh = st.restore_files(&host_key(&h), &[("lib", &file, true)]);
+                if fresh && self.time {
+                    eprintln!("  {:<12} from the store (rustc)", lib.name);
+                }
+            }
+        }
+        let mut b = HostBuild { m, h, file, dep_info, cmd: None, what: format!("`{} v{}`", p.name, p.version), before: String::new(), started: 0, built: false, shared };
+        if !fresh {
+            let mut c = rustc_command(self.g.pkgs[m.0].member);
+            c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
+            c.args(["-C", "opt-level=0", "-C", da, "-C", &format!("metadata={}", b.h), "-C", &format!("extra-filename=-{}", b.h), "--out-dir"]).arg(deps_dir);
+            c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
+            // (the target directory's path, under which are the OUT_DIR files it includes, as one name: the library
+            //  is then the same file in every project, and one from the store fits the dependents built here)
+            c.arg(format!("--remap-path-prefix={}=/zago-target", self.out.display()));
+            for f in &feats {
+                c.args(["--cfg", &format!("feature=\"{f}\"")]);
+            }
+            if pm {
+                c.args(["--extern", "proc_macro"]);
+            }
+            for (e, a) in &externs {
+                c.arg("--extern").arg(format!("{e}={}", a.display()));
+            }
+            for (k, v) in &cfgs {
+                c.args(["--cfg", &match v {
+                    Some(v) => format!("{k}=\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+                    None => k.clone(),
+                }]);
+            }
+            c.envs(env.iter().map(|(k, v)| (k, v))).current_dir(&p.dir).arg(&lib.path);
+            // (the sources as they were when rustc started: a file saved while it ran leaves the artifact stale, so
+            //  its fingerprint is not written and the next build builds it again)
+            // (and the files outside the package that rustc read: none of them saved after it started)
+            b.before = src_fp(&p.dir, &self.skip);
+            b.started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            b.cmd = Some(c);
+        }
+        Ok(b)
+    }
+}
+
+/// The key of a host library of rustc in the store, from the hash it is named by
+fn host_key(h: &str) -> String {
+    zust_core::store::key_of(&["zago-host-1", h])
+}
+
+/// A host library to build (host_libs_rustc)
+struct HostBuild {
+    m: Node,
+    /// the hash it is named by
+    h: String,
+    file: PathBuf,
+    dep_info: PathBuf,
+    /// rustc's command, if it is not fresh
+    cmd: Option<Command>,
+    what: String,
+    /// (when it was built) the package's files before, and when rustc started
+    before: String,
+    started: u128,
+    built: bool,
+    /// it is put in the store when built (a registry package that keeps no path of the target directory)
+    shared: bool,
+}
+
+/// Whether a package's sources may keep the path of `OUT_DIR` as a value: they name `OUT_DIR` other than in an
+/// `include!`, `include_str!` or `include_bytes!` of the same statement (a comment that names it counts too). Not
+/// the build script, which is compiled on its own (nor, when it is in a directory of its own, `build/main.rs`, that
+/// directory)
+fn out_dir_as_value(dir: &Path, script: Option<&Path>) -> bool {
+    let mut files = vec![];
+    list_files(dir, &mut files, 0);
+    let script_dir = script.and_then(Path::parent).filter(|d| *d != dir);
+    let of_script = |f: &Path| Some(f) == script || script_dir.is_some_and(|d| f.starts_with(d));
+    files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs") && !of_script(f)).any(|f| {
+        let Ok(t) = std::fs::read_to_string(f) else { return true };
+        t.match_indices("OUT_DIR").any(|(i, _)| {
+            let before = &t[..i];
+            let inc = ["include!", "include_str!", "include_bytes!"].iter().filter_map(|m| before.rfind(m)).max();
+            !inc.is_some_and(|j| !before[j..].contains([';', '}']))
+        })
+    })
 }
 
 /// `CARGO_PKG_*` of a package (what cargo gives rustc and build scripts)
@@ -692,6 +864,11 @@ fn unquote(v: &str) -> String {
 /// A file's size and modification time ("-" when it does not exist)
 /// The files rustc's dep-info (`--emit=dep-info`) lists outside the package's directory, with their sizes and times
 fn outside_fp(dep_info: &Path, pkg_dir: &Path) -> (String, u128) {
+    outside_fp_but(dep_info, pkg_dir, None)
+}
+
+/// outside_fp, without the files under `but` (OUT_DIRs: their contents count elsewhere)
+fn outside_fp_but(dep_info: &Path, pkg_dir: &Path, but: Option<&Path>) -> (String, u128) {
     let Ok(t) = std::fs::read_to_string(dep_info) else { return (String::new(), 0) };
     let dir = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
     let mut v: Vec<String> = vec![];
@@ -703,7 +880,7 @@ fn outside_fp(dep_info: &Path, pkg_dir: &Path) -> (String, u128) {
         let f = f.replace("\\ ", " ");
         let fp = Path::new(&f);
         let real = std::fs::canonicalize(fp).unwrap_or_else(|_| fp.to_path_buf());
-        if real.starts_with(&dir) || real.starts_with(pkg_dir) {
+        if real.starts_with(&dir) || real.starts_with(pkg_dir) || but.is_some_and(|b| fp.starts_with(b) || real.starts_with(b)) {
             continue;
         }
         v.push(format!("{f}={}", file_fp(fp)));
@@ -717,6 +894,105 @@ fn file_fp(p: &Path) -> String {
         Ok(m) => format!("{}:{}", m.len(), mtime(p).unwrap_or(0)),
         Err(_) => "-".into(),
     }
+}
+
+/// Files' contents by hash, remembered by path, size and modification time (`build/content-hashes`), so that a file
+/// is read again only when it changed
+struct Contents {
+    path: PathBuf,
+    loaded: bool,
+    dirty: bool,
+    /// path → (size, mtime, hash of the contents)
+    map: BTreeMap<PathBuf, (u64, u128, String)>,
+}
+
+impl Contents {
+    fn new(path: PathBuf) -> Self {
+        Contents { path, loaded: false, dirty: false, map: BTreeMap::new() }
+    }
+
+    /// A file's size and the hash of its contents ("-" if it cannot be read)
+    fn fp(&mut self, p: &Path) -> String {
+        if !self.loaded {
+            self.loaded = true;
+            for l in std::fs::read_to_string(&self.path).unwrap_or_default().lines() {
+                let mut it = l.splitn(4, '\t');
+                if let (Some(n), Some(t), Some(h), Some(f)) = (it.next(), it.next(), it.next(), it.next()) {
+                    if let (Ok(n), Ok(t)) = (n.parse(), t.parse()) {
+                        self.map.insert(PathBuf::from(f), (n, t, h.to_string()));
+                    }
+                }
+            }
+        }
+        let Ok(m) = std::fs::metadata(p) else { return "-".into() };
+        let (n, t) = (m.len(), mtime(p).unwrap_or(0));
+        if let Some((n0, t0, h)) = self.map.get(p) {
+            if (*n0, *t0) == (n, t) {
+                return format!("{n}:{h}");
+            }
+        }
+        let Ok(b) = std::fs::read(p) else { return "-".into() };
+        let h = hash_bytes(&b);
+        self.map.insert(p.to_path_buf(), (n, t, h.clone()));
+        self.dirty = true;
+        format!("{n}:{h}")
+    }
+
+    /// The files under a directory: each one's path relative to it and its contents
+    fn dir_fp(&mut self, dir: &Path) -> String {
+        let mut files = vec![];
+        list_files(dir, &mut files, 0);
+        files.sort();
+        let parts: Vec<String> = files.iter().map(|f| format!("{} {}", f.strip_prefix(dir).unwrap_or(f).display(), self.fp(f))).collect();
+        hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// Write the table if it gained entries (those of files that are gone are dropped)
+    fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.map.retain(|f, _| f.is_file());
+        let mut t = String::new();
+        for (f, (n, m, h)) in &self.map {
+            if let Some(f) = f.to_str().filter(|f| !f.contains('\n')) {
+                t.push_str(&format!("{n}\t{m}\t{h}\t{f}\n"));
+            }
+        }
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, t).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+/// Every file under a directory (symbolic links to directories are not followed)
+fn list_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if depth < 64 {
+                list_files(&e.path(), out, depth + 1);
+            }
+        } else {
+            out.push(e.path());
+        }
+    }
+}
+
+/// FNV-1a over bytes, 8 at a time, as 16 hex digits
+fn hash_bytes(b: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325 ^ b.len() as u64;
+    let mut ch = b.chunks_exact(8);
+    for c in &mut ch {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3).rotate_left(23);
+    }
+    for &x in ch.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 fn mtime(p: &Path) -> Option<u128> {
@@ -800,6 +1076,21 @@ pub fn hash(parts: &[&str]) -> String {
     format!("{h:016x}")
 }
 
+/// rustc as cargo runs it: through `RUSTC_WRAPPER` (sccache, kache: `wrapper rustc args`), and for a member of the
+/// workspace also through `RUSTC_WORKSPACE_WRAPPER`, inside `RUSTC_WRAPPER` when both are set
+fn rustc_command(member: bool) -> Command {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let mut chain: Vec<std::ffi::OsString> = vec![];
+    chain.extend(var("RUSTC_WRAPPER"));
+    if member {
+        chain.extend(var("RUSTC_WORKSPACE_WRAPPER"));
+    }
+    chain.push(rustc().into());
+    let mut c = Command::new(&chain[0]);
+    c.args(&chain[1..]);
+    c
+}
+
 fn rustc() -> String {
     std::env::var("RUSTC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "rustc".into())
 }
@@ -836,6 +1127,26 @@ fn tail(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_dir_kept_as_a_value() {
+        let d = std::env::temp_dir().join(format!("zago-outdir-{}", std::process::id()));
+        let case = |src: &str| {
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("src/lib.rs"), src).unwrap();
+            // (the build script names it, as it reads it)
+            std::fs::write(d.join("build.rs"), "fn main() { let _ = std::env::var(\"OUT_DIR\"); }\n").unwrap();
+            out_dir_as_value(&d, Some(&d.join("build.rs")))
+        };
+        assert!(!case("pub fn f() {}\n"));
+        assert!(!case("include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));\n"));
+        assert!(!case("include!(concat!(\n    env!(\"OUT_DIR\"),\n    \"/a.rs\"\n));\nstatic S: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/b\"));\n"));
+        assert!(case("pub const DIR: &str = env!(\"OUT_DIR\");\n"));
+        assert!(case("include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));\npub fn dir() -> &'static str { env!(\"OUT_DIR\") }\n"));
+        assert!(case("fn f() { let _ = include_str!(\"x\"); }\nfn g() -> Option<&'static str> { option_env!(\"OUT_DIR\") }\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn cfg_values_and_watched_variables() {

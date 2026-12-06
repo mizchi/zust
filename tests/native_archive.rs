@@ -88,7 +88,7 @@ fn rebuilding_to_the_same_path_can_change_the_output_kind() {
     let body = "#[no_mangle] pub extern \"C\" fn main() -> i32 { 0 }\n";
     let build = |attrs: &str| {
         std::fs::write(&src, format!("{attrs}{body}")).unwrap();
-        let result = Command::new(ZUSTC).arg("--no-cache").arg(&src).arg("-o").arg(&out).output().unwrap();
+        let result = Command::new(ZUSTC).args(["--no-cache", "--keep-obj"]).arg(&src).arg("-o").arg(&out).output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     };
     build("");
