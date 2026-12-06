@@ -40,4 +40,16 @@ fn main() {
     let r = punct_helper(Cursor { s: src }, "+=", &mut spans);
     let r2 = punct_helper(Cursor { s: src }, "+-", &mut spans);
     println!("{:?} {:?} {:?}", r, r2, spans);
+
+    let total = std::sync::Mutex::new(5u32);
+    let update = || {
+        if !total.is_poisoned() {
+            let mut total = total.lock().unwrap();
+            *total += 1;
+            *total
+        } else {
+            0
+        }
+    };
+    println!("{} {}", update(), total.lock().unwrap());
 }

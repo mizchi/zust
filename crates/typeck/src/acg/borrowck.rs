@@ -4808,18 +4808,42 @@ impl Cx<'_> {
             }
             Expr::Block(_, _, b) => {
                 for st in &b.stmts {
-                    if let crate::parse::Stmt::Let(pat, _, Some(x), ..) = st {
-                        if crate::ast_closure::binds_ref_mut(pat) {
-                            if let Some((p, t)) = self.bk_rooted_at(x, n) {
-                                self.bk_ref_mut_parts(pat, &p, t, out);
+                    match st {
+                        crate::parse::Stmt::Let(pat, _, init, els, ..) => {
+                            if let Some(x) = init {
+                                if crate::ast_closure::binds_ref_mut(pat)
+                                    && let Some((p, t)) = self.bk_rooted_at(x, n)
+                                {
+                                    self.bk_ref_mut_parts(pat, &p, t, out);
+                                }
+                                self.bk_cap_muts(x, n, out, calls);
+                            }
+                            if let Some(els) = els {
+                                self.bk_cap_muts(&Expr::Block(None, false, els.clone()), n, out, calls);
+                            }
+                            if crate::ast_closure::pat_binds_name_pub(pat, n) {
+                                break;
                             }
                         }
+                        crate::parse::Stmt::Expr(x, _) => self.bk_cap_muts(x, n, out, calls),
+                        _ => {}
                     }
                 }
+                return;
             }
             _ => {}
         }
-        crate::ast_closure::each_child_pub(e, &mut |c| self.bk_cap_muts(c, n, out, calls));
+        crate::ast_closure::each_capture_child(e, n, &mut |child, pat| {
+            if matches!(e, Expr::Match(..)) && pat.is_some() {
+                return;
+            }
+            if let Some(pat) = pat.filter(|pat| crate::ast_closure::binds_ref_mut(pat))
+                && let Some((place, ty)) = self.bk_rooted_at(child, n)
+            {
+                self.bk_ref_mut_parts(pat, &place, ty, out);
+            }
+            self.bk_cap_muts(child, n, out, calls);
+        });
     }
 
     /// The parts of the place p (of type t) that the pattern binds by `ref mut` (`p.0` of `let (ref mut x, _) = p;`):
@@ -4891,6 +4915,9 @@ impl Cx<'_> {
                     out.push((seen, None, CapMode::Use, super::SP));
                     for a in arms {
                         self.bk_pat_cap(&a.pat, &p, t, err_pos(x), out);
+                        if crate::ast_closure::pat_binds_name_pub(&a.pat, n) {
+                            continue;
+                        }
                         if let Some(g) = &a.guard {
                             self.bk_cap_paths(g, n, out);
                         }
@@ -4909,16 +4936,21 @@ impl Cx<'_> {
             Expr::Block(_, _, b) => {
                 for st in &b.stmts {
                     match st {
-                        crate::parse::Stmt::Let(pat, _, Some(init), els, ..) => {
-                            match self.bk_rooted_at(init, n) {
-                                Some((p, t)) if !matches!(pat, Pat::Ident(..)) => {
-                                    out.push((seen.clone(), None, CapMode::Use, super::SP));
-                                    self.bk_pat_cap(pat, &p, t, err_pos(init), out)
+                        crate::parse::Stmt::Let(pat, _, init, els, ..) => {
+                            if let Some(init) = init {
+                                match self.bk_rooted_at(init, n) {
+                                    Some((p, t)) if !matches!(pat, Pat::Ident(..)) => {
+                                        out.push((seen.clone(), None, CapMode::Use, super::SP));
+                                        self.bk_pat_cap(pat, &p, t, err_pos(init), out)
+                                    }
+                                    _ => self.bk_cap_paths(init, n, out),
                                 }
-                                _ => self.bk_cap_paths(init, n, out),
                             }
                             if let Some(eb) = els {
                                 self.bk_cap_paths(&Expr::Block(None, false, eb.clone()), n, out);
+                            }
+                            if crate::ast_closure::pat_binds_name_pub(pat, n) {
+                                break;
                             }
                         }
                         crate::parse::Stmt::Expr(x, _) => self.bk_cap_paths(x, n, out),
@@ -4988,7 +5020,11 @@ impl Cx<'_> {
             }
             return;
         }
-        crate::ast_closure::each_child_pub(e, &mut |c| self.bk_cap_paths(c, n, out));
+        crate::ast_closure::each_capture_child(e, n, &mut |child, pat| {
+            if !matches!(e, Expr::Match(..)) || pat.is_none() {
+                self.bk_cap_paths(child, n, out);
+            }
+        });
     }
 
     /// A hidden local holds the loans of an argument until the call is made (only mutable ones matter: a shared

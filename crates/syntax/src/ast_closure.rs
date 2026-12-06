@@ -883,16 +883,16 @@ pub fn let_moves_capture(c: &Expr, caps: &[String]) -> bool {
 }
 
 /// The names of caps that p does not bind
-fn unbound(caps: &[String], p: &Pat) -> Vec<String> {
+fn unbound<S: AsRef<str> + Clone>(caps: &[S], p: &Pat) -> Vec<S> {
     let mut v = vec![];
     pat_idents(p, &mut v);
-    caps.iter().filter(|c| !v.contains(c)).cloned().collect()
+    caps.iter().filter(|c| !v.iter().any(|name| name == c.as_ref())).cloned().collect()
 }
 
 /// f on each child of e (until it returns true), with the captures a name in scope there still means: not one a
 /// `let` before it in a block, or a pattern of the arm, loop, `if let` or closure it is in, binds again
 /// (`let val = String::new(); drop(val);` moves the new val). A `let`'s initializer comes with its pattern
-fn scoped_children(e: &Expr, caps: &[String], f: &mut dyn FnMut(&Expr, &[String], Option<&Pat>) -> bool) -> bool {
+fn scoped_children<S: AsRef<str> + Clone>(e: &Expr, caps: &[S], f: &mut dyn FnMut(&Expr, &[S], Option<&Pat>) -> bool) -> bool {
     match e {
         Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => {
             let mut cur = caps.to_vec();
@@ -959,6 +959,16 @@ fn scoped_children(e: &Expr, caps: &[String], f: &mut dyn FnMut(&Expr, &[String]
             found
         }
     }
+}
+
+/// Visits children where `name` still refers to the captured binding.
+pub fn each_capture_child(e: &Expr, name: &str, visit: &mut dyn FnMut(&Expr, Option<&Pat>)) {
+    scoped_children(e, &[name], &mut |child, caps, pat| {
+        if !caps.is_empty() {
+            visit(child, pat);
+        }
+        false
+    });
 }
 
 /// The captures the tail of a closure's body still means: not one a `let` of the body binds again
