@@ -3831,8 +3831,8 @@ impl Cx<'_> {
     }
 
     /// A blanket impl's const n (`impl<T> Tr for T { const N: u32 = 22; }`) of trait tr (of any, None) that t
-    /// implements: Some(Ok) when its value names neither the impl's parameter nor Self (one that does would need an
-    /// instance of the const: Some(Err)), None when no blanket impl's is t's. Of more than one (two traits' of one name,
+    /// implements: Some(Ok) when its value is independent of the impl's parameter or can be evaluated in an instance,
+    /// None when no blanket impl's is t's. Of more than one (two traits' of one name,
     /// `impl<T> A for T` and `impl<T> B for T`, or one trait's with other arguments, `impl<T> Pick<u8> for T` and `..
     /// Pick<u16> ..`), the one whose trait arguments the path writes (args), else none: Some(Err) for a path that
     /// names the trait, None for one that does not
@@ -3882,6 +3882,9 @@ impl Cx<'_> {
         let ci = *found.first()?;
         if !fits(&ci) {
             return Some(Err(()));
+        }
+        if self.prog.const_generics.contains_key(&ci) {
+            return Some(Ok(ci));
         }
         // (the value's identifiers, not what its literals hold: `"Self"` names nothing)
         let g = &self.prog.blanket_consts[&ci].1;
@@ -3982,8 +3985,7 @@ impl Cx<'_> {
                         return None;
                     }
                 }
-                // (a blanket impl's own, `impl<T> Tr for T { const N: u32 = 22; }`, when t implements Tr: not when its
-                // value names the impl's parameter or Self, which would need the const's instance)
+                // Use the blanket impl's constant when it implements the trait for this type.
                 if let Some(b) = self.blanket_const(t, None, None, &n) {
                     return b.ok();
                 }
