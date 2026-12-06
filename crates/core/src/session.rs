@@ -344,6 +344,50 @@ fn use_tokens(t: &str) -> Vec<&str> {
     out
 }
 
+/// The leaves of a use tree written as text (`a::{b, c::d as e}`): each one's path under `prefix` and its local name.
+/// A glob or an unreadable part gives nothing
+fn std_use_leaves(tree: &str, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>, depth: u32) {
+    let tree = tree.trim();
+    if depth > 8 || tree.is_empty() {
+        return;
+    }
+    if let Some(inner) = tree.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        // (split at the top level's commas)
+        let (mut level, mut start) = (0i32, 0usize);
+        for (i, c) in inner.char_indices() {
+            match c {
+                '{' => level += 1,
+                '}' => level -= 1,
+                ',' if level == 0 => {
+                    std_use_leaves(&inner[start..i], prefix, out, depth + 1);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        std_use_leaves(&inner[start..], prefix, out, depth + 1);
+        return;
+    }
+    match tree.split_once("::") {
+        Some((seg, rest)) => {
+            prefix.push(seg.trim().to_string());
+            std_use_leaves(rest, prefix, out, depth + 1);
+            prefix.pop();
+        }
+        None => {
+            let (orig, local) = match tree.split_once(" as ") {
+                Some((o, l)) => (o.trim(), l.trim()),
+                None => (tree, tree),
+            };
+            if orig != "*" {
+                let mut path = prefix.clone();
+                path.push(orig.to_string());
+                out.push((path, local.to_string()));
+            }
+        }
+    }
+}
+
 /// One use tree at toks[*k] under the path `prefix`: a leaf under a path ending in `module`, `fmt::Display` /
 /// `fmt::Debug` (also aliased, `Debug as D` or `as _`: the trait is in scope under any name; an alias that is spelled
 /// `Debug`, `io::Error as Debug`, is no trait of fmt) sets its bit, and a glob whose path ends in `module` (`fmt::*`,
@@ -2935,21 +2979,20 @@ impl Session {
             if !matches!(root.trim(), "std" | "core") {
                 continue;
             }
-            let Some((module, list)) = rest.split_once("::") else { continue };
-            let module = module.trim();
-            if !matches!(module, "fs" | "env" | "future" | "iter") {
+            // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
+            if !["fs", "env", "future", "iter"].iter().any(|m| rest.contains(m)) {
                 continue;
             }
-            let list = list.trim_end().trim_end_matches(';').trim();
-            let list = list.strip_prefix('{').and_then(|l| l.strip_suffix('}')).unwrap_or(list);
-            for entry in list.split(',').map(str::trim) {
-                let (orig, local) = match entry.split_once(" as ") {
-                    Some((o, l)) => (o.trim(), l.trim()),
-                    None => (entry, entry),
-                };
+            let mut leaves = Vec::new();
+            std_use_leaves(rest.trim_end().trim_end_matches(';'), &mut Vec::new(), &mut leaves, 0);
+            for (path, local) in leaves {
+                let [module, orig] = path.as_slice() else { continue };
+                if !matches!(module.as_str(), "fs" | "env" | "future" | "iter") {
+                    continue;
+                }
                 let lower = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-                if lower(orig) && lower(local) && orig != "self" && local != "_" {
-                    prog.std_fn_imports.push((local.to_string(), module.to_string(), orig.to_string()));
+                if lower(orig) && lower(&local) && orig != "self" && local != "_" {
+                    prog.std_fn_imports.push((local, module.clone(), orig.clone()));
                 }
             }
         }

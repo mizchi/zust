@@ -604,6 +604,10 @@ const SHADOWABLE: &[&str] = &[
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
+    "Wake",
+    // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
+    "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
+    "DLL_EXTENSION", "EXE_SUFFIX", "EXE_EXTENSION",
 ];
 
 /// Whether the prelude's item of the name is renamed when the program defines one (SHADOWABLE, hashed: asked for each
@@ -1058,8 +1062,9 @@ fn lex_to(b: &[u8], k: &mut usize, st: &mut LexAt, i: usize) -> LexAt {
 
 /// The prelude's type names (SHADOWABLE) the program defines for itself: one pass over the bytes, the name after
 /// `struct ` / `enum ` / `trait ` / `type ` / `union ` (it replaces a search for each name: those were most of the cost
-/// of a no-op build of a large program). `items`: user_src split into items; an impl's or a trait's associated type,
-/// `type Duration = Duration;` (parking_lot's `RawMutexTimed` impls), defines no type of the program
+/// of a no-op build of a large program), and the constants of its `const` / `static` items. `items`: user_src split
+/// into items; an impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's `RawMutexTimed`
+/// impls), defines no type of the program
 pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let mut defined: Vec<&str> = vec![];
     // (whether byte i is in an impl's or a trait's member: the items are in order)
@@ -1076,6 +1081,7 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
         let c = b[i];
         if matches!(c, b's' | b'e' | b't' | b'u') && (i == 0 || !is_id(b[i - 1])) {
             let rest = &b[i..];
+            // (alias: a member's is not the program's; true for an associated type)
             let (prefix_len, alias) = match c {
                 b's' if rest.starts_with(b"struct ") => (7, false),
                 b'e' if rest.starts_with(b"enum ") => (5, false),
@@ -1105,7 +1111,77 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
         }
         i += 1;
     }
+    // (the program's constants, `const UNIX_EPOCH` / `static OS` (`static mut`): read off its items' heads, not the
+    // bytes, where `*const c_void` and `<const N: usize>` would be found too)
+    for it in items {
+        if it.kind != ItemKind::Normal {
+            continue;
+        }
+        // (most items are fns: only one whose first word is `const` / `static`, or `pub` and then one of those or a
+        // restricted visibility's, is read, and one that starts with an attribute when its words come to `const` /
+        // `static` before another item's keyword. A comment has no words)
+        let word = |k: usize| it.idents.get(k).map_or("", |&(a, z)| &user_src[a as usize..z as usize]);
+        let constant = match word(0) {
+            "const" | "static" => true,
+            "pub" => matches!(word(1), "const" | "static" | "crate" | "super" | "self" | "in"),
+            _ => b.get(it.start) == Some(&b'#') && it.idents.iter().take(16).find_map(|&(a, z)| match &user_src[a as usize..z as usize] {
+                "const" | "static" => Some(true),
+                "fn" | "struct" | "enum" | "impl" | "trait" | "type" | "mod" | "use" | "union" | "macro_rules" | "extern" => Some(false),
+                _ => None,
+            }) == Some(true),
+        };
+        if !constant {
+            continue;
+        }
+        if let Some(w) = item_constant(&user_src[it.start..it.end]) {
+            if is_shadowable(w) && !defined.contains(&w) {
+                defined.push(w);
+            }
+        }
+    }
     defined
+}
+
+/// The name a `const` / `static` item defines, from its text: past attributes, comments and a visibility.
+/// None for any other item (`const fn` too)
+fn item_constant(t: &str) -> Option<&str> {
+    let mut t = t;
+    loop {
+        t = t.trim_start();
+        if let Some(r) = t.strip_prefix("//") {
+            t = r.find('\n').map_or("", |n| &r[n..]);
+        } else if let Some(r) = t.strip_prefix("/*") {
+            t = r.find("*/").map_or("", |n| &r[n + 2..]);
+        } else if t.starts_with("#[") {
+            let mut depth = 0;
+            let end = t.char_indices().find_map(|(k, c)| {
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(k + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            })?;
+            t = &t[end..];
+        } else if let Some(r) = t.strip_prefix("pub").filter(|r| r.starts_with([' ', '\t', '\n', '('])) {
+            t = r.trim_start();
+            if let Some(r) = t.strip_prefix('(') {
+                t = &r[r.find(')')? + 1..];
+            }
+        } else {
+            break;
+        }
+    }
+    let r = t.strip_prefix("const ").or_else(|| t.strip_prefix("static "))?.trim_start();
+    let r = r.strip_prefix("mut ").map_or(r, str::trim_start);
+    let n = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len());
+    let w = &r[..n];
+    (!w.is_empty() && !matches!(w, "fn" | "unsafe" | "extern" | "async" | "_")).then_some(w)
 }
 
 /// `defined`: shadowed_defs of the program's source
@@ -3443,7 +3519,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     loop {
         let mut changed = false;
         // TryLockError implements From<PoisonError<T>> and can enter need through a try_lock, try_read, or try_write signature.
-        if !include_from && (need.contains("TryLockError") || need.contains("Poll")) {
+        // (Waker's `impl<W: Wake> From<Arc<W>>`, whose `from` any other `from` wanted brings)
+        if !include_from && (need.contains("TryLockError") || need.contains("Poll") || need.contains("Waker") && need.contains("from")) {
             include_from = true;
             op_impls.push("From");
             changed = true;
@@ -3877,6 +3954,22 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         cache.items = Some(picked);
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn shadowed_defs_take_item_constants_not_pointer_types() {
+    let defs = |src: &str| {
+        let items = crate::lexer::split(src).unwrap();
+        shadowed_defs(src, &items).into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(defs("// own\nconst UNIX_EPOCH: u8 = 3;\npub static OS: &str = \"x\";\nfn main() {}\n"), ["UNIX_EPOCH", "OS"]);
+    assert_eq!(defs("static mut ARCH: u8 = 0;\n"), ["ARCH"]);
+    assert!(defs("use std::ffi::c_void;\nfn f(p: *const c_void, q: &'static Location<'static>) {}\n").is_empty());
+    assert!(defs("struct A<const OS: usize, const ARCH: u8>;\n").is_empty());
+    assert!(defs("struct S;\nimpl S { const OS: u8 = 1; }\n").is_empty());
+    assert_eq!(defs("#[allow(dead_code)]\n/// the arch\npub(crate) const ARCH: u8 = 1;\n"), ["ARCH"]);
+    assert!(defs("const fn OS() -> u8 { 1 }\nfn f() { let p: *const u8 = std::ptr::null(); }\n").is_empty());
 }
 
 #[cfg(test)]

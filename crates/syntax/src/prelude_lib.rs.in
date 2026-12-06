@@ -13441,6 +13441,17 @@ pub struct AtomicUsize {
 }
 
 pub const ATOMIC_USIZE_INIT: AtomicUsize = AtomicUsize::new(0);
+// `std::env::consts` (Linux x86_64 / aarch64: the targets zustc builds for) and `std::path::MAIN_SEPARATOR`
+pub const ARCH: &str = if __EXR_AARCH64 { "aarch64" } else { "x86_64" };
+pub const OS: &str = "linux";
+pub const FAMILY: &str = "unix";
+pub const DLL_PREFIX: &str = "lib";
+pub const DLL_SUFFIX: &str = ".so";
+pub const DLL_EXTENSION: &str = "so";
+pub const EXE_SUFFIX: &str = "";
+pub const EXE_EXTENSION: &str = "";
+pub const MAIN_SEPARATOR: char = '/';
+pub const MAIN_SEPARATOR_STR: &str = "/";
 
 impl AtomicUsize {
     pub const fn new(v: usize) -> AtomicUsize {
@@ -16347,6 +16358,68 @@ impl Drop for Waker {
         if !self.vtable.is_null() {
             unsafe { ((*self.vtable).drop)(self.data) }
         }
+    }
+}
+
+// `std::task::Wake`: an `Arc<W>` made a Waker. The data pointer is the Arc's; the table, one per W, is made the first
+// time and kept in a list a static holds (a generic fn has no static of its own), found again by its wake function
+pub trait Wake {
+    fn wake(self: Arc<Self>);
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.clone().wake();
+    }
+}
+
+struct __ExrWakeTable {
+    key: usize,
+    vt: RawWakerVTable,
+    next: usize,
+}
+
+static __EXR_WAKE_TABLES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn __exr_wake_clone<W: Wake + Send + Sync + 'static>(p: *const ()) -> RawWaker {
+    unsafe { Arc::<W>::increment_strong_count(p as *const W) };
+    RawWaker { data: p, vtable: __exr_wake_table::<W>() }
+}
+unsafe fn __exr_wake_wake<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    let a: Arc<W> = unsafe { Arc::from_raw(p as *const W) };
+    <W as Wake>::wake(a);
+}
+unsafe fn __exr_wake_by_ref<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    let a: Arc<W> = unsafe { Arc::from_raw(p as *const W) };
+    <W as Wake>::wake_by_ref(&a);
+    core::mem::forget(a);
+}
+unsafe fn __exr_wake_drop<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    drop(unsafe { Arc::<W>::from_raw(p as *const W) });
+}
+
+fn __exr_wake_table<W: Wake + Send + Sync + 'static>() -> *const RawWakerVTable {
+    let wake: unsafe fn(*const ()) = __exr_wake_wake::<W>;
+    let key = wake as usize;
+    let mut at = __EXR_WAKE_TABLES.load(__AtOrd_::SeqCst);
+    while at != 0 {
+        let t = at as *const __ExrWakeTable;
+        if unsafe { (*t).key } == key {
+            return unsafe { &(*t).vt as *const RawWakerVTable };
+        }
+        at = unsafe { (*t).next };
+    }
+    let vt = RawWakerVTable { clone: __exr_wake_clone::<W>, wake: wake, wake_by_ref: __exr_wake_by_ref::<W>, drop: __exr_wake_drop::<W> };
+    let t = Box::into_raw(Box::new(__ExrWakeTable { key: key, vt: vt, next: 0 }));
+    loop {
+        let head = __EXR_WAKE_TABLES.load(__AtOrd_::SeqCst);
+        unsafe { (*t).next = head };
+        if __EXR_WAKE_TABLES.compare_exchange(head, t as usize, __AtOrd_::SeqCst, __AtOrd_::SeqCst).is_ok() {
+            return unsafe { &(*t).vt as *const RawWakerVTable };
+        }
+    }
+}
+
+impl<W: Wake + Send + Sync + 'static> From<Arc<W>> for Waker {
+    fn from(w: Arc<W>) -> Waker {
+        Waker { data: Arc::into_raw(w) as *const (), vtable: __exr_wake_table::<W>() }
     }
 }
 

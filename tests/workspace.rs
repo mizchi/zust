@@ -208,6 +208,49 @@ pub fn run() -> (u8, u16, u16) {
     assert_eq!(actual, "(1, 2, 2)\n");
 }
 
+// (darling_core's `use self::Override::*;`: a library's enums are named by their module path, and another module's
+// enum has variants of the same names)
+#[test]
+fn glob_imported_variant_constructors_resolve_in_library_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "glob_variant_scope",
+        &[
+            ("ws.txt", "lib opts opts.rs edition=2021\nbin app app.rs opts edition=2021\n"),
+            ("opts.rs", r#"
+pub mod options {
+    pub enum DefaultExpression { Inherit, Explicit(u32), Trait }
+    pub fn f(d: &DefaultExpression) -> u32 {
+        match d { DefaultExpression::Explicit(v) => *v, DefaultExpression::Inherit => 1, DefaultExpression::Trait => 2 }
+    }
+}
+
+pub mod util {
+    pub mod over_ride {
+        use self::Override::*;
+        pub enum Override<T> { Inherit, Explicit(T) }
+        impl<T> Override<T> {
+            pub fn as_ref(&self) -> Override<&T> { match *self { Inherit => Inherit, Explicit(ref val) => Explicit(val) } }
+            pub fn get(self) -> Option<T> { match self { Explicit(v) => Some(v), Inherit => None } }
+        }
+        impl<T> From<Option<T>> for Override<T> {
+            fn from(v: Option<T>) -> Self { match v { None => Inherit, Some(val) => Explicit(val) } }
+        }
+    }
+    pub use self::over_ride::Override;
+}
+
+pub fn run() -> (Option<u8>, Option<u8>, u32) {
+    let o: util::Override<u8> = Some(3).into();
+    (util::Override::Explicit(4u8).as_ref().get().copied(), o.get(), options::f(&options::DefaultExpression::Explicit(7)))
+}
+"#),
+            ("app.rs", "fn main() { println!(\"{:?}\", opts::run()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "(Some(4), Some(3), 7)\n");
+}
+
 #[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
