@@ -629,6 +629,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),
             ("hash_map", "IntoIter") => Some("HmIntoIter"),
+            ("hash_map", "IntoKeys") => Some("HmIntoKeys"),
+            ("hash_map", "IntoValues") => Some("HmIntoValues"),
             ("hash_map", "Keys") => Some("HmKeys"),
             ("hash_map", "Values") => Some("HmValues"),
             ("hash_map", "ValuesMut") => Some("HmValuesMut"),
