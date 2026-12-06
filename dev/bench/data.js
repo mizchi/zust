@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796590822234,
+  "lastUpdate": 1796590827919,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -310287,6 +310287,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/acc72f852409981e15959a05ef3de0b4a28a3524"
         },
         "date": 1796590122092,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b8354ca85141aa37b93a1935945ff3c138e9ffe8",
+          "message": "Evaluate literal macros as arguments to const array builders (#1183)",
+          "timestamp": "2026-12-07T05:37:39+09:00",
+          "tree_id": "d30850306178daf3878a751a97b2ddb84140ac75",
+          "url": "https://github.com/mizchi/zust/commit/b8354ca85141aa37b93a1935945ff3c138e9ffe8"
+        },
+        "date": 1796590827102,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
