@@ -3310,6 +3310,7 @@ impl Program {
         p.reread_assoc_values(&reread, sums, mixed_editions, edition);
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let trait_self = TySyn::Named("Self".into());
         let ambiguous_projections = {
             let mut owners = FxMap::default();
             let mut ambiguous = FxSet::default();
@@ -3506,6 +3507,25 @@ impl Program {
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
                 }
+                // Preserve Self::Output of a positional Index supertrait.
+                if let crate::lexer::ItemKind::TraitMember(header) = it.kind
+                    && !p.user_traits.contains("Index")
+                    && ss.trait_of.as_ref().is_none_or(|tr| !p.assoc_bounds.contains_key(&(tr.clone(), "Output".into())))
+                    && !own.iter().any(|(name, _, _)| name == "Output")
+                {
+                    let mut indices = sums[header as usize].trait_generics.iter()
+                        .filter(|(name, _)| name == "#supers_args")
+                        .flat_map(|(_, bounds)| bounds.iter().skip(1))
+                        .filter_map(|bound| {
+                            let (name, args) = crate::ast_summary::bound_args(bound)?;
+                            let [index] = args.as_slice() else { return None };
+                            (name == "Index").then(|| index.clone())
+                        });
+                    if let (Some(index @ TySyn::Prim(Ty::Usize)), None) = (indices.next(), indices.next()) {
+                        let ty = TySyn::Assoc(Box::new(TySyn::Tuple(vec![trait_self.clone(), index])), format!("{}Index#Output", crate::ast_types::TARGS_PREFIX));
+                        own.push(("Output".into(), vec![], ty));
+                    }
+                }
                 let bound_projections = !ambiguous_projections.is_empty() && !ss.generics.is_empty()
                     && ss.params.iter().chain(std::iter::once(&ss.ret)).any(|ty| has_ambiguous_bound_projection(ty, &ambiguous_projections));
                 let ss_own;
@@ -3513,7 +3533,7 @@ impl Program {
                     ss
                 } else {
                     let mut c = ss.clone();
-                    if !own.is_empty() && let Some(st) = &ss.self_ty {
+                    if !own.is_empty() && let Some(st) = ss.self_ty.as_ref().or(ss.trait_of.is_some().then_some(&trait_self)) {
                         c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
                         c.ret = own_assoc_syn(&c.ret, st, &own, 0);
                     }
@@ -7483,7 +7503,7 @@ impl Program {
                 // type Output = R; }` (typenum's PrivateInvert): the self type alone, once known, does not say which)
                 // (and a known type's with an argument that is not: among its several impls of the trait, `impl PA<A> for
                 // W<u8>` beside `impl<Y> PA<W<Y>> for W<u8>`, the argument chooses once it is known, not the first)
-                if self.targ_traits.contains(tr.rsplit("::").next().unwrap_or(tr)) {
+                if self.targ_traits.contains(tr.rsplit("::").next().unwrap_or(tr)) || tr == "Index" && name == "Output" && args == [Ty::Usize] {
                     let nm = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
                     let trn = tr.rsplit("::").next().unwrap_or(tr);
                     let several = || {
@@ -11374,6 +11394,12 @@ impl Program {
 
     fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.rsplit("::").next().unwrap_or(tr);
+        if tr == "Index" && name == "Output" && !self.user_traits.contains(tr)
+            && let Ty::Slice(element) | Ty::Array(element, _) = t
+            && args == [Ty::Usize]
+        {
+            return Some(*element);
+        }
         let mut found: Option<Ty> = None;
         for a in &self.assocs {
             if a.name != name || a.trait_name != tr || a.ngat != 0 {

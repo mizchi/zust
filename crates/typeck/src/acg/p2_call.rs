@@ -5204,6 +5204,33 @@ impl Cx<'_> {
                 return self.expr(&c, expected).map(Some);
             }
         }
+        // A trait's method on [T] is available after dereferencing Vec<T>.
+        if let Ty::Struct(vs) = self.strip_refs(t)
+            && let Some((_, _, element)) = self.vec_fields(vs)
+            && self.prog.self_method(vs, method).is_none()
+            && self.prog.impl_default_method(vs, method).is_none()
+            && !self.prog.blanket_method(method).is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.trait_of.as_deref().or(sig.impl_trait.as_deref())
+                    .is_some_and(|trait_name| self.prog.blanket_bounds.get(trait_name).is_none_or(|bounds| {
+                        blanket_impls_hold(self.prog, Ty::Struct(vs), bounds, &mut vec![], &mut vec![])
+                    }))
+            })
+        {
+            let slice = Ty::Slice(intern(element));
+            if !Program::std_inherent(slice, method)
+                && let Some(id) = self.prog.prim_self_method(slice, method)
+                && let Some(Ty::Ref(mutable, _)) = self.prog.sigs[id as usize].params.first().copied()
+            {
+                let place = Expr::Index(Box::new(paren(recv.clone())), Box::new(full_range()), *msp);
+                let receiver = Expr::Ref(mutable, Box::new(place));
+                let call = self.keep_expr(Expr::MethodCall(Box::new(receiver), method.clone(), gargs.clone(), margs.clone(), *msp));
+                if let Expr::MethodCall(receiver, ..) = call {
+                    self.lets.insert(&**receiver as *const Expr as usize, Ty::Ref(mutable, intern(slice)));
+                }
+                return self.expr(call, expected).map(Some);
+            }
+        }
         // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
         if matches!(t, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8)))) && gargs.is_empty() {
             // In a slice trait implementation, use its own method on `self` before the prelude's I/O fallback.
@@ -6195,8 +6222,7 @@ impl Cx<'_> {
         }
     }
 
-    /// A typed argument can resolve a trait bound shared with an unsuffixed literal,
-    /// such as `L: SampleBorrow<X>` and `H: SampleBorrow<X>` when `L` determines `X`.
+    /// A typed argument or the callee's Self can resolve an unsuffixed literal's trait bound.
     #[cold]
     fn int_literal_type_from_bounds(&self, sig: &FnSig, sol: &[Option<Ty>], param: u8) -> Option<Ty> {
         use crate::traits::Ans;
@@ -6207,10 +6233,20 @@ impl Cx<'_> {
         }
         let mut inferred = sol.to_vec();
         self.args_from_bounds(sig, &mut inferred);
-        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let owner = sig.self_ty.filter(|_| !names.contains(&"Self"))
+            .map(|ty| self.prog.partial_subst(ty, &inferred))
+            .filter(|&ty| !self.prog.has_param(ty) && !self.prog.names_placeholder(ty, 0));
+        let self_param = owner.map(|ty| {
+            let index = names.len() as u8;
+            names.push("Self");
+            inferred.push(Some(ty));
+            index
+        });
         let inst: Vec<Ty> = inferred.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
         let mut typed_bounds = Vec::new();
         let mut shared_parameter = false;
+        let mut uses_self = false;
         for bound in bounds.iter().filter(|bound| bound.contains('<')) {
             let (tr, args) = crate::ast_summary::bound_args(bound)?;
             if !self.prog.tdb.user.contains(&tr) {
@@ -6220,6 +6256,7 @@ impl Cx<'_> {
             for arg in &args {
                 let arg = self.prog.resolve_g(arg, &names).ok()?;
                 references_parameter |= self.prog.has_param(arg);
+                uses_self |= self_param.is_some_and(|index| names_param(self.prog, arg, index, 0));
                 let arg = self.prog.partial_subst(arg, &inferred);
                 if self.prog.has_param(arg) || self.prog.names_placeholder(arg, 0) {
                     return None;
@@ -6230,7 +6267,7 @@ impl Cx<'_> {
             });
             typed_bounds.push(bound);
         }
-        if !shared_parameter {
+        if !uses_self && !shared_parameter {
             return None;
         }
         let holds = |ty| {
