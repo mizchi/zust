@@ -878,6 +878,13 @@ impl Cx<'_> {
                 return Ok((Some(v), Ty::Bool));
             }
         }
+        // (`&mut a == &b`: std's `impl PartialEq<&B> for &mut A` compares what they point at, as two shared references)
+        if is_cmp(op) {
+            if let (Ty::Ref(ml, a), Ty::Ref(mr, b)) = (lt, rt) && ml != mr && a == b {
+                lt = Ty::Ref(false, a);
+                rt = lt;
+            }
+        }
         // `&a == &b` (a, b structs and so on): peel the references and compare the contents
         // `&&str == &&str` / `&&[T] == &&[T]`: a `&&str` value is where the `&str` is (= a `&str` value): peel the type
         while let (true, Ty::Ref(_, i)) = (lt == rt, lt) {

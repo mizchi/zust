@@ -2634,9 +2634,11 @@ impl Session {
                 }
             });
         if deny_unused_vars || scoped_vars {
+            // (a dependency's items, whose text the crate's carries, are not the crate's: rustc caps a dependency's lints)
+            let dep_ranges = &self.ctx.dep_ranges;
             for it in &items[..user_src] {
                 let text = src.get(it.start..it.end).unwrap_or("");
-                if !text.contains("fn ") || text.contains("#[cfg") {
+                if !text.contains("fn ") || text.contains("#[cfg") || dep_ranges.iter().any(|r| r.0 as usize <= it.line && it.line < r.1 as usize) {
                     continue;
                 }
                 let attrs = if text.contains("unused") || text.contains("warnings") { lint_attrs(text, "unused_variables") } else { vec![] };

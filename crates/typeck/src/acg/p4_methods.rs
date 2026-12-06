@@ -1489,7 +1489,7 @@ impl Cx<'_> {
                 name.as_str(),
                 "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
-        if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg", false) | ("next_multiple_of", true))
+        if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
             || euclid_128
         {
@@ -1561,6 +1561,11 @@ impl Cx<'_> {
                     let of = self.b.ins().select(neg, below, past);
                     self.option_if(v, t, of)?
                 }
+            }
+            // (signed: the bits of the unsigned one of its width added or taken, `pos.wrapping_sub_unsigned(n)`)
+            "wrapping_add_unsigned" | "wrapping_sub_unsigned" => {
+                let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
+                (Some(if name == "wrapping_add_unsigned" { self.b.ins().iadd(a, b) } else { self.b.ins().isub(a, b) }), t)
             }
             "wrapping_sub" => {
                 let b = arg(self, 0, t)?;
@@ -2313,6 +2318,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
+    "wrapping_add_unsigned", "wrapping_sub_unsigned",
     "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",

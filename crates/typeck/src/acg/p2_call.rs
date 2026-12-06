@@ -199,6 +199,28 @@ impl Cx<'_> {
                 }
             }
         }
+        // (an associated const named by a path with type arguments or a qualified self as the receiver,
+        // `S::<4>::ZEROS.len()` / `<U as T>::Z.first()`, has no type of the inference's: its value is bound to a local
+        // first, as `let z = S::<4>::ZEROS; z.len()`. The local stays to the end of the scope, as the promoted
+        // constant a borrow of it is)
+        if let Expr::MethodCall(r, m, g, a, sp) = e
+            && let Expr::Path(q, p) = &**r
+            && (q.is_some() || p.segs.iter().any(|s| !s.args.is_empty()))
+            && self.peek(r).is_none_or(|t| has_hole(self.prog, t) || self.prog.has_param(t))
+            && (self.const_of(r).is_some() || q.is_some() && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name)))
+        {
+            let (v, t) = self.expr(r, None)?;
+            if t == Ty::Never {
+                return Ok((None, Ty::Never));
+            }
+            let name = format!("__exr_crecv{:x}", e as *const Expr as usize);
+            self.bind(name.clone(), t, v);
+            let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(path_expr(&name)), m.clone(), g.clone(), a.clone(), *sp));
+            if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(ne as *const Expr as usize, t);
+            }
+            return self.method_call(ne, expected);
+        }
         // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
         // BTreeMap, HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
         // map's `__get_by_borrow(q, K::borrow)`, which compares the keys through that impl. The argument is lowered
@@ -6808,6 +6830,19 @@ impl Cx<'_> {
     pub(crate) fn args_kept_out_of_self(&self, id: u32) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
         let s = &self.prog.sigs[id as usize];
+        // (the prelude's iterator methods that take a predicate or a fold step by value and keep none of it: std's
+        // `fn find<P>(&mut self, predicate: P)`, whose P the iterator's type does not name, so `it.find(|x| *x == key)`
+        // leaves key free once it returns (heapless's LinearMap::insert))
+        if s.has_self
+            && matches!(s.params.first(), Some(Ty::Ref(true, _)))
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
+            && matches!(
+                self.prog.names[id as usize].rsplit("::").next().map(|n| n.split('#').next().unwrap_or(n)),
+                Some("find" | "find_map" | "position" | "rposition" | "any" | "all" | "try_fold" | "try_for_each")
+            )
+        {
+            return true;
+        }
         if !s.has_self || !matches!(s.params.first(), Some(Ty::Ref(true, _))) || !self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
             return false;
         }
