@@ -2636,6 +2636,12 @@ fn collect_defs(
 /// the definition before it. Not for a `#[macro_export]` one, which a path names anywhere
 fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: Option<&str>, crate_module: Option<&str>) -> Option<String> {
     let b = text.as_bytes();
+    let track_file = origins.track_file;
+    let builtin = |name: &[u8]| match name {
+        b"stringify" => Some("stringify"),
+        b"file" if track_file => Some("file"),
+        _ => None,
+    };
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
     // and need no tokens for it. A definition's text: to the bracket that closes its body, brackets counted)
     {
@@ -2666,7 +2672,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
                 e += 1;
             }
-            if &b[a..e] == b"stringify" { twice = true; break; }
+            if builtin(&b[a..e]).is_some() { twice = true; break; }
             let body = def_text(e);
             match names.iter().find(|(n, _)| *n == &b[a..e]) {
                 Some((_, t)) if *t == body => {}
@@ -2703,25 +2709,25 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     }
     // An invocation receives its input as written. A captured definition starts its textual
     // scope only if the transcriber emits it as code, where its enclosing block is then known.
-    let mut deferred_stringify = Vec::new();
-    if text.contains("stringify") {
-        deferred_stringify.resize(toks.len(), false);
+    let mut deferred_builtin = Vec::new();
+    if text.contains("stringify") || origins.track_file && text.contains("file") {
+        deferred_builtin.resize(toks.len(), false);
         let mut i = 0;
         while i + 2 < toks.len() {
             if toks[i].0 == 0 && tk(i) != b"macro_rules" && sym(i + 1, b'!') && close[i + 2] != usize::MAX
                 && !crate::lexer::is_std_macro(tk_str(i)) && std_aliases.standard_call(i, tk_str).is_none() {
                 let end = close[i + 2];
-                deferred_stringify[i + 2..=end].fill(true);
+                deferred_builtin[i + 2..=end].fill(true);
                 i = end + 1;
             } else { i += 1; }
         }
     }
     // (name -> the tokens of its definitions' names, in order; exported: any of them is `#[macro_export]`)
     let mut defs: HashMap<&[u8], (Vec<usize>, bool)> = HashMap::default();
-    let mut exported_stringify = Vec::new();
+    let mut exported_builtin = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
         if toks[i].0 == 0 && !opaque[i] && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 {
-            if tk(i + 2) == b"stringify" && deferred_stringify[i] {
+            if builtin(tk(i + 2)).is_some() && deferred_builtin[i] {
                 continue;
             }
             let mut attr = i;
@@ -2738,7 +2744,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 exported |= tk(start + 1) == b"macro_export";
                 attr = start - 1;
             }
-            if exported && tk(i + 2) == b"stringify" { exported_stringify.push(i + 2); }
+            if exported && builtin(tk(i + 2)).is_some() { exported_builtin.push(i + 2); }
             let e = defs.entry(tk(i + 2)).or_default();
             e.0.push(i + 2);
             e.1 |= exported;
@@ -2751,8 +2757,10 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     while i < toks.len() {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
+            let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
+            let standard_file_import = track_file && root < toks.len() && matches!(tk(root), b"std" | b"core");
             while j < toks.len() && !sym(j, b';') {
-                if toks[j].0 == 0 {
+                if toks[j].0 == 0 && !(standard_file_import && tk(j) == b"file") {
                     used.push(tk(j));
                 }
                 j += 1;
@@ -2762,7 +2770,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         i += 1;
     }
     let mut dup: HashMap<&[u8], Vec<usize>> = defs.into_iter().filter_map(|(name, (ds, exported))| {
-        let track = if name == b"stringify" { exported || !used.contains(&name) }
+        let track = if builtin(name).is_some() { exported || !used.contains(&name) }
             else { ds.len() > 1 && !exported && !used.contains(&name) };
         track.then_some((name, ds))
     }).collect();
@@ -2828,8 +2836,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // (a name defined twice in one scope (`macro_rules! m` redefined further down) is one binding shadowed in place:
     // it keeps its name, as before. Renamed are the names that different modules / blocks each define)
     dup.retain(|name, ds| {
-        if original.is_some() && *name != b"stringify" { return false; }
-        if *name == b"stringify" {
+        if original.is_some() && builtin(name).is_none() { return false; }
+        if builtin(name).is_some() {
             // Dependency macros were imported into the root and can be called before their appended definitions.
             let dep = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
             ds.retain(|&d| !in_body[d] && toks[d].1 < dep);
@@ -2843,20 +2851,22 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         return None;
     }
     let ends: HashMap<usize, usize> = dup.values().flat_map(|v| v.iter().map(|&d| (d, scope_end(d)))).collect();
-    // A bare stringify emitted by another macro gets the binding at that macro's call site.
-    // Store ranges in original coordinates, before replacement changes any lengths.
-    let first_binding = origins.stringify_bindings.len();
-    if let Some(ds) = dup.get(&b"stringify"[..]) {
-        for (n, &d) in ds.iter().enumerate() {
-            let end = toks.get(ends[&d]).map_or(text.len(), |t| t.1);
-            let mut name = format!("stringify__zm{}", first_binding + n);
-            if exported_stringify.contains(&d) {
-                // Path-based lookup keeps the exported name. Its bare uses still obey textual scope.
-                name = "stringify".to_string();
+    // Resolve a bare built-in name at the enclosing macro invocation's site.
+    let mut builtin_defs = HashMap::default();
+    for (name, defs) in &dup {
+        let Some(kind) = builtin(name) else { continue };
+        for &definition in defs {
+            let end = toks.get(ends[&definition]).map_or(text.len(), |t| t.1);
+            let index = origins.builtin_bindings.len();
+            let name = if exported_builtin.contains(&definition) {
+                kind.to_string()
             } else {
+                let mut name = format!("{kind}__zm{index}");
                 while text.contains(&name) || original.is_some_and(|src| src.contains(&name)) { name.push('_'); }
-            }
-            origins.stringify_bindings.push((origins.edits.len(), toks[d].1, end, name));
+                name
+            };
+            origins.builtin_bindings.push((origins.edits.len(), toks[definition].1, end, kind, name));
+            builtin_defs.insert(definition, index);
         }
     }
     // (a call has its brackets after the `!`: `m != 0` is a comparison; not a path's last segment `a::name!`)
@@ -2870,7 +2880,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     for k in 0..toks.len() {
         if in_body[k] && toks[k].0 == 0 && !opaque[k] && is_call(k) {
             if let Some(ds) = dup.get(tk(k)) {
-                if tk(k) != b"stringify" && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
+                if builtin(tk(k)).is_none() && !ds.iter().any(|&d| in_region(d, k)) && !unknown.contains(&tk(k)) {
                     unknown.push(tk(k));
                 }
             }
@@ -2888,10 +2898,10 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
         let Some(ds) = dup.get(tk(k)) else { continue };
         // (a definition's name, or a call `name!`, not a path's last segment `a::name!`)
-        if exported_stringify.contains(&k) { continue; }
+        if exported_builtin.contains(&k) { continue; }
         let is_def = ds.contains(&k);
         let is_call = is_call(k);
-        if !is_def && (!is_call || tk(k) == b"stringify") {
+        if !is_def && (!is_call || builtin(tk(k)).is_some()) {
             continue;
         }
         let n = if is_def {
@@ -2904,8 +2914,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         let Some(n) = n else { continue };
         out.push_str(&text[last..toks[k].1]);
         let start = out.len();
-        if tk(k) == b"stringify" {
-            out.push_str(&origins.stringify_bindings[first_binding + n].3);
+        if let Some(&index) = builtin_defs.get(&k) {
+            out.push_str(&origins.builtin_bindings[index].4);
         } else {
             out.push_str(&format!("{}__zm{}", String::from_utf8_lossy(tk(k)), n));
         }
@@ -3388,7 +3398,9 @@ fn expand_with_alias_hint(
     resolve_columns: bool, spans: Option<&mut MacroSpans>, generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
-    if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src) {
+    if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src)
+        && cfg.is_none_or(|cfg| cfg.source_files.is_empty())
+    {
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
@@ -3453,7 +3465,8 @@ fn expand_joined(
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
-    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module {
+    let source_files = cfg.map_or(&[][..], |cfg| cfg.source_files.as_slice());
+    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() {
         return Ok((None, true));
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
@@ -3474,6 +3487,7 @@ fn expand_joined(
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
+    origins.track_file = !source_files.is_empty();
     let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
     if resolve_columns && origins.spans.is_none() {
         origins.spans = Some(MacroSpans::new(edition));
@@ -3529,7 +3543,7 @@ fn expand_joined(
             }
         }
     }
-    if macros.is_empty() && pms.is_empty() && !has_pin_module {
+    if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() {
         return Ok((Some(text), may_have_std_aliases));
     }
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
@@ -3566,7 +3580,7 @@ fn expand_joined(
         if pm_done && !has_pin_module {
             has_pin_module = may_use_pin_module(&text);
         }
-        let std_aliases = if has_pin_module || may_have_std_aliases && may_import_as_stringify(&text) {
+        let std_aliases = if has_pin_module || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file) {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
@@ -3599,7 +3613,13 @@ fn expand_joined(
             let (_, ident_start, ident_end) = toks[i];
             let name = text.get(ident_start..ident_end).unwrap_or("");
             let bare_stringify = name == "stringify" && !colons(i);
-            let key = if bare_stringify { origins.stringify_name(ident_start) } else { name };
+            let key = if bare_stringify {
+                origins.builtin_name("stringify", ident_start)
+            } else if name == "file" && origins.track_file && !colons(i) {
+                origins.builtin_name("file", ident_start)
+            } else {
+                name
+            };
             let module_target = aliases.module_macros.as_deref().and_then(|paths| aliases.exported_module_call(paths, i, tk_str));
             let mut rules = macros.get(module_target.unwrap_or(key)).or_else(|| {
                 if aliases.names.is_empty() {
@@ -3694,6 +3714,34 @@ fn expand_joined(
                 }
                 _ => None,
             };
+            if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none() {
+                let imported = std_aliases.standard_call(i, tk_str).and_then(|(start, root, target)| {
+                    (target == "file" && matches!(root, "std" | "core") && rules.is_none()).then_some(start)
+                });
+                let explicit = if name != "file" {
+                    None
+                } else if !colons(i) && rules.is_none() {
+                    Some(i)
+                } else if i >= 3 && colons(i) && matches!(tk(i - 3), b"std" | b"core")
+                    && !(colons(i - 3) && i >= 6 && toks[i - 6].0 == 0 && path_seg(tk(i - 6)) && !label(i - 6))
+                {
+                    Some(if colons(i - 3) { i - 5 } else { i - 3 })
+                } else {
+                    None
+                };
+                if let Some(start) = imported.or(explicit) {
+                    let original = origins.source_offset(toks[start].1);
+                    if let Some(prefix) = src.get(..original) {
+                        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1;
+                        let index = source_files.partition_point(|(first, _)| *first <= line);
+                        if let Some((_, filename)) = index.checked_sub(1).and_then(|index| source_files.get(index)) {
+                            reps.push((toks[start].1, toks[i + 3].2, format!("{filename:?}"), Vec::new(), None));
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+            }
             if rules.is_none() && pm_bang.is_none() {
                 // A built-in column emitted by the macro template uses the
                 // original invocation site, before expansion made it wider.
@@ -3929,6 +3977,7 @@ fn expand_joined(
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
                 || resolve_columns && r.2.contains("column")
+                || !source_files.is_empty() && r.2.contains("file")
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
@@ -4008,7 +4057,8 @@ fn expand_joined(
 #[derive(Default)]
 struct ExpansionOrigins {
     // (edit count when collected, definition start, lexical scope end, unique macro name)
-    stringify_bindings: Vec<(usize, usize, usize, String)>,
+    builtin_bindings: Vec<(usize, usize, usize, &'static str, String)>,
+    track_file: bool,
     edits: Vec<(usize, usize, usize)>,
     // The edit and the offsets and editions of the `macro_rules` keywords it inserted.
     definition_editions: Vec<(usize, OriginMarks)>,
@@ -4016,12 +4066,13 @@ struct ExpansionOrigins {
 }
 
 impl ExpansionOrigins {
-    fn stringify_name(&self, at: usize) -> &str {
-        if self.stringify_bindings.is_empty() { return "stringify"; }
+    fn builtin_name(&self, builtin: &'static str, at: usize) -> &str {
+        if self.builtin_bindings.is_empty() { return builtin; }
         let mut pos = at;
         let mut through = self.edits.len();
         let mut chosen: Option<(usize, &str)> = None;
-        for (epoch, start, end, name) in self.stringify_bindings.iter().rev() {
+        for (epoch, start, end, kind, name) in self.builtin_bindings.iter().rev() {
+            if *kind != builtin { continue; }
             let edits = &self.edits[*epoch..through];
             pos = Self::before_edits(pos, edits);
             if let Some((previous, _)) = &mut chosen {
@@ -4034,19 +4085,19 @@ impl ExpansionOrigins {
                 chosen = Some((*start, name));
             }
         }
-        chosen.map_or("stringify", |(_, name)| name)
+        chosen.map_or(builtin, |(_, name)| name)
     }
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
         // The transcriber can supply the definition's name through a metavariable.
-        if text.contains("stringify") {
+        if text.contains("stringify") || self.track_file && text.contains("file") {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
         }
     }
 
     fn has_macro(&self, text: &str, macros: &HashMap<String, Vec<Rule>>) -> bool {
-        !self.stringify_bindings.is_empty() && text.contains("stringify") || macros.keys().any(|name| text.contains(name.as_str()))
+        self.builtin_bindings.iter().any(|(_, _, _, name, _)| text.contains(name)) || macros.keys().any(|name| text.contains(name.as_str()))
     }
 
     fn record(&mut self, start: usize, old_len: usize, new_len: usize) {
@@ -4341,7 +4392,7 @@ fn find_calls(
                     // (as expand_joined: `::core::assert!` is core's, not a `macro_rules! assert`)
                     let name_text = name.to_string();
                     let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
-                    let key = if bare { origins.stringify_name(name.span().byte_range().start) } else { &name_text };
+                    let key = if bare { origins.builtin_name("stringify", name.span().byte_range().start) } else { &name_text };
                     let imported = || {
                         let (aliases, tokens) = aliases?;
                         if aliases.names.is_empty() { return None; }
@@ -4503,7 +4554,7 @@ fn find_calls(
             && punct(i - 1, '!')
             && {
                 let s = i - 2;
-                (!colons(s) && !macros.contains_key(origins.stringify_name(toks[s].span().byte_range().start)))
+                (!colons(s) && !macros.contains_key(origins.builtin_name("stringify", toks[s].span().byte_range().start)))
                     || (s >= 3
                         && matches!(&toks[s - 3], TokenTree::Ident(x) if x == "std" || x == "core")
                         && !(colons(s - 3)
@@ -4586,6 +4637,7 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
 const STD_MACRO_ALIASES: &[&str] = &[
     "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
     "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg", "pin",
+    "file",
 ];
 
 pub fn may_use_pin_module(src: &str) -> bool {
@@ -5719,7 +5771,7 @@ fn nested() {
     }
 
     #[test]
-    fn generated_exported_stringify_has_both_scopes() {
+    fn generated_exported_builtin_has_both_scopes() {
         let source = include_str!("../../../tests/probe/stringify_generated_export.rs");
         for expand in [expand, expand_reference] {
             let output = expand(source).unwrap().unwrap();

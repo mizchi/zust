@@ -66,6 +66,18 @@ impl SrcMap {
         SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None, ..SrcMap::default() }
     }
 
+    pub fn source_files(&self, standalone: bool) -> Vec<(u32, String)> {
+        self.segs.iter().filter_map(|&(line, file, _)| {
+            let file = file as usize;
+            let path = if standalone {
+                self.inputs.get(file).map(|path| path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            Some((line, match path { Some(path) => path, None => self.files.get(file)?.clone() }))
+        }).collect()
+    }
+
     /// A line of the combined source → (file name, line in the file)
     pub fn locate(&self, line: u32) -> (&str, u32) {
         let mut best = (0u32, 1u32, 1u32);
