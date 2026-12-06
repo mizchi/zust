@@ -7786,6 +7786,19 @@ impl Cx<'_> {
                 .filter(|&t| !self.prog.has_param(t));
             }
         }
+        if self.seg_self.is_none()
+            && self.prog.sigs[id as usize].trait_of.is_some()
+            && let Expr::Path(None, path) = &**func
+            && let Some((base, declaration)) = self.prog.inferred_default_constructor(path)
+            && declaration == id
+        {
+            let owner = |ty: &Ty| matches!(ty, Ty::Struct(sid) if self.prog.base_of(*sid) == base)
+                && !self.prog.has_param(*ty) && !has_hole(self.prog, *ty);
+            self.seg_self = expected.filter(owner).or_else(|| self.peek(c).filter(owner));
+            if self.seg_self.is_none() {
+                return Err(self.at(path.pos, format!("cannot infer the type arguments for `{}`", self.prog.structs[base as usize].name)));
+            }
+        }
         // (with no expected type, from the type inference record: the Self of `x = Tr::dec(r)?`)
         let expected = expected.or_else(|| {
             let sig = &self.prog.sigs[id as usize];

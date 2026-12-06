@@ -3799,6 +3799,15 @@ impl Inf<'_> {
             _ => None,
         };
         if callee.is_none()
+            && let Expr::Path(None, path) = f
+            && let Some((base, id)) = self.prog.inferred_default_constructor(path)
+        {
+            let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
+            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+            let owner = self.adt(base, parameters);
+            return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
+        }
+        if callee.is_none()
             && let Expr::Path(None, p) = f
             && p.segs.len() == 3
             && let Some((params, ret)) = self.projection_call_signature(p, args)
