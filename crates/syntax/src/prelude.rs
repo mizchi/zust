@@ -3178,6 +3178,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
     }
+    if need.contains("as_deref") {
+        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+    }
     if need.contains("CString") && (need.contains("from") || need.contains("into") || need.contains("From")) {
         op_impls.push("From");
         need.extend(["__cstring_from", "from"]);

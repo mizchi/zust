@@ -1236,6 +1236,19 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if method == "as_deref" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
+            && let Some(receiver_ty) = self.peek(recv)
+            && let Ty::Struct(option) = self.strip_refs(receiver_ty)
+            && self.std_struct_name(option) == "Option"
+            && let [Ty::Struct(payload)] = self.prog.structs[option as usize].args.as_slice()
+            && self.prog.implements(Ty::Struct(*payload), "Deref")
+            && self.prog.self_method_of(option, method).is_none_or(|id| !self.self_fits(id, Ty::Struct(option)))
+            && self.prog.index.contains_key("__exr_option_as_deref")
+        {
+            let arg = if matches!(receiver_ty, Ty::Ref(..)) { (**recv).clone() } else { Expr::Ref(false, recv.clone()) };
+            let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_option_as_deref")), vec![arg]));
+            return self.expr(call, expected);
+        }
         if !self.env.params.is_empty() && self.prog.any_placeholder() && let Some(call) = self.method_from_where_bound(e, None) {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
