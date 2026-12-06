@@ -1721,12 +1721,16 @@ impl Session {
             }
             ranges[k].2 = vis;
         }
-        // (the dependencies this crate and the dependency crates name otherwise, for the flattening of the modules: a
-        // path through an interface's items names them so too. `crate:alias=name`, `:alias=name` for a bin's own)
+        // Names in the extern prelude are scoped to the crate that declares
+        // the dependency, including dependencies that keep their own name.
         let mut externs: Vec<String> = vec![];
         for &k in deps.iter().chain(std::iter::once(&i)) {
             let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
             externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
+            if effective_edition(&crates[k]) >= 2018 {
+                externs.extend(crates[k].deps.iter().filter(|dep| !crates[k].aliases.iter().any(|(_, target)| target == *dep))
+                    .map(|name| format!("{owner}:{name}={name}")));
+            }
             // (and the names its root gives them: `extern crate serde_core as serde;`. The item names the dependency
             // as the crate does, so by its own alias for one too)
             let its = if k == i { loaded[k].as_ref() } else { dep_loaded[k].as_ref().or(loaded[k].as_ref()) };
