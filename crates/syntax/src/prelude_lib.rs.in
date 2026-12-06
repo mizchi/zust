@@ -18938,20 +18938,34 @@ fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     h
 }
 
-pub struct HashMap<K, V> {
+// (S, the hasher, is kept and given back (`with_hasher`, `hasher`) but not used: the keys are hashed by `__exr_hash`
+// whatever it is. It tells apart impls for maps of two hashers (foldhash's `HashMapExt for HashMap<K, V, FixedState>`
+// and `.. RandomState>`, #657). The last field, so a map of any S starts as a `HashMap<K, V>` does: an entry and an
+// owning iterator, which std writes without S, take the map as that one). One block holds the table: `cap` state
+// bytes, then the keys, then the values (`__ks` / `__vs`), so a map of std's hasher is std's 48 bytes
+// (the offsets of the keys and of the values in a map's block of `c` slots, each at its type's alignment)
+fn __exr_hm_koff<K>(c: usize) -> usize {
+    let a = core::mem::align_of::<K>();
+    (c + a - 1) / a * a
+}
+fn __exr_hm_voff<K, V>(c: usize) -> usize {
+    let a = core::mem::align_of::<V>();
+    (__exr_hm_koff::<K>(c) + c * core::mem::size_of::<K>() + a - 1) / a * a
+}
+
+pub struct HashMap<K, V, S = RandomState> {
     // 0 = 空, 1 = 使用中, 2 = 削除済み
     st: *mut u8,
-    ks: *mut K,
-    vs: *mut V,
     cap: usize,
     len: usize,
     used: usize,
+    __hasher: S,
 }
 
 // (同じ容量・同じ位置に写すので、反復の順も元と同じ)
-impl<K: Clone, V: Clone> HashMap<K, V> {
-    pub fn clone(&self) -> HashMap<K, V> {
-        let mut m = HashMap::new();
+impl<K: Clone, V: Clone, S: Clone> HashMap<K, V, S> {
+    pub fn clone(&self) -> HashMap<K, V, S> {
+        let mut m = HashMap::with_hasher(self.__hasher.clone());
         if self.cap == 0 {
             return m;
         }
@@ -18961,8 +18975,8 @@ impl<K: Clone, V: Clone> HashMap<K, V> {
             unsafe {
                 let s = *self.st.add(i);
                 if s == 1 {
-                    m.ks.add(i).write((*self.ks.add(i)).clone());
-                    m.vs.add(i).write((*self.vs.add(i)).clone());
+                    m.__ks().add(i).write((*self.__ks().add(i)).clone());
+                    m.__vs().add(i).write((*self.__vs().add(i)).clone());
                 }
                 m.st.add(i).write(s);
             }
@@ -18988,15 +19002,42 @@ impl<K, V> HashMap<K, V> {
     pub fn new() -> HashMap<K, V> {
         HashMap {
             st: core::ptr::null_mut(),
-            ks: core::ptr::null_mut(),
-            vs: core::ptr::null_mut(),
             cap: 0,
             len: 0,
             used: 0,
+            __hasher: RandomState { k0: 0x736f6d6570736575, k1: 0x646f72616e646f6d },
         }
     }
     pub fn with_capacity(n: usize) -> HashMap<K, V> {
-        let mut m = HashMap::new();
+        HashMap::with_capacity_and_hasher(n, RandomState::__fixed())
+    }
+}
+
+impl<K, V, S> HashMap<K, V, S> {
+    pub fn with_hasher(h: S) -> HashMap<K, V, S> {
+        HashMap {
+            st: core::ptr::null_mut(),
+            cap: 0,
+            len: 0,
+            used: 0,
+            __hasher: h,
+        }
+    }
+    pub fn hasher(&self) -> &S {
+        &self.__hasher
+    }
+    // (the map as a `HashMap<K, V>`: the fields before the hasher, which an entry reads and writes)
+    fn __ks(&self) -> *mut K {
+        unsafe { self.st.add(__exr_hm_koff::<K>(self.cap)) as *mut K }
+    }
+    fn __vs(&self) -> *mut V {
+        unsafe { self.st.add(__exr_hm_voff::<K, V>(self.cap)) as *mut V }
+    }
+    fn __as_default(&mut self) -> &mut HashMap<K, V> {
+        unsafe { &mut *(self as *mut HashMap<K, V, S> as *mut HashMap<K, V>) }
+    }
+    pub fn with_capacity_and_hasher(n: usize, h: S) -> HashMap<K, V, S> {
+        let mut m = HashMap::with_hasher(h);
         // (the same pattern as CVE-2018-1000810: `n * 4` wrapped to a small table, and `c * 3` wrapping made `c`
         // reach 0 and the loop never end. A count whose table does not fit is a panic, as in std)
         if n > usize::MAX / 8 {
@@ -19018,13 +19059,11 @@ impl<K, V> HashMap<K, V> {
     fn alloc(&mut self, c: usize) {
         let ks = core::mem::size_of::<K>();
         let vs = core::mem::size_of::<V>();
-        // (`c * ks` / `c * vs` past isize::MAX: a panic, not a wrapped small block)
-        if (ks != 0 && c > isize::MAX as usize / ks) || (vs != 0 && c > isize::MAX as usize / vs) {
+        // (a block past isize::MAX: a panic, not a wrapped small block. The margin covers the two paddings)
+        if c > (isize::MAX as usize - 2 * (core::mem::align_of::<K>() + core::mem::align_of::<V>())) / (1 + ks + vs) {
             panic!("capacity overflow");
         }
-        self.st = unsafe { __exr_realloc_ok(core::ptr::null_mut(), c) };
-        self.ks = unsafe { __exr_realloc_ok(core::ptr::null_mut(), if ks == 0 { 1 } else { c * ks }) } as *mut K;
-        self.vs = unsafe { __exr_realloc_ok(core::ptr::null_mut(), if vs == 0 { 1 } else { c * vs }) } as *mut V;
+        self.st = unsafe { __exr_realloc_ok(core::ptr::null_mut(), __exr_hm_voff::<K, V>(c) + c * vs) };
         let mut i = 0;
         while i < c {
             unsafe {
@@ -19050,7 +19089,7 @@ impl<K, V> HashMap<K, V> {
                 if free == self.cap {
                     free = i;
                 }
-            } else if unsafe { *self.ks.add(i) == *k } {
+            } else if unsafe { *self.__ks().add(i) == *k } {
                 return (i, true);
             }
             i = (i + 1) & mask;
@@ -19060,7 +19099,7 @@ impl<K, V> HashMap<K, V> {
         if self.cap != 0 && (self.used + 1) * 4 <= self.cap * 3 {
             return;
         }
-        let (ost, oks, ovs, ocap) = (self.st, self.ks, self.vs, self.cap);
+        let (ost, oks, ovs, ocap) = (self.st, self.__ks(), self.__vs(), self.cap);
         let nc = if ocap == 0 { 8 } else if self.len * 2 >= ocap { ocap * 2 } else { ocap };
         self.alloc(nc);
         let mut i = 0;
@@ -19071,8 +19110,8 @@ impl<K, V> HashMap<K, V> {
                 let (j, _) = self.find(&k);
                 unsafe {
                     self.st.add(j).write(1);
-                    self.ks.add(j).write(k);
-                    self.vs.add(j).write(v);
+                    self.__ks().add(j).write(k);
+                    self.__vs().add(j).write(v);
                 }
                 self.len += 1;
                 self.used += 1;
@@ -19082,8 +19121,6 @@ impl<K, V> HashMap<K, V> {
         if ocap != 0 {
             unsafe {
                 __exr_free(ost);
-                __exr_free(oks as *mut u8);
-                __exr_free(ovs as *mut u8);
             }
         }
     }
@@ -19091,9 +19128,9 @@ impl<K, V> HashMap<K, V> {
         self.grow();
         let (i, found) = self.find(&k);
         if found {
-            let old = unsafe { self.vs.add(i).read() };
+            let old = unsafe { self.__vs().add(i).read() };
             unsafe {
-                self.vs.add(i).write(v);
+                self.__vs().add(i).write(v);
             }
             drop(k);
             return Some(old);
@@ -19103,8 +19140,8 @@ impl<K, V> HashMap<K, V> {
                 self.used += 1;
             }
             self.st.add(i).write(1);
-            self.ks.add(i).write(k);
-            self.vs.add(i).write(v);
+            self.__ks().add(i).write(k);
+            self.__vs().add(i).write(v);
         }
         self.len += 1;
         None
@@ -19115,7 +19152,7 @@ impl<K, V> HashMap<K, V> {
         }
         let (i, found) = self.find(k);
         if found {
-            unsafe { Some(&*self.vs.add(i)) }
+            unsafe { Some(&*self.__vs().add(i)) }
         } else {
             None
         }
@@ -19126,7 +19163,7 @@ impl<K, V> HashMap<K, V> {
         }
         let (i, found) = self.find(k);
         if found {
-            unsafe { Some(&mut *self.vs.add(i)) }
+            unsafe { Some(&mut *self.__vs().add(i)) }
         } else {
             None
         }
@@ -19144,7 +19181,7 @@ impl<K, V> HashMap<K, V> {
     fn __find_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<usize> {
         let mut i = 0;
         while i < self.cap {
-            if unsafe { *self.st.add(i) } == 1 && unsafe { f(&*self.ks.add(i)) == q } {
+            if unsafe { *self.st.add(i) } == 1 && unsafe { f(&*self.__ks().add(i)) == q } {
                 return Some(i);
             }
             i += 1;
@@ -19153,13 +19190,13 @@ impl<K, V> HashMap<K, V> {
     }
     pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&self, q: &Q, f: F) -> Option<&V> {
         match self.__find_by_borrow(q, f) {
-            Some(i) => unsafe { Some(&*self.vs.add(i)) },
+            Some(i) => unsafe { Some(&*self.__vs().add(i)) },
             None => None,
         }
     }
     pub fn __get_mut_by_borrow<Q: ?Sized + PartialEq, F: Fn(&K) -> &Q>(&mut self, q: &Q, f: F) -> Option<&mut V> {
         match self.__find_by_borrow(q, f) {
-            Some(i) => unsafe { Some(&mut *self.vs.add(i)) },
+            Some(i) => unsafe { Some(&mut *self.__vs().add(i)) },
             None => None,
         }
     }
@@ -19170,10 +19207,10 @@ impl<K, V> HashMap<K, V> {
         let i = self.__find_by_borrow(q, f)?;
         unsafe {
             self.st.add(i).write(2);
-            __exr_drop_in_place(self.ks.add(i));
+            __exr_drop_in_place(self.__ks().add(i));
         }
         self.len -= 1;
-        unsafe { Some(self.vs.add(i).read()) }
+        unsafe { Some(self.__vs().add(i).read()) }
     }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         if self.len == 0 {
@@ -19185,10 +19222,10 @@ impl<K, V> HashMap<K, V> {
         }
         unsafe {
             self.st.add(i).write(2);
-            __exr_drop_in_place(self.ks.add(i));
+            __exr_drop_in_place(self.__ks().add(i));
         }
         self.len -= 1;
-        unsafe { Some(self.vs.add(i).read()) }
+        unsafe { Some(self.__vs().add(i).read()) }
     }
     // f が false を返した組を消す
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
@@ -19196,12 +19233,12 @@ impl<K, V> HashMap<K, V> {
         let mut i = 0;
         while i < self.cap {
             if unsafe { *self.st.add(i) } == 1 {
-                let keep = unsafe { f(&*self.ks.add(i), &mut *self.vs.add(i)) };
+                let keep = unsafe { f(&*self.__ks().add(i), &mut *self.__vs().add(i)) };
                 if !keep {
                     unsafe {
                         self.st.add(i).write(2);
-                        __exr_drop_in_place(self.ks.add(i));
-                        __exr_drop_in_place(self.vs.add(i));
+                        __exr_drop_in_place(self.__ks().add(i));
+                        __exr_drop_in_place(self.__vs().add(i));
                     }
                     self.len -= 1;
                 }
@@ -19216,7 +19253,7 @@ impl<K, V> HashMap<K, V> {
         while i < self.cap {
             if unsafe { *self.st.add(i) } == 1 {
                 unsafe {
-                    v.push((self.ks.add(i).read(), self.vs.add(i).read()));
+                    v.push((self.__ks().add(i).read(), self.__vs().add(i).read()));
                 }
             }
             unsafe {
@@ -19242,8 +19279,8 @@ impl<K, V> HashMap<K, V> {
         while i < self.cap {
             if unsafe { *self.st.add(i) } == 1 {
                 unsafe {
-                    __exr_drop_in_place(self.ks.add(i));
-                    __exr_drop_in_place(self.vs.add(i));
+                    __exr_drop_in_place(self.__ks().add(i));
+                    __exr_drop_in_place(self.__vs().add(i));
                 }
             }
             unsafe {
@@ -19259,16 +19296,16 @@ impl<K, V> HashMap<K, V> {
         let (i, found) = self.find(&k);
         if found {
             drop(k);
-            Entry::Occupied(OccupiedEntry { map: self, idx: i })
+            Entry::Occupied(OccupiedEntry { map: self.__as_default(), idx: i })
         } else {
-            Entry::Vacant(VacantEntry { map: self, key: k, idx: i })
+            Entry::Vacant(VacantEntry { map: self.__as_default(), key: k, idx: i })
         }
     }
     pub fn iter(&self) -> HmIter<K, V> {
         HmIter {
             st: self.st as *const u8,
-            ks: self.ks as *const K,
-            vs: self.vs as *const V,
+            ks: self.__ks() as *const K,
+            vs: self.__vs() as *const V,
             cap: self.cap,
             i: 0,
         }
@@ -19276,8 +19313,8 @@ impl<K, V> HashMap<K, V> {
     pub fn iter_mut(&mut self) -> HmIterMut<K, V> {
         HmIterMut {
             st: self.st as *const u8,
-            ks: self.ks as *const K,
-            vs: self.vs,
+            ks: self.__ks() as *const K,
+            vs: self.__vs(),
             cap: self.cap,
             i: 0,
         }
@@ -19292,7 +19329,11 @@ impl<K, V> HashMap<K, V> {
         HmValuesMut { it: self.iter_mut() }
     }
     pub fn into_iter(self) -> HmIntoIter<K, V> {
-        HmIntoIter { m: self, i: 0 }
+        // (the table moves to a map of the default hasher; this one, emptied, drops only its hasher)
+        let mut me = self;
+        let m = HashMap { st: me.st, cap: me.cap, len: me.len, used: me.used, __hasher: RandomState::__fixed() };
+        me.cap = 0;
+        HmIntoIter { m: m, i: 0 }
     }
     pub fn into_keys(self) -> HmIntoKeys<K, V> {
         HmIntoKeys { it: self.into_iter() }
@@ -19302,7 +19343,7 @@ impl<K, V> HashMap<K, V> {
     }
 }
 
-impl<K, V> Drop for HashMap<K, V> {
+impl<K, V, S> Drop for HashMap<K, V, S> {
     fn drop(&mut self) {
         if self.cap == 0 {
             return;
@@ -19310,8 +19351,6 @@ impl<K, V> Drop for HashMap<K, V> {
         self.clear();
         unsafe {
             __exr_free(self.st);
-            __exr_free(self.ks as *mut u8);
-            __exr_free(self.vs as *mut u8);
         }
     }
 }
@@ -19342,7 +19381,7 @@ impl<'a, K, V> Entry<'a, K, V> {
             Entry::Occupied(e) => {
                 let m = e.map;
                 let i = e.idx;
-                unsafe { &mut *m.vs.add(i) }
+                unsafe { &mut *m.__vs().add(i) }
             }
             Entry::Vacant(e) => {
                 let m = e.map;
@@ -19352,11 +19391,11 @@ impl<'a, K, V> Entry<'a, K, V> {
                         m.used += 1;
                     }
                     m.st.add(i).write(1);
-                    m.ks.add(i).write(e.key);
-                    m.vs.add(i).write(v);
+                    m.__ks().add(i).write(e.key);
+                    m.__vs().add(i).write(v);
                 }
                 m.len += 1;
-                unsafe { &mut *m.vs.add(i) }
+                unsafe { &mut *m.__vs().add(i) }
             }
         }
     }
@@ -19365,7 +19404,7 @@ impl<'a, K, V> Entry<'a, K, V> {
             Entry::Occupied(e) => {
                 let m = e.map;
                 let i = e.idx;
-                unsafe { &mut *m.vs.add(i) }
+                unsafe { &mut *m.__vs().add(i) }
             }
             Entry::Vacant(e) => Entry::Vacant(e).or_insert(f()),
         }
@@ -19375,7 +19414,7 @@ impl<'a, K, V> Entry<'a, K, V> {
             Entry::Occupied(e) => {
                 let m = e.map;
                 let i = e.idx;
-                unsafe { &mut *m.vs.add(i) }
+                unsafe { &mut *m.__vs().add(i) }
             }
             Entry::Vacant(e) => {
                 let v = f(&e.key);
@@ -19388,7 +19427,7 @@ impl<'a, K, V> Entry<'a, K, V> {
             Entry::Occupied(e) => {
                 let m = e.map;
                 let i = e.idx;
-                unsafe { &mut *m.vs.add(i) }
+                unsafe { &mut *m.__vs().add(i) }
             }
             Entry::Vacant(e) => Entry::Vacant(e).or_insert(__exr_default::<V>()),
         }
@@ -19397,7 +19436,7 @@ impl<'a, K, V> Entry<'a, K, V> {
         match self {
             Entry::Occupied(e) => {
                 unsafe {
-                    f(&mut *e.map.vs.add(e.idx));
+                    f(&mut *e.map.__vs().add(e.idx));
                 }
                 Entry::Occupied(e)
             }
@@ -19414,23 +19453,23 @@ impl<'a, K, V> Entry<'a, K, V> {
 
 impl<'a, K, V> OccupiedEntry<'a, K, V> {
     pub fn key(&self) -> &K {
-        unsafe { &*self.map.ks.add(self.idx) }
+        unsafe { &*self.map.__ks().add(self.idx) }
     }
     pub fn get(&self) -> &V {
-        unsafe { &*self.map.vs.add(self.idx) }
+        unsafe { &*self.map.__vs().add(self.idx) }
     }
     pub fn get_mut(&mut self) -> &mut V {
-        unsafe { &mut *self.map.vs.add(self.idx) }
+        unsafe { &mut *self.map.__vs().add(self.idx) }
     }
     pub fn into_mut(self) -> &'a mut V {
         let m = self.map;
         let i = self.idx;
-        unsafe { &mut *m.vs.add(i) }
+        unsafe { &mut *m.__vs().add(i) }
     }
     pub fn insert(&mut self, v: V) -> V {
         unsafe {
-            let old = self.map.vs.add(self.idx).read();
-            self.map.vs.add(self.idx).write(v);
+            let old = self.map.__vs().add(self.idx).read();
+            self.map.__vs().add(self.idx).write(v);
             old
         }
     }
@@ -19446,7 +19485,7 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
             m.st.add(i).write(2);
         }
         m.len -= 1;
-        unsafe { (m.ks.add(i).read(), m.vs.add(i).read()) }
+        unsafe { (m.__ks().add(i).read(), m.__vs().add(i).read()) }
     }
 }
 
@@ -19628,14 +19667,14 @@ impl<K, V> Iterator for HmIntoIter<K, V> {
                     self.m.st.add(i).write(0);
                 }
                 self.m.len -= 1;
-                return unsafe { Some((self.m.ks.add(i).read(), self.m.vs.add(i).read())) };
+                return unsafe { Some((self.m.__ks().add(i).read(), self.m.__vs().add(i).read())) };
             }
         }
         None
     }
 }
 
-impl<K, V> Debug for HashMap<K, V> {
+impl<K, V, S> Debug for HashMap<K, V, S> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_dbg_begin::<()>(f, "", 3);
         let mut n = 0;
@@ -19644,9 +19683,9 @@ impl<K, V> Debug for HashMap<K, V> {
             if unsafe { *self.st.add(i) } == 1 {
                 __exr_dbg_item::<()>(f, n, "");
                 unsafe {
-                    __exr_debug(&*self.ks.add(i), f);
+                    __exr_debug(&*self.__ks().add(i), f);
                     f.buf.push_str(": ");
-                    __exr_debug(&*self.vs.add(i), f);
+                    __exr_debug(&*self.__vs().add(i), f);
                 }
                 __exr_dbg_item_end::<()>(f);
                 n += 1;
@@ -19689,22 +19728,14 @@ impl<T> Iterator for HmSetIter<T> {
 
 impl<T> FusedIterator for HmSetIter<T> {}
 
-pub struct HashSet<T> {
-    m: HashMap<T, ()>,
+// (S as HashMap's: kept, not used)
+pub struct HashSet<T, S = RandomState> {
+    m: HashMap<T, (), S>,
 }
 
 impl<T> HashSet<T> {
     pub fn new() -> HashSet<T> {
         HashSet { m: HashMap::new() }
-    }
-    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
-        while let Some(x) = iter.next() { self.insert(*x); }
-    }
-    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
-        let mut it = it;
-        while let Some(x) = it.next() {
-            self.insert(x);
-        }
     }
     pub fn from(v: Vec<T>) -> HashSet<T> {
         let mut s = HashSet::new();
@@ -19717,6 +19748,27 @@ impl<T> HashSet<T> {
     }
     pub fn with_capacity(n: usize) -> HashSet<T> {
         HashSet { m: HashMap::with_capacity(n) }
+    }
+}
+
+impl<T, S> HashSet<T, S> {
+    pub fn with_hasher(hasher: S) -> HashSet<T, S> {
+        HashSet { m: HashMap::with_hasher(hasher) }
+    }
+    pub fn with_capacity_and_hasher(n: usize, hasher: S) -> HashSet<T, S> {
+        HashSet { m: HashMap::with_capacity_and_hasher(n, hasher) }
+    }
+    pub fn hasher(&self) -> &S {
+        self.m.hasher()
+    }
+    pub fn __extend_ref<I: Iterator<Item = &T>>(&mut self, mut iter: I) where T: Copy {
+        while let Some(x) = iter.next() { self.insert(*x); }
+    }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
+        let mut it = it;
+        while let Some(x) = it.next() {
+            self.insert(x);
+        }
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
@@ -19759,7 +19811,7 @@ impl<T> HashSet<T> {
         None
     }
     // 和・積・差 (std はイテレータを返す。ここでは要素の参照の IntoIter)
-    pub fn union(&self, o: &HashSet<T>) -> IntoIter<&T> {
+    pub fn union(&self, o: &HashSet<T, S>) -> IntoIter<&T> {
         let mut r = Vec::new();
         let mut a = self.m.keys();
         while let Some(x) = a.next() {
@@ -19773,7 +19825,7 @@ impl<T> HashSet<T> {
         }
         r.into_iter()
     }
-    pub fn intersection(&self, o: &HashSet<T>) -> IntoIter<&T> {
+    pub fn intersection(&self, o: &HashSet<T, S>) -> IntoIter<&T> {
         let mut r = Vec::new();
         let mut a = self.m.keys();
         while let Some(x) = a.next() {
@@ -19783,7 +19835,7 @@ impl<T> HashSet<T> {
         }
         r.into_iter()
     }
-    pub fn difference(&self, o: &HashSet<T>) -> IntoIter<&T> {
+    pub fn difference(&self, o: &HashSet<T, S>) -> IntoIter<&T> {
         let mut r = Vec::new();
         let mut a = self.m.keys();
         while let Some(x) = a.next() {
@@ -19793,7 +19845,7 @@ impl<T> HashSet<T> {
         }
         r.into_iter()
     }
-    pub fn is_subset(&self, o: &HashSet<T>) -> bool {
+    pub fn is_subset(&self, o: &HashSet<T, S>) -> bool {
         let mut a = self.m.keys();
         while let Some(x) = a.next() {
             if !o.m.contains_key(x) {
@@ -19829,7 +19881,7 @@ impl<T> __FromIter for HashSet<T> {
     }
 }
 
-impl<T> Debug for HashSet<T> {
+impl<T, S> Debug for HashSet<T, S> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_dbg_begin::<()>(f, "", 3);
         let mut n = 0;
@@ -23999,7 +24051,7 @@ pub trait Hash {
     fn hash<H: Hasher>(&self, state: &mut H);
 }
 
-// (HashMap の第 3 引数としては使わない: 組み込みのハッシュで引く)
+// (HashMap's S is kept as a value only: the map hashes keys with its builtin hash, not with S)
 pub trait BuildHasher {
     type Hasher;
     fn build_hasher(&self) -> Self::Hasher;
@@ -24011,7 +24063,7 @@ pub trait BuildHasher {
 }
 
 // (`std::hash::RandomState`: SipHash-1-3 keys of its own, as std's, from the monotonic clock and a count, so two
-// states hash a value differently. The prelude's HashMap takes no hasher, so this is for hash_one / build_hasher)
+// states hash a value differently. A HashMap holds it as its S but hashes keys with its builtin hash)
 #[derive(Clone, Debug)]
 pub struct RandomState {
     k0: u64,
@@ -24023,14 +24075,22 @@ static mut __EXR_RS_N: u64 = 0;
 impl RandomState {
     pub fn new() -> RandomState {
         let n = __exr_atomic_xadd(unsafe { &mut __EXR_RS_N as *mut u64 }, 1);
-        let t = __exr_mono_ns_or_max() as u64;
+        // (the monotonic clock in nanoseconds, read as a u64: no 128-bit arithmetic for every map's hasher)
+        let mut ts = [0i64, 0i64];
+        let t = if unsafe { __exr_clock_gettime(1, &mut ts) } != 0 { 0 } else { (ts[0] as u64).wrapping_mul(1000000000).wrapping_add(ts[1] as u64) };
         RandomState { k0: t ^ 0x9e3779b97f4a7c15, k1: n.wrapping_mul(0xbf58476d1ce4e5b9) ^ (t >> 17) }
     }
 }
 
 impl RandomState {
+    // (a map's hasher, which hashes nothing (HashMap's S): keys of its own, not drawn)
+    pub fn __fixed() -> RandomState {
+        RandomState { k0: 0x736f6d6570736575, k1: 0x646f72616e646f6d }
+    }
+    // (keys of its own, not drawn: `HashMap::default()` fills its hasher by this, and a map hashes nothing by it.
+    // std draws them, but promises no two states differ, so a program cannot tell)
     pub fn default() -> RandomState {
-        RandomState::new()
+        RandomState::__fixed()
     }
 }
 

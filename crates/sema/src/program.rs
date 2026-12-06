@@ -1747,7 +1747,7 @@ impl Insts {
                         // each goal once, decides, for a bound without arguments (it does not read lifetimes:
                         // `for<'a> Yokeable<'a>` would be a false no))
                         crate::traits::Ans::Overflow if !tr.contains('<') && prog.evaluate(t, tr) == Certainty::No => {
-                            return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", prog.tn(t), crate::traits::bound_text(tr)));
+                            return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", crate::traits::hide_default_hasher(&prog.tn(t)), crate::traits::bound_text(tr)));
                         }
                         _ => {}
                     }
@@ -1826,7 +1826,7 @@ impl Insts {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
                         // (without zustc's mark of std's types: `String`, not `__u_String`)
-                        prog.tn(t).replace("__u_", ""),
+                        crate::traits::hide_default_hasher(&prog.tn(t).replace("__u_", "")),
                         crate::traits::bound_text(tr)
                     ));
                 }
@@ -5577,11 +5577,12 @@ impl Program {
                         _ => true,
                     };
                     match (name, args) {
-                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) if valid_key(e) => {
+                        // (a set's or a map's hasher, after its elements, is not one)
+                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) | ("HashSet", &[e, _]) if valid_key(e) => {
                             let item = item_name(e);
                             if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
-                        ("HashMap" | "BTreeMap", &[k, v]) if valid_key(k) => {
+                        ("HashMap" | "BTreeMap", &[k, v]) | ("HashMap", &[k, v, _]) if valid_key(k) => {
                             let (key, value) = (item_name(k), item_name(v));
                             if x2 == format!("({key},{value})") || x2 == format!("(&{key},&{value})")
                                 && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
@@ -7701,7 +7702,6 @@ impl Program {
                 let Some(&id) = self.struct_index.get(n) else {
                     return Err(format!("cannot find type `{n}`"));
                 };
-                let args = collection_args_without_hasher(n, self.structs[id as usize].generics.len(), args);
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
@@ -13938,25 +13938,10 @@ pub fn char_lit(s: &str) -> Option<char> {
     })
 }
 
-/// The prelude collections use their default hasher regardless of a trailing hasher argument.
-fn collection_args_without_hasher<'a>(name: &str, arity: usize, args: &'a [TySyn]) -> &'a [TySyn] {
-    if matches!(name, "HashMap" | "HashSet") && args.len() == arity + 1 {
-        &args[..arity]
-    } else {
-        args
-    }
-}
-
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
 fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
     match ty {
-        TySyn::App(name, args) => {
-            if matches!(name.as_str(), "HashMap" | "HashSet")
-                && let Some(&base) = p.struct_index.get(name)
-            {
-                let arity = p.structs[base as usize].generics.len();
-                args.truncate(collection_args_without_hasher(name, arity, args).len());
-            }
+        TySyn::App(_, args) => {
             for arg in args {
                 normalize_impl_header(p, arg);
             }

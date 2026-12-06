@@ -2512,7 +2512,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }
     if need.contains("HashMap") {
-        need.extend(["__exr_hash", "__exr_hash_bytes"]);
+        // (and its hasher, S, of the default `RandomState`)
+        need.extend(["__exr_hash", "__exr_hash_bytes", "RandomState"]);
         // (a `Cow<str>` key hashes by its text)
         if need.contains("__CowStr") {
             need.insert("__cow_str_hash");

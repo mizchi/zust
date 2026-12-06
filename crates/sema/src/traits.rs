@@ -290,6 +290,45 @@ pub fn display_name(s: &str) -> String {
         out.push(cs[i]);
         i += 1;
     }
+    hide_default_hasher(&out)
+}
+
+/// A collection's default hasher left out, as rustc prints it: `HashMap<u8, String>`, not
+/// `HashMap<u8, String, RandomState>` (the prelude's `HashMap<K, V, S = RandomState>` / `HashSet<T, S = RandomState>`)
+pub fn hide_default_hasher(s: &str) -> String {
+    if !s.contains("RandomState") {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    // (`s[from..]` is not yet copied; only ASCII bytes are matched, so every cut is at a char boundary)
+    let (mut from, mut i) = (0, 0);
+    while i < b.len() {
+        let opens = |name: &str| s[..=i].ends_with(name) && (i + 1 == name.len() || !(b[i - name.len()].is_ascii_alphanumeric() || b[i - name.len()] == b'_'));
+        if b[i] == b'<' && (opens("HashMap<") || opens("HashSet<")) {
+            // (the matching `>` and the comma before the last argument at depth 1)
+            let (mut depth, mut j, mut last) = (1, i + 1, i + 1);
+            while j < b.len() && depth > 0 {
+                match b[j] {
+                    b'<' | b'(' | b'[' => depth += 1,
+                    b'>' | b')' | b']' => depth -= 1,
+                    b',' if depth == 1 => last = j,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 && last > i + 1 && s[last + 1..j - 1].trim() == "RandomState" {
+                out.push_str(&s[from..=i]);
+                out.push_str(&hide_default_hasher(&s[i + 1..last]));
+                out.push('>');
+                from = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[from..]);
     out
 }
 
@@ -2315,6 +2354,16 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
 #[cfg(test)]
 mod tests {
     use super::Ans;
+
+    #[test]
+    fn default_hasher_hidden() {
+        use super::hide_default_hasher as h;
+        assert_eq!(h("HashMap<u8, String, RandomState>"), "HashMap<u8, String>");
+        assert_eq!(h("HashSet<HashMap<(u8, é), Vec<u8>, RandomState>, RandomState>"), "HashSet<HashMap<(u8, é), Vec<u8>>>");
+        assert_eq!(h("HashMap<u8, u8, Fnv>"), "HashMap<u8, u8, Fnv>");
+        assert_eq!(h("MyHashMap<u8, RandomState>"), "MyHashMap<u8, RandomState>");
+        assert_eq!(h("&HashSet<u8, RandomState>: Extend<u16>"), "&HashSet<u8>: Extend<u16>");
+    }
 
     #[test]
     fn display_names() {
