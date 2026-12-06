@@ -34,6 +34,19 @@ pub fn unsigned_of(t: Ty) -> Ty {
     }
 }
 
+/// The signed integer type of the same width (itself when signed).
+pub fn signed_of(t: Ty) -> Ty {
+    match t {
+        Ty::U8 => Ty::I8,
+        Ty::U16 => Ty::I16,
+        Ty::U32 => Ty::I32,
+        Ty::U64 => Ty::I64,
+        Ty::U128 => Ty::I128,
+        Ty::Usize => Ty::Isize,
+        t => t,
+    }
+}
+
 /// 整数 / &str / 生ポインタの組み込みメソッド名 (infer.rs と同じ)
 pub fn is_builtin_scalar_method(n: &str) -> bool {
     matches!(
@@ -43,6 +56,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "wrapping_mul"
             | "wrapping_neg"
             | "unsigned_abs"
+            | "cast_unsigned"
+            | "cast_signed"
             | "checked_add"
             | "checked_sub"
             | "checked_mul"
@@ -3276,6 +3291,14 @@ impl Inf<'_> {
                 return self.with(crate::solver::Shape::Ptr(last.ends_with("_mut"), e));
             }
         }
+        if let (Expr::Path(None, path), [arg]) = (f, args)
+            && let Some((input, output)) = self.prog.signedness_cast_path(path)
+        {
+            let value = self.expr(arg);
+            let ty = self.known(input);
+            self.unify(value, ty);
+            return self.known(output);
+        }
         if let Some(x) = self.prim_method_call(f, args) {
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
@@ -5309,8 +5332,11 @@ impl Inf<'_> {
                 return self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
             }
             // (the unsigned integer of the same width)
-            if name == "unsigned_abs" {
+            if name == "unsigned_abs" || name == "cast_unsigned" && t.signed() {
                 return self.known(unsigned_of(t));
+            }
+            if name == "cast_signed" && !t.signed() {
+                return self.known(signed_of(t));
             }
         }
         if let Some(t) = recv_ty.filter(|t| t.is_float()) {
