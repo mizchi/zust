@@ -2894,6 +2894,10 @@ pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     String { vec: Vec { ptr: p, cap: n, len: n } }
 }
 
+pub fn __exr_boxstr_into_boxed_bytes(boxed: Box<str>) -> Box<[u8]> {
+    unsafe { __core_transmute::<Box<str>, Box<[u8]>>(boxed) }
+}
+
 pub struct String {
     vec: Vec<u8>,
 }

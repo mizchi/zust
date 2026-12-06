@@ -1732,6 +1732,15 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        if method == "into_boxed_bytes" && margs.is_empty() && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(name, _)| name != method)
+            && matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Str)))
+        {
+            let mut callee = crate::acg::path_of("__exr_boxstr_into_boxed_bytes");
+            callee.pos = msp.at;
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![(**recv).clone()]));
+            return self.expr(call, expected);
+        }
         // (`b.m()` with b: Box<str>: the str's method, through `&*b` (#315); `into_string` the bytes back as a String,
         //  `clone` / `to_owned` a copy boxed again)
         if let Some(bt @ Ty::Box(Ty::Str)) = local_ty.or_else(|| self.peek(recv)) {
