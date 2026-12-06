@@ -6575,3 +6575,15 @@ fn main() {}
     let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn placeholder_projection_bound_on_one_supertrait_path_is_kept() {
+    // `Fixed: Base<A = u32>` binds `A` whichever way `Base` is reached first: `T::A` is a u32, copied, not moved
+    for both in ["Fixed + Plain", "Plain + Fixed"] {
+        let src = format!(
+            "pub trait Base {{ type A; }}\npub trait Plain: Base {{}}\npub trait Fixed: Base<A = u32> {{}}\npub trait Both: {both} {{}}\npub fn duplicate<T: Both>(x: T::A) -> (T::A, T::A) {{ (x, x) }}\nfn main() {{}}\n"
+        );
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&src);
+        assert!(errors.is_empty(), "{both}: {errors:?}");
+    }
+}

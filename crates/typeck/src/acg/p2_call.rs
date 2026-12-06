@@ -3076,11 +3076,25 @@ impl Cx<'_> {
         // probe takes it at the receiver's by-value step, before a `&self` / `&mut self` method of the Pin wrapper
         // (autoref), `me.inner.consume(amt)` of an `R: AsyncBufRead` beside AsyncBufReadExt's `consume(&mut self)`
         // through `impl AsyncBufRead for Pin<P>`)
-        let pin_target_by_value = pin_base.is_some_and(|pin| {
+        // (of this instance's impl, not another's of the same name: `S<u8>`'s pinned method is none of `S<u16>`'s. And
+        // not where the call names a trait, `Ext::consume(&mut p, 2)`: that trait's method is the one called)
+        let explicit = self.explicit_trait.as_ref().is_some_and(|(m, _)| *m == name);
+        let pin_target_by_value = !explicit && pin_base.is_some_and(|pin| {
             let Ty::Struct(ps) = p0_ty else { return false };
             let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return false };
             let Ty::Struct(ts) = *inner else { return false };
-            self.placeholder_method(ts, &name).or_else(|| prog.self_method_at(ts, &name, None)).is_some_and(|id| {
+            let fits = |c: u32| {
+                let sg = &prog.sigs[c as usize];
+                sg.self_ty.is_none_or(|st| prog.match_ty(st, Ty::Struct(ts), &mut vec![None; sg.generics.len().max(1)]))
+            };
+            let own = || {
+                let id = prog.self_method_at(ts, &name, None)?;
+                if fits(id) {
+                    return Some(id);
+                }
+                prog.overloads.get(&prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits(c))
+            };
+            self.placeholder_method(ts, &name).or_else(own).is_some_and(|id| {
                 matches!(prog.sigs[id as usize].params.first(), Some(&Ty::Struct(s)) if prog.base_of(s) == pin
                     && matches!(prog.structs[s as usize].args.first(), Some(Ty::Ref(true, _) | Ty::Param(_))))
             })
@@ -10271,6 +10285,9 @@ fn auto_trait_fails(prog: &Program, t: Ty, sync: bool, seen: &mut Vec<(u32, bool
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,
                     ("Mutex", true) => args.iter().any(|&a| send(a, seen)),
                     ("Arc" | "__ArcWeak" | "RwLock" | "OnceLock", true) | ("Arc" | "__ArcWeak", false) => args.iter().any(|&a| send(a, seen) || sync_(a, seen)),
+                    // (an iterator that holds only its closure, its item type an argument for the inference alone: as
+                    // std's `RepeatWith<F>` / `FromFn<F>`, the closure decides)
+                    ("__IterRepeatWith" | "__IterFromFn", _) => args.iter().skip(1).any(|&a| auto_trait_fails(prog, a, sync, seen, d + 1)),
                     _ => args.iter().any(|&a| auto_trait_fails(prog, a, sync, seen, d + 1)),
                 };
             }
