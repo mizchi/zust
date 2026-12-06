@@ -199,15 +199,15 @@ impl Cx<'_> {
                 }
             }
         }
-        // (an associated const named by a path with type arguments or a qualified self as the receiver,
-        // `S::<4>::ZEROS.len()` / `<U as T>::Z.first()`, has no type of the inference's: its value is bound to a local
-        // first, as `let z = S::<4>::ZEROS; z.len()`. The local stays to the end of the scope, as the promoted
-        // constant a borrow of it is)
+        // If inference left an associated constant's type unknown, lower its value first.
+        // This covers `S::<4>::ZEROS.len()`, `<U as T>::Z.first()` and `F::Index::SIZE.checked_mul(n)`.
+        // The local stays to the end of the scope, like a borrow of a promoted constant.
         if let Expr::MethodCall(r, m, g, a, sp) = e
             && let Expr::Path(q, p) = &**r
-            && (q.is_some() || p.segs.iter().any(|s| !s.args.is_empty()))
+            && (q.is_none() && self.projected_const_parts(p).is_some()
+                || (q.is_some() || p.segs.iter().any(|s| !s.args.is_empty()))
+                    && (self.const_of(r).is_some() || q.is_some() && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name))))
             && self.peek(r).is_none_or(|t| has_hole(self.prog, t) || self.prog.has_param(t))
-            && (self.const_of(r).is_some() || q.is_some() && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name)))
         {
             let (v, t) = self.expr(r, None)?;
             if t == Ty::Never {

@@ -3251,11 +3251,7 @@ impl Cx<'_> {
         }
         // Treat `Self::Assoc::VALUE` and `T::Assoc::VALUE` as constants of the projected type.
         // The qualified path keeps the type arguments needed to instantiate a constant's initializer.
-        if let (None, [owner, assoc, member]) = (q, p.segs.as_slice())
-            && (owner.name == "Self" || self.env.params.iter().any(|(name, _)| name == &owner.name))
-            && member.args.is_empty() && member.fn_args.is_none()
-            && self.prog.const_by_last.contains_key(&member.name)
-        {
+        if q.is_none() && let Some((owner, assoc, member)) = self.projected_const_parts(p) {
             let ty = crate::parse::Ty::Path(None, Path {
                 segs: vec![owner.clone(), assoc.clone()],
                 ..p.clone()
@@ -3712,6 +3708,13 @@ impl Cx<'_> {
         let (_, bs) = sig.generics.iter().find(|(n, _)| n == id)?;
         let t = bs.iter().find_map(|b| b.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))?;
         Ty::prim(&self.prog.const_decl(t))
+    }
+
+    pub(crate) fn projected_const_parts<'a>(&self, path: &'a Path) -> Option<(&'a crate::parse::Seg, &'a crate::parse::Seg, &'a crate::parse::Seg)> {
+        let [owner, assoc, member] = path.segs.as_slice() else { return None };
+        ((owner.name == "Self" || self.env.params.iter().any(|(name, _)| name == &owner.name))
+            && member.args.is_empty() && member.fn_args.is_none()
+            && self.prog.const_by_last.contains_key(&member.name)).then_some((owner, assoc, member))
     }
 
     pub(crate) fn const_of(&self, e: &Expr) -> Option<u32> {
