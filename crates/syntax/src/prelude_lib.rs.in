@@ -2064,6 +2064,10 @@ pub struct ChunksMut<T> {
 
 impl<T> Iterator for ChunksMut<T> {
     type Item = &mut [T];
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
     fn next(&mut self) -> Option<&mut [T]> {
         let left = self.len - self.i;
         if left == 0 || (self.exact && left < self.n) {
@@ -2077,6 +2081,12 @@ impl<T> Iterator for ChunksMut<T> {
 }
 
 impl<T> ChunksMut<T> {
+    pub fn len(&self) -> usize {
+        let left = self.len - self.i;
+        let whole = left / self.n;
+        whole + usize::from(!self.exact && left % self.n != 0)
+    }
+
     /// (`chunks_exact_mut(n)`'s elements past the last whole chunk)
     pub fn into_remainder(self) -> &mut [T] {
         let k = self.len - self.len % self.n;
@@ -4649,6 +4659,13 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
     fn len(&self) -> usize { self.iter.len() }
+}
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Zip<A, B> {
+    fn len(&self) -> usize {
+        let a = self.a.len();
+        let b = self.b.len();
+        if a < b { a } else { b }
+    }
 }
 impl<I: ExactSizeIterator, T: Copy> ExactSizeIterator for Copied<I, T> {
     fn len(&self) -> usize {

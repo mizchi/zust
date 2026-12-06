@@ -4801,6 +4801,11 @@ impl Program {
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
             }
+            (Ty::Struct(sid), "ExactSizeIterator")
+                if base_name(t) == Some("Zip") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+            {
+                Some(matches!(self.structs[sid as usize].args.as_slice(), [a, b] if self.implements(*a, tr) && self.implements(*b, tr)))
+            }
             // (std's ExactSizeIterator of the prelude's iterators that know their length, which the prelude does not
             // write out: a slice's Iter / IterMut and Vec's IntoIter, whose own `len` is the trait's (#313). Not of one
             // whose impls of the trait the prelude writes out: those answer, for the instances they are for (Range's are

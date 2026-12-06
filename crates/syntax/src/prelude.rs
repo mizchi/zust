@@ -2935,10 +2935,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             range_len = true;
         }
     }
-    // Owning BTreeMap iterators also implement ExactSizeIterator through adapters such as Map. Selecting
-    // those impls for an implicit `len` call does not require the independent range implementations.
-    let btree_len_only = btree_into_len && !need.contains("ExactSizeIterator");
-    if btree_len_only {
+    // Select the trait for implicit `len` calls on iterator adapters without also selecting range impls.
+    let zip_len = need.contains("len") && (need.contains("zip") || need.contains("Zip"));
+    let adapter_len_only = (btree_into_len || zip_len) && !need.contains("ExactSizeIterator");
+    if adapter_len_only {
         need.insert("ExactSizeIterator");
     }
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
@@ -3519,7 +3519,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             let (it, name, core_only) = &all[i];
             // The implicitly selected ExactSizeIterator impls all define `len`. Its default uses
             // Iterator's declaration of `size_hint`, even if the program needs no iterator's override.
-            let hint_declaration = btree_len_only && matches!(it.kind, ItemKind::TraitMember(_))
+            let hint_declaration = adapter_len_only && matches!(it.kind, ItemKind::TraitMember(_))
                 && name.as_deref() == Some("size_hint");
             // (most items are wanted only by their name: one lookup decides them before the gates below)
             if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
@@ -3578,7 +3578,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
                     let wanted = need.contains(tn)
-                        || (tn == "__range_len" && !btree_len_only && need.contains("ExactSizeIterator"));
+                        || (tn == "__range_len" && !adapter_len_only && need.contains("ExactSizeIterator"));
                     if !wanted {
                         continue;
                     }
@@ -3740,7 +3740,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if wanted {
                 chosen[i] = true;
                 changed = true;
-                let declaration_only = btree_len_only && !need.contains("size_hint")
+                let declaration_only = adapter_len_only && !need.contains("size_hint")
                     && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
                         if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
                 need.extend(it.dependencies.iter().copied());
