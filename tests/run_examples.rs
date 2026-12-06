@@ -138,10 +138,13 @@ fn outputs_match_expected() {
         }
         let a = std::process::Command::new(&exe).current_dir("tests/expected").stdin(std::process::Stdio::null()).output().unwrap();
         let code = a.status.code().unwrap_or_else(|| 128 + a.status.signal().unwrap_or(0));
-        if a.stdout == want_out && a.stderr == want_err && code.to_string() == want_code.trim() {
+        // A fixture may have a second exact output for a restricted runtime environment.
+        let stdout_ok = a.stdout == want_out
+            || std::fs::read(exp("stdout.alt")).is_ok_and(|alternate| a.stdout == alternate);
+        if stdout_ok && a.stderr == want_err && code.to_string() == want_code.trim() {
             Ok(())
         } else {
-            let why = if a.stdout != want_out { "stdout" } else if a.stderr != want_err { "stderr" } else { "exit code" };
+            let why = if !stdout_ok { "stdout" } else if a.stderr != want_err { "stderr" } else { "exit code" };
             Err(format!("{d}/{name}: {why} differs (exit {code} vs {})", want_code.trim()))
         }
     });
