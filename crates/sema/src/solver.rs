@@ -1958,10 +1958,11 @@ impl Solver<'_> {
         }
     }
 
-    /// Infer a partially known nominal type from the only impl that can satisfy a bound with type arguments.
+    /// Infer a partially known type from the only impl that can satisfy a bound with type arguments.
     fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32]) -> bool {
         let root = self.find(v);
-        if !matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0) {
+        let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
+        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..))) || self.known_in_full(root, 0)) {
             return false;
         }
         let mut candidates = self.prog.impl_targs[tr].iter().filter(|(st, params, _)| {
@@ -1969,8 +1970,8 @@ impl Solver<'_> {
             args.len() == params.len() && self.fits_in(root, *st, 0, &mut bound)
                 && args.iter().zip(params).all(|(&arg, &param)| self.fits_in(arg, param, 0, &mut bound))
         });
-        let Some((st @ Ty::Struct(_), params, n)) = candidates.next() else { return false };
-        if candidates.next().is_some() {
+        let Some((st, params, n)) = candidates.next() else { return false };
+        if !literal && !matches!(st, Ty::Struct(_)) || candidates.next().is_some() {
             return false;
         }
         let mut vars = vec![None; *n];

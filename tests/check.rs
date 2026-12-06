@@ -50,6 +50,32 @@ fn main() {
 }
 
 #[test]
+fn trait_arguments_constrain_bare_integer_literals() {
+    let source = r#"
+trait Sample {}
+impl Sample for u32 {}
+impl Sample for i32 {}
+trait SampleBorrow<X: Sample> { fn get(&self) -> &X; }
+impl<X: Sample> SampleBorrow<X> for X { fn get(&self) -> &X { self } }
+impl<X: Sample> SampleBorrow<X> for &X { fn get(&self) -> &X { self } }
+
+struct Uniform<X>(X);
+impl<X: Sample + Copy> Uniform<X> {
+    fn new<B: SampleBorrow<X>>(value: B) -> Uniform<X> { Uniform(*value.get()) }
+    fn sample(&self) -> X { self.0 }
+}
+fn main() {
+    let uniform = Uniform::new(42);
+    let value = uniform.sample();
+    let result: u32 = value;
+    println!("{result}");
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn well_formed_types_use_blanket_impls_for_parameters() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"
