@@ -278,8 +278,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 .iter()
                 .find(|a| a.0.is_empty() && a.1 == *name)
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
-                // (not the argument of a fn pointer's type or an `Fn(..)` bound: `fn(Foo)`, `dyn Fn(Foo)` name the type)
-                .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
+                .filter(|_| (is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>'))))
                 .map(|a| a.2)
                 // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
@@ -304,7 +304,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                         && is_sym(p, b'(')
                         && p >= 1
                         && toks[p - 1].0 == 0
-                        && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
+                        && !matches!(tok(p - 1), b"for" | b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     .then_some(1)
                 }),
             (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
