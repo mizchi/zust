@@ -5185,35 +5185,60 @@ impl Cx<'_> {
                 return Ok(Some(r));
             }
         }
-        // A Vec receiver can call a method of `&[T]` through its dereference and a shared borrow.
         if let Ty::Struct(vs) = self.strip_refs(t)
             && self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec"
-            && gargs.is_empty()
-            && self.prog.method(vs, method).is_none()
         {
-            let name = format!("__slice::__ref_{method}");
-            if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
-                // The slice call resolves overloaded methods using the concrete receiver type.
-                let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
-                return self.expr(&c, expected).map(Some);
-            }
-            let slice_ty = Ty::Slice(&Ty::Unit);
-            if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
-                && let Some(&id) = self.prog.index.get(&name)
-                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
-                && self.vec_fields(vs).is_some()
-            {
-                let mut place = recv.clone();
-                let mut source = t;
-                while let Ty::Ref(_, inner) = source {
-                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
-                    source = *inner;
+            // A Vec can borrow its slice to call a method on `&[T]`.
+            if gargs.is_empty() && self.prog.method(vs, method).is_none() {
+                let name = format!("__slice::__ref_{method}");
+                if self.prog.overloads.get(&name).is_some_and(|group| group.len() > 1) {
+                    // The slice call resolves overloaded methods using the concrete receiver type.
+                    let c = mcall(mcall(recv.clone(), "as_slice", vec![]), method, margs.to_vec());
+                    return self.expr(&c, expected).map(Some);
                 }
-                let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
-                let mut args = vec![slice];
-                args.extend(margs.iter().cloned());
-                let c = Expr::Call(Box::new(with_targs(&name, gargs, msp.at)), args);
-                return self.expr(&c, expected).map(Some);
+                let slice_ty = Ty::Slice(&Ty::Unit);
+                if (!Program::std_inherent(slice_ty, method) || Program::mut_self_inherent(slice_ty, method))
+                    && let Some(&id) = self.prog.index.get(&name)
+                    && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, Ty::Slice(_))))
+                    && self.vec_fields(vs).is_some()
+                {
+                    let mut place = recv.clone();
+                    let mut source = t;
+                    while let Ty::Ref(_, inner) = source {
+                        place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                        source = *inner;
+                    }
+                    let slice = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
+                    let mut args = vec![slice];
+                    args.extend(margs.iter().cloned());
+                    let c = Expr::Call(Box::new(with_targs(&name, gargs, msp.at)), args);
+                    return self.expr(&c, expected).map(Some);
+                }
+            }
+            // Methods defined on [T] can also borrow the slice mutably.
+            if !self.prog.slice_impls.is_empty()
+                && let Some((_, _, element)) = self.vec_fields(vs)
+                && !Program::std_inherent(Ty::Slice(intern(element)), method)
+                && let Some(id) = self.prog.prim_self_method(Ty::Slice(intern(element)), method)
+                && let Some(Ty::Ref(mutable, _)) = self.prog.sigs[id as usize].params.first().copied()
+                && self.prog.self_method(vs, method).is_none()
+                && self.prog.impl_default_method(vs, method).is_none()
+                && !self.prog.blanket_method(method).is_some_and(|id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.trait_of.as_deref().or(sig.impl_trait.as_deref())
+                        .is_some_and(|trait_name| self.prog.blanket_bounds.get(trait_name).is_none_or(|bounds| {
+                            blanket_impls_hold(self.prog, Ty::Struct(vs), bounds, &mut vec![], &mut vec![])
+                        }))
+                })
+            {
+                let slice = Ty::Slice(intern(element));
+                let place = Expr::Index(Box::new(paren(recv.clone())), Box::new(full_range()), *msp);
+                let receiver = Expr::Ref(mutable, Box::new(place));
+                let call = self.keep_expr(Expr::MethodCall(Box::new(receiver), method.clone(), gargs.clone(), margs.clone(), *msp));
+                if let Expr::MethodCall(receiver, ..) = call {
+                    self.lets.insert(&**receiver as *const Expr as usize, Ty::Ref(mutable, intern(slice)));
+                }
+                return self.expr(call, expected).map(Some);
             }
         }
         // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
@@ -6207,8 +6232,7 @@ impl Cx<'_> {
         }
     }
 
-    /// A typed argument can resolve a trait bound shared with an unsuffixed literal,
-    /// such as `L: SampleBorrow<X>` and `H: SampleBorrow<X>` when `L` determines `X`.
+    /// A typed argument or the callee's Self can resolve an unsuffixed literal's trait bound.
     #[cold]
     fn int_literal_type_from_bounds(&self, sig: &FnSig, sol: &[Option<Ty>], param: u8) -> Option<Ty> {
         use crate::traits::Ans;
@@ -6219,10 +6243,20 @@ impl Cx<'_> {
         }
         let mut inferred = sol.to_vec();
         self.args_from_bounds(sig, &mut inferred);
-        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let owner = sig.self_ty.filter(|_| !names.contains(&"Self"))
+            .map(|ty| self.prog.partial_subst(ty, &inferred))
+            .filter(|&ty| !self.prog.has_param(ty) && !self.prog.names_placeholder(ty, 0));
+        let self_param = owner.map(|ty| {
+            let index = names.len() as u8;
+            names.push("Self");
+            inferred.push(Some(ty));
+            index
+        });
         let inst: Vec<Ty> = inferred.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
         let mut typed_bounds = Vec::new();
         let mut shared_parameter = false;
+        let mut uses_self = false;
         for bound in bounds.iter().filter(|bound| bound.contains('<')) {
             let (tr, args) = crate::ast_summary::bound_args(bound)?;
             if !self.prog.tdb.user.contains(&tr) {
@@ -6232,6 +6266,7 @@ impl Cx<'_> {
             for arg in &args {
                 let arg = self.prog.resolve_g(arg, &names).ok()?;
                 references_parameter |= self.prog.has_param(arg);
+                uses_self |= self_param.is_some_and(|index| names_param(self.prog, arg, index, 0));
                 let arg = self.prog.partial_subst(arg, &inferred);
                 if self.prog.has_param(arg) || self.prog.names_placeholder(arg, 0) {
                     return None;
@@ -6242,7 +6277,7 @@ impl Cx<'_> {
             });
             typed_bounds.push(bound);
         }
-        if !shared_parameter {
+        if !uses_self && !shared_parameter {
             return None;
         }
         let holds = |ty| {
