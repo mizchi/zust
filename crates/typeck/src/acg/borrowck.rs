@@ -1957,6 +1957,8 @@ impl Bk {
                         st.set_holds(*l, kept);
                     }
                     st.kill_loans_of(*l, &self.loans);
+                    // A binding on a loop back edge starts a new storage lifetime.
+                    st.dead.retain(|&ln| self.loans[ln as usize].place.local != *l);
                 }
                 Ev::Dead(l, sp) => {
                     for (ln, lo) in self.loans.iter().enumerate() {
