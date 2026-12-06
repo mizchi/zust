@@ -48,6 +48,65 @@ fn private_dir(prefix: &str) -> PrivateDir {
 }
 
 #[test]
+fn file_macro_uses_its_invocation_source_path() {
+    let dir = private_dir("zust_file_macro");
+    let root = dir.join("root.rs");
+    let child = dir.join("child.rs");
+    std::fs::write(&root, r#"
+use core::file as location;
+macro_rules! at_call_site { () => { file!() }; }
+mod child;
+const TOP: &str = concat!("top ", file!());
+fn main() {
+    println!("{}", TOP);
+    println!("{}", child::where_am_i());
+    println!("{}", at_call_site!());
+    println!("{}", location!());
+    macro_rules! file { () => { "local" }; }
+    println!("{}", file!());
+    println!("{}", ::std::file!());
+}
+"#).unwrap();
+    std::fs::write(&child, "pub fn where_am_i() -> &'static str { at_call_site!() }").unwrap();
+    let compile_and_run = |compiler: &str, args: &[&str], name| {
+        let executable = dir.join(name);
+        let compiled = std::process::Command::new(compiler).args(args)
+            .arg(&root).arg("-o").arg(&executable).output().unwrap();
+        assert!(compiled.status.success(), "{compiler}: {}", String::from_utf8_lossy(&compiled.stderr));
+        let ran = std::process::Command::new(executable).output().unwrap();
+        assert!(ran.status.success(), "{compiler}: {}", String::from_utf8_lossy(&ran.stderr));
+        ran.stdout
+    };
+    let expected = compile_and_run("rustc", &["--edition=2024"], "rustc");
+    for backend in ["--backend=cranelift", "--backend=minclif"] {
+        let actual = compile_and_run(env!("CARGO_BIN_EXE_zustc"), &["--no-cache", backend], "zustc");
+        assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
+    }
+}
+
+#[test]
+fn workspace_file_macro_tracks_a_renamed_source() {
+    let dir = private_dir("zust_workspace_file_macro");
+    for path in ["location.rs", "moved.rs"] {
+        std::fs::write(dir.join(path), "pub const LOCATION: &str = file!();").unwrap();
+    }
+    std::fs::write(dir.join("main.rs"), r#"
+fn main() { println!("{} {}", location::LOCATION, file!()); }
+"#).unwrap();
+
+    for path in ["location.rs", "moved.rs"] {
+        std::fs::write(dir.join("ws.txt"),
+            format!("lib location {path} edition=2024\nbin app main.rs location edition=2024\n")).unwrap();
+        let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+        let actual = std::process::Command::new(dir.join("target/app")).output().unwrap();
+        assert!(actual.status.success(), "{}", String::from_utf8_lossy(&actual.stderr));
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), format!("{path} main.rs\n"));
+    }
+}
+
+#[test]
 fn outputs_match_expected() {
     let dir = private_dir("drv2");
     let mut files: Vec<PathBuf> = vec![];

@@ -897,6 +897,7 @@ impl Options {
             env: env.to_vec(),
             edition: self.edition,
             macro_editions: Vec::new(),
+            source_files: None,
         }
     }
 }
@@ -920,6 +921,7 @@ pub struct CrateCtx {
     pub own_lines: u32,
     /// 結合したソースの行 → ファイル
     pub map: crate::srcmap::SrcMap,
+    pub standalone_path: bool,
     /// 依存するクレート (推移的に全部。実行ファイルの panic の表がそれらの表を指す)
     pub deps: Vec<String>,
     /// The dependencies this crate and those crates name otherwise (renamed ones, CrateSpec::aliases), as the
@@ -1246,6 +1248,9 @@ impl Session {
         let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
         cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
+        if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
+            cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
+        }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
         crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take());
