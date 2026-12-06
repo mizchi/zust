@@ -3302,6 +3302,21 @@ impl Inf<'_> {
                     None => 0,
                 };
                 let rest = &p.segs[k..];
+                // `Store::default()` is a value expression, so omitted type arguments can be inferred.
+                if q.is_none()
+                    && let [owner, method] = rest
+                    && owner.args.is_empty() && method.args.is_empty()
+                    && self.prog.bare_by_defaults(&owner.name)
+                    && self.fn_by(p).is_none_or(|id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default")
+                    })
+                {
+                    let base = self.prog.struct_index[&owner.name];
+                    let count = self.prog.structs[base as usize].generics.len();
+                    let args = (0..count).map(|_| self.var()).collect();
+                    return self.adt(base, args);
+                }
                 let ty: Option<PTy> = match q {
                     Some(t) => Some((**t).clone()),
                     None if rest.len() == 2 && rest[0].name != "Default" => {

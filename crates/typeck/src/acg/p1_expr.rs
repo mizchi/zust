@@ -7076,6 +7076,26 @@ impl Cx<'_> {
                         self.explicit_traits.insert(e as *const Expr as usize, "Into".to_string());
                         return self.expr(e, expected);
                     }
+                    ("TryFrom", "try_from") if !self.prog.tdb.user.contains("TryFrom") => {
+                        // Resolve the trait call using the result's success type and the argument's actual type.
+                        if let Some(result @ Ty::Struct(rs)) = expected.or_else(|| self.peek(c))
+                            && self.std_struct_name(rs) == "Result"
+                            && let [target, _] = self.prog.structs[rs as usize].args.as_slice()
+                            && !self.prog.has_param(*target)
+                            && let Some(source) = self.peek(x).filter(|&t| !self.prog.has_param(t))
+                        {
+                            let key = format!("{}::try_from", self.ty_key(*target));
+                            let selected = self.trait_candidate_where(&key, "TryFrom", |id| {
+                                let sig = &self.prog.sigs[id as usize];
+                                let mut solved = vec![None; sig.generics.len()];
+                                sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, *target, &mut solved))
+                                    && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
+                            });
+                            if let Some(id) = selected {
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true);
+                            }
+                        }
+                    }
                     ("From", "from") => {
                         let simple = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char) || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none());
                         // (`<T as From<_>>::from(x)`, which takes From's impl beside an inherent `from`; T's `from` with no
