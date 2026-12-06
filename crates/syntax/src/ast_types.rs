@@ -653,18 +653,19 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
                 let a = tys()?;
                 return Ok(TySyn::App("HmKeys".into(), a.into_iter().chain([TySyn::Prim(Ty::Unit)]).collect()));
             }
-            // (a BTreeMap's keys / values are its sorted keys' / values' slice iterators, as the prelude gives them)
-            ("btree_map", "Keys" | "Values" | "ValuesMut") => {
-                let a = tys()?;
-                let (k, it) = match last.name.as_str() {
-                    "Keys" => (0, "Iter"),
-                    "Values" => (1, "Iter"),
-                    _ => (1, "IterMut"),
-                };
-                let Some(t) = a.into_iter().nth(k) else {
+            ("btree_map", "Keys" | "Values") => {
+                let mut args = tys()?;
+                let keys = last.name == "Keys";
+                let [key, value] = args.as_slice() else {
                     return Err(format!("`btree_map::{}` needs two type arguments", last.name));
                 };
-                return Ok(TySyn::App(it.into(), vec![t]));
+                args.push(if keys { key.clone() } else { value.clone() });
+                args.push(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(keys as u64)));
+                return Ok(TySyn::App("__BtProjection".into(), args));
+            }
+            ("btree_map", "ValuesMut") => {
+                let [_, value] = tys()?.try_into().map_err(|_| "`btree_map::ValuesMut` needs two type arguments")?;
+                return Ok(TySyn::App("IterMut".into(), vec![value]));
             }
             // (a HashMap's drain: its pairs moved out)
             ("hash_map", "Drain") => {

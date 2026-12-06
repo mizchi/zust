@@ -19607,11 +19607,11 @@ impl<K, V> BTreeMap<K, V> {
     pub fn iter_mut(&mut self) -> BtIterMut<K, V> {
         BtIterMut { ks: self.ks.ptr as *const K, vs: self.vs.ptr, i: 0, len: self.ks.len }
     }
-    pub fn keys(&self) -> Iter<K> {
-        self.ks.iter()
+    pub fn keys(&self) -> __BtProjection<'_, K, V, K, true> {
+        __BtProjection { inner: self.ks.iter(), borrow: PhantomData }
     }
-    pub fn values(&self) -> Iter<V> {
-        self.vs.iter()
+    pub fn values(&self) -> __BtProjection<'_, K, V, V, false> {
+        __BtProjection { inner: self.vs.iter(), borrow: PhantomData }
     }
     pub fn values_mut(&mut self) -> IterMut<V> {
         self.vs.iter_mut()
@@ -19802,6 +19802,48 @@ impl<'a, K, V> __BtVacantE<'a, K, V> {
     }
 }
 
+// Keys and Values borrow the same map but are distinct even when K = V.
+pub struct __BtProjection<'a, K, V, T, const KEY: bool> {
+    inner: Iter<T>,
+    borrow: PhantomData<(&'a K, &'a V)>,
+}
+
+impl<'a, K, V, T, const KEY: bool> __BtProjection<'a, K, V, T, KEY> {
+    pub fn clone(&self) -> Self {
+        __BtProjection { inner: self.inner.clone(), borrow: PhantomData }
+    }
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, K, V, T, const KEY: bool> Iterator for __BtProjection<'a, K, V, T, KEY> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K, V, T, const KEY: bool> DoubleEndedIterator for __BtProjection<'a, K, V, T, KEY> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, K, V, T, const KEY: bool> ExactSizeIterator for __BtProjection<'a, K, V, T, KEY> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<'a, K, V, T, const KEY: bool> FusedIterator for __BtProjection<'a, K, V, T, KEY> {}
+
 pub struct BtIter<K, V> {
     ks: *const K,
     vs: *const V,
@@ -19830,6 +19872,9 @@ impl<K, V> ExactSizeIterator for BtIter<K, V> {
 }
 
 impl<K, V> BtIter<K, V> {
+    pub fn clone(&self) -> Self {
+        BtIter { ks: self.ks, vs: self.vs, i: self.i, len: self.len }
+    }
     pub fn next_back(&mut self) -> Option<(&K, &V)> {
         if self.i < self.len {
             self.len -= 1;
