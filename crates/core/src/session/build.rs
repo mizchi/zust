@@ -2357,7 +2357,9 @@ impl Session {
                         }
                     }
                 }
-                let source_files = if text.contains("file") || dd.contains("file") || !pms.is_empty() {
+                let source_files = if !pms.is_empty()
+                    || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
+                {
                     map.source_files(false)
                 } else {
                     Vec::new()

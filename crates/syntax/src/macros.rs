@@ -3977,7 +3977,7 @@ fn expand_joined(
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
                 || resolve_columns && r.2.contains("column")
-                || !source_files.is_empty() && r.2.contains("file")
+                || !source_files.is_empty() && may_use_file_macro(&r.2)
                 || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
@@ -4784,6 +4784,19 @@ pub fn lower_std_macro_aliases_with_spans(
         spans.rewrite(edits);
     }
     Some(out)
+}
+
+/// Check for a direct `file!` call or an import that gives it another name.
+pub fn may_use_file_macro(src: &str) -> bool {
+    src.match_indices("file").any(|(at, name)| {
+        if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
+            return false;
+        }
+        let tail = crate::cfg::trim_trivia(&src[at + name.len()..]);
+        tail.starts_with('!') || tail.strip_prefix("as").is_some_and(|rest| {
+            rest.as_bytes().first().is_some_and(|c| c.is_ascii_whitespace() || *c == b'/')
+        })
+    })
 }
 
 /// Whether src may call `env!` / `option_env!` (also written `env !` or `env /* .. */ !`): the one look a file gets

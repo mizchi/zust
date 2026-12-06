@@ -1248,7 +1248,7 @@ impl Session {
         let mut cfg = self.opts.cfg_of(self.ctx.features.as_ref().unwrap_or(&self.opts.features), &self.ctx.cfgs, &self.ctx.env);
         cfg.edition = self.edition();
         cfg.test_harness |= self.ctx.test_harness;
-        if src0.contains("file") {
+        if crate::macros::may_use_file_macro(src0) {
             cfg.source_files = self.ctx.map.source_files(self.ctx.standalone_path);
         }
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
