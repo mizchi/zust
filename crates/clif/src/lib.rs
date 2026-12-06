@@ -10,14 +10,14 @@ use minclif::{FMap, FSet};
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC as CFloatCC, IntCC as CIntCC};
 use cranelift_codegen::ir::{
-    self, AbiParam, ExtFuncData, ExternalName, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, TrapCode,
+    self, AbiParam, ArgumentPurpose, ExtFuncData, ExternalName, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, TrapCode,
     UserExternalName, UserFuncName, types,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::{Context, RelocTarget, binemit::Reloc as CReloc, settings, settings::Configurable};
 use cranelift_frontend::{FunctionBuilder as CBuilder, FunctionBuilderContext, Variable};
 
-use minclif::{FloatCC, FunctionBuilder, IntCC, Op, Reloc, StackSlot, Type};
+use minclif::{FloatCC, FunctionBuilder, IntCC, Op, Reloc, StackSlot, Type, VBits};
 
 mod simd;
 use simd::{PART, nparts};
@@ -134,18 +134,42 @@ fn compile_for(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) 
     })
 }
 
-fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
+// Cranelift holds a 512-bit vector in four 128-bit parts. Return it through a caller-provided
+// slot so those parts do not exceed the machine's vector return registers.
+fn wide_vector_return(rets: &[Type]) -> bool {
+    rets == [Type::Vec(VBits::B512)]
+}
+
+fn call_signature(params: impl Iterator<Item = ir::Type>, rets: &[Type]) -> Signature {
     let mut sig = Signature::new(CallConv::SystemV);
-    for &p in &fb.params {
-        for t in ctys(p) {
-            sig.params.push(AbiParam::new(t));
-        }
+    if wide_vector_return(rets) {
+        sig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+    } else {
+        sig.returns.extend(rets.iter().flat_map(|&t| ctys(t)).map(AbiParam::new));
     }
-    for &r in &fb.rets {
-        for t in ctys(r) {
-            sig.returns.push(AbiParam::new(t));
-        }
+    sig.params.extend(params.map(AbiParam::new));
+    sig
+}
+
+fn wide_result_slot(b: &mut CBuilder<'_>, args: &mut Vec<ir::Value>, rets: &[Type]) -> Option<ir::Value> {
+    if !wide_vector_return(rets) {
+        return None;
     }
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 4));
+    let addr = b.ins().stack_addr(types::I64, slot, 0);
+    args.insert(0, addr);
+    Some(addr)
+}
+
+fn call_results(b: &mut CBuilder<'_>, call: ir::Inst, wide_result: Option<ir::Value>) -> Vec<ir::Value> {
+    match wide_result {
+        Some(addr) => (0..4).map(|i| b.ins().load(PART, MemFlagsData::trusted(), addr, 16 * i)).collect(),
+        None => b.inst_results(call).to_vec(),
+    }
+}
+
+fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
+    let sig = call_signature(fb.params.iter().flat_map(|&t| ctys(t)), &fb.rets);
     // (FMA instructions: the target's (cranelift_native's) flag; every AArch64 core has them)
     let has_fma = arch == Arch::Aarch64 || isa.isa_flags().iter().any(|f| f.name == "has_fma" && f.as_bool() == Some(true));
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
@@ -164,14 +188,15 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     let mut slots: FMap<u32, ir::StackSlot> = FMap::default();
     // (minclif fn number → name. A Cranelift FuncRef is made per signature used at a call)
     let mut fnames: FMap<u32, String> = FMap::default();
-    let mut frefs: FMap<(String, Vec<ir::Type>, Vec<ir::Type>), ir::FuncRef> = FMap::default();
+    let mut frefs: FMap<(String, Vec<ir::Type>, Vec<ir::Type>, bool), ir::FuncRef> = FMap::default();
     let mut gvs: FMap<String, ir::GlobalValue> = FMap::default();
     // Entry: the argument values (minclif values 0..) and the slots to zero. Jumps to the first block
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let ps = b.block_params(entry).to_vec();
-    let mut at = 0;
+    let ret_place = if wide_vector_return(&fb.rets) { Some(ps[0]) } else { None };
+    let mut at = usize::from(ret_place.is_some());
     for (i, &t) in fb.params.iter().enumerate() {
         let n = nparts(t);
         vals.insert(i as u32, ps[at]);
@@ -690,7 +715,14 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             }
             Op::Return_(rs) => {
                 let r: Vec<ir::Value> = vsf!(rs);
-                b.ins().return_(&r);
+                if let Some(addr) = ret_place {
+                    for (i, part) in r.into_iter().enumerate() {
+                        b.ins().store(MemFlagsData::trusted(), part, addr, 16 * i as i32);
+                    }
+                    b.ins().return_(&[]);
+                } else {
+                    b.ins().return_(&r);
+                }
             }
             Op::Trap => {
                 b.ins().trap(TrapCode::unwrap_user(1));
@@ -745,17 +777,15 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 b.ins().trapnz(_t0, TrapCode::unwrap_user(*k));
             }
             Op::Call(f, args, rets) => {
-                let av: Vec<ir::Value> = vsf!(args);
+                let mut av: Vec<ir::Value> = vsf!(args);
                 let pt: Vec<ir::Type> = av.iter().map(|&x| b.func.dfg.value_type(x)).collect();
-                let rt: Vec<ir::Type> = rets.iter().flat_map(|&t| ctys(t)).collect();
                 let n = fnames.get(&f.0).cloned().unwrap_or_default();
-                let key = (n.clone(), pt.clone(), rt.clone());
+                let rt: Vec<ir::Type> = rets.iter().flat_map(|&t| ctys(t)).collect();
+                let key = (n.clone(), pt.clone(), rt, wide_vector_return(rets));
                 let fr = match frefs.get(&key) {
                     Some(&fr) => fr,
                     None => {
-                        let mut s = Signature::new(CallConv::SystemV);
-                        s.params = pt.iter().map(|&t| AbiParam::new(t)).collect();
-                        s.returns = rt.iter().map(|&t| AbiParam::new(t)).collect();
+                        let s = call_signature(pt.into_iter(), rets);
                         let sr = b.import_signature(s);
                         // (a variadic C fn (its name marked \u{2}) reads al as the number of xmm registers passed
                         // (minclif sets it). Cranelift has no way to set al, so the call goes to a trampoline after
@@ -768,8 +798,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                         fr
                     }
                 };
+                let wide_result = wide_result_slot(&mut b, &mut av, rets);
                 let inst = b.ins().call(fr, &av);
-                let rs = b.inst_results(inst).to_vec();
+                let rs = call_results(&mut b, inst, wide_result);
                 let mut at = 0;
                 for (k, &t) in rets.iter().enumerate() {
                     let n = nparts(t);
@@ -780,14 +811,13 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 }
             }
             Op::CallIndirect(p, args, rets) => {
-                let av: Vec<ir::Value> = vsf!(args);
-                let mut s = Signature::new(CallConv::SystemV);
-                s.params = av.iter().map(|&x| AbiParam::new(b.func.dfg.value_type(x))).collect();
-                s.returns = rets.iter().flat_map(|&t| ctys(t)).map(AbiParam::new).collect();
+                let mut av: Vec<ir::Value> = vsf!(args);
+                let s = call_signature(av.iter().map(|&x| b.func.dfg.value_type(x)), rets);
                 let sr = b.import_signature(s);
                 let pv = v!(p);
+                let wide_result = wide_result_slot(&mut b, &mut av, rets);
                 let inst = b.ins().call_indirect(sr, pv, &av);
-                let rs = b.inst_results(inst).to_vec();
+                let rs = call_results(&mut b, inst, wide_result);
                 let mut at = 0;
                 for (k, &t) in rets.iter().enumerate() {
                     let n = nparts(t);

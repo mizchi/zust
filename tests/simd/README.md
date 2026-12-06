@@ -51,9 +51,10 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES / SHA-256 / CLMUL, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
-and evaluates its pointer argument. The backends ignore the cache hint. AVX-512 is left out for now: few
-machines have it, and implementations of it differ in problems (the ISA leaves it out too, above). The gathers and
+and CRC instructions, AES / SHA-256, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and evaluates its pointer argument. The backends ignore the cache hint. Selected AVX-512 integer operations work on four 128-bit parts, including
+unaligned load and store, XOR, construction, and extraction. Carry-less multiplication forms an independent
+polynomial product in each 128-bit lane at all three widths. The gathers and
 `sllv` / `srav` are lane by lane, a few instructions per lane rather than one `vpgatherdd` / `vpsllvd`. `#[target_feature]` is accepted and changes
 nothing (the intrinsics are always available). Intrinsics that read, write, or prefetch through a raw pointer need `unsafe`.
 A pointer argument has its type (`*const f32`, `*mut __m128i`), with rustc's coercions (`&mut T`,
