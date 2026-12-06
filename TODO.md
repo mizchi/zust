@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-06 05:54 UTC on `8c60ae3`: 162 of 273 crates build (64.2% of their downloads); 1413 errors in 98 packages.
+Survey of 2026-12-06 06:13 UTC on `31371c2`: 163 of 273 crates build (64.6% of their downloads); 1409 errors in 98 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 2 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 2 |
-| 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.4% | 0 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 2 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 3.0% | 2 |
+| 3 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 1.7% | 0 |
 | 4 | x86_64 intrinsics zustc lacks | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 3 |
 | 5 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 1.2% | 0 |
 | 6 | cannot find struct `…` for impl | none yet | 1.2% | 2 |
@@ -31,16 +31,16 @@ Survey of 2026-12-06 05:54 UTC on `8c60ae3`: 162 of 273 crates build (64.2% of t
 | 8 | build: unsupported expression in constant | none yet | 1.1% | 2 |
 | 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 1.0% | 2 |
 | 10 | parser: syntax zustc does not parse | [#257](https://github.com/mizchi/zust/issues/257) | 1.0% | 2 |
-| 11 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.9% | 0 |
-| 12 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.9% | 0 |
+| 11 | the parameter type `…` may not live long enough (it must outlive `…`) (E0310) | none yet | 0.9% | 0 |
+| 12 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.9% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.6% | 1 | mismatched types (to sort by cause) |
-| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 3.1% | 1 | mismatched types (to sort by cause) |
 | T0 | [#250](https://github.com/mizchi/zust/issues/250) | 3.1% | 20 | prelude: type `___ZcField_474985c534e918d56d0ab6e0b545ae67_0` |
+| T0 | [#256](https://github.com/mizchi/zust/issues/256) | 3.0% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T1 | [#666](https://github.com/mizchi/zust/issues/666) | 1.3% | 1 | x86_64 intrinsics zustc lacks |
 | T1 | [#265](https://github.com/mizchi/zust/issues/265) | 1.2% | 1 | value paths zustc cannot resolve |
 | T1 | [#657](https://github.com/mizchi/zust/issues/657) | 1.2% | 1 | false E0119: impls read as overlapping |
@@ -61,7 +61,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.0% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.4%); cannot find struct `…` for impl (1.2%); build: unsupported expression in constant (1.1%); closure may outlive the current function, but it borrows `…`… (1.0%); cannot call non-const function `…` in constant functions (E0… (0.7%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (1.7%); cannot find struct `…` for impl (1.2%); build: unsupported expression in constant (1.1%); closure may outlive the current function, but it borrows `…`… (1.0%); the parameter type `…` may not live long enough (it must out… (0.9%).
 
 <!-- /crate-priorities -->
 
