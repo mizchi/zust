@@ -5309,6 +5309,16 @@ impl Program {
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
     }
 
+    pub fn std_path_type(&self, ty: &TySyn) -> bool {
+        let mut ty = ty;
+        while let TySyn::Ref(_, inner) = ty {
+            ty = inner;
+        }
+        matches!(ty, TySyn::Named(name) if name == "std::path::Path"
+            || name == "Path" && self.std_text_alias(name)
+                && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
+    }
+
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
         self.evaluate(t, tr) != Certainty::No
     }
@@ -16407,7 +16417,7 @@ impl Program {
             // helper stands for it)
             let helper = matches!((ty, name(n - 1)), ("Vec", "from_raw_parts") | ("String", "from_utf8_unchecked"));
             if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut")
-                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("OsStr", "from_encoded_bytes_unchecked"))
+                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("Path", "strip_prefix") | ("OsStr", "from_encoded_bytes_unchecked"))
                     && qualified_path())
                 && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1))))
             {
@@ -16448,6 +16458,7 @@ impl Program {
                 }
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
+                ("Path", "strip_prefix") if std_path_alias() => Some("__exr_path_strip_prefix"),
                 // (`Path::to_owned` as a path, `.map(Path::to_owned)`: a PathBuf, where a `str`'s is a String (a Path
                 // is a str here, so only the path's own name tells them apart))
                 ("Path", "to_owned") if std_path_alias() => return self.index.get("str::to_path_buf").copied(),

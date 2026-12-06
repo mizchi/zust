@@ -1283,6 +1283,18 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if method == "strip_prefix" && self.explicit_trait.is_none()
+            && let [prefix] = margs.as_slice()
+            && self.peek(recv).is_some_and(|ty| self.strip_refs(ty) == Ty::Str)
+            && let Some(Ty::Struct(result)) = self.peek(e)
+            && self.std_struct_name(result) == "Result"
+            && let [Ty::Ref(_, Ty::Str), Ty::Struct(error)] = self.prog.structs[result as usize].args.as_slice()
+            && self.std_struct_name(*error) == "StripPrefixError"
+        {
+            let callee = with_targs("__exr_path_strip_prefix", gargs, msp.at);
+            let call = self.keep_expr(Expr::Call(Box::new(callee), vec![(**recv).clone(), prefix.clone()]));
+            return self.expr(call, expected);
+        }
         if method == "as_deref" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
             && let Some(receiver_ty) = self.peek(recv)
             && let Ty::Struct(option) = self.strip_refs(receiver_ty)

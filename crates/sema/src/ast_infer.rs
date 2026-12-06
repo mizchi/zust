@@ -323,6 +323,8 @@ struct Inf<'p> {
     /// The fn's parameters `x: U` whose U has an `Into<X>` bound: (x's variable, X), the type of `x.into()` (quote's
     /// `iter::once(token.into())` with `U: Into<TokenTree>`)
     into_of: Vec<(u32, Ty)>,
+    /// Bindings whose declared type or initializer identifies a standard Path.
+    path_vars: crate::fxhash::FxSet<u32>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
@@ -529,6 +531,7 @@ fn infer_block(
             })
             .collect(),
         into_of: vec![],
+        path_vars: Default::default(),
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
@@ -567,13 +570,19 @@ fn infer_block(
             _ => None,
         });
     }
-    for (name, &t) in names.into_iter().zip(param_types) {
+    for (index, (name, &t)) in names.into_iter().zip(param_types).enumerate() {
         let Some(name) = name else {
             let v = s.var();
             pvars.push(v);
             continue;
         };
         let v = if prog.has_param(t) { s.var() } else { s.known(t) };
+        if prog.index.contains_key("__exr_path_strip_prefix")
+            && let Some((_, ty)) = index.checked_sub(usize::from(recv)).and_then(|i| params.get(i))
+            && s.written_path_type(ty)
+        {
+            s.path_vars.insert(v);
+        }
         pvars.push(v);
         s.scopes[0].push((name, v));
     }
@@ -1764,7 +1773,14 @@ impl Inf<'_> {
                     }
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
-                        Pat::Ident(false, _, n, None) => self.scopes.last_mut().unwrap().push((n.clone(), v)),
+                        Pat::Ident(false, _, n, None) => {
+                            if self.prog.index.contains_key("__exr_path_strip_prefix")
+                                && ann_ty.as_ref().map_or_else(|| init.as_ref().is_some_and(|e| self.path_value(e)), |ty| self.written_path_type(ty))
+                            {
+                                self.path_vars.insert(v);
+                            }
+                            self.scopes.last_mut().unwrap().push((n.clone(), v));
+                        }
                         p => self.pat(p, v, None),
                     }
                 }
@@ -4307,6 +4323,25 @@ impl Inf<'_> {
         None
     }
 
+    fn written_path_type(&self, ty: &PTy) -> bool {
+        crate::ast_types::tysyn(ty, None).is_ok_and(|ty| self.prog.std_path_type(&ty))
+    }
+
+    fn path_value(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_value(inner),
+            Expr::Path(None, path) if path.segs.len() == 1 => {
+                self.lookup(&path.segs[0].name).is_some_and(|v| self.path_vars.contains(&v))
+            }
+            Expr::Call(callee, _) => {
+                let Expr::Path(None, path) = callee.as_ref() else { return false };
+                path.segs.iter().rev().nth(1).is_some_and(|segment| segment.name == "Path")
+                    && self.fn_by(path).is_some_and(|id| self.prog.names[id as usize] == "__exr_path_new")
+            }
+            _ => false,
+        }
+    }
+
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
@@ -4323,6 +4358,15 @@ impl Inf<'_> {
         }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
+        if n == "strip_prefix" && named.is_none()
+            && let [prefix] = args
+            && let Some(&id) = self.prog.index.get("__exr_path_strip_prefix")
+            && self.path_value(recv)
+        {
+            self.expr(recv);
+            let prefix = self.expr(prefix);
+            return self.apply_helper(id, tf, vec![prefix]);
+        }
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
         if n == "into" && args.is_empty() && tf.is_empty()
             && named.as_deref().is_none_or(|name| name == "Into")
