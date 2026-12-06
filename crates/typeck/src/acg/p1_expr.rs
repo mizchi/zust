@@ -965,7 +965,12 @@ impl Cx<'_> {
                 let r = self.range_of_value(k)?;
                 let seq = match self.peek(b).map(|t| self.strip_refs(t)) {
                     Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
-                    Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.prog.structs[self.prog.base_of(sid) as usize].name == "String",
+                    Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some()
+                        || self.prog.structs[self.prog.base_of(sid) as usize].name == "String"
+                        || (self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+                            && self.prog.method(sid, "index").is_none()
+                            && self.prog.method(sid, "deref")
+                                .is_some_and(|m| matches!(self.strip_refs(self.prog.sigs[m as usize].ret), Ty::Slice(_) | Ty::Str))),
                     _ => false,
                 };
                 seq.then(|| Expr::Index(b.clone(), Box::new(r), *sp))

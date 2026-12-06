@@ -135,6 +135,7 @@ impl Cx<'_> {
             "sort_by_cached_key" => Some(("__exr_slice_sort_by_cached_key", true)),
             "binary_search" => Some(("__exr_slice_bsearch", false)),
             "binary_search_by" => Some(("__exr_slice_bsearch_by", false)),
+            "partition_point" => Some(("__exr_slice_partition_point", false)),
             "binary_search_by_key" => Some(("__exr_slice_bsearch_by_key", false)),
             "windows" => Some(("__exr_slice_windows", false)),
             "is_sorted" => Some(("__exr_slice_is_sorted", false)),

@@ -4789,7 +4789,7 @@ impl Program {
             // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
             // is none)
             (Ty::Struct(sid), "ExactSizeIterator")
-                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate" | "Take")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
             }

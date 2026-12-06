@@ -2035,6 +2035,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    if need.contains("partition_point") {
+        need.insert("__exr_slice_partition_point");
+    }
     let btree_into_len = need.contains("len")
         && (btree_map || need.contains("BTreeMap"))
         && ["into_iter", "into_keys", "into_values", "__BtIntoKeys", "__BtIntoValues"].iter().any(|name| need.contains(name));
