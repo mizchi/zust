@@ -2450,7 +2450,8 @@ impl Solver<'_> {
             a.extend(vars[1..].iter().copied());
             let it = self.adt(b, a);
             self.unify(item, it);
-        } else if name == "HashMap" && vars.len() == 2 {
+        // (a map's or a set's hasher, the S after its keys and values, is not the item's)
+        } else if name == "HashMap" && matches!(vars.len(), 2 | 3) {
             let tb = self.prog.tuple_base(2);
             let t = self.adt(tb, vec![vars[0], vars[1]]);
             self.unify(item, t);
@@ -2459,7 +2460,7 @@ impl Solver<'_> {
             // iterator is of the element's type, `(1..4).collect::<BTreeSet<u8>>()`. Not a program's type of the name,
             // whose impls are its own)
             match (crate::prelude::unrenamed(&name), vars.len()) {
-                ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) => self.unify(item, vars[0]),
+                ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) | ("HashSet", 2) => self.unify(item, vars[0]),
                 ("Rc" | "Arc", 1) => {
                     let Some(element) = self.slice_element_var(vars[0]) else { return false };
                     self.unify(item, element);
