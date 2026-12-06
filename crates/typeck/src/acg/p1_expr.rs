@@ -3787,7 +3787,7 @@ impl Cx<'_> {
             }
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
-            self.rg_temp(rexpr, t);
+            self.rg_temp(rexpr, t, m);
         }
         let a = match (v, t) {
             (Some(a), t) if t.is_agg() => a,

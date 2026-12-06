@@ -3031,12 +3031,35 @@ impl<'a> MacroAliases<'a> {
                     };
                     aliases.names.entry(alias.to_string()).or_default().push(MacroImport { start, end, target: macro_name, standard_root, absolute, public, module });
                 };
+                let mut add_path = |item, terminators: &[&str]| {
+                    if matches!(tk(root), "core" | "std") && tk(item) == "pin"
+                        && tk(item + 1) == ":" && tk(item + 2) == ":"
+                    {
+                        let leaf = item + 3;
+                        if tk(leaf) == "pin" {
+                            add(leaf, terminators);
+                        } else if tk(leaf) == "{" && close[leaf] != usize::MAX {
+                            let mut entry = leaf + 1;
+                            while entry < close[leaf] {
+                                if tk(entry) == "pin" {
+                                    add(entry, &[",", "}"]);
+                                }
+                                while entry < close[leaf] && tk(entry) != "," {
+                                    entry += 1;
+                                }
+                                entry += 1;
+                            }
+                        }
+                    } else if tk(item) != "pin" {
+                        add(item, terminators);
+                    }
+                };
                 let item = root + 3;
                 if tk(item) == "{" && close[item] != usize::MAX {
                     let end = close[item];
                     let mut entry = item + 1;
                     while entry < end {
-                        add(entry, &[",", "}"]);
+                        add_path(entry, &[",", "}"]);
                         while entry < end && tk(entry) != "," {
                             entry = if close[entry] == usize::MAX { entry + 1 } else { close[entry] + 1 };
                         }
@@ -3045,7 +3068,7 @@ impl<'a> MacroAliases<'a> {
                     k = end + 1;
                     continue;
                 }
-                add(item, &[";"]);
+                add_path(item, &[";"]);
             }
             k += 1;
         }
@@ -3254,7 +3277,7 @@ fn expand_with_alias_hint(
     resolve_columns: bool, spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
-    if pms.is_empty() && !src.contains("macro_rules") {
+    if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src) {
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
@@ -3318,7 +3341,8 @@ fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
-    if !src.contains("macro_rules!") && pms.is_empty() {
+    let mut has_pin_module = may_use_pin_module(src);
+    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module {
         return Ok((None, true));
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
@@ -3394,7 +3418,7 @@ fn expand_joined(
             }
         }
     }
-    if macros.is_empty() && pms.is_empty() {
+    if macros.is_empty() && pms.is_empty() && !has_pin_module {
         return Ok((Some(text), may_have_std_aliases));
     }
     // 2. 呼び出しを展開する (いちばん外側の呼び出しだけ。展開したものの中の呼び出しは次の周)
@@ -3426,7 +3450,10 @@ fn expand_joined(
         } else {
             MacroAliases::default()
         };
-        let std_aliases = if may_have_std_aliases && may_import_as_stringify(&text) {
+        if pm_done && !has_pin_module {
+            has_pin_module = may_use_pin_module(&text);
+        }
+        let std_aliases = if has_pin_module || may_have_std_aliases && may_import_as_stringify(&text) {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
@@ -3484,6 +3511,41 @@ fn expand_joined(
                 // Built-in `stringify!` keeps its input as written, including calls to proc macros.
                 i = close[i + 2] + 1;
                 continue;
+            }
+            if has_pin_module {
+                let explicit = (name == "pin" && i >= 6 && colons(i) && tk(i - 3) == b"pin"
+                    && colons(i - 3) && matches!(tk(i - 6), b"core" | b"std") && std_path(b, &toks, i))
+                    .then(|| if colons(i - 6) { i - 8 } else { i - 6 });
+                // A local macro_rules! binding has textual precedence over
+                // an import. Macros supplied by dependencies do not.
+                let imported = || {
+                    let (start, _, target) = std_aliases.standard_call(i, tk_str)?;
+                    let after_call = first.get(name).is_some_and(|&definition| {
+                        definition != usize::MAX && definition > origins.source_offset(ident_start)
+                    });
+                    (target == "pin" && (after_call || rules.is_none_or(|rules| rules.iter().all(|rule| rule.external))))
+                        .then_some(start)
+                };
+                if let Some(start) = explicit.or_else(imported) {
+                    let end = close[i + 2];
+                    let first = toks[i + 2].2;
+                    let last = if end > i + 3 && sym(end - 1, b',') { toks[end - 1].1 } else { toks[end].1 };
+                    let arg = &text[first..last];
+                    if crate::cfg::trim_trivia(arg).trim_end_matches(',').trim().is_empty() {
+                        let before = &text[..ident_start];
+                        let line = before.bytes().filter(|&c| c == b'\n').count() + 1;
+                        let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                        return Err(format!("{line}:{col}: pin! expects one expression"));
+                    }
+                    let replacement = format!("(::core::pin::Pin {{ pointer: &mut {{ {arg} }} }})");
+                    let start = toks[start].1;
+                    if round == depth_limit && deep.is_none() {
+                        deep = Some((name.to_string(), origins.source_offset(start)));
+                    }
+                    reps.push((start, toks[end].2, replacement, Vec::new(), None));
+                    i = end + 1;
+                    continue;
+                }
             }
             // (a path from `core` / `std` / `alloc` names their macro, not a `macro_rules!` of that name: embassy's
             // `macro_rules! assert { .. => { ::core::assert!($($x)*); } }`, which would call itself without end)
@@ -3739,10 +3801,12 @@ fn expand_joined(
             pms.iter().any(|l| l.macros.iter().any(|(m, _)| t.contains(m.as_str())) || l.via.iter().any(|(_, a, _)| a != "*" && t.contains(a.as_str())))
                 || pm_scope.as_ref().is_some_and(|sc| sc.aliases().any(|a| t.contains(a)))
         };
+        has_pin_module |= reps.iter().any(|r| may_use_pin_module(&r.2));
         let again = pm_done || reps.iter().any(|r| {
             r.2.contains("macro_rules") || origins.has_macro(&r.2, &macros) || names_pm(&r.2)
                 || aliases.names.keys().any(|name| r.2.contains(name.as_str()))
                 || resolve_columns && r.2.contains("column")
+                || has_pin_module && r.2.as_bytes().contains(&b'!')
         });
         if (again || track_aliases) && !may_have_std_aliases {
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));
@@ -3756,7 +3820,12 @@ fn expand_joined(
         for (a, e, rep, mut editions, context) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
-            for _ in 0..nl {
+            let preserved = if r.starts_with("(::core::pin::Pin { pointer: &mut {") {
+                r.bytes().filter(|&c| c == b'\n').count()
+            } else {
+                0
+            };
+            for _ in preserved..nl {
                 r.push('\n');
             }
             if origins.spans.is_some() || again && round < depth_limit {
@@ -4358,8 +4427,16 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
 
 const STD_MACRO_ALIASES: &[&str] = &[
     "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "panic", "unreachable",
-    "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg",
+    "unimplemented", "todo", "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "matches", "dbg", "pin",
 ];
+
+fn may_use_pin_module(src: &str) -> bool {
+    src.match_indices("pin").any(|(at, _)| {
+        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (at == 0 || !word(src.as_bytes()[at - 1]))
+            && crate::cfg::trim_trivia(&src[at + 3..]).starts_with("::")
+    }) && src.as_bytes().contains(&b'!')
+}
 
 fn may_use_std_macro_alias(src: &str) -> bool {
     src.as_bytes().contains(&b'!') && may_import_std_macro_alias(src)
@@ -4385,10 +4462,11 @@ fn may_import_std_macro_alias(src: &str) -> bool {
         let Some(rest) = crate::cfg::trim_trivia(&path[root_end..]).strip_prefix("::") else { return false };
         let rest = crate::cfg::trim_trivia(rest);
         if let Some(group) = rest.strip_prefix('{') {
-            return group.split_once(';').is_some_and(|(items, _)| items.contains("as"));
+            return group.split_once(';').is_some_and(|(items, _)| items.contains("as") || may_use_pin_module(rest));
         }
         let name_end = rest.bytes().take_while(|&c| word(c)).count();
-        STD_MACRO_ALIASES.contains(&&rest[..name_end]) && crate::cfg::trim_trivia(&rest[name_end..]).starts_with("as")
+        let tail = crate::cfg::trim_trivia(&rest[name_end..]);
+        STD_MACRO_ALIASES.contains(&&rest[..name_end]) && (tail.starts_with("as") || &rest[..name_end] == "pin" && tail.starts_with("::"))
     })
 }
 

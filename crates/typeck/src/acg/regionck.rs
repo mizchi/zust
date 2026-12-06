@@ -3219,9 +3219,9 @@ impl Cx<'_> {
         }
     }
 
-    /// `&e` borrows a temporary of e's value of type t (not a place, not promoted): one the region check follows when
-    /// e is no constant (a call of a function, an operation on a local) and t holds no region
-    pub(crate) fn rg_temp(&mut self, e: &Expr, t: Ty) {
+    /// A reference to a temporary whose value holds no region.
+    /// A nonempty mutable borrow cannot be promoted, even of a constant expression.
+    pub(crate) fn rg_temp(&mut self, e: &Expr, t: Ty, mutable: bool) {
         if !self.rg_on() {
             return;
         }
@@ -3229,7 +3229,8 @@ impl Cx<'_> {
         let k = x as *const Expr as usize;
         // (a constant whose type needs dropping (`&Test` with `impl Drop for Test`) is not promoted either)
         let dropped = || matches!(x, Expr::Path(None, p) if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none()) && self.needs_drop(t);
-        if self.rg.calls.contains_key(&k) || !(self.not_const(x) || dropped()) || self.bk_ty(t).1 {
+        let mutable_storage = mutable && self.prog.size_align(t).0 != 0;
+        if self.rg.calls.contains_key(&k) || !(mutable_storage || self.not_const(x) || dropped()) || self.bk_ty(t).1 {
             return;
         }
         self.rg.temps.insert(k, t);
