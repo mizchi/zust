@@ -2731,7 +2731,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__boxed_from_iter");
     }
     // (`char::try_from(b)`: by a u8's or a u32's code point)
-    if sc.has("char::try_from") || sc.has("char :: try_from") {
+    if sc.has("char::try_from") || sc.has("char :: try_from")
+        || need.contains("char") && (sc.has("Self::try_from") || sc.has("Self :: try_from"))
+    {
         need.extend(["__exr_char_try_from", "__exr_char_from_u32_checked", "__CharCode", "CharTryFromError", "Infallible", "Result"]);
     }
     if need.contains("from_u32_unchecked") {
