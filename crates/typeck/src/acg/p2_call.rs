@@ -7897,6 +7897,40 @@ impl Cx<'_> {
                 }
             }
         }
+        // A result type can determine the element type of an array of unsuffixed
+        // literals through a trait argument, as in V: MultiLane<A>.
+        if let Ty::Param(result) = sig0.ret
+            && !self.prog.impl_targs.is_empty()
+            && sig0.generics.get(result as usize).is_some_and(|(_, bounds)| !bounds.is_empty())
+            && let Some(solved) = sol.get(result as usize).copied()
+            && let Some(want) = expected.or_else(|| self.peek_ret.and_then(|(callee, ty)| (callee == id).then_some(ty))).or(solved)
+            && solved.is_none_or(|ty| ty == want)
+            && !self.prog.has_param(want) && !has_hole(self.prog, want)
+        {
+            let mut pending = Vec::new();
+            for (arg, &pt) in args.iter().zip(&sig0.params[skip..]) {
+                if let Ty::Param(param) = pt
+                    && sol.get(param as usize).is_some_and(Option::is_none)
+                    && match strip_paren(arg) {
+                        Expr::Array(items) => !items.is_empty() && items.iter().all(is_unsuffixed_int_lit),
+                        Expr::Repeat(item, _) => is_unsuffixed_int_lit(item),
+                        _ => false,
+                    }
+                {
+                    pending.push(param as usize);
+                }
+            }
+            if !pending.is_empty() {
+                let mut inferred = sol.clone();
+                inferred[result as usize] = Some(want);
+                self.args_from_bounds(&sig0, &mut inferred);
+                for param in pending {
+                    if matches!(inferred[param], Some(Ty::Array(item, _)) if item.is_int()) {
+                        sol[param] = inferred[param];
+                    }
+                }
+            }
+        }
         // (each argument's expected type with a `dyn` type's parameters by their names, where it has them)
         let mut unmarked_exp: Vec<Option<Ty>> = vec![None; args.len()];
         let mut deferred_dyn = Vec::new();
