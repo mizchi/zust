@@ -12,4 +12,13 @@ fn main() {
     let copied: PathBuf = relative.iter().collect();
     println!("{}", copied.display());
     println!("{}", Path::new("").components().next().is_none());
+
+    for input in ["/a//.//b", "./foo/.", "/.", "", "a/./.."] {
+        let ancestors: Vec<_> = Path::new(input).ancestors().map(|path| path.to_str().unwrap()).collect();
+        println!("{ancestors:?}");
+    }
+
+    let current = Path::new(".");
+    println!("{} {}", current.canonicalize().unwrap() == std::fs::canonicalize(".").unwrap(),
+        current.metadata().unwrap().is_dir());
 }
