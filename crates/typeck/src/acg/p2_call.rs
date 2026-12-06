@@ -2385,7 +2385,7 @@ impl Cx<'_> {
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
-                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_)) => Some(t),
+                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_) | Ty::Array(..)) => Some(t),
                 (_, Some(r)) => self.into_bound_target(recv, r).or(target),
                 _ => target,
             };
@@ -2419,6 +2419,17 @@ impl Cx<'_> {
                             if let Some(ne) = self.vec_from(SP, recv, written)? {
                                 return self.expr(ne, target);
                             }
+                        }
+                    }
+                    Some(t @ Ty::Array(..)) => {
+                        let id = self.trait_candidate_where("__array::from", "From", |id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            let mut solved = vec![None; sig.generics.len()];
+                            sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, t, &mut solved))
+                                && rt.is_none_or(|source| sig.params.first().is_some_and(|&param| self.prog.match_ty_exact(param, source, &mut solved)))
+                        });
+                        if let Some(id) = id {
+                            return self.call_fn(id, None, &[recv], None, Some(t), SP);
                         }
                     }
                     // (into a reference, `impl<'a> From<&'a mut [MaybeUninit<u8>]> for &'a mut UninitSlice` (bytes'): the
