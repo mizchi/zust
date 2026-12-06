@@ -21643,6 +21643,38 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         matches!(tr, "Sized" | "Clone" | "Copy" | "Default" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
             || prog.bound_implies(b, &["Sized", "Clone", "Copy", "Default"], false, 0)
     };
+    // A bare blanket impl may prove a bound from the enclosing parameter's bounds.
+    // Require its complete unary head and predicates before using it as a proof.
+    fn blanket_proves(prog: &Program, sums: &[Summary], want: &str, bounds: &[String], sized: bool, depth: u32) -> bool {
+        if depth > 12 || want.contains(['<', '(', '=']) {
+            return false;
+        }
+        if want == "Sized" {
+            return sized;
+        }
+        if bounds.iter().any(|bound| bound == want || prog.bound_implies(bound, &[want], false, 0)) {
+            return true;
+        }
+        prog.tdb.clauses.get(want).is_some_and(|clauses| clauses.iter().any(|clause| {
+            if !clause.exact || !clause.where_ok || clause.n != 1 || clause.self_ty != Some(Ty::Param(0))
+                || !clause.args.as_ref().is_some_and(Vec::is_empty)
+            {
+                return false;
+            }
+            let Some((summary, (name, _))) = sums.get(clause.item).and_then(|summary| {
+                summary.impl_generics.first().map(|parameter| (summary, parameter))
+            }) else { return false };
+            if !sized && !summary.adt_unsized.contains(name)
+                || summary.hdr_regions.as_ref().is_some_and(|regions| !regions.ty_outlives.is_empty())
+            {
+                return false;
+            }
+            clause.body.iter().all(|pred| {
+                pred.ty == Ty::Param(0) && !pred.raw.contains(['<', '(', '='])
+                    && blanket_proves(prog, sums, &pred.tr, bounds, sized, depth + 1)
+            })
+        }))
+    }
     let word = |text: &str, w: &str| text.match_indices(w).any(|(i, _)| {
         let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         ok(text[..i].chars().next_back()) && ok(text[i + w.len()..].chars().next())
@@ -21656,10 +21688,12 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     // (a parameter is Sized unless it says `?Sized` (which the recorded bounds leave out): then only a
                     // bound that implies Sized holds it, not the word `Sized` of its `?Sized`)
                     let bs = bounds(n);
+                    let sized = || bs.iter().any(|b| implies_sized(b)) || !maybe_unsized(text, n);
                     let held = if tr == "Sized" {
-                        bs.iter().any(|b| implies_sized(b)) || !maybe_unsized(text, n)
+                        sized()
                     } else {
                         bs.iter().any(|b| b == tr || prog.bound_implies(b, &[tr.as_str()], true, 0)) || word(text, tr)
+                            || (prog.tdb.clauses.contains_key(tr) && blanket_proves(prog, sums, tr, &bs, sized(), 0))
                     };
                     if !held {
                         return Some(format!("the trait bound `{n}: {tr}` is not satisfied (E0277)"));
