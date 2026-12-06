@@ -1480,7 +1480,7 @@ impl Cx<'_> {
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name.as_str(), "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
+        let unsigned_only = matches!(name.as_str(), "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
@@ -1494,6 +1494,9 @@ impl Cx<'_> {
             || euclid_128
         {
             return Ok(None);
+        }
+        if name == "is_multiple_of" && args.len() != 1 {
+            return err(SP, format!("expected 1 argument, found {}", args.len()));
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
         // call's: taken before the receiver is lowered, which may hold a `try_into` of its own (a call inlined there,
@@ -1971,6 +1974,20 @@ impl Cx<'_> {
                 let z = self.b.ins().icmp_imm_u(IntCC::Equal, r, 0);
                 (Some(self.b.ins().select(z, a, up)), t)
             }
+            "is_multiple_of" => {
+                let b = arg(self, 0, t)?;
+                let zero_divisor = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                let one = self.iconst_t(ct, 1);
+                let divisor = self.b.ins().select(zero_divisor, one, b);
+                let remainder = if t.bits() == 128 {
+                    self.div128(a, divisor, t, true, SP)?
+                } else {
+                    self.b.ins().urem(a, divisor)
+                };
+                let multiple = self.b.ins().icmp_imm_u(IntCC::Equal, remainder, 0);
+                let zero_value = self.b.ins().icmp_imm_u(IntCC::Equal, a, 0);
+                (Some(self.b.ins().select(zero_divisor, zero_value, multiple)), Ty::Bool)
+            }
             // `a.div_ceil(b)` (unsigned): a / b, one more when a % b is not 0. A b of 0 panics as `a / b` does
             "div_ceil" => {
                 let b = arg(self, 0, t)?;
@@ -2317,7 +2334,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "cast_signed", "cast_unsigned", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg", "checked_add", "checked_sub", "checked_mul",
     "checked_div", "checked_rem", "checked_pow", "wrapping_pow", "saturating_pow", "overflowing_pow",
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
-    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
+    "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed",
     "wrapping_add_unsigned", "wrapping_sub_unsigned",
     "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",

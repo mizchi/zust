@@ -6936,7 +6936,7 @@ impl Program {
                     u if u.is_float() => FLOAT.contains(&m),
                     u => {
                         let signed_only = matches!(m, "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "saturating_abs" | "overflowing_abs" | "unsigned_abs" | "saturating_neg" | "cast_unsigned" | "wrapping_add_unsigned" | "wrapping_sub_unsigned");
-                        let unsigned_only = matches!(m, "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two" | "cast_signed");
+                        let unsigned_only = matches!(m, "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "next_multiple_of" | "wrapping_add_signed" | "checked_add_signed" | "checked_next_power_of_two" | "cast_signed");
                         (INT.contains(&m) || signed_only || unsigned_only || (crate::ast_infer::is_builtin_scalar_method(m) && !NOT_NUM.contains(&m)))
                             && !(signed_only && !u.signed())
                             && !(unsigned_only && u.signed())
@@ -9341,6 +9341,10 @@ impl Program {
                 let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
                 let a: Vec<i128> = args.iter().map(|x| Ok(eval(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
+                    ("is_multiple_of", [rhs]) if unsigned && t != Some(It::BOOL) => {
+                        let rhs = *rhs as u128;
+                        return boolean(if rhs == 0 { u == 0 } else { u % rhs == 0 });
+                    }
                     ("ilog10", []) if (unsigned && u != 0) || (!unsigned && v > 0) => {
                         let mut n = if unsigned { u } else { v as u128 };
                         let mut k = 0;
