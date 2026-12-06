@@ -7795,12 +7795,13 @@ impl Cx<'_> {
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             } else if n >= 3
                 && qs.is_none()
-                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
+                && (self.prog.sigs[id as usize].self_ty.is_some_and(|t| self.prog.has_param(t))
+                    || n == 3 && self.prog.sigs[id as usize].trait_of.is_some()
+                        && self.env.params.iter().any(|(name, _)| *name == p.segs[0].name))
                 && !(p.segs[n - 2].args.is_empty() && self.prog.bare_by_defaults(&p.segs[n - 2].name))
             {
-                // `P::E::inject(&())` (P::E an associated type of a type parameter, a concrete type in the instance,
-                // `Fam<usize>`): the generic impl's type arguments from that type, as of `T::dec(r)`
-                // (normalize-under-binder/issue-62529-1)
+                // A path such as `P::E::decode(bytes)` names an associated type as Self.
+                // Use it to specialize both generic impls and default trait functions.
                 let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..n - 1].to_vec(), pos: Default::default() });
                 self.seg_self = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t));
             }
