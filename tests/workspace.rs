@@ -2095,3 +2095,42 @@ fn main() {
     assert_eq!(want, "42\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn dependency_macro_reexports_keep_their_defining_crate() {
+    let (got, want) = zustc_and_rustc(
+        "dependency_macro_reexports",
+        &[
+            ("first.rs", "include!(\"data.rs\");"),
+            ("data.rs", r#"include!("first.data");"#),
+            ("first.data", r#"
+#[macro_export]
+macro_rules! hidden {
+    ($provider:ty) => { impl $provider { const VALUE: u32 = 31; } };
+}
+pub use hidden as provide;
+"#),
+            ("second.rs", r#"
+#[macro_export]
+macro_rules! hidden {
+    () => { 41u32 };
+}
+pub use hidden as provide;
+"#),
+            ("app.rs", r#"
+struct Baked;
+const _: () = {
+    use first::*;
+    provide!(Baked);
+};
+use ::second::provide as imported;
+fn main() {
+    println!("{} {} {}", Baked::VALUE, second::provide!(), imported!());
+}
+"#),
+            ("ws.txt", "lib first first.rs\nlib second second.rs\nbin app app.rs first second\n"),
+        ],
+    );
+    assert_eq!(want, "31 41 41\n");
+    assert_eq!(got, want);
+}
