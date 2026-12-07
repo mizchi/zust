@@ -3098,6 +3098,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`io::Bytes<R>` is the prelude's IoBytes (its `Bytes` is str's; std_adapter_args), whose name does not appear: a
     // `Bytes` beside `Read`, which names R's bound; and Read's `bytes()` makes one, which a field or a local named
     // `bytes` is no reason for: BYTES_CALL. No search of the source: this is on the way of every build)
+    // A bound on BufReader selects its BufRead impl even without a direct call.
+    if need.contains("BufReader") && need.contains("BufRead") {
+        need.extend(["fill_buf", "consume"]);
+    }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
