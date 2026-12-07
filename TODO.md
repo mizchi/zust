@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 19:20 UTC on `3a5bbb6`: 229 of 273 crates build (86.6% of their downloads); 862 errors in 42 packages.
+Survey of 2026-12-07 20:24 UTC on `c1da926`: 229 of 273 crates build (86.6% of their downloads); 851 errors in 42 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -25,8 +25,8 @@ Survey of 2026-12-07 19:20 UTC on `3a5bbb6`: 229 of 273 crates build (86.6% of t
 | 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 0 |
 | 3 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.9% | 2 |
 | 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
-| 5 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.7% | 1 |
-| 6 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
+| 5 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
+| 6 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
 | 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.6% | 0 |
 | 8 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
 | 9 | macro `…` is not supported | none yet | 0.5% | 0 |
@@ -39,7 +39,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 1 | mismatched types (to sort by cause) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 1 | mismatched types (to sort by cause) |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.6% | 1 | E0277: std impls the prelude lacks, found as a bound |
@@ -55,7 +55,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: cannot borrow `…` as mutable because it is also borrowed as … (0.9%); lifetime may not live long enough (`…` must outlive `…`) (0.7%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); the parameter type `…` may not live long enough (it must out… (0.3%).
+No issue yet, the next to file: cannot borrow `…` as mutable because it is also borrowed as … (0.9%); lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); the parameter type `…` may not live long enough (it must out… (0.3%).
 
 <!-- /crate-priorities -->
 
