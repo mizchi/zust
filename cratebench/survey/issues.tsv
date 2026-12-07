@@ -15,6 +15,7 @@ core::arch::x86_64 intrinsics zustc supports|cannot find value `(_mm\w*|__cpuid\
 no method (named )?`[^`]*` (on type|on|found for) `	256	methods zustc does not find (std methods the prelude lacks; lookup)
 expected (an? [a-z ]+|`[^`]*`) \(found	257	parser: syntax zustc does not parse
 no rules expected|no rules of `[^`]*` matched this call	258	macro_rules: calls zustc's matcher rejects
+src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `'[kv]`\)	1417	slice iter() loses its element lifetimes
 mismatched types: expected `&(mut )?(\[[\w#]+\]|T|str)`, found `&(mut )?\w+__[^`]+`	301	deref coercion through a program's own `Deref` impl
 mismatched types: expected `T0`, found `regex_syntax__(ast__Ast|ast__ClassSet|hir__Hir)`|found `&\[Box<[^`]*>\]`|found `&Box<\[	302	a generic's `&Box<T>` argument not deref-coerced to the `&T` the expected type fixes
 mismatched types: expected `String`, found `Cow`|mismatched types: expected `percent_encoding__PercentEncode`|mismatched types: expected `__CowStr`|mismatched types: expected `&str`, found `(C|__impl\d+)`	303	`Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy`
@@ -45,4 +46,3 @@ cannot be dereferenced	663	`**x` through a Deref impl
 unsupported array constant	664	a static array built by a loop in a const block
 is forbidden as the type of a const generic parameter	665	a const generic typed by an integer alias
 unsupported item	667	a macro call in item position
-src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `'[kv]`\)	1417	slice iter() loses its element lifetimes
