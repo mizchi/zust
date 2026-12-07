@@ -220,11 +220,11 @@ worker は呼び出し位置の span を持つトークン木を受け取り、�
 `thiserror-impl` 2.0.21 の worker は、ユニット構造体、位置指定でフィールドをメッセージに差し込む
 enum、名前でフィールドを差し込む enum を展開できる。ツールチェーンのサーバーを無効にしても、
 ユニット構造体は `unavailable`、2 つの enum はどちらも `invalid value 42 / unavailable` を出力し、Cargo と一致する。
-`serde_derive` 1.0.229 は `Box<dyn Iterator>::any()`、`&str` を返す関数値としての
-`String::as_ref`、`Vec::from_iter` まで通る。`BTreeSet<Name>` を `quote!` で反復するための
-トレイト解決で止まる。`yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する
-`collect()` を通過した。調査対象の 5 構成は、現在 `synstructure` をビルドするときに
-`T1` と `&syn::Variant` の型不一致で止まる。
+`serde_derive` 1.0.229 は、借用した `BTreeSet<Name>` を走査する `for` ループを通過した。
+次はフィールドを変換するイテレータと借用した `TokenStream` を同じ `quote!` の反復に渡す箇所で止まる。
+`yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する `collect()` を通過した。
+調査対象の `icu_normalizer` 構成では、worker をビルドするときに `synstructure` 由来のコードで
+`syn::WherePredicate` と `&syn::WherePredicate` の型不一致が出る。
 
 2026-12-07 の最初の実験では、依存のない `Describe` のテストを Apple Silicon 上の Colima の
 Linux x86-64 コンテナ（Rosetta）で実行した。`zago build --offline --time -j 1` の実時間を、
