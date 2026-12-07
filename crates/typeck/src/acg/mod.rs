@@ -655,6 +655,7 @@ impl<'p> Cx<'p> {
             clo_ann: vec![],
             clo_ret_param: vec![],
             clo_ret_from: vec![],
+            poll_cx_apart: None,
             seg_self: None,
             seg_targs: None,
             loop_bounds: vec![],
@@ -1753,6 +1754,8 @@ pub struct Cx<'p> {
     /// A closure's parameters its result is made of, as its body is written (borrowck::closure_ret_params): a call's
     /// result holds what those arguments borrow
     pub clo_ret_from: Vec<(u32, Vec<usize>)>,
+    /// Whether no `poll` method of the program has a result that borrows its context argument (Cx::polls_keep_context_apart)
+    pub poll_cx_apart: Option<bool>,
     pub seg_self: Option<Ty>,
     /// The trait's type arguments a qualified path writes (`<S as Get<u8>>::get`: `u8`), for a trait's method
     pub seg_targs: Option<Vec<Ty>>,

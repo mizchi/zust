@@ -1,0 +1,1 @@
+6:19: closure may outlive the current function, but it borrows `s`, which is owned by the current function (E0373)
