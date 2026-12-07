@@ -576,36 +576,44 @@ fn strip_projections(t: &mut PTy, params: &[&str]) {
 
 /// The names of the paths in a type (`Box<dyn Foo>` → Box, Foo)
 fn ty_names(t: &PTy, out: &mut Vec<String>) {
+    ty_path_names(t, out, true);
+}
+
+fn ty_path_names(t: &PTy, out: &mut Vec<String>, include_members: bool) {
     match t {
         PTy::Path(q, p) => {
             if let Some(q) = q {
-                ty_names(q, out);
+                ty_path_names(q, out, include_members);
             }
-            for s in &p.segs {
-                out.push(s.name.clone());
+            for (i, s) in p.segs.iter().enumerate() {
+                // Only the unqualified root can name a parameter. In `S::Error`
+                // the member name does not refer to an `Error` parameter.
+                if include_members || i == 0 && q.is_none() && !p.global {
+                    out.push(s.name.clone());
+                }
                 for a in &s.args {
                     if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a {
-                        ty_names(t, out);
+                        ty_path_names(t, out, include_members);
                     }
                 }
                 if let Some((ps, r)) = &s.fn_args {
-                    ps.iter().for_each(|t| ty_names(t, out));
+                    ps.iter().for_each(|t| ty_path_names(t, out, include_members));
                     if let Some(r) = r {
-                        ty_names(r, out);
+                        ty_path_names(r, out, include_members);
                     }
                 }
             }
         }
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_names(i, out),
-        PTy::Tuple(ts) => ts.iter().for_each(|t| ty_names(t, out)),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_path_names(i, out, include_members),
+        PTy::Tuple(ts) => ts.iter().for_each(|t| ty_path_names(t, out, include_members)),
         PTy::Fn(ps, r) => {
-            ps.iter().for_each(|t| ty_names(t, out));
-            ty_names(r, out);
+            ps.iter().for_each(|t| ty_path_names(t, out, include_members));
+            ty_path_names(r, out, include_members);
         }
         PTy::Dyn(bs) | PTy::Impl(bs) => {
             for b in bs {
                 if let Bound::Trait(_, p) = b {
-                    ty_names(&PTy::Path(None, p.clone()), out);
+                    ty_path_names(&PTy::Path(None, p.clone()), out, include_members);
                 }
             }
         }
@@ -4968,10 +4976,11 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
         return None;
     }
 
+    let inputs_of = |ty: &PTy, names: &mut Vec<String>| ty_path_names(ty, names, false);
     let injective_names = |ty: &PTy, names: &mut Vec<String>| {
         let mut ty = ty.clone();
         strip_projections(&mut ty, &params);
-        ty_names(&ty, names);
+        inputs_of(&ty, names);
     };
     let mut known = Vec::new();
     injective_names(self_ty, &mut known);
@@ -4990,13 +4999,13 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
             for segment in &path.segs {
                 for argument in &segment.args {
                     match argument {
-                        GArg::Ty(t) => ty_names(t, &mut inputs),
+                        GArg::Ty(t) => inputs_of(t, &mut inputs),
                         GArg::Bind(_, t) if !matches!(t, PTy::Impl(_)) => injective_names(t, &mut outputs),
                         _ => {}
                     }
                 }
                 if let Some((args, ret)) = &segment.fn_args {
-                    args.iter().for_each(|t| ty_names(t, &mut inputs));
+                    args.iter().for_each(|t| inputs_of(t, &mut inputs));
                     if let Some(ret) = ret {
                         injective_names(ret, &mut outputs);
                     }
@@ -5013,7 +5022,7 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
             });
             if !same_impl && !outputs.is_empty() {
                 if inputs.iter().any(|name| name == "Self") {
-                    ty_names(self_ty, &mut inputs);
+                    inputs_of(self_ty, &mut inputs);
                 }
                 inputs.retain(|name| params.contains(&name.as_str()));
                 outputs.retain(|name| params.contains(&name.as_str()));
@@ -5024,7 +5033,7 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
     let self_name = ty_compact(self_ty);
     for (subject, bounds) in &g.preds {
         let mut inputs = Vec::new();
-        ty_names(subject, &mut inputs);
+        inputs_of(subject, &mut inputs);
         let subject_name = ty_compact(subject);
         collect(&inputs, bounds, subject_name == "Self" || !self_name.is_empty() && subject_name == self_name);
     }

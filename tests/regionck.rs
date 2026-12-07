@@ -10153,6 +10153,29 @@ fn main() {}
 }
 
 #[test]
+fn nested_iterator_fields_imply_declared_outlives_bounds() {
+    let source = r#"
+struct Entries<'a, T>(std::slice::Iter<'a, T>);
+struct Keys<'a, T>(Entries<'a, T>);
+struct Iter<'a, T>(Keys<'a, T>);
+
+impl<'a, T> Clone for Entries<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Keys<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
     // (a call of a fn whose `impl Trait` result captures no lifetime holds no region of its arguments, whatever its
     // hidden type: before edition 2024 a result whose bounds name none, in every edition one written `+ 'static`.
