@@ -191,18 +191,19 @@ proc macro を使うと、何もビルドする前にエラーになる:
     は、その feature が有効なら数える;
 - 関数のようなマクロ (`html!(..)`) は、#29 を示す `compile_error!` に展開する。
 
-### zustc でビルドする実験的な derive worker
+### zustc でビルドする実験的な proc-macro worker
 
 既定ではツールチェーンのサーバーを使う。Linux x86-64 ホストで
 `zago build --experimental-proc-macro <package> --time` を指定すると、一つの依存を
-[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは複数の derive を
-公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
+[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは derive、属性マクロ、
+関数形式マクロを公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
 最初の展開時に worker を起動する。ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と
 同じリゾルバと実行処理で扱う。スクリプトをビルドするコンパイラは `--build-script-compiler` で選ぶ。
 ホスト用ライブラリ自体が proc-macro crate である場合は未対応。
 
-worker は呼び出し位置の span を持つトークン木を受け取り、空のストリームか、
-`TokenStream::from_str` で作った生成ソースを返す。worker のホスト依存では `proc-macro2` の
+worker は呼び出し位置の span を持つトークン木を受け取る。属性マクロには引数と対象アイテムを別々の
+ストリームで渡せる。worker は入力から返されたトークンか、`TokenStream::from_str` で作った生成ソースを
+テキストに変換する。worker のホスト依存では `proc-macro2` の
 フォールバックのパーサーとフォーマッターを使い、テキストで受け渡す。ほかの proc-macro パッケージは
 ツールチェーンのサーバーを使う。計測にはホスト側のビルド、worker の起動、転送、マクロの実行、
 出力の変換が含まれる。

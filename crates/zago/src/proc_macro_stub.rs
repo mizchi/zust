@@ -7,6 +7,8 @@
 //! (or one of the derives) is an error before anything is built. The check reads each crate as zustc does (its module
 //! tree, its cfgs evaluated) by zustc's tokens, and follows `use .. as` renames.
 
+use zust_core::pm::Kind;
+
 /// The macros a proc-macro crate defines (read from its root file)
 #[derive(Debug, Default, PartialEq)]
 pub struct Macros {
@@ -177,22 +179,28 @@ pub fn macros_of(src: &str) -> Macros {
     m
 }
 
-pub(crate) struct DeriveEntry {
+pub(crate) struct WorkerEntry {
     pub name: String,
     pub function: String,
+    pub kind: Kind,
 }
 
-/// Lower derive declarations to ordinary functions and retain their exported names for dispatch.
-pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<DeriveEntry>), String> {
+/// Lower proc-macro declarations to ordinary functions and retain their exports for dispatch.
+pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<WorkerEntry>), String> {
     let tk = Toks::new(src);
     let mut removes = vec![];
-    let mut entries: Vec<DeriveEntry> = vec![];
+    let mut entries: Vec<WorkerEntry> = vec![];
     for k in 0..tk.t.len() {
-        if (tk.text(k), tk.text(k + 1), tk.text(k + 2), tk.text(k + 3)) != ("#", "[", "proc_macro_derive", "(") {
+        if (tk.text(k), tk.text(k + 1)) != ("#", "[") {
             continue;
         }
+        let kind = match tk.text(k + 2) {
+            "proc_macro_derive" if tk.text(k + 3) == "(" => Kind::Derive,
+            "proc_macro_attribute" => Kind::Attr,
+            "proc_macro" => Kind::Bang,
+            _ => continue,
+        };
         let end = tk.close_of(k + 1);
-        let Some((name, _)) = tk.name(k + 4) else { return Err("derive is missing its exported name".into()) };
         let mut f = end + 1;
         while tk.text(f) == "#" && tk.text(f + 1) == "[" {
             f = tk.close_of(f + 1) + 1;
@@ -200,14 +208,23 @@ pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<DeriveEntry>), Stri
         if tk.text(f) == "pub" {
             f += 1;
         }
-        if tk.text(f) != "fn" || !tk.ident(f + 1) || entries.iter().any(|entry| entry.name == name) {
-            return Err(format!("cannot lower derive `{name}` to a worker function"));
+        if tk.text(f) != "fn" || !tk.ident(f + 1) {
+            return Err(format!("`{}` must declare a worker function", tk.text(k + 2)));
         }
-        entries.push(DeriveEntry { name, function: tk.text(f + 1).to_string() });
+        let function = tk.text(f + 1).to_string();
+        let name = if kind == Kind::Derive {
+            tk.name(k + 4).ok_or("derive is missing its exported name")?.0
+        } else {
+            plain(&function).to_string()
+        };
+        if entries.iter().any(|entry| entry.kind == kind && entry.name == name) {
+            return Err(format!("duplicate worker export `{}`", kind.worker_export(&name)));
+        }
+        entries.push(WorkerEntry { name, function, kind });
         removes.push(tk.t[k].1..tk.t[end].2);
     }
     if entries.is_empty() {
-        return Err("the experimental worker requires at least one derive".into());
+        return Err("the experimental worker requires at least one proc-macro export".into());
     }
     let mut lowered = src.to_string();
     for range in removes.into_iter().rev() {

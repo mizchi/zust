@@ -173,25 +173,32 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
     TokenStream::Input(trees)
 }
 
-pub fn __zpm_run(expand: fn(&str, TokenStream) -> TokenStream) {
+fn __zpm_request_tokens(encoded: &str) -> TokenStream {
+    let parts: Vec<&str> = encoded.split(';').collect();
+    let mut at = 0;
+    __zpm_tokens(&parts, &mut at)
+}
+
+pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut line = String::new();
     loop {
         line.clear();
         if stdin.read_line(&mut line).unwrap() == 0 { break; }
-        let request = line.trim_end().strip_prefix("ZPM2\t").expect("invalid proc-macro worker request");
+        let request = line.strip_suffix("\n").unwrap_or(line.as_str());
+        let request = request.strip_suffix("\r").unwrap_or(request);
+        let request = request.strip_prefix("ZPM2\t").expect("invalid proc-macro worker request");
         let (name, request) = request.split_once('\t').expect("proc-macro worker request missing a name");
-        let parts: Vec<&str> = request.split(';').collect();
-        let mut at = 0;
-        let input = __zpm_tokens(&parts, &mut at);
+        let (input, attr) = request.split_once('\t').unwrap_or((request, ""));
+        let input = __zpm_request_tokens(input);
+        let attr = __zpm_request_tokens(attr);
         let start = std::time::Instant::now();
-        let output = expand(name, input);
+        let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
-        let source = match &output {
-            TokenStream::Output(source) => source.as_str(),
-            TokenStream::Input(trees) if trees.is_empty() => "",
-            TokenStream::Input(_) => panic!("the experimental worker requires generated source for non-empty derive output"),
+        let source = match output {
+            TokenStream::Output(source) => source,
+            input @ TokenStream::Input(_) => input.to_string(),
         };
         let hex = b"0123456789abcdef";
         let mut encoded = String::new();

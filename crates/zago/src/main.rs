@@ -29,7 +29,7 @@ options:
   -j <n>                         parallel jobs
   -v                             print the zustc workspace (also written to target/zust/<profile>/zago-ws.txt)
   --build-script-compiler <c>    auto (zustc, else rustc; default), zustc or rustc
-  --experimental-proc-macro <package>  use a zustc-built host worker for a derive crate
+  --experimental-proc-macro <package>  use a zustc-built host worker for a proc-macro crate
   --time                         zustc's timings
   --filter-platform <triple>     (metadata) only the dependencies of that platform
   --lib / --test <name>          (test) only the lib's unit tests / that integration test (also --bin <name>,
