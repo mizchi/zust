@@ -96,6 +96,14 @@
     "docs_reports_2026-12-07-01-region-check-114.ja": {
       "path": "docs/ja/reports/2026-12-07-01-region-check-114.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-07-02-realworld-bench.en": {
+      "path": "docs/reports/2026-12-07-02-realworld-bench.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-07-02-realworld-bench.ja": {
+      "path": "docs/ja/reports/2026-12-07-02-realworld-bench.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -229,6 +237,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-07-01-region-check-114.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-07-02-realworld-bench",
+      "topic": "The Japanese file docs/ja/reports/2026-12-07-02-realworld-bench.md is a faithful translation of docs/reports/2026-12-07-02-realworld-bench.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-07-02-realworld-bench.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-07-02-realworld-bench.ja"
       }
     }
   ]

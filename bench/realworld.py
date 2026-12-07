@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Build costs of application-shaped programs over popular crates: derives (serde, thiserror), async (tokio::sync,
+futures), and a service that puts them together with regex, chrono, tracing and indexmap.
+
+usage: python3 bench/realworld.py [APP ...] [--reps N] [--no-valgrind] [--no-cargo] [--json PATH] [--markdown PATH]
+                                  [--rustc]
+       (from the repository root, after `cargo build --release -p zustc -p zago`; needs the network for `cargo fetch`
+        the first time)
+
+The other benchmarks build generated code (bench/gen*.py) or a few crates with no dependencies of their own, and so
+reach little of what real programs make zustc do: proc-macro expansion, the code serde's and thiserror's derives
+generate, async lowering, dozens of crates in one build. Each cratebench/realworld/apps/<app>/ is such a program
+(Cargo.lock pins every crate). For each app, in a fixed work directory (~/.cache/zust-realworld, or
+$ZUST_REALWORLD_WORK, so that paths, which go into the build, do not move the counts):
+
+  cold       `zago build` with no target directory: every crate, and rustc builds the proc-macro crates (time only)
+  run        the program's stdout against expected.txt (what rustc's build prints): pass | mismatch | crash | timeout
+  no-op      the same build again
+  edit-app   a line added at the start of `fn main` (an edit in the app's own code)
+  edit-type  a doc comment added to a type with derives (a derive's input changes; for the proc-macro derives,
+             their expansion has to be redone)
+
+Each scenario is timed (the median of --reps builds) and, with valgrind, its instructions are counted (cachegrind,
+-j 1, every process the build starts: zago with zustc's work in it, the toolchain's proc-macro server, the linker),
+split by process. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
+machine. The phases (ZUSTC_PROF and `zago --time`) of an edit-app build show where its time goes.
+
+The same scenarios are then timed with cargo (rustc's debug profile, incremental) in WORK/<app>-cargo, for comparison
+(--no-cargo skips them).
+
+--rustc builds each app with cargo (rustc) and checks that it prints expected.txt (or writes expected.txt when there is
+none). Nothing here is checked by CI yet.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bench"))
+from ci_bench import VG_ENV  # noqa: E402
+
+APPS_DIR = os.path.join(ROOT, "cratebench/realworld/apps")
+ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
+WORK = os.environ.get("ZUST_REALWORLD_WORK") or os.path.expanduser("~/.cache/zust-realworld")
+RUN_TIMEOUT = 60
+
+# app -> the type edit-type documents: (file, the text its line starts with)
+TYPE_EDIT = {
+    "derive": ("src/main.rs", "pub struct Money {"),
+    "errors": ("src/main.rs", "pub enum ConfigError {"),
+    "async": ("src/main.rs", "enum Job {"),
+    "service": ("src/model.rs", "pub struct Task {"),
+}
+SCENARIOS = ["no-op", "edit-app", "edit-type"]
+
+
+def clean_env(extra=None):
+    """No compiler wrapper, no shared store: zago on its own"""
+    env = dict(os.environ)
+    # (and the target directory in the app's directory, where zago puts it without CARGO_TARGET_DIR)
+    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "ZUST_STORE", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_TARGET_DIR"):
+        env.pop(k, None)
+    env.update(extra or {})
+    return env
+
+
+def sh(cmd, cwd, env=None, check=True, timeout=None):
+    t = time.perf_counter()
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env or clean_env(), timeout=timeout)
+    dt = (time.perf_counter() - t) * 1e3
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed in {cwd}:\n{(p.stdout + p.stderr)[-3000:]}")
+    return dt, p
+
+
+def process_kind(command):
+    """What a process of the build is, by its program's name"""
+    prog = os.path.basename(command.split()[0]) if command else "?"
+    if prog == "zago":
+        return "zago"
+    if "proc-macro-srv" in prog:
+        return "proc-macro"
+    if prog in ("cc", "gcc", "clang", "ld", "ld.lld", "ld.bfd", "ld.gold", "mold", "wild", "collect2") or prog.startswith("ld"):
+        return "link"
+    if prog in ("rustc", "rustc-real"):
+        return "rustc"
+    return prog
+
+
+def instructions(cmd, cwd):
+    """The instructions (millions) of a command and of every program it starts, by kind of process (cachegrind, no
+    cache simulation). Each process writes its own log (--log-file): zago starts the proc-macro server with its stderr
+    on /dev/null, where valgrind's report would go otherwise. Forked children are left out: valgrind gives each the
+    count of its parent's work before the fork too (the builds here run with -j 1, which forks none)"""
+    logs = tempfile.mkdtemp(prefix="realworld-vg-")
+    try:
+        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--trace-children=yes",
+                            "--cachegrind-out-file=/dev/null", f"--log-file={logs}/%p", *cmd],
+                           capture_output=True, text=True, cwd=cwd, env=clean_env(VG_ENV))
+        if p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} exited with {p.returncode} under valgrind: {p.stderr[-800:]}")
+        # (the proc-macro server ends when zago closes its stdin, so it can still be writing its report)
+        deadline = time.time() + 30
+        while True:
+            texts = [open(os.path.join(logs, f)).read() for f in os.listdir(logs)]
+            if all("I refs:" in t or "Command:" not in t for t in texts) or time.time() > deadline:
+                break
+            time.sleep(0.2)
+    finally:
+        shutil.rmtree(logs, ignore_errors=True)
+    by = {}
+    for t in texts:
+        cmd_m = re.search(r"^==\d+== Command: (.*)$", t, re.M)
+        refs_m = re.search(r"^==\d+== I\s+refs:\s+([\d,]+)", t, re.M)
+        if cmd_m and refs_m:
+            k = process_kind(cmd_m.group(1))
+            by[k] = by.get(k, 0.0) + int(refs_m.group(1).replace(",", "")) / 1e6
+    if not by:
+        raise RuntimeError(f"no cachegrind counts for {' '.join(cmd)}")
+    return sum(by.values()), by
+
+
+class Edits:
+    def __init__(self, d, app):
+        self.d, self.app = d, app
+        self.saved = {}
+
+    def keep(self, p):
+        if p not in self.saved:
+            self.saved[p] = open(p).read()
+        return self.saved[p]
+
+    def apply(self, scenario, n):
+        if scenario == "edit-app":
+            p = os.path.join(self.d, "src/main.rs")
+            text = self.keep(p)
+            m = re.search(r"^fn main\(\)[^{]*\{\n", text, re.M)
+            open(p, "w").write(text[:m.end()] + f"    let _ = std::hint::black_box({n}u32);\n" + text[m.end():])
+        elif scenario == "edit-type":
+            rel, anchor = TYPE_EDIT[self.app]
+            p = os.path.join(self.d, rel)
+            text = self.keep(p)
+            at = text.index("\n" + anchor) + 1
+            open(p, "w").write(text[:at] + f"/// (edited by bench/realworld.py: {n})\n" + text[at:])
+
+    def revert(self):
+        for p, text in self.saved.items():
+            open(p, "w").write(text)
+
+
+def prepare(app):
+    """WORK/<app>: the app, its crates fetched, no target directory"""
+    d = os.path.join(WORK, app)
+    shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(os.path.join(APPS_DIR, app), d, ignore=shutil.ignore_patterns("target", "expected.txt"))
+    sh(["cargo", "fetch", "--locked"], d)
+    return d
+
+
+def build_cmd(jobs=None):
+    return [ZAGO, "build", "--offline"] + (["-j", str(jobs)] if jobs else [])
+
+
+def build(d, extra_env=None, args=()):
+    # (mtimes have a granularity: a change within it can look like no change)
+    time.sleep(0.02)
+    return sh(build_cmd() + list(args), d, clean_env(extra_env))
+
+
+def exe_of(d):
+    name = re.search(r'^name = "([^"]+)"', open(os.path.join(d, "Cargo.toml")).read(), re.M).group(1)
+    return os.path.join(d, "target/zust/debug", name)
+
+
+def run_status(d, app):
+    want = open(os.path.join(APPS_DIR, app, "expected.txt")).read()
+    try:
+        p = subprocess.run([exe_of(d)], cwd=d, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    if p.returncode != 0:
+        return f"crash ({p.returncode})"
+    return "pass" if p.stdout == want else "mismatch"
+
+
+PROF = re.compile(r"^\s+(\(?[\w-]+\)?)\s+([\d.]+) ms\b(.*)$")
+LINK = re.compile(r"^\s+link \S+\s+([\d.]+) ms\b")
+
+
+def phases(d, app, n):
+    """Where an edit-app build's time goes: zustc's stages (ZUSTC_PROF) and zago's (--time), in ms"""
+    e = Edits(d, app)
+    e.apply("edit-app", n)
+    _, p = build(d, {"ZUSTC_PROF": "1"}, ["--time"])
+    e.revert()
+    build(d)
+    out = {}
+    for line in p.stderr.splitlines():
+        m = LINK.match(line)
+        if m:
+            out["link"] = out.get("link", 0.0) + float(m.group(1))
+            continue
+        m = PROF.match(line)
+        if m and m.group(1) not in ("total",):
+            # (the app's own crate, by one name for every app: zustc's work on it, the stages above included)
+            k = "app crate" if m.group(1) == f"realworld-{app}" else m.group(1)
+            out[k] = out.get(k, 0.0) + float(m.group(2))
+    return out
+
+
+def lines_of(d):
+    return sum(open(os.path.join(r, f)).read().count("\n") for r, _, fs in os.walk(os.path.join(d, "src")) for f in fs if f.endswith(".rs"))
+
+
+def measure(app, reps, vg):
+    d = prepare(app)
+    r = {"app": app, "lines": lines_of(d), "times": {}, "instructions": {}, "by_process": {}}
+    dt, _ = build(d)
+    r["cold_ms"] = dt
+    _, p = build(d, args=["--time"])
+    r["crates"] = sum(1 for line in p.stderr.splitlines() if re.match(r"^\s+\S+\s+fresh$", line))
+    r["run"] = run_status(d, app)
+    edits = Edits(d, app)
+    n = 0
+    for sc in SCENARIOS:
+        times = []
+        for _ in range(reps):
+            n += 1
+            if sc != "no-op":
+                edits.apply(sc, n)
+            times.append(build(d)[0])
+            if sc != "no-op":
+                edits.revert()
+                build(d)
+        r["times"][sc] = statistics.median(times)
+        if vg:
+            n += 1
+            if sc == "no-op":
+                # (the least of 3, as the KPIs take it)
+                counts = [instructions(build_cmd(1), d) for _ in range(3)]
+                total, by = min(counts, key=lambda c: c[0])
+            else:
+                edits.apply(sc, n)
+                time.sleep(0.02)
+                total, by = instructions(build_cmd(1), d)
+                edits.revert()
+                build(d)
+            r["instructions"][sc] = total
+            r["by_process"][sc] = by
+    r["phases"] = phases(d, app, n + 1)
+    return r
+
+
+def measure_cargo(app, reps):
+    """The same scenarios with cargo (rustc's debug profile, incremental), for comparison: times only"""
+    d = os.path.join(WORK, f"{app}-cargo")
+    shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(os.path.join(APPS_DIR, app), d, ignore=shutil.ignore_patterns("target", "expected.txt"))
+    env = clean_env()
+
+    def cargo():
+        time.sleep(0.02)
+        dt, _ = sh(["cargo", "build", "--locked", "--offline", "-q"], d, env)
+        return dt
+
+    r = {"cold_ms": cargo(), "times": {}}
+    edits = Edits(d, app)
+    n = 0
+    for sc in SCENARIOS:
+        times = []
+        for _ in range(reps):
+            n += 1
+            if sc != "no-op":
+                edits.apply(sc, n)
+            times.append(cargo())
+            if sc != "no-op":
+                edits.revert()
+                cargo()
+        r["times"][sc] = statistics.median(times)
+    return r
+
+
+def check_rustc(app):
+    """cargo builds the app with rustc: its output is expected.txt"""
+    src = os.path.join(APPS_DIR, app)
+    _, p = sh(["cargo", "run", "--locked", "-q", "--target-dir", os.path.join(ROOT, "out/realworld-rustc", app)], src)
+    exp = os.path.join(src, "expected.txt")
+    if not os.path.exists(exp):
+        open(exp, "w").write(p.stdout)
+        return "written"
+    return "same" if open(exp).read() == p.stdout else "differs"
+
+
+def markdown(results, header):
+    out = [header, ""]
+    out.append("| app | lines | crates | cold (s) | run | " + " | ".join(f"{s} (ms)" for s in SCENARIOS) + " | " + " | ".join(f"{s} (M instr.)" for s in SCENARIOS) + " |")
+    out.append("|---|---:|---:|---:|---|" + "---:|" * (2 * len(SCENARIOS)))
+    for r in results:
+        if "error" in r:
+            out.append(f"| {r['app']} | | | | error: {r['error']} |" + " |" * (2 * len(SCENARIOS)))
+            continue
+        t = " | ".join(f"{r['times'][s]:.0f}" for s in SCENARIOS)
+        i = " | ".join(f"{r['instructions'][s]:.0f}" if s in r["instructions"] else "" for s in SCENARIOS)
+        out.append(f"| {r['app']} | {r['lines']} | {r['crates']} | {r['cold_ms'] / 1e3:.1f} | {r['run']} | {t} | {i} |")
+    if any("cargo" in r for r in results):
+        out += ["", "cargo (rustc, debug profile, incremental) on the same apps, and zago's time over cargo's:", "",
+                "| app | cold (s) | " + " | ".join(f"{s} (ms)" for s in SCENARIOS) + " | cold | " + " | ".join(SCENARIOS) + " |",
+                "|---|---:|" + "---:|" * len(SCENARIOS) + "---:|" + "---:|" * len(SCENARIOS)]
+        for r in results:
+            if "cargo" not in r or "error" in r:
+                continue
+            c = r["cargo"]
+            t = " | ".join(f"{c['times'][s]:.0f}" for s in SCENARIOS)
+            x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
+            out.append(f"| {r['app']} | {c['cold_ms'] / 1e3:.1f} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
+    kinds = sorted({k for r in results if "error" not in r for by in r["by_process"].values() for k in by})
+    if kinds:
+        out += ["", "Instructions (M) by process:", "", "| app | scenario | " + " | ".join(kinds) + " |", "|---|---|" + "---:|" * len(kinds)]
+        for r in results:
+            for s, by in r.get("by_process", {}).items():
+                out.append(f"| {r['app']} | {s} | " + " | ".join(f"{by[k]:.0f}" if k in by else "" for k in kinds) + " |")
+    stages = []
+    for r in results:
+        for k in r.get("phases", {}):
+            if k not in stages:
+                stages.append(k)
+    if stages:
+        out += ["", "Where an edit-app build's time goes (ms; zustc's stages from ZUSTC_PROF, zago's from --time):", "",
+                "| app | " + " | ".join(stages) + " |", "|---|" + "---:|" * len(stages)]
+        for r in results:
+            if "phases" in r:
+                out.append(f"| {r['app']} | " + " | ".join(f"{r['phases'][k]:.0f}" if k in r["phases"] else "" for k in stages) + " |")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("apps", nargs="*")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--no-valgrind", action="store_true")
+    ap.add_argument("--rustc", action="store_true", help="check expected.txt with cargo (rustc) first")
+    ap.add_argument("--no-cargo", action="store_true", help="do not time the same scenarios with cargo for comparison")
+    ap.add_argument("--json")
+    ap.add_argument("--markdown")
+    a = ap.parse_args()
+    apps = a.apps or sorted(os.listdir(APPS_DIR))
+    if a.rustc:
+        for app in apps:
+            print(f"{app}: rustc output {check_rustc(app)}", file=sys.stderr)
+    vg = not a.no_valgrind and shutil.which("valgrind") is not None
+    results = []
+    for app in apps:
+        try:
+            r = measure(app, a.reps, vg)
+            if not a.no_cargo:
+                r["cargo"] = measure_cargo(app, a.reps)
+            results.append(r)
+        except Exception as e:  # (one app's failure does not hide the others)
+            msg = str(e).strip().splitlines()
+            results.append({"app": app, "error": (msg[-1] if msg else repr(e))[:200]})
+            print(f"{app}: {e}", file=sys.stderr)
+    rustc = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
+    md = markdown(results, f"zago (zustc, no -O), {rustc}'s proc-macro server; times: the median of {a.reps}.")
+    print(md)
+    if a.markdown:
+        open(a.markdown, "w").write(md)
+    if a.json:
+        json.dump({"rustc": rustc, "reps": a.reps, "results": results}, open(a.json, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
