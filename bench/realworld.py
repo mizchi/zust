@@ -2,8 +2,8 @@
 """Build costs of application-shaped programs over popular crates: derives (serde, thiserror), async (tokio::sync,
 futures), and a service that puts them together with regex, chrono, tracing and indexmap.
 
-usage: python3 bench/realworld.py [APP ...] [--reps N] [--no-valgrind] [--no-cargo] [--json PATH] [--markdown PATH]
-                                  [--rustc]
+usage: python3 bench/realworld.py [APP ...] [--reps N] [--no-valgrind] [--tools cargo,blaze,forge] [--no-cargo]
+                                  [--json PATH] [--markdown PATH] [--rustc]
        (from the repository root, after `cargo build --release -p zustc -p zago`; needs the network for `cargo fetch`
         the first time)
 
@@ -27,8 +27,17 @@ caches by the compiler's identity, which under valgrind is valgrind's, so a buil
 compiles every crate again. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
 machine. The phases (ZUSTC_PROF and `zago --time`) of an edit-app build show where its time goes.
 
-The same scenarios are then timed with cargo (rustc's debug profile, incremental) in WORK/<app>-cargo, for comparison
-(--no-cargo skips them).
+The same scenarios are then timed with other build tools, each in WORK/<app>-<tool>, for comparison (--tools, default
+cargo and those of blaze and forge that are installed; --no-cargo leaves cargo out):
+
+  cargo  `cargo build`: rustc's debug profile, incremental
+  blaze  `blaze build` (indexable-inc/blaze, a cargo replacement whose daemon keeps the workspace compiled; `blaze stop`
+         before the cold build, then the daemon stays up as it is meant to). $BLAZE or the PATH
+  forge  `forge build` (0xtlt/forge: cargo with rustc's front end and forge's code generator instead of LLVM, debug
+         profile), with a store of compiled crates of its own (FORGE_STORE=WORK/<app>-forge-store), empty before the
+         cold build. $FORGE, the PATH or ~/.forge/bin
+
+For each tool: the cold build, the program's output against expected.txt, and the median time of each scenario.
 
 --rustc builds each app with cargo (rustc) and checks that it prints expected.txt (or writes expected.txt when there is
 none). Nothing here is checked by CI yet.
@@ -52,6 +61,26 @@ APPS_DIR = os.path.join(ROOT, "cratebench/realworld/apps")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 WORK = os.environ.get("ZUST_REALWORLD_WORK") or os.path.expanduser("~/.cache/zust-realworld")
 RUN_TIMEOUT = 60
+# The build tools compared with zago: the command (its program first, from $<NAME> or the PATH), what runs before a cold
+# build, and where the program is. Each builds a copy of the app in WORK/<app>-<tool>
+TOOLS = {
+    "cargo": {"cmd": ["build", "--locked", "--offline", "-q"], "exe": "target/debug"},
+    "blaze": {"cmd": ["build", "-q"], "exe": "target/debug", "before_cold": ["stop"]},
+    # (with a store of its own, WORK/<app>-forge-store, empty before the cold build: ~/.forge/store is shared by every
+    # project, so the second app to build a crate would find it there)
+    "forge": {"cmd": ["build", "--locked", "--offline", "-q"], "exe": "target/debug", "store": "FORGE_STORE",
+              "version": ["--forge-version"]},
+}
+
+
+def tool_bin(tool):
+    """the tool's program, or None when it is not installed"""
+    found = os.environ.get(tool.upper()) or shutil.which(tool)
+    if not found and tool == "forge":
+        found = shutil.which("forge", path=os.path.expanduser("~/.forge/bin"))
+    return found
+
+
 
 # app -> the type edit-type documents: (file, the text its line starts with)
 TYPE_EDIT = {
@@ -180,15 +209,15 @@ def build(d, extra_env=None, args=()):
     return sh(build_cmd() + list(args), d, clean_env(extra_env))
 
 
-def exe_of(d):
+def exe_of(d, under="target/zust/debug"):
     name = re.search(r'^name = "([^"]+)"', open(os.path.join(d, "Cargo.toml")).read(), re.M).group(1)
-    return os.path.join(d, "target/zust/debug", name)
+    return os.path.join(d, under, name)
 
 
-def run_status(d, app):
+def run_status(d, app, exe=None):
     want = open(os.path.join(APPS_DIR, app, "expected.txt")).read()
     try:
-        p = subprocess.run([exe_of(d)], cwd=d, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+        p = subprocess.run([exe or exe_of(d)], cwd=d, capture_output=True, text=True, timeout=RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
         return "timeout"
     if p.returncode != 0:
@@ -272,19 +301,28 @@ def counts(d, app, n):
     return total, by
 
 
-def measure_cargo(app, reps):
-    """The same scenarios with cargo (rustc's debug profile, incremental), for comparison: times only"""
-    d = os.path.join(WORK, f"{app}-cargo")
+def measure_tool(app, reps, tool):
+    """The same scenarios with another build tool (TOOLS), for comparison: the cold build, the program's output, and
+    the times"""
+    spec = TOOLS[tool]
+    prog = tool_bin(tool)
+    d = os.path.join(WORK, f"{app}-{tool}")
     shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(os.path.join(APPS_DIR, app), d, ignore=shutil.ignore_patterns("target", "expected.txt"))
     env = clean_env()
+    if spec.get("store"):
+        env[spec["store"]] = d + "-store"
+        shutil.rmtree(d + "-store", ignore_errors=True)
+    if spec.get("before_cold"):
+        sh([prog, *spec["before_cold"]], d, env, check=False)
 
-    def cargo():
+    def one():
         time.sleep(0.02)
-        dt, _ = sh(["cargo", "build", "--locked", "--offline", "-q"], d, env)
+        dt, _ = sh([prog, *spec["cmd"]], d, env)
         return dt
 
-    r = {"cold_ms": cargo(), "times": {}}
+    r = {"cold_ms": one(), "times": {}}
+    r["run"] = run_status(d, app, exe_of(d, spec["exe"]))
     edits = Edits(d, app)
     n = 0
     for sc in SCENARIOS:
@@ -293,10 +331,10 @@ def measure_cargo(app, reps):
             n += 1
             if sc != "no-op":
                 edits.apply(sc, n)
-            times.append(cargo())
+            times.append(one())
             if sc != "no-op":
                 edits.revert()
-                cargo()
+                one()
         r["times"][sc] = statistics.median(times)
     return r
 
@@ -323,17 +361,42 @@ def markdown(results, header):
         t = " | ".join(f"{r['times'][s]:.0f}" for s in SCENARIOS)
         i = " | ".join(f"{r['instructions'][s]:.0f}" if s in r["instructions"] else "" for s in SCENARIOS)
         out.append(f"| {r['app']} | {r['lines']} | {r['crates']} | {r['cold_ms'] / 1e3:.1f} | {r['run']} | {t} | {i} |")
-    if any("cargo" in r for r in results):
-        out += ["", "cargo (rustc, debug profile, incremental) on the same apps, and zago's time over cargo's:", "",
-                "| app | cold (s) | " + " | ".join(f"{s} (ms)" for s in SCENARIOS) + " | cold | " + " | ".join(SCENARIOS) + " |",
-                "|---|---:|" + "---:|" * len(SCENARIOS) + "---:|" + "---:|" * len(SCENARIOS)]
+    tools = [t for t in TOOLS if any(t in r.get("tools", {}) for r in results)]
+    if tools:
+        names = ["zago", *tools]
+        out += ["", "Every tool on the same apps: the time of each scenario (cold in s, the others in ms; - where the tool",
+                "could not build the app), and whether the program prints expected.txt:", "",
+                "| app | scenario | " + " | ".join(names) + " |", "|---|---|" + "---:|" * len(names)]
         for r in results:
-            if "cargo" not in r or "error" in r:
+            if "error" in r and not r.get("tools"):
                 continue
-            c = r["cargo"]
-            t = " | ".join(f"{c['times'][s]:.0f}" for s in SCENARIOS)
-            x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
-            out.append(f"| {r['app']} | {c['cold_ms'] / 1e3:.1f} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
+            ts = r.get("tools", {})
+            zago = None if "error" in r else r
+
+            def cell(x, key):
+                if x is None or "error" in x:
+                    return "-"
+                return f"{x['cold_ms'] / 1e3:.1f}" if key == "cold" else f"{x['times'][key]:.0f}"
+            for key in ["cold", *SCENARIOS]:
+                out.append(f"| {r['app']} | {key} | {cell(zago, key)} | " + " | ".join(cell(ts.get(t), key) for t in tools) + " |")
+            runs = [zago["run"] if zago else "error"] + [ts[t].get("run", "error") if t in ts and "error" not in ts[t] else "error" for t in tools]
+            out.append(f"| {r['app']} | run | " + " | ".join(runs) + " |")
+        errs = [(r["app"], t, x["error"]) for r in results for t, x in r.get("tools", {}).items() if "error" in x]
+        if errs:
+            out += ["", "Where a tool could not build an app:", ""] + [f"- {a} / {t}: {e}" for a, t, e in errs]
+        ratios = []
+        for r in results:
+            if "error" in r:
+                continue
+            for t in tools:
+                c = r.get("tools", {}).get(t)
+                if not c or "error" in c:
+                    continue
+                x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
+                ratios.append(f"| {r['app']} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
+        if ratios:
+            out += ["", "zago's time over each tool's:", "", "| app | tool | cold | " + " | ".join(SCENARIOS) + " |",
+                    "|---|---|---:|" + "---:|" * len(SCENARIOS), *ratios]
     kinds = sorted({k for r in results if "error" not in r for by in r["by_process"].values() for k in by})
     if kinds:
         out += ["", "Instructions (M) by process:", "", "| app | scenario | " + " | ".join(kinds) + " |", "|---|---|" + "---:|" * len(kinds)]
@@ -360,7 +423,9 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--no-valgrind", action="store_true")
     ap.add_argument("--rustc", action="store_true", help="check expected.txt with cargo (rustc) first")
-    ap.add_argument("--no-cargo", action="store_true", help="do not time the same scenarios with cargo for comparison")
+    ap.add_argument("--tools", help="the build tools to compare with zago, comma-separated (cargo, blaze, forge; default: "
+                    "cargo and those installed)")
+    ap.add_argument("--no-cargo", action="store_true", help="leave cargo out of the comparison")
     ap.add_argument("--json")
     ap.add_argument("--markdown")
     a = ap.parse_args()
@@ -369,24 +434,48 @@ def main():
         for app in apps:
             print(f"{app}: rustc output {check_rustc(app)}", file=sys.stderr)
     vg = not a.no_valgrind and shutil.which("valgrind") is not None
+    if a.tools is not None:
+        tools = [t for t in a.tools.split(",") if t]
+        for t in tools:
+            if t not in TOOLS:
+                ap.error(f"unknown tool {t} (one of {', '.join(TOOLS)})")
+            if not tool_bin(t):
+                ap.error(f"{t} is not installed (${t.upper()}, or the PATH)")
+    else:
+        tools = [t for t in TOOLS if t == "cargo" or tool_bin(t)]
+    if a.no_cargo:
+        tools = [t for t in tools if t != "cargo"]
+
+    def error_of(e):
+        msg = str(e).strip().splitlines()
+        return (msg[-1] if msg else repr(e))[:200]
     results = []
     for app in apps:
         try:
             r = measure(app, a.reps, vg)
-            if not a.no_cargo:
-                r["cargo"] = measure_cargo(app, a.reps)
-            results.append(r)
         except Exception as e:  # (one app's failure does not hide the others)
-            msg = str(e).strip().splitlines()
-            results.append({"app": app, "error": (msg[-1] if msg else repr(e))[:200]})
+            r = {"app": app, "error": error_of(e)}
             print(f"{app}: {e}", file=sys.stderr)
+        r["tools"] = {}
+        for t in tools:
+            try:
+                r["tools"][t] = measure_tool(app, a.reps, t)
+            except Exception as e:  # (nor one tool's)
+                r["tools"][t] = {"error": error_of(e)}
+                print(f"{app} / {t}: {e}", file=sys.stderr)
+        results.append(r)
     rustc = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
-    md = markdown(results, f"zago (zustc, no -O), {rustc}'s proc-macro server; times: the median of {a.reps}.")
+
+    def version(t):
+        p = subprocess.run([tool_bin(t), *TOOLS[t].get("version", ["--version"])], capture_output=True, text=True)
+        return (p.stdout.strip() or p.stderr.strip()).splitlines()[0] if (p.stdout or p.stderr).strip() else "?"
+    vers = "".join(f"; {t}: {version(t)}" for t in tools if t != "cargo")
+    md = markdown(results, f"zago (zustc, no -O), {rustc}'s proc-macro server{vers}; times: the median of {a.reps}.")
     print(md)
     if a.markdown:
         open(a.markdown, "w").write(md)
     if a.json:
-        json.dump({"rustc": rustc, "reps": a.reps, "results": results}, open(a.json, "w"), indent=1)
+        json.dump({"rustc": rustc, "tools": {t: version(t) for t in tools}, "reps": a.reps, "results": results}, open(a.json, "w"), indent=1)
 
 
 if __name__ == "__main__":
