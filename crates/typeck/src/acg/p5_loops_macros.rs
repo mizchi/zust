@@ -4239,10 +4239,25 @@ impl Cx<'_> {
     }
 
     /// The bounds of the associated type that a qualified type alias names.
-    fn alias_projection_bounds(&self, name: &str) -> Option<&[String]> {
-        let (_, crate::types::TySyn::Assoc(_, projection)) = self.prog.aliases.get(name)? else { return None };
+    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<&[String]> {
+        let (_, crate::types::TySyn::Assoc(_, projection)) = self.prog.aliases.get(&alias.name)? else { return None };
         let (member, owner) = crate::ast_types::split_trait_assoc(projection);
-        self.prog.assoc_bounds_of(owner?, member.trim_start_matches(crate::ast_types::NO_STD_ASSOC)).map(Vec::as_slice)
+        let owner = owner?;
+        // A concrete alias uses ordinary associated item lookup, including inherent constants.
+        // Consult the projection's bounds only when the original signature leaves it abstract.
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let environment = TyEnv {
+            self_ty: sig.self_ty,
+            self_sid: None,
+            params: sig.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
+        };
+        let written = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: Default::default() });
+        let syntax = crate::ast_types::tysyn(&written, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+        let resolved = self.prog.resolve_env(&syntax, &environment).ok()?;
+        if !self.prog.has_param(resolved) {
+            return None;
+        }
+        self.prog.assoc_bounds_of(owner, member.trim_start_matches(crate::ast_types::NO_STD_ASSOC)).map(Vec::as_slice)
     }
 
     /// Different traits can index the same associated constant under separate qualified keys.
@@ -4320,7 +4335,7 @@ impl Cx<'_> {
                     .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
                     .map(|(_, bounds)| bounds.as_slice())
             } else {
-                self.alias_projection_bounds(&a)
+                self.alias_projection_bounds(&p.segs[0])
             };
             if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
                 && let Some(ci) = self.collection_const(t, &n, None, bounds)
@@ -4459,7 +4474,7 @@ impl Cx<'_> {
             let bounds = self.prog.sigs.get(self.root as usize)
                 .and_then(|sig| sig.generics.iter().find(|(name, _)| name == owner))
                 .map(|(_, bounds)| bounds.as_slice())
-                .or_else(|| self.alias_projection_bounds(owner)).unwrap_or_default();
+                .or_else(|| self.alias_projection_bounds(&p.segs[0])).unwrap_or_default();
             let group = &self.prog.const_groups[self.prog.const_group[&ci] as usize];
             let of_group = |b: &str| {
                 let b = b.split('<').next().unwrap_or(b).trim();
