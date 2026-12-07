@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796686100552,
+  "lastUpdate": 1796686107047,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -216076,6 +216076,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 253.488,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ccb0a1b09335141ec6405d21d21aee69bb45f3ce",
+          "message": "zago: cache the expansion of crates that track macro spans (#1414)\n\n* zago: cache the expansion of crates that track macro spans\n\nA crate that expands macros of another edition (tokio, 2021, expands\npin-project-lite's, 2018) or reads lints that need the macros' context\ntracks macro spans, and its expansion was not cached: the `.prep` text\ncache had no place for the spans. Every build that had such a crate\nstale or as a dependency of a stale one expanded it again. In the async\nreal-world app, tokio's 5.4 MB took 1.15 s of every edit-app build.\n\nThe cache now holds the spans of the crate's own text and of its\ninterface (MacroSpans::to_text / from_text), each on a line after the\nkey, and the key adds the macros' definition editions. A cached\nexpansion's text, interface, generated exports and both spans were\nchecked equal to a fresh expansion for every crate of the async and\nservice apps.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Reject a zero expansion id in cached spans; check the test reads the cache\n\nMacroSpans::from_text took a next expansion id of 0, which append would\nthen underflow on; a cache line with it is now not read (the crate is\nexpanded again). The workspace test also checks that the library's\n.prep is not written again on the builds after the first, so a cache\nthat is never read fails it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T23:13:17Z",
+          "tree_id": "cea6a39ff216e1cd52fd36e167bc4bea0cba2a7c",
+          "url": "https://github.com/mizchi/zust/commit/ccb0a1b09335141ec6405d21d21aee69bb45f3ce"
+        },
+        "date": 1796686106055,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.321,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.981,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.849,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.242,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.684,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.002,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.463,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 319.51,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 253.977,
             "unit": "MiB"
           }
         ]
