@@ -210,17 +210,15 @@ pub const ITERATOR_VTABLE_METHODS: &[(&str, &[&str])] = &[
     ("FusedIterator", &["__fused_mark"]),
 ];
 
-fn mentions_iterator_object(source: &str, items: &[SrcItem]) -> bool {
+fn mentions_iterator_object(scan: &PreludeScan<'_>, items: &[SrcItem]) -> bool {
     // Items are in source order. Search the text once and inspect only items
     // that contain an iterator trait name or a name containing "Iterator".
+    let source = scan.src;
     let mut previous = None;
-    for (at, _) in source.match_indices('I') {
-        if !source.as_bytes()[at..].starts_with(b"Iterator") {
-            continue;
-        }
-        let Some(index) = items.partition_point(|item| item.start <= at).checked_sub(1) else { continue };
+    scan.any_text_match("Iterator", |at| {
+        let Some(index) = items.partition_point(|item| item.start <= at).checked_sub(1) else { return false };
         if previous == Some(index) || at >= items[index].end {
-            continue;
+            return false;
         }
         previous = Some(index);
         let item = &items[index];
@@ -238,8 +236,8 @@ fn mentions_iterator_object(source: &str, items: &[SrcItem]) -> bool {
                 return true;
             }
         }
-    }
-    false
+        false
+    })
 }
 
 /// Deprecated str trims are aliases of the directional string methods.
@@ -1470,9 +1468,8 @@ fn box_fn_value(src: &str) -> bool {
 }
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
-fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
-    let Some(first) = owner.chars().next() else { return false };
-    let b = src.as_bytes();
+fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bool {
+    let b = scan.src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
         loop {
@@ -1509,16 +1506,12 @@ fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
     };
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let colons = |i: usize| (b.get(i) == Some(&b':') && b.get(i + 1) == Some(&b':')).then_some(i + 2);
-    // Search for the owner's first character so the scan uses the byte search for ASCII names.
-    for (k, _) in src.match_indices(first) {
-        if !b[k..].starts_with(owner.as_bytes()) {
-            continue;
-        }
+    let is_path = |k| {
         let end = k + owner.len();
         if k > 0 && word(b[k - 1]) || b.get(end).is_some_and(|&c| word(c)) {
-            continue;
+            return false;
         }
-        let Some(mut i) = colons(ws(end)) else { continue };
+        let Some(mut i) = colons(ws(end)) else { return false };
         i = ws(i);
         if b.get(i) == Some(&b'<') {
             // (to its closing `>`, past comments (`<[u8 /* > */]>`); none: no turbofish, no path)
@@ -1541,16 +1534,14 @@ fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
                 i += 1;
             }
             if !closed {
-                continue;
+                return false;
             }
-            let Some(j) = colons(ws(i + 1)) else { continue };
+            let Some(j) = colons(ws(i + 1)) else { return false };
             i = ws(j);
         }
-        if b[i..].starts_with(function.as_bytes()) && !b.get(i + function.len()).is_some_and(|&c| word(c)) {
-            return true;
-        }
-    }
-    false
+        b[i..].starts_with(function.as_bytes()) && !b.get(i + function.len()).is_some_and(|&c| word(c))
+    };
+    scan.any_text_match(owner, is_path)
 }
 
 fn has_fmt_write(source: &str) -> bool {
@@ -1663,6 +1654,10 @@ impl ByteIdx {
 
     /// src.contains(pat), looking only where pat's rarest indexed byte is (None: pat has no indexed byte)
     fn contains(&self, src: &[u8], pat: &[u8]) -> Option<bool> {
+        self.any_match(src, pat, |_| true)
+    }
+
+    fn any_match(&self, src: &[u8], pat: &[u8], mut accept: impl FnMut(usize) -> bool) -> Option<bool> {
         let (j, b) = pat
             .iter()
             .enumerate()
@@ -1671,7 +1666,7 @@ impl ByteIdx {
         let ps = &self.pos[self.start[*b as usize] as usize..self.start[*b as usize + 1] as usize];
         Some(ps.iter().any(|&p| {
             let p = p as usize;
-            p >= j && src.len() - (p - j) >= pat.len() && &src[p - j..p - j + pat.len()] == pat
+            p >= j && src.len() - (p - j) >= pat.len() && &src[p - j..p - j + pat.len()] == pat && accept(p - j)
         }))
     }
 }
@@ -1766,6 +1761,16 @@ impl<'a> PreludeScan<'a> {
             Some(x) => x,
             None => self.src.contains(pat),
         }
+    }
+
+    fn any_text_match(&self, pat: &str, mut accept: impl FnMut(usize) -> bool) -> bool {
+        if let Some(found) = self.idx.as_ref()
+            .and_then(|idx| idx.any_match(self.src.as_bytes(), pat.as_bytes(), &mut accept))
+        {
+            return found;
+        }
+        let Some(first) = pat.chars().next() else { return false };
+        self.src.match_indices(first).any(|(at, _)| self.src[at..].starts_with(pat) && accept(at))
     }
 }
 
@@ -2418,7 +2423,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_boxstr_into_boxed_bytes");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && type_function_path(sc.src, "Box", "from") {
+    if sc.has("Box") && type_function_path(&sc, "Box", "from") {
         need.extend(["__exr_box_new", "__core_identity"]);
         if sc.has("Error") {
             need.insert("__exr_box_from_error");
@@ -2446,7 +2451,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Box::") && box_fn_value(sc.src) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
-    if need.contains("Vec") && need.contains("from_iter") && type_function_path(sc.src, "Vec", "from_iter") {
+    if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`Path::to_owned` as a path: a Path's `to_path_buf`, Program::fn_by_p; also spaced as `array :: from_fn` above,
@@ -3424,7 +3429,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("into_iter");
     }
     // An iterator trait used only by a concrete adapter does not need object slots.
-    if need.contains("dyn") && mentions_iterator_object(user_src, user_items) {
+    if need.contains("dyn") && mentions_iterator_object(&sc, user_items) {
         for &(tr, _) in ITERATOR_VTABLE_METHODS {
             if sc.has(tr) {
                 need.extend([tr, "Iterator"]);
@@ -3555,7 +3560,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
     }
-    if need.contains("String") && need.contains("as_ref") && type_function_path(sc.src, "String", "as_ref") {
+    if need.contains("String") && need.contains("as_ref") && type_function_path(&sc, "String", "as_ref") {
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);
     }
@@ -3700,7 +3705,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
     // An alias to Option can call `Alias::from` even when `Option::from` does not appear verbatim.
-    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(sc.src, "Option", "from")
+    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(&sc, "Option", "from")
         || user_items.iter().any(|item| {
             let mut idents = item.idents.iter().map(|&(a, b)| &user_src[a as usize..b as usize]);
             matches!(idents.find(|word| matches!(*word, "type" | "use" | "fn" | "struct" | "enum")), Some("type" | "use"))
