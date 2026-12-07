@@ -4953,6 +4953,9 @@ impl Program {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
         }
+        if tr == "__ZeroablePrimitive" && !self.user_traits.contains(tr) {
+            return Some(t.is_int() || t == Ty::Char);
+        }
         if (tr.starts_with("Try") || tr.starts_with("std::convert::Try") || tr.starts_with("core::convert::Try"))
             && let Some(head) = tr.split_once('<').map(|(head, _)| head.trim().rsplit("::").next().unwrap_or(head))
             && matches!(head, "TryFrom" | "TryInto")
