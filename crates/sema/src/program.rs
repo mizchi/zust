@@ -9652,6 +9652,51 @@ impl Program {
         ty
     }
 
+    /// Check explicitly typed operands in an unevaluated branch, without
+    /// evaluating operations that would overflow or divide by zero.
+    fn check_skipped_const_ops(&self, expr: &crate::parse::Expr) -> R<()> {
+        use crate::parse::{Expr, Stmt};
+        let check_block = |block: &crate::parse::Block| -> R<()> {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Expr(expr, _) | Stmt::Let(_, _, Some(expr), _, _) => self.check_skipped_const_ops(expr)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        match expr {
+            Expr::Binary(op, left, right, pos) => {
+                if !matches!(op.as_str(), "<<" | ">>")
+                    && let (Some(left), Some(right)) = (self.static_ty(left), self.static_ty(right))
+                    && left.name() != right.name()
+                {
+                    return Err(placed_at(format!("mismatched types: expected `{}`, found `{}`", left.name(), right.name()), pos.start));
+                }
+                self.check_skipped_const_ops(left)?;
+                self.check_skipped_const_ops(right)
+            }
+            Expr::Paren(expr) | Expr::Unary(_, expr, _) | Expr::Cast(expr, _) | Expr::Ref(_, expr) => self.check_skipped_const_ops(expr),
+            Expr::Block(_, _, block) => check_block(block),
+            Expr::If(condition, yes, no) => {
+                self.check_skipped_const_ops(condition)?;
+                check_block(yes)?;
+                if let Some(no) = no { self.check_skipped_const_ops(no)?; }
+                Ok(())
+            }
+            Expr::Match(scrutinee, arms) => {
+                self.check_skipped_const_ops(scrutinee)?;
+                arms.iter().try_for_each(|arm| self.check_skipped_const_ops(&arm.body))
+            }
+            Expr::Call(_, args) => args.iter().try_for_each(|arg| self.check_skipped_const_ops(arg)),
+            Expr::MethodCall(receiver, _, _, args, _) => {
+                self.check_skipped_const_ops(receiver)?;
+                args.iter().try_for_each(|arg| self.check_skipped_const_ops(arg))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluate a scalar const method on a tuple struct returned by a const constructor.
     fn const_constructed_tuple_method(
         &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
@@ -9929,6 +9974,9 @@ impl Program {
                 if env.is_some() && condition != Some(It::BOOL) {
                     return Err("condition in a constant argument must be bool".into());
                 }
+                if env.is_some() {
+                    self.check_skipped_const_ops(if c != 0 { els } else { &x })?;
+                }
                 // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 if c != 0 { eval(&x, depth, want) } else { eval(els, depth, want) }
             }
@@ -9958,6 +10006,9 @@ impl Program {
                     let target = want.and_then(|kind| Ty::prim(kind.name()));
                     let mut common = None;
                     for candidate in arms {
+                        if !std::ptr::eq(candidate, arm) {
+                            self.check_skipped_const_ops(&candidate.body)?;
+                        }
                         let Some(ty) = self.const_operand_ty(&candidate.body, env, target).filter(|ty| *ty != Ty::Never) else { continue };
                         if common.is_some_and(|previous| previous != ty) {
                             return Err(placed_at("incompatible match arms in constant argument".into(), crate::parse::expr_pos(&candidate.body)));
@@ -10317,8 +10368,11 @@ impl Program {
                         return Err("expected a boolean constant".into());
                     }
                     if (op == "&&") == (lv == 0) {
-                        if let Some(env) = env && self.const_operand_ty(r, env, Some(Ty::Bool)) != Some(Ty::Bool) {
-                            return Err("expected a boolean constant".into());
+                        if let Some(env) = env {
+                            self.check_skipped_const_ops(r)?;
+                            if self.const_operand_ty(r, env, Some(Ty::Bool)) != Some(Ty::Bool) {
+                                return Err("expected a boolean constant".into());
+                            }
                         }
                         return boolean(op == "||");
                     }
