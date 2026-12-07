@@ -9316,12 +9316,7 @@ impl Program {
             other => (other, false),
         };
         if let Expr::Lit(text, pos) = literal {
-            let float = match crate::lit::lit(text) {
-                Some(crate::lit::Lit::Float(_)) => true,
-                Some(crate::lit::Lit::Int(literal)) => matches!(literal.suffix(), "f32" | "f64"),
-                _ => false,
-            };
-            if text.starts_with('\'') || float {
+            if text.starts_with('\'') || const_float_literal(text) {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
@@ -9561,6 +9556,9 @@ impl Program {
                 Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
             }
             Expr::Lit(t, pos) => {
+                if env.is_some() && const_float_literal(t) {
+                    return Err(placed_at("expected an integer or boolean constant".to_string(), *pos));
+                }
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
                 let it = ["u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"]
@@ -9931,6 +9929,9 @@ impl Program {
             // (`-` of a literal is the negative literal: `-128i8` is i8::MIN, and so is `-(128i8)`; `-i8::MIN` overflows)
             Expr::Unary(op, x, _) if op == "-" && matches!(strip_parens(x), Expr::Lit(..)) => {
                 let Expr::Lit(t, pos) = strip_parens(x) else { unreachable!() };
+                if env.is_some() && const_float_literal(t) {
+                    return Err(placed_at("expected an integer or boolean constant".to_string(), *pos));
+                }
                 let raw = lit_int(t).ok_or("not an integer constant")?;
                 if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit())
                     && let Some(it) = self.static_ty(x).or(want).filter(|it| it.signed)
@@ -17497,6 +17498,14 @@ fn const_scalar_pattern(pattern: &crate::parse::Pat) -> bool {
     }
 }
 
+fn const_float_literal(text: &str) -> bool {
+    match crate::lit::lit(text) {
+        Some(crate::lit::Lit::Float(_)) => true,
+        Some(crate::lit::Lit::Int(literal)) => matches!(literal.suffix(), "f32" | "f64"),
+        _ => false,
+    }
+}
+
 fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)]) -> crate::parse::Expr {
     use crate::parse::Expr;
     let r = |x: &Expr| Box::new(subst_consts(x, env));
@@ -17521,6 +17530,7 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         Expr::Unary(op, x, s) => Expr::Unary(op.clone(), r(x), *s),
         Expr::Binary(op, a, b, s) => Expr::Binary(op.clone(), r(a), r(b), *s),
         Expr::Cast(x, t) => Expr::Cast(r(x), t.clone()),
+        Expr::Ref(mutable, referent) => Expr::Ref(*mutable, r(referent)),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| subst_consts(a, env)).collect()),
         Expr::MethodCall(x, m, g, args, s) => Expr::MethodCall(r(x), m.clone(), g.clone(), args.iter().map(|a| subst_consts(a, env)).collect(), *s),
         Expr::Array(elements) => Expr::Array(elements.iter().map(|element| subst_consts(element, env)).collect()),
