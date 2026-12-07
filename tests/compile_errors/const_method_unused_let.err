@@ -1,0 +1,1 @@
+in static `WRONG`: 1:22:1:24: attempt to divide `1_u8` by zero (E0080)
