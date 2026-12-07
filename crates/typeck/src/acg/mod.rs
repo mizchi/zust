@@ -4921,7 +4921,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // Use the concrete local binding when generic inference left a different scalar hint.
         if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+            if let Expr::Path(None, path) = e
+                && let Some((_, actual)) = ident_of(path).and_then(|name| self.lookup(name))
+                && (actual.is_int() || actual.is_float() || matches!(actual, Ty::Bool | Ty::Char))
+            {
+                return Some(actual);
+            }
             return Some(t);
         }
         // (書き換えで複製した式は、同じ形の式の型で引く。形が同じで型の違う式があれば使わない)
