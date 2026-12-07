@@ -8,4 +8,6 @@ fn invalid<'a>(input: &'a str) -> Option<&'a str> {
     };
     result
 }
-fn main() {}
+fn main() {
+    println!("{:?}", invalid("input"));
+}
