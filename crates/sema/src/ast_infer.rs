@@ -957,7 +957,8 @@ impl Inf<'_> {
 
     /// prelude の helper `f(recv, args..)` の戻り値 (turbofish は型引数の前から)
     fn apply_helper(&mut self, id: u32, tf: &[GArg], args: Vec<u32>) -> u32 {
-        let sig = &self.prog.sigs[id as usize];
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
         let (params, ret, ng) = (sig.params[1.min(sig.params.len())..].to_vec(), sig.ret, sig.generics.len());
         let mut pv: Vec<Option<u32>> = vec![None; ng];
         for (i, a) in tf.iter().enumerate().take(ng) {
@@ -974,6 +975,7 @@ impl Inf<'_> {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
         }
+        self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
         self.known_g(ret, &mut pv)
     }
 
@@ -5506,7 +5508,11 @@ impl Inf<'_> {
         }
         if callee.is_none() {
             if let Some(b) = sid {
-                if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
+                let base = self.prog.base_of(b) as usize;
+                let text = self.prog.structs[base].name.as_str();
+                if text == "String"
+                    || text == "__CowStr" && self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from)
+                {
                     let n = zust_syntax::prelude::str_method_name(n);
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
