@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796657784630,
+  "lastUpdate": 1796657791346,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -285379,6 +285379,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/96446496d66a84d707a747a9c2631352dc68c465"
         },
         "date": 1796657194564,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 96.26,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "32f97bd8289f20827a51ebfed27b60780c898c2b",
+          "message": "Real-world benchmark apps: derive, errors, async, service (#1355)\n\n* Real-world benchmark apps (serde, thiserror/anyhow, tokio/futures, a service) and bench/realworld.py\n\nFour application-shaped programs over popular crates in cratebench/realworld/apps/ (derive, errors, async,\nservice; Cargo.lock pins every crate) and bench/realworld.py, which times their cold, no-op and edit builds\nunder zago, counts instructions by process (cachegrind: zago, proc-macro server, rustc, build scripts, linker),\nshows the stages of an edit build, and times the same scenarios with cargo for comparison.\n\nReport: docs/reports/2026-12-07-02-realworld-bench.md (and the Japanese version). Edits cost 7-18x cargo's\nonce tokio, regex and chrono are in the graph, almost all of it zustc's work over the dependencies' text; the\nproc-macro server is under 1%. The apps work around the bugs found (mizchi/zust#1337-#1350, #743, #250).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld.py: count instructions in builds under valgrind only\n\nzustc keys its caches by the compiler's identity (the stat of /proc/self/exe), which under valgrind is valgrind's.\nThe edit builds were counted right after native ones, so each count was mostly every dependency's functions\ncompiled again (and the build scripts run again): 3-4x the edit's own work. Times are taken first, all native;\nthen the counts, in builds under valgrind only, after one that is not counted; edit-type on top of edit-app.\n\nThe report's tables and findings are redone with the corrected counts (service's edit-app: 47.6 G, not 143 G;\nedit-type is 25-30% over edit-app where the type has proc-macro derives; build scripts do not run again on an edit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T15:22:55Z",
+          "tree_id": "036eb8a93e3f16359754034c314d664356d26356",
+          "url": "https://github.com/mizchi/zust/commit/32f97bd8289f20827a51ebfed27b60780c898c2b"
+        },
+        "date": 1796657790274,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
