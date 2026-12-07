@@ -8838,6 +8838,33 @@ fn trait_object_coercions_keep_concrete_call_result_regions() {
 }
 
 #[test]
+fn borrowed_associated_types_keep_their_object_regions() {
+    errors_at(r#"use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+trait Behavior<T> {}
+struct Inner<'a, P: Behavior<T> + ?Sized, T>(&'a P, PhantomData<T>);
+struct Outer<'a, T>(Inner<'a, dyn Behavior<T> + 'a, T>);
+impl<'a, T> Deref for Outer<'a, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl<'a, T> DerefMut for Outer<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+struct Wrong<'a, 'b, T>(Inner<'a, dyn Behavior<T> + 'a, T>, Inner<'b, dyn Behavior<T> + 'b, T>);
+trait BorrowTarget {
+    type Target: ?Sized;
+    fn borrow_target(&self) -> &Self::Target;
+}
+impl<'a, 'b, T> BorrowTarget for Wrong<'a, 'b, T> {
+    type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn borrow_target(&self) -> &Self::Target { &self.1 }
+}
+fn main() {}
+"#, &[(20, "'b` must outlive `'a")], "borrowed associated types and their object lifetimes");
+}
+
+#[test]
 fn trait_objects_in_legacy_methods_use_impl_header_regions() {
     let src = "#![allow(bare_trait_objects)]\ntrait Obj<'a> {}\ntrait Tr<'a, 'b> { fn f(&self, x: &Obj<'a>); }\nstruct S;\nimpl<'q, 'p> Tr<'p, 'q> for S { fn f(&self, _: &Obj<'p>) {} }\nfn main() {}";
     let errors = check_ed(src, 2018);
