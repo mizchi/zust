@@ -10082,6 +10082,28 @@ impl Cx<'_> {
             // a type parameter, whose bound's method rustc calls whatever type the fn returns (OPAQUE))
             // (a declared result with no type parameter in it is that type, which no opaque type stands for)
             Expr::Call(f, args) => {
+                if let Expr::Path(None, path) = strip_paren(f)
+                    && !path.global
+                    && let [owner, method] = path.segs.as_slice()
+                    && owner.args.is_empty()
+                    && let Some((index, (_, bounds))) = self.prog.sigs.get(self.root as usize)?
+                        .generics.iter().enumerate().find(|(_, (name, _))| name == &owner.name)
+                {
+                    // An associated function returning Self preserves the receiver type's written bound.
+                    let mut declarations = bounds.iter().flat_map(|bound| {
+                        let name = bound.split('<').next().unwrap_or(bound).trim();
+                        self.prog.dyn_methods(name)
+                    }).filter(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    });
+                    if let Some(id) = declarations.next()
+                        && self.prog.sigs[id as usize].ret == Ty::Param(0)
+                        && declarations.all(|other| self.prog.sigs[other as usize].ret == Ty::Param(0))
+                    {
+                        return Some(Ty::Param(index as u8));
+                    }
+                }
                 let (id, sig) = self.callee(f)?;
                 if let Ty::Assoc(projection) = sig.ret
                     && let Ty::Param(owner) = projection.base
