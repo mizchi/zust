@@ -2860,11 +2860,12 @@ fn has_dyn_syn(t: &PTy) -> bool {
 /// .. ("overflow computing implied lifetime bounds for `List`", implied-bounds/overflow.rs). `\u{3}line\u{3}msg`
 fn implied_overflow(item: &Item, sn: &str, g: &Generics, tys: &[&PTy]) -> Option<String> {
     use crate::parse::GArg;
-    let lts: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
-    let tps: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n) } else { None }).collect();
-    if lts.is_empty() || tps.is_empty() {
+    // (most types have no lifetime and type parameters both: nothing allocated for them)
+    if !g.params.iter().any(|p| matches!(p, GParam::Lifetime(_))) || !g.params.iter().any(|p| matches!(p, GParam::Ty(..))) {
         return None;
     }
+    let lts: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
+    let tps: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n) } else { None }).collect();
     // (the uses of the type itself in the fields, with all their arguments: `List<'a, T::Tail>`)
     fn uses<'t>(t: &'t PTy, sn: &str, out: &mut Vec<&'t [GArg]>, depth: u32) {
         if depth > 16 {
