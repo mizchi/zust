@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796637753507,
+  "lastUpdate": 1796637758874,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -333660,6 +333660,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0cebebad11df85530085139dac9fbc126283b499"
         },
         "date": 1796636715104,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "57ac52389f775d4b6878103f628cdef66a59aa02",
+          "message": "Capture a Pin by value when its pointee's method consumes it (#1299)\n\n* Capture Pin receivers consumed by their pointee methods\n\n* Preserve inferred callback regions at inline boundaries\n\n* Reject repeated calls to closures consuming a pin",
+          "timestamp": "2026-12-07T18:52:47+09:00",
+          "tree_id": "dbb8661402e0bbc71fb323e357cb7f8d913e0921",
+          "url": "https://github.com/mizchi/zust/commit/57ac52389f775d4b6878103f628cdef66a59aa02"
+        },
+        "date": 1796637758288,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
