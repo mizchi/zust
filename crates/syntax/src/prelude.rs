@@ -2290,6 +2290,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ptr_path && sc.has("ptr::eq") {
         need.insert("__exr_ptr_eq");
     }
+    if need.contains("eq") || need.contains("ne") {
+        need.extend(["__exr_const_ptr_ref_eq", "__exr_mut_ptr_ref_eq"]);
+    }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
     for (name, helper) in [
         ("cast_mut", "__exr_ptr_cast_mut"),

@@ -1175,7 +1175,26 @@ impl Cx<'_> {
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
-        let _ = (mc_name, mc_tf, mc_args);
+        if matches!(mc_name.as_str(), "eq" | "ne") && self.prog.prim_method(pt, mc_name).is_none() {
+            if !mc_tf.is_empty() {
+                return err(span.at, format!("method takes 0 generic arguments but {} generic arguments were supplied (E0107)", mc_tf.len()));
+            }
+            let [right] = mc_args.as_slice() else {
+                return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", mc_args.len()));
+            };
+            let helper = if matches!(pt, Ty::Ptr(true, _)) { "__exr_mut_ptr_ref_eq" } else { "__exr_const_ptr_ref_eq" };
+            let mut left = mc_recv.clone();
+            let mut receiver = self.peek(mc_recv).unwrap_or(pt);
+            while let Ty::Ref(_, inner) = receiver {
+                left = Expr::Unary("*".to_string(), Box::new(left), *span);
+                receiver = *inner;
+            }
+            // Borrow the pointer's place until the right argument has been evaluated.
+            let call = Expr::Call(Box::new(path_expr(helper)), vec![Expr::Ref(false, Box::new(left)), right.clone()]);
+            let expression = if mc_name == "ne" { Expr::Unary("!".to_string(), Box::new(call), *span) } else { call };
+            let expression = self.keep_expr(expression);
+            return self.expr(expression, Some(Ty::Bool)).map(Some);
+        }
         let mutable = matches!(mc_name.as_str(), "as_mut" | "as_mut_unchecked");
         let unchecked = matches!(mc_name.as_str(), "as_ref_unchecked" | "as_mut_unchecked");
         if matches!(mc_name.as_str(), "as_ref" | "as_ref_unchecked") || mutable && matches!(pt, Ty::Ptr(true, _)) {

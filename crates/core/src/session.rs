@@ -3387,37 +3387,13 @@ impl Session {
                 prog.tdb.close_static_traits();
             }
         }
-        // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,
-        // `trait Foo where Self: Sync`, from the header's text)
+        // Auto traits on Self constrain implementors. Bounds on trait parameters do not.
         if !prog.tdb.user.is_empty() {
-            for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
-                let Some(tr) = sm.trait_decl.as_deref() else { continue };
-                let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-                let head = text.split('{').next().unwrap_or("");
-                // (after the name and its parameters: the supertraits and the where clause)
-                let Some(at) = head.find(tr) else { continue };
-                let rest = &head[at + tr.len()..];
-                let mut depth = 0i32;
-                let mut cut = rest.len();
-                for (i, c) in rest.char_indices() {
-                    match c {
-                        '<' => depth += 1,
-                        '>' => depth -= 1,
-                        ':' if depth == 0 => {
-                            cut = i;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let sup = &rest[cut.min(rest.len())..];
-                let word = |w: &str| sup.match_indices(w).any(|(i, _)| {
-                    let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                    ok(sup[..i].chars().next_back()) && ok(sup[i + w.len()..].chars().next())
-                });
-                let autos: Vec<String> = ["Send", "Sync"].iter().filter(|w| word(w)).map(|w| w.to_string()).collect();
-                if !autos.is_empty() {
-                    prog.tdb.auto_supers.insert(tr.to_string(), autos);
+            for summary in sums.iter().take(user) {
+                if let Some(name) = &summary.trait_decl
+                    && let Some((_, bounds)) = summary.trait_generics.iter().find(|(kind, _)| kind == "#auto_supers")
+                {
+                    prog.tdb.auto_supers.insert(name.clone(), bounds.clone());
                 }
             }
         }

@@ -458,9 +458,9 @@ fn adt_unsized(g: &Generics) -> Vec<String> {
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
-        // (`struct Flag<const B: bool>`: a const parameter's declared type when it is not usize, `__const:bool`)
+        // Preserve the declared type of each const parameter, including usize.
         if let GParam::Const(n, t, _) = p {
-            if let Some(decl) = const_param_type(t).filter(|&decl| decl != "usize") {
+            if let Some(decl) = const_param_type(t) {
                 v.push((n.clone(), vec![format!("{CONST_GENERIC}:{decl}")]));
             }
         }
@@ -4205,6 +4205,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }).flat_map(|(_, bs)| bs));
     let mut self_outlives = vec![];
     let mut sup = vec![];
+    let mut auto_supers = vec![];
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -4217,6 +4218,11 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 self_outlives.push(i.to_string());
             }
         } else if let Bound::Trait(false, p) = b {
+            if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync"))
+                && !auto_supers.iter().any(|existing| existing == name)
+            {
+                auto_supers.push(name.to_string());
+            }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
                 msup.push(p.segs.last().unwrap().name.clone());
@@ -4293,6 +4299,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !sup.is_empty() {
         sm.trait_generics.push(("#supers".to_string(), sup));
+    }
+    if !auto_supers.is_empty() {
+        sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));

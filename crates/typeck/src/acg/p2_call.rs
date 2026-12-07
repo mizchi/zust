@@ -6230,6 +6230,16 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(crate) fn resolve_const_turbofish_arg(&self, expression: &Expr, declared: Option<&str>) -> R<Ty> {
+        let argument = crate::ast_types::const_arg_syn(expression).or_else(|error| err(SP, error))?;
+        if let Some(declared) = declared {
+            self.prog.check_named_const_argument(&argument, declared, &|name| {
+                self.env.params.iter().any(|(parameter, _)| parameter == name)
+            }).or_else(|error| err(SP, error))?;
+        }
+        self.resolve_body_ty(&argument).or_else(|error| err(SP, error))
+    }
+
     /// The lifetime arguments a call's path writes for the fn's own lifetimes (`lt::<'a>()`), as rustc counts them.
     /// When the fn has a late-bound lifetime, a path that writes another number than its early-bound ones is E0794;
     /// one that writes as many, and a method call's (`S.late::<'static>(&0)`), is the late_bound_lifetime_arguments
@@ -6309,8 +6319,12 @@ impl Cx<'_> {
                     GArg::Ty(t) => self.parse_ty(t)?,
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
-                        let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
-                        self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
+                        let declared = sig.generics.get(first + i).map(|(_, bounds)| {
+                            bounds.iter()
+                                .find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))
+                                .unwrap_or("usize")
+                        });
+                        self.resolve_const_turbofish_arg(e, declared)?
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
@@ -10105,6 +10119,28 @@ impl Cx<'_> {
             // a type parameter, whose bound's method rustc calls whatever type the fn returns (OPAQUE))
             // (a declared result with no type parameter in it is that type, which no opaque type stands for)
             Expr::Call(f, args) => {
+                if let Expr::Path(None, path) = strip_paren(f)
+                    && !path.global
+                    && let [owner, method] = path.segs.as_slice()
+                    && owner.args.is_empty()
+                    && let Some((index, (_, bounds))) = self.prog.sigs.get(self.root as usize)?
+                        .generics.iter().enumerate().find(|(_, (name, _))| name == &owner.name)
+                {
+                    // An associated function returning Self preserves the receiver type's written bound.
+                    let mut declarations = bounds.iter().flat_map(|bound| {
+                        let name = bound.split('<').next().unwrap_or(bound).trim();
+                        self.prog.dyn_methods(name)
+                    }).filter(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    });
+                    if let Some(id) = declarations.next()
+                        && self.prog.sigs[id as usize].ret == Ty::Param(0)
+                        && declarations.all(|other| self.prog.sigs[other as usize].ret == Ty::Param(0))
+                    {
+                        return Some(Ty::Param(index as u8));
+                    }
+                }
                 let (id, sig) = self.callee(f)?;
                 if let Ty::Assoc(projection) = sig.ret
                     && let Ty::Param(owner) = projection.base
@@ -10694,7 +10730,13 @@ impl Cx<'_> {
                     } else if ref_inherent {
                         self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
                     } else {
-                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t))
+                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| {
+                            if self.prog.blanket_traits.contains(tr) {
+                                self.prog.trait_fn_for(tr, method, t)
+                            } else {
+                                None
+                            }
+                        }).or_else(|| self.trait_default(tr, method, t))
                     };
                     id.map(|id| (id, tr.as_str()))
                 }) else {
