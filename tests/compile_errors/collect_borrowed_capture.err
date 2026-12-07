@@ -1,0 +1,1 @@
+4:17: cannot move out of `name` because it is borrowed (at 3:53)

@@ -4493,6 +4493,25 @@ impl Cx<'_> {
         })
     }
 
+    /// A shared receiver borrow is confined to a call with no other arguments and a result without references.
+    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+        let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
+        if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
+            return false;
+        }
+        let Some(id) = self.prog.self_method_of(sid, name) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
+            && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, inner)] if **inner == receiver)
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !has_refs(self.prog, sig.ret, 0)
+            && sig.regions.as_deref().map_or_else(
+                || !has_refs(self.prog, receiver, 0),
+                |regions| regions.slots.first().and_then(|codes| codes.first()) == Some(&crate::types::R_ELIDED),
+            )
+    }
+
     /// Whether a call's shared argument borrow is separate from what the call can retain.
     pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};

@@ -14,7 +14,7 @@ use crate::platform::Target;
 use crate::resolve::{self, Graph, Mode, Node, Opts};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use zust_core::pm::Artifact;
+use zust_core::pm::{Artifact, Kind};
 use zust_core::session::{CrateCheck, CrateSpec, Options, Session, parse_edition};
 
 type R<T> = Result<T, String>;
@@ -127,16 +127,13 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node) -> R<Ar
     cfg.edition = spec.edition.unwrap_or(opts.edition);
     cfg.crate_name = Some(spec.name.clone());
     let (src, _) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
-    let macros = proc_macro_stub::macros_of(&src);
-    if !macros.attributes.is_empty() || !macros.functions.is_empty() {
-        return Err("the experimental worker supports derive-only crates".into());
-    }
-    let (mut text, entries) = proc_macro_stub::worker_input(&src)?;
-    text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
+    let (mut text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
+    text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
     for entry in &entries {
-        text.push_str(&format!("        {:?} => {}(input),\n", entry.name, entry.function));
+        let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
+        text.push_str(&format!("        {:?} => {}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
     }
-    text.push_str("        _ => panic!(\"unknown derive requested by the compiler\"),\n    }\n}\nfn main() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
+    text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\nfn main() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
     let dir = bs.out.join("proc-macro-workers").join(&spec.name);
     let root = dir.join("main.rs");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -183,7 +180,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node) -> R<Ar
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
         eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
-    Ok(Artifact::Worker { path: dir.join("worker"), derives: entries.into_iter().map(|entry| entry.name).collect() })
+    Ok(Artifact::Worker { path: dir.join("worker"), macros: entries.into_iter().map(|entry| (entry.name, entry.kind)).collect() })
 }
 
 fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
@@ -838,7 +835,10 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
         }
         match &c.proc_macro {
             Some(Artifact::Dylib(p)) => e.push_str(&format!(" pm={}", esc(&p.display().to_string()))),
-            Some(Artifact::Worker { path, derives }) => e.push_str(&format!(" pm-worker={}={}", esc(&derives.join(",")), esc(&path.display().to_string()))),
+            Some(Artifact::Worker { path, macros }) => {
+                let exports = macros.iter().map(|(name, kind)| kind.worker_export(name)).collect::<Vec<_>>().join(",");
+                e.push_str(&format!(" pm-worker={}={}", esc(&exports), esc(&path.display().to_string())));
+            }
             None => {}
         }
         if c.test {

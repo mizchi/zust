@@ -31,11 +31,32 @@ pub use worker::{Artifact, Workers};
 pub const MARK: &str = crate::lexer::PM_MARK;
 
 /// What kind of macro a proc-macro crate exports
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Attr,
     Derive,
     Bang,
+}
+
+impl Kind {
+    /// An unprefixed worker export denotes a derive, as in existing manifests.
+    pub fn worker_export(self, name: &str) -> String {
+        match self {
+            Self::Attr => format!("attr:{name}"),
+            Self::Derive => name.into(),
+            Self::Bang => format!("bang:{name}"),
+        }
+    }
+
+    pub fn parse_worker_export(export: &str) -> (&str, Self) {
+        if let Some(name) = export.strip_prefix("attr:") {
+            (name, Self::Attr)
+        } else if let Some(name) = export.strip_prefix("bang:") {
+            (name, Self::Bang)
+        } else {
+            (export, Self::Derive)
+        }
+    }
 }
 
 /// A proc-macro crate a crate can use (directly, or through a library that re-exports its macros)
@@ -217,9 +238,20 @@ fn list(dylib: &Path) -> Result<Vec<(String, Kind)>, String> {
 /// One expansion: the macro `name` of `lib` on `body` (and `attr`, an attribute's arguments), in the crate whose
 /// compile-time environment is `env`. The output, as source text on one line
 pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
+    let kind = if attr.is_some() {
+        Kind::Attr
+    } else if lib.has(name, Kind::Derive) {
+        Kind::Derive
+    } else {
+        Kind::Bang
+    };
+    expand_kind(lib, kind, name, attr, body, env)
+}
+
+pub(crate) fn expand_kind(lib: &Lib, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
     let out = match &lib.backend {
         worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?,
-        worker::Backend::Worker(w) => w.lock().unwrap_or_else(|e| e.into_inner()).expand(name, body, env)?,
+        worker::Backend::Worker(w) => w.lock().unwrap_or_else(|e| e.into_inner()).expand(kind, name, attr, body, env)?,
     };
     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(format!("{MARK} {out}"))
@@ -945,7 +977,7 @@ pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Resul
             } else {
                 ""
             };
-            expand(lib, &name, Some(args), &input, env).map_err(here)?
+            expand_kind(lib, Kind::Attr, &name, Some(args), &input, env).map_err(here)?
         } else {
             // (the item keeps the derives that are not proc macros'; the derives' output goes after it)
             let keep: Vec<&str> = derives.iter().filter(|d| d.2.is_none()).map(|d| &text[d.0..d.1]).collect();
@@ -963,7 +995,7 @@ pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Resul
             for (_, _, d) in &derives {
                 if let Some((lib, name)) = d {
                     s.push(' ');
-                    s.push_str(&expand(lib, name, None, &input, env).map_err(here)?);
+                    s.push_str(&expand_kind(lib, Kind::Derive, name, None, &input, env).map_err(here)?);
                 }
             }
             s

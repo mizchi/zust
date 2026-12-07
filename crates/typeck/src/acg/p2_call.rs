@@ -2712,7 +2712,7 @@ impl Cx<'_> {
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
-                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Struct(_) | Ty::Array(..)) => Some(t),
+                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Char | Ty::Struct(_) | Ty::Array(..)) => Some(t),
                 (_, Some(r)) => self.conversion_bound_target(recv, r, "Into").or(target),
                 _ => target,
             };
@@ -2771,7 +2771,7 @@ impl Cx<'_> {
                             return self.call_fn(id, None, &args, None, Some(t), SP);
                         }
                     }
-                    Some(t) if t.is_int() || t.is_float() => {
+                    Some(t) if t.is_int() || t.is_float() || t == Ty::Char && rt == Some(Ty::U8) => {
                         // (a value of a type of the program's, `impl From<J> for f64`: that `from`; a number's is the
                         // widening cast)
                         let num = self.peek(recv).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char));
