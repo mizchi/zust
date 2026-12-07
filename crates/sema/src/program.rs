@@ -8164,7 +8164,8 @@ impl Program {
         {
             return Ok(value as u128);
         }
-        self.const_usize(text).map(u128::from)
+        let expression = crate::parse::parse_expr(text)?;
+        self.eval_t(&expression, 1, None).map(|(value, _)| value as u128).map_err(unplaced)
     }
 
     /// The type an associated const's `Self` is, when it is one without parameters: `Group::WIDTH` (or `Group as
