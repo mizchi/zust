@@ -4132,6 +4132,27 @@ impl Parser<'_> {
             } else {
                 let mut binder = vec![];
                 if self.eat_ident("for") {
+                    // (E0658: a predicate's binder declares only lifetimes, `for<T> T:` (rustc's error at the type or
+                    // const parameter's name; associated-type-where-non-lifetime-type))
+                    if !self.fragment && self.deferred.is_none() && self.is_punct("<") {
+                        let (mut k, mut depth, mut start) = (self.i + 1, 1u32, true);
+                        while let Some(t) = self.toks.get(k) {
+                            if t.kind == TokKind::Punct && t.text == "<" {
+                                depth += 1;
+                            } else if t.kind == TokKind::Punct && t.text == ">" && !(k > 0 && self.toks[k - 1].text == "-") {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            } else if start && t.kind == TokKind::Ident {
+                                let at = if t.text == "const" { k + 1 } else { k };
+                                self.defer(at, "only lifetime parameters can be used in this context");
+                                break;
+                            }
+                            start = depth == 1 && t.kind == TokKind::Punct && t.text == ",";
+                            k += 1;
+                        }
+                    }
                     binder = self.binder_args()?;
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)

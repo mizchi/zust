@@ -9505,3 +9505,27 @@ fn main() {}
     let diagnostics = check_ed(escaping, 2018);
     assert!(diagnostics.iter().any(|(_, error)| error.contains("E0373") || error.contains("lifetime may not live long enough")), "{diagnostics:?}");
 }
+
+#[test]
+fn part114_lifetime_errors_in_generics_and_bounds() {
+    // (E0658: a where clause's binder declares only lifetimes, also an impl's associated type's
+    // (associated-type-where-non-lifetime-type))
+    let tr = "trait Foo { type Bar<'a> where Self: Sized; }\n";
+    errors_at(&format!("{tr}impl Foo for () {{ type Bar<'a> = () where for<T> T:; }}\nfn main() {{}}\n"), &[(2, "only lifetime parameters can be used in this context")], "a type parameter in a binder");
+    errors_at(&format!("{tr}impl Foo for () {{ type Bar<'a> = () where for<'b> &'b (): Sized; }}\nfn f<T>() where for<'a, 'b> &'a &'b T: Sized {{}}\nfn main() {{ f::<u8>(); }}\n"), &[], "lifetimes in binders");
+    // (E0107: a std marker trait takes no arguments; lifetimes are reported first (typeck-builtin-bound-type-parameters,
+    // maybe-bound-generics-deny); `Sized<>` and a name of the program's are fine)
+    errors_at("fn foo1<T: Copy<U>, U>(x: T) {}\nfn main() {}\n", &[(1, "trait takes 0 generic arguments but 1 generic argument was supplied")], "Copy<U>");
+    errors_at("fn main() {}\nstruct S<'a, T: Copy<'a, T>>(&'a T);\n", &[(2, "trait takes 0 lifetime arguments but 1 lifetime argument was supplied")], "Copy<'a, T>");
+    errors_at("fn h<T>() where T: ?Sized + Unpin<u8, u16> {}\nfn main() {}\n", &[(1, "trait takes 0 generic arguments but 2 generic arguments were supplied")], "Unpin<u8, u16>");
+    errors_at("mod m { pub trait Tr<T> {} impl Tr<u8> for u8 {} }\nuse m::Tr as Unpin;\nfn f<T: Unpin<u8> + Sized<>>(_: T) {}\nfn main() { f(0u8); }\n", &[], "a trait renamed Unpin");
+    // (E0207: an impl's lifetime nothing constrains, named by the result of a method that implements one of the trait's
+    // with a result `impl Trait`, or captured by an `async fn` there (unconstrained-lt); not by the result of a method
+    // whose declaration has none, nor in a body)
+    errors_at("trait Foo { fn test() -> impl Sized; }\nimpl<'a, T> Foo for T {\n    fn test() -> Option<&'a ()> { None }\n}\nfn main() {}\n", &[(2, "the lifetime parameter `'a` is not constrained by the impl trait, self type, or predicates")], "RPITIT");
+    errors_at("trait Foo { async fn test(&self); }\nstruct S;\nimpl<'a> Foo for S { async fn test(&self) {} }\nfn main() {}\n", &[(3, "the lifetime parameter `'a` is not constrained")], "async fn");
+    errors_at("trait Foo { fn test(&self) -> impl Sized; fn other(&self) -> u8; }\nimpl<'a, T> Foo for T {\n    fn test(&self) -> u8 { 0 }\n    fn other(&self) -> u8 { let _x: Option<&'a ()> = None; 0 }\n}\nfn main() {}\n", &[], "only in another method");
+    // (E0261: a method call's lifetime arguments are the function's (method-call-lifetime-args-unresolved))
+    errors_at("fn main() {\n    0.clone::<'a>();\n}\n", &[(2, "use of undeclared lifetime name `'a`")], "turbofish");
+    errors_at("struct S<'a>(&'a u8);\nimpl<'a> S<'a> {\n    fn m<'b>(&self) {}\n    fn f() { let x = 0u8; S(&x).m::<'a>(); S(&x).m::<'static>(); }\n}\nfn k<'c>(s: &S<'c>) { s.m::<'c>(); }\nfn main() { S::f(); k(&S(&0)); }\n", &[], "declared lifetimes");
+}

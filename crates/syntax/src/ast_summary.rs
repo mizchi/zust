@@ -5099,6 +5099,31 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     Ok(())
 }
 
+/// The name of a trait's method (its member's text) whose result has an `impl Trait` in it, or that is an `async
+/// fn`: an impl's result there is the value of a hidden associated type of the trait (unconstrained-lt)
+pub fn rpitit_method(text: &str) -> Option<String> {
+    let f = crate::parse::parse_trait_member(text).ok()?;
+    let Some(Item { kind: ItemKind::Fn(fs, _), .. }) = f.items.first() else { return None };
+    (fs.quals.iter().any(|q| q == "async") || fs.ret.as_ref().is_some_and(nested_impl)).then(|| fs.name.clone())
+}
+
+/// The lifetime of `free` (the impl's lifetime parameters nothing constrains, RImplSyn::free) that the result of an
+/// impl's method (its member's text) of one of `names` (rpitit_method's) captures: one it names (`fn test() -> &'a
+/// ()`), else the first when it is an `impl Trait` or an `async fn`'s, which capture every lifetime in scope
+pub fn rpitit_captured<'f>(text: &str, names: &[String], free: &'f [String]) -> Option<&'f str> {
+    let f = parse_file(text).ok()?;
+    let Some(Item { kind: ItemKind::Fn(fs, Some(_)), .. }) = f.items.first() else { return None };
+    if !names.contains(&fs.name) {
+        return None;
+    }
+    if fs.quals.iter().any(|q| q == "async") || fs.ret.as_ref().is_some_and(nested_impl) {
+        return free.first().map(String::as_str);
+    }
+    let mut used = vec![];
+    named_lifetimes_deep(fs.ret.as_ref()?, &mut used, 0);
+    free.iter().find(|l| used.contains(l)).map(String::as_str)
+}
+
 /// Parses and summarizes one lexer item (front.rs's parse_and_summarize)
 pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
     let text = &src[it.start..it.end];

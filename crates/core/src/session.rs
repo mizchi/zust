@@ -1662,6 +1662,13 @@ impl Session {
         if late_err.is_none() {
             late_err = dyn_err;
         }
+        // (E0207 of an impl's lifetime parameter that an implementing method's result captures where the trait's
+        // declaration has an `impl Trait`: only for an impl with a lifetime nothing constrains)
+        if sums[..user].iter().any(|s| s.impl_trait.is_some() && s.hdr_regions.as_deref().is_some_and(|r| !r.free.is_empty())) {
+            if let Some(e) = first_rpitit_unconstrained(&src, src0, &items[..user], &sums[..user]) {
+                return Err(e);
+            }
+        }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
         if self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
@@ -3783,6 +3790,10 @@ impl Session {
                 return Err(e);
             }
         }
+        // (and a std marker trait's, which takes none: `T: Copy<U>`)
+        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user]) {
+            return Err(e);
+        }
         // (a derive whose field has not the trait: `#[derive(Hash)] struct S { x: Error }`)
         if !prog.derived.is_empty() {
             if let Some(e) = derive_field_error(&prog, &src, &items[..user]) {
@@ -5186,6 +5197,115 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let what = format!("trait takes {takes} {} but {given} {} {} supplied", plural(declared.max(required)), plural(given), if given == 1 { "was" } else { "were" });
             let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, t[nk].1);
             return Some(format!("{line}:{col}: {what} (E0107)"));
+        }
+    }
+    None
+}
+
+/// E0107 at a bound of a std marker trait, which takes no arguments, written with some: `T: Copy<U>`, `trait Trait:
+/// Copy<dyn Send>`, `T: ?Sized<i32>`, lifetimes first (`T: Copy<'a, U>`: "takes 0 lifetime arguments";
+/// typeck-builtin-bound-type-parameters). Only where the source writes one right before a `<`, and not when the
+/// program declares or imports a name of it
+fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+    const MARKERS: [(&str, &str); 5] = [("Copy", "Copy<"), ("Send", "Send<"), ("Sync", "Sync<"), ("Sized", "Sized<"), ("Unpin", "Unpin<")];
+    let own = &src[..items.last().map_or(0, |it| it.end)];
+    // (a name of the program's: `trait Send<T>`, `struct Copy`, `as Unpin`, `use m::Sync;`, `use m::{Sync, ..}`)
+    let declared = |n: &str| {
+        own.match_indices(n).any(|(i, _)| {
+            let after = own[i + n.len()..].trim_start();
+            if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') || own[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let before = own[..i].trim_end();
+            ["trait", "struct", "enum", "union", "type", "as"].iter().any(|w| before.ends_with(w))
+                || (before.ends_with(['{', ',']) || before.ends_with("::")) && after.starts_with([';', ',', '}'])
+        })
+    };
+    let names: Vec<&str> = MARKERS.iter().filter(|(n, p)| own.contains(p) && !declared(n)).map(|(n, _)| *n).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let plural = |n: usize, what: &str| format!("{n} {what} argument{}", if n == 1 { "" } else { "s" });
+    for it in items {
+        let text = &src[it.start..it.end];
+        // (not a macro's definition, whose fragments may never be expanded)
+        if !MARKERS.iter().any(|(n, p)| names.contains(n) && text.contains(p)) || text.contains("macro_rules") {
+            continue;
+        }
+        let b = text.as_bytes();
+        let t = crate::lexer::tokenize(b);
+        let w = |k: usize| if k < t.len() && t[k].0 == 0 { &text[t[k].1..t[k].2] } else { "" };
+        let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && b[t[k].1] == c;
+        // (the depth of `(`, `[` and `{` groups: a `:` in one is a field's, a parameter's or a binding's type, a bare
+        // trait object type (E0782 in 2021), not a bound)
+        let mut depth = 0i32;
+        for nk in 0..t.len() {
+            if t[nk].0 == 1 {
+                match b[t[nk].1] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if nk == 0 || !names.contains(&w(nk)) || !sym(nk + 1, b'<') {
+                continue;
+            }
+            // (a bound: after `:` (not a path's `::`), `+`, `?`, `impl` or `dyn`)
+            let colon = sym(nk - 1, b':') && !(nk >= 2 && sym(nk - 2, b':')) && depth == 0;
+            if !(colon || sym(nk - 1, b'+') || sym(nk - 1, b'?') || matches!(w(nk - 1), "impl" | "dyn")) {
+                continue;
+            }
+            let Some((parts, _)) = angle_parts(&t, b, nk + 1) else { continue };
+            let lifetimes = parts.iter().filter(|p| lifetime_arg(b, t[p.0])).count();
+            // (`Send<Item = u8>` is E0220)
+            let types = parts.iter().filter(|p| !lifetime_arg(b, t[p.0]) && !(t[p.0].0 == 0 && p.1 > p.0 && (sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=') || sym(p.0 + 1, b':') && !sym(p.0 + 2, b':')))).count();
+            let what = if lifetimes > 0 {
+                format!("trait takes 0 lifetime arguments but {} {} supplied", plural(lifetimes, "lifetime"), if lifetimes == 1 { "was" } else { "were" })
+            } else if types > 0 {
+                format!("trait takes 0 generic arguments but {} {} supplied", plural(types, "generic"), if types == 1 { "was" } else { "were" })
+            } else {
+                continue;
+            };
+            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, t[nk].1);
+            return Some(format!("{line}:{col}: {what} (E0107)"));
+        }
+    }
+    None
+}
+
+/// E0207 of an impl's lifetime parameter that neither its trait, its self type nor a binding in its bounds constrains
+/// (RImplSyn::free), captured by the result of a method that implements one of the trait's whose result has an
+/// `impl Trait` (or that is an `async fn`): that result is the value of a hidden associated type of the trait, as
+/// `type Out = &'a ();` would be (`fn test() -> &'a ()` for `fn test() -> impl Sized;`: unconstrained-lt). Lifetimes
+/// only the methods' other types name are fine. At the lifetime in the impl's header
+#[cold]
+fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+    for (h, it) in items.iter().enumerate() {
+        let Some(free) = sums[h].hdr_regions.as_deref().map(|r| &r.free).filter(|f| !f.is_empty() && matches!(it.kind, ItemKind::ImplHeader)) else { continue };
+        let Some(tr) = sums[h].impl_trait.as_deref() else { continue };
+        let Some(th) = (0..items.len()).find(|&k| matches!(items[k].kind, ItemKind::TraitHeader) && sums[k].trait_decl.as_deref() == Some(tr)) else { continue };
+        let names: Vec<String> = items
+            .iter()
+            .filter(|m| matches!(m.kind, ItemKind::TraitMember(x) if x as usize == th))
+            .map(|m| &src[m.start..m.end])
+            .filter(|text| text.contains("impl") || text.contains("async"))
+            .filter_map(crate::ast_summary::rpitit_method)
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        for m in items.iter().filter(|m| matches!(m.kind, ItemKind::ImplMember(x) if x as usize == h)) {
+            let text = &src[m.start..m.end];
+            if !names.iter().any(|n| text.contains(n.as_str())) {
+                continue;
+            }
+            if let Some(l) = crate::ast_summary::rpitit_captured(text, &names, free) {
+                let head = &src[it.start..it.end];
+                let off = head.find(l).unwrap_or(0);
+                let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off);
+                return Some(format!("{line}:{col}: the lifetime parameter `{l}` is not constrained by the impl trait, self type, or predicates (E0207)"));
+            }
         }
     }
     None
