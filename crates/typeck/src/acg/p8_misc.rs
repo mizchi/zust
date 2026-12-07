@@ -1021,6 +1021,15 @@ impl Cx<'_> {
         let prog = self.prog;
         let c = &prog.consts[ci as usize];
         let (t, src) = (c.ty, c.expr.clone());
+        if matches!(t, Ty::Ref(false, Ty::Struct(_)))
+            && !has_hole(prog, t) && !prog.has_param(t)
+            && !prog.const_generics.contains_key(&ci)
+            && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
+        {
+            // Loading a shared constant reference must keep its pointee out of the stack frame.
+            let address = self.data_addr_val(data)?;
+            return Ok((Some(self.b.ins().load(PTR, mf(), address, 0)), t));
+        }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time
         if t.is_int() && !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params) {
