@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796624719241,
+  "lastUpdate": 1796624729956,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -326240,6 +326240,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d677168e449d646f7d44fc57b1809bbcb3db98b7"
         },
         "date": 1796624046148,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2169,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1659,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5994,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "afb5a6bc451d697cb3e8a8f403479b47cfe46049",
+          "message": "Keep borrowed constant tables in static storage (#1240)\n\n* Keep borrowed constant slice data in static storage\n\n* Preserve inherited fields when evaluating struct updates\n\n* Require known constructors for borrowed constant promotion\n\n* Preserve typed locals in borrowed constant promotion\n\n* Promote typed pointer constructors and function arguments correctly\n\n* Keep floating-point values on the ordinary initializer path\n\n* Defer ambiguous integer locals to ordinary constant lowering\n\n* Resolve complete variant paths during constant promotion\n\n* Keep original allocations when lowering pointer casts\n\n* Defer noninteger scalar casts during constant promotion",
+          "timestamp": "2026-12-07T15:11:59+09:00",
+          "tree_id": "e73867a301309b94be38085df9f6298a2abb8435",
+          "url": "https://github.com/mizchi/zust/commit/afb5a6bc451d697cb3e8a8f403479b47cfe46049"
+        },
+        "date": 1796624723950,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
