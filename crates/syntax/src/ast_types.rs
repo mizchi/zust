@@ -70,9 +70,7 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
             Stmt::Expr(e, false) => const_arg_syn(e),
             _ => Err("unsupported const argument".to_string()),
         },
-        Expr::Path(None, p) if single(p).is_some() => {
-            Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Const(single(p).unwrap().to_string())))
-        }
+        Expr::Path(None, p) if single(p).is_some() => Ok(TySyn::ConstExpr(single(p).unwrap().to_string())),
         // (integer const expression `{ u128::MAX_STR_LEN - 16 }`: its text replaces a const name; Program evaluates it)
         e => match const_expr_text(e) {
             Some(t) => Ok(TySyn::ConstExpr(t)),

@@ -365,27 +365,22 @@ impl Cx<'_> {
         // (`Flag::<1>` with `struct Flag<const B: bool>`: a const argument of another kind than the parameter's type)
         let decls = self.prog.const_param_tys.get(&self.prog.base_of(sid));
         for a in args {
-            if let Some(ds) = decls {
-                let k = ts.len();
-                if let Some((_, decl)) = ds.iter().find(|(i, _)| *i == k) {
-                    let decl = &*self.prog.const_decl(decl);
-                    let kind = match decl {
-                        "bool" | "char" => decl,
-                        _ => "int",
-                    };
-                    if let Some((_, shown)) = self.const_arg_kind(a).filter(|(f, _)| *f != kind) {
-                        return err(SP, format!("mismatched types: expected `{decl}`, found {shown} (const argument)"));
-                    }
+            let declared = decls.and_then(|ds| ds.iter().find(|(index, _)| *index == ts.len())).map(|(_, decl)| decl.as_str());
+            if let Some(declared) = declared {
+                let decl = &*self.prog.const_decl(declared);
+                let kind = match decl {
+                    "bool" | "char" => decl,
+                    _ => "int",
+                };
+                if let Some((_, shown)) = self.const_arg_kind(a).filter(|(f, _)| *f != kind) {
+                    return err(SP, format!("mismatched types: expected `{decl}`, found {shown} (const argument)"));
                 }
             }
             ts.push(match a {
                 GArg::Ty(crate::parse::Ty::Infer) => None,
                 GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|e| err(SP, e))?),
                 GArg::Ty(t) => Some(self.parse_ty(t)?).filter(|&t| !has_hole(self.prog, t)),
-                GArg::Const(e) => {
-                    let syn = crate::ast_types::const_arg_syn(e).or_else(|e| err(SP, e))?;
-                    Some(self.resolve_body_ty(&syn).or_else(|e| err(SP, e))?)
-                }
+                GArg::Const(e) => Some(self.resolve_const_turbofish_arg(e, declared)?),
                 _ => continue,
             });
         }

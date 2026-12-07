@@ -458,9 +458,9 @@ fn adt_unsized(g: &Generics) -> Vec<String> {
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
-        // (`struct Flag<const B: bool>`: a const parameter's declared type when it is not usize, `__const:bool`)
+        // Preserve the declared type of each const parameter, including usize.
         if let GParam::Const(n, t, _) = p {
-            if let Some(decl) = const_param_type(t).filter(|&decl| decl != "usize") {
+            if let Some(decl) = const_param_type(t) {
                 v.push((n.clone(), vec![format!("{CONST_GENERIC}:{decl}")]));
             }
         }

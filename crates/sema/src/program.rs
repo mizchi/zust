@@ -1197,12 +1197,19 @@ pub struct Program {
     pub aliases: FxMap<String, (Vec<String>, TySyn)>,
     /// The defaults of an alias's type parameters, by place (`type Result<T, E = Error>`: [None, Some(Error)])
     pub alias_defaults: FxMap<String, Vec<Option<TySyn>>>,
+    /// The declared const parameter types of an alias, by parameter index.
+    alias_const_param_tys: FxMap<String, Vec<(usize, String)>>,
     /// Likewise `S::<PartialOrd<R>>::partial_cmp`, looked up when the types of `a < b` differ
     pub pord: Vec<u32>,
     /// The number of the item that writes each struct / enum definition (the low ids)
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+fn declared_const_param(bounds: &[String]) -> Option<&str> {
+    bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'))
+        .or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))
 }
 
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
@@ -1329,7 +1336,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
     }
     let r = |x: &TySyn| subst_names_syn(x, ns, args, depth + 1);
     match t {
-        TySyn::Named(n) => match ns.iter().position(|x| x == n) {
+        TySyn::Named(n) | TySyn::ConstExpr(n) => match ns.iter().position(|x| x == n) {
             Some(k) => args.get(k).cloned().unwrap_or_else(|| t.clone()),
             None => t.clone(),
         },
@@ -1344,7 +1351,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
             let len = match arg {
                 // Const arguments use a unit array to carry their length.
                 Some(TySyn::Array(unit, len)) if **unit == TySyn::Prim(Ty::Unit) => len.clone(),
-                Some(TySyn::Named(name)) => ArrLen::Const(name.clone()),
+                Some(TySyn::Named(name) | TySyn::ConstExpr(name)) => ArrLen::Const(name.clone()),
                 _ => len.clone(),
             };
             TySyn::Array(Box::new(r(i)), len)
@@ -2502,6 +2509,7 @@ impl Program {
             const_param_tys: FxMap::default(),
             struct_defaults: FxMap::default(),
             alias_defaults: FxMap::default(),
+            alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
@@ -2645,6 +2653,16 @@ impl Program {
                 // std's (resolve_with))
                 if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
+                    if !sm.adt_bounds.is_empty() {
+                        let declarations: Vec<_> = sm.adt_bounds.iter().filter_map(|(param, bounds)| {
+                            let index = g.iter().position(|name| name == param)?;
+                            let declared = declared_const_param(bounds)?;
+                            Some((index, declared.to_string()))
+                        }).collect();
+                        if !declarations.is_empty() {
+                            p.alias_const_param_tys.insert(n.clone(), declarations);
+                        }
+                    }
                     if mixed_editions {
                         p.alias_editions.insert(n.clone(), p.edition_of_item(si, edition));
                     }
@@ -2866,7 +2884,7 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
-                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..))
+                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
@@ -2910,7 +2928,7 @@ impl Program {
                 if let Some(r) = &sm.adt_regions {
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
                 }
-                // (the declared types of its const parameters other than usize, by the parameter's place)
+                // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
                     let decl = bs.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
                     if let (Some(d), Some(k)) = (decl, sm.adt_generics.iter().position(|g| g == pn)) {
@@ -3981,8 +3999,9 @@ impl Program {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
-                normalize_impl_header(p, &mut header);
-                (header, impl_unification_generics(sm))
+                let generics = impl_unification_generics(sm);
+                normalize_impl_header(p, &mut header, &generics);
+                (header, generics)
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
             syn_unify(&x, &gx, &y, &gy, &mut vec![])
@@ -4002,10 +4021,27 @@ impl Program {
         // impls record whether their self type is unsized.
         let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
         let mut other_impls: Vec<(String, usize, bool)> = vec![];
+        let trait_const_types: FxMap<&str, Vec<(usize, &str)>> = sums.iter().filter_map(|summary| {
+            let name = summary.trait_decl.as_deref()?;
+            let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
+                .filter_map(|(index, (_, bounds))| {
+                    let ty = declared_const_param(bounds)?;
+                    Some((index, ty))
+                }).collect();
+            (!parameters.is_empty()).then_some((name, parameters))
+        }).collect();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
+            if let Some(declarations) = trait_const_types.get(tr.as_str()) {
+                for &(index, declared) in declarations {
+                    if let Some(argument) = sm.impl_trait_args.get(index) {
+                        p.check_named_const_argument(argument, declared, &|name| sm.impl_generics.iter().any(|g| g.0 == name))
+                            .map_err(|error| format!("{}:1: {error}", it.line))?;
+                    }
+                }
+            }
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
             }
@@ -4716,10 +4752,9 @@ impl Program {
                 return Err(format!("{}:1: {why} (E0080)", items[c.item as usize].line));
             }
         }
-        // (a const parameter's default is evaluated where the type is declared, used or not, as rustc's: `struct
-        // S<const N: u8 = { u8::MAX + 1 }>` is an E0080. One with an operation only (a name or a literal has none))
-        if !p.struct_defaults.is_empty() {
-            p.const_default_errs(items, user)?;
+        // Check const defaults at their declaration, even when every use supplies an argument.
+        if !p.struct_defaults.is_empty() || !p.alias_defaults.is_empty() {
+            p.const_default_errs(items, sums, user)?;
         }
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
@@ -6397,24 +6432,36 @@ impl Program {
         self.alias_defaults.get(n).is_some_and(|ds| k < ds.len() && ds[k..].iter().all(Option::is_some))
     }
 
-    /// The first E0080 of a const parameter's default of the program's types, at the type's line (build_in)
+    /// The first invalid named or overflowing const default, at its declaration.
     #[cold]
     #[inline(never)]
-    fn const_default_errs(&self, items: &[SrcItem], user: usize) -> R<()> {
-        let mut ids: Vec<&u32> = self.struct_defaults.keys().collect();
-        ids.sort();
-        for &id in ids {
-            let Some(&ii) = self.struct_item.get(id as usize).filter(|&&ii| (ii as usize) < user) else { continue };
-            for (k, d) in self.struct_defaults[&id].iter().enumerate() {
-                let Some(TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = d else { continue };
+    fn const_default_errs(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
+        for (item, summary) in items.iter().zip(sums).take(user) {
+            if summary.adt_defaults.is_empty() {
+                continue;
+            }
+            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            for (index, default) in summary.adt_defaults.iter().enumerate() {
+                let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
+                let declared = parameters.get(index).and_then(|parameter| {
+                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                        declared_const_param(bounds)
+                    })
+                });
+                if let Some(declared) = declared {
+                    self.check_named_const_argument(default, declared, &|name| {
+                        parameters.iter().take(index).any(|earlier| earlier == name)
+                    }).map_err(|message| format!("{}:1: {message}", item.line))?;
+                }
                 if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
                     continue;
                 }
-                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| self.const_decl_ty(&x.1)).unwrap_or(Ty::Usize);
-                let Ok(e) = crate::parse::parse_expr(text) else { continue };
-                match self.eval_const_as(&e, ty) {
-                    Err(m) if m.ends_with("(E0080)") => return Err(format!("{}:1: {m}", items[ii as usize].line)),
-                    _ => {}
+                let ty = declared.and_then(|name| self.const_decl_ty(name)).unwrap_or(Ty::Usize);
+                let Ok(expression) = crate::parse::parse_expr(text) else { continue };
+                if let Err(message) = self.eval_const_as(&expression, ty)
+                    && message.ends_with("(E0080)")
+                {
+                    return Err(format!("{}:1: {message}", item.line));
                 }
             }
         }
@@ -7905,7 +7952,10 @@ impl Program {
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
             }
-            TySyn::ConstExpr(text) => Ty::const_argument(self.const_argument_value(text)?),
+            TySyn::ConstExpr(text) => match names(text) {
+                Some(value) => value,
+                None => Ty::const_argument(self.const_argument_value(text)?),
+            },
             TySyn::Named(n) => {
                 if let Some(t) = names(n) {
                     return Ok(t);
@@ -7958,6 +8008,9 @@ impl Program {
             TySyn::App(n, args) if self.aliases.get(n).is_some_and(|a| a.0.len() == args.len() || self.alias_fills(n, args.len())) => {
                 let (g, t) = self.aliases[n].clone();
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                if let Some(declarations) = self.alias_const_param_tys.get(n) {
+                    self.check_named_const_arguments(args, declarations, names)?;
+                }
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
                     // A default can name the same alias with more arguments supplied. Only another expansion
@@ -7995,6 +8048,9 @@ impl Program {
                 };
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
+                if let Some(declarations) = self.const_param_tys.get(&id) {
+                    self.check_named_const_arguments(args, declarations, names)?;
+                }
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
@@ -8168,6 +8224,45 @@ impl Program {
             return Err(format!("constant `{name}` is negative"));
         }
         Ok(v as u64)
+    }
+
+    fn check_named_const_arguments(
+        &self, args: &[TySyn], declarations: &[(usize, String)], names: &dyn Fn(&str) -> Option<Ty>,
+    ) -> R<()> {
+        for (index, declared) in declarations {
+            if let Some(argument) = args.get(*index) {
+                self.check_named_const_argument(argument, declared, &|name| names(name).is_some())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
+        let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        if is_parameter(name) {
+            return Ok(());
+        }
+        let Some(&constant) = self.const_index.get(name) else { return Ok(()) };
+        let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
+            return Ok(());
+        };
+        let resolved = self.consts[constant as usize].ty;
+        // Layout can resolve a const argument before the constant's declared type is available.
+        // Use the declaration in that case without resolving types that themselves require layout.
+        let actual = match resolved {
+            Ty::Unit => self.early_syn.get(&constant).and_then(|syn| {
+                self.early_prim_ty(syn).or_else(|| match syn {
+                    TySyn::Ref(mutable, inner) => Some(Ty::Ref(*mutable, intern(self.early_prim_ty(inner)?))),
+                    _ => None,
+                })
+            }),
+            Ty::Param(HOLE) => None,
+            ty => Some(ty),
+        };
+        if let Some(actual) = actual.filter(|ty| *ty != expected) {
+            return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(expected), self.tn(actual)));
+        }
+        Ok(())
     }
 
     /// Primitive integer bounds carry all 128 value bits. Array lengths still use `const_usize`.
@@ -14959,22 +15054,22 @@ pub fn char_lit(s: &str) -> Option<char> {
 }
 
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
-fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
+fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
     match ty {
         TySyn::App(_, args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
-            normalize_impl_header(p, inner);
+            normalize_impl_header(p, inner, generics);
         }
-        TySyn::ConstExpr(text) => {
+        TySyn::ConstExpr(text) if !generics.contains(text) => {
             if let Ok(n) = p.const_argument_value(text) {
                 *ty = match Ty::const_argument(n) {
                     Ty::Array(Ty::Unit, length) => TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(u64::from(length))),
@@ -15003,7 +15098,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
-        normalize_impl_header(p, &mut header);
+        normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
     let r = dup && {
@@ -15148,7 +15243,7 @@ fn never_a_closure(mut c: &TySyn, sums: &[Summary], user: usize, vars: &[String]
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
     fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
         match t {
-            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            TySyn::Named(n) | TySyn::ConstExpr(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
             _ => None,
         }
     }
@@ -15219,7 +15314,7 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             return false;
         }
         match t {
-            TySyn::Named(m) if g[st as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m) => {
+            TySyn::Named(m) | TySyn::ConstExpr(m) if param(t, g[st as usize]).is_some() => {
                 if st == sn && m == n {
                     return true;
                 }
@@ -15316,7 +15411,7 @@ fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
 fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
     let r = |t: &TySyn| subst_tysyn(t, ps, args);
     match t {
-        TySyn::Named(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
+        TySyn::Named(n) | TySyn::ConstExpr(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
         TySyn::App(n, a) => TySyn::App(n.clone(), a.iter().map(r).collect()),
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
@@ -15327,7 +15422,7 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
             let len = match n {
                 ArrLen::Const(c) => match ps.iter().position(|p| p == c).map(|k| &args[k]) {
                     Some(TySyn::Array(e, l)) if matches!(**e, TySyn::Prim(Ty::Unit)) => l.clone(),
-                    Some(TySyn::Named(x)) => ArrLen::Const(x.clone()),
+                    Some(TySyn::Named(x) | TySyn::ConstExpr(x)) => ArrLen::Const(x.clone()),
                     _ => n.clone(),
                 },
                 ArrLen::Lit(_) => n.clone(),
@@ -17306,6 +17401,19 @@ mod subst_tests {
         let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
         assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+
+    #[test]
+    fn braced_const_parameter_unifies_with_a_concrete_argument() {
+        let header = |source: &str| {
+            let file = crate::parse::parse_file(&format!("type Header = {source};")).unwrap();
+            let crate::parse::ItemKind::Type(_, _, _, Some(ty)) = &file.items[0].kind else { unreachable!() };
+            crate::ast_types::tysyn(ty, None).unwrap()
+        };
+        let generic = header("Number<{ N }, { N }>");
+        let generics = ["N".to_string()];
+        assert!(syn_unify(&generic, &generics, &header("Number<3, 3>"), &[], &mut vec![]));
+        assert!(!syn_unify(&generic, &generics, &header("Number<3, 4>"), &[], &mut vec![]));
     }
 
     #[test]
