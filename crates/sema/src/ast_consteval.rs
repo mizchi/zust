@@ -1295,39 +1295,47 @@ pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, d
         let bits = ty.const_argument_bits()?;
         Some((name.clone(), crate::program::typed_lit(bits as i128, It::of_ty(Ty::Usize), Default::default())))
     }).collect::<Option<_>>()?;
+    let [parameter_name] = parameters.as_slice() else { return None };
     let ret = prog.subst(signature.ret, &args);
-    let expanded = inline_enum_const_fn(prog, parameters, body, std::slice::from_ref(receiver), bindings.clone(), depth + 1);
-    let expanded = match expanded {
-        Err(error) if owned && owner == ret && error.starts_with("unsupported") => {
-            run_const_record_method(prog, receiver, body, id, signature, &args, bindings, depth + 1)
+    Some((|| {
+        // Check the receiver even when the method body does not use it.
+        eval_at(prog, receiver, owner, depth + 1)?;
+        // The interpreter executes let initializers. Substitution alone can omit
+        // an initializer whose binding is not subsequently read.
+        if !crate::program::names_word(body, "let") {
+            match inline_enum_const_fn(prog, parameters, body, std::slice::from_ref(receiver), bindings.clone(), depth + 1) {
+                Err(error) if error.starts_with("unsupported") => {}
+                result => return result.map(|value| (value, ret)),
+            }
         }
-        result => result,
-    };
-    Some(expanded.map(|value| (value, ret)))
+        run_const_record_method(
+            prog, receiver, body, id, signature, &args, bindings, parameter_name, owned, ret, depth + 1,
+        ).map(|value| (value, ret))
+    })())
 }
 
 fn run_const_record_method(
     prog: &Program, receiver: &Expr, body: &str, owner: u32, signature: &crate::program::FnSig,
-    args: &[Ty], bindings: Vec<(String, Expr)>, depth: u32,
+    args: &[Ty], bindings: Vec<(String, Expr)>, parameter: &str, owned: bool, result: Ty, depth: u32,
 ) -> R<Expr> {
     let receiver_ty = Ty::Struct(owner);
-    let receiver = prog.const_record_initializer(receiver, depth + 1)?;
-    let receiver = const_typed_record(prog, &receiver, receiver_ty).unwrap_or(receiver);
-    let Expr::Struct(path, fields, None) = receiver else { unreachable!() };
-    let fields = fields.into_iter().map(|(field, expr)| {
-        let ty = prog.field(owner, &field).ok_or("unknown field of constant receiver")?.0;
-        let value = if matches!(ty, Ty::Array(..)) {
-            match array_view_value(prog, &expr, ty, depth + 1)? {
-                CVal::Record(array) => array,
-                CVal::Arr(items, kind, _) => Expr::Array(items.into_iter().map(|value| crate::program::typed_lit(value, kind, Default::default())).collect()),
-                _ => return Err("unsupported array in constant receiver".into()),
-            }
-        } else {
-            expr
-        };
-        Ok((field, value))
-    }).collect::<R<Vec<_>>>()?;
-    let mut env = vec![("self".to_string(), CVal::Record(Expr::Struct(path, fields, None)))];
+    let receiver = if owned && let Ok(record) = prog.const_record_initializer(receiver, depth + 1) {
+        let record = const_typed_record(prog, &record, receiver_ty).unwrap_or(record);
+        let Expr::Struct(path, fields, None) = record else { unreachable!() };
+        let fields = fields.into_iter().map(|(field, expr)| {
+            let ty = prog.field(owner, &field).ok_or("unknown field of constant receiver")?.0;
+            let value = if matches!(ty, Ty::Array(..)) {
+                const_array_value(prog, &expr, ty, depth + 1)?
+            } else {
+                expr
+            };
+            Ok((field, value))
+        }).collect::<R<Vec<_>>>()?;
+        Expr::Struct(path, fields, None)
+    } else {
+        receiver.clone()
+    };
+    let mut env = vec![(parameter.to_string(), CVal::Record(receiver))];
     for (name, value) in bindings {
         let (value, kind) = prog.eval_t(&value, depth + 1, None)?;
         env.push((name, CVal::Int(value, kind)));
@@ -1338,7 +1346,8 @@ fn run_const_record_method(
         params: signature.generics.iter().zip(args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
     };
     let Expr::Block(None, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-    let locals = crate::ast_infer::const_fn_locals(prog, &type_env, &block, &[("self".into(), receiver_ty)], receiver_ty);
+    let parameter_ty = prog.subst(signature.params[0], args);
+    let locals = crate::ast_infer::const_fn_locals(prog, &type_env, &block, &[(parameter.into(), parameter_ty)], result);
     let ArrayFlow::Return(value) = run_array_const_block(prog, &block.stmts, &mut env, None, Some(&locals))? else {
         return Err("missing constant method result".into());
     };
@@ -1388,7 +1397,7 @@ pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[
     }
     let definition = &prog.structs[result as usize];
     if definition.is_enum || definition.fields.is_empty() || signature.has_self || signature.params.len() != arguments.len()
-        || definition.fields.iter().enumerate().any(|(n, (field, ty, _))| field.parse::<usize>() != Ok(n) || It::of_ty(*ty).is_none())
+        || definition.fields.iter().enumerate().any(|(n, (field, ty, _))| field.parse::<usize>() != Ok(n) || !(It::of_ty(*ty).is_some() || matches!(ty, Ty::Array(..))))
     {
         return None;
     }
@@ -1440,6 +1449,16 @@ pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[
         };
         Ok(*value)
     })())
+}
+
+/// Materialize array elements as typed expressions for subsequent record projections.
+pub(crate) fn const_array_value(prog: &Program, array: &Expr, ty: Ty, depth: u32) -> R<Expr> {
+    match array_view_value(prog, array, ty, depth)? {
+        CVal::Record(array) => Ok(array),
+        CVal::Arr(items, kind, _) => Ok(Expr::Array(items.into_iter()
+            .map(|value| crate::program::typed_lit(value, kind, Default::default())).collect())),
+        _ => Err("unsupported array in a constant record".into()),
+    }
 }
 
 /// Preserve each element's type while substituting a by-reference array argument in a const body.
@@ -1892,6 +1911,8 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             Expr::Struct(path, fields, None) => Expr::Struct(
                 path.clone(), fields.iter().map(|(name, value)| put(prog, value, env).map(|value| (name.clone(), value))).collect::<R<_>>()?, None,
             ),
+            Expr::Array(items) => Expr::Array(items.iter().map(|item| put(prog, item, env)).collect::<R<_>>()?),
+            Expr::Repeat(item, count) => Expr::Repeat(r(item)?, r(count)?),
             Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
             // (`i < n && t[i] == 0`: the right side only where the left does not decide, as it is evaluated)
             Expr::Binary(op, a, b, sp) if op == "&&" || op == "||" => {
@@ -2366,7 +2387,13 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             let index = prog.eval_const(&put(prog, index, env)?, 0)?;
                             let index = usize::try_from(index).map_err(|_| "index out of bounds in constant")?;
                             let value = put(prog, &rhs, env)?;
-                            eval_at(prog, &value, *element, 0)?;
+                            let value = if let Some(kind) = It::of_ty(*element) {
+                                let (bits, _) = prog.eval_t(&value, 0, Some(kind))?;
+                                crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(&value))
+                            } else {
+                                eval_at(prog, &value, *element, 0)?;
+                                value
+                            };
                             let CVal::Record(Expr::Struct(_, fields, None)) = &mut env[slot].1 else { return Err(bad()) };
                             let Some((_, Expr::Array(items))) = fields.iter_mut().find(|(key, _)| key == field) else { return Err(bad()) };
                             *items.get_mut(index).ok_or("index out of bounds in constant")? = value;
