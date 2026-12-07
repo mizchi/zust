@@ -146,15 +146,15 @@ pub fn eval_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
 }
 
 thread_local! {
-    static REQUIRE_CONSTRUCTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROMOTING_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A promotion can fall back to lowering if a constructor lacks a constant implementation.
 pub fn eval_promoted_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
-    REQUIRE_CONSTRUCTOR.with(|required| {
-        let previous = required.replace(true);
+    PROMOTING_REFERENCE.with(|promoting| {
+        let previous = promoting.replace(true);
         let result = eval_src(prog, src, ty);
-        required.set(previous);
+        promoting.set(previous);
         result
     })
 }
@@ -961,7 +961,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if vi.is_none() {
                         let base = prog.base_of(sid);
-                        let constructor = if matches!(&**f, Expr::Paren(_)) || REQUIRE_CONSTRUCTOR.get() {
+                        let constructor = if matches!(&**f, Expr::Paren(_)) || PROMOTING_REFERENCE.get() {
                             // A promotion must establish that the call constructs this tuple struct.
                             let mut path = crate::program::PPath::of(p);
                             if let Some(item) = path.segs.last_mut() {
@@ -1449,8 +1449,14 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
     let n = stmts.len();
     for (i, st) in stmts.iter().enumerate() {
         match st {
-            Stmt::Let(Pat::Ident(false, _, name, None), _, Some(init), None, _) if i + 1 < n => {
-                let x = subst(prog, init, &env)?;
+            Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
+                let mut x = subst(prog, init, &env)?;
+                if PROMOTING_REFERENCE.get() && let Some(annotation) = annotation {
+                    let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
+                    let kind = It::of_ty(ty).ok_or("unsupported local type in a promoted constant")?;
+                    let (bits, _) = prog.eval_t(&x, 0, Some(kind))?;
+                    x = crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(&x));
+                }
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
             Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {

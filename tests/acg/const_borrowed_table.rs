@@ -87,6 +87,15 @@ const UPDATED: &Fields = &Fields { replaced: "new", ..ORIGINAL };
 
 const DURATION: &std::time::Duration = &std::time::Duration::from_millis(1500);
 
+struct Bits { widened: u16 }
+
+const fn make_bits() -> Bits {
+    let bits: u8 = 255;
+    Bits { widened: (!bits) as u16 }
+}
+
+const BITS: &Bits = &make_bits();
+
 fn main() {
     let first = get::<Marker>();
     let seed = churn(7);
@@ -96,4 +105,5 @@ fn main() {
     println!("{:?}", pair.0);
     println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
     println!("{} {}", DURATION.as_secs(), DURATION.subsec_nanos());
+    println!("{}", BITS.widened);
 }
