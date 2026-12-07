@@ -2876,7 +2876,7 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
-                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..))
+                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
@@ -8231,13 +8231,27 @@ impl Program {
 
     pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
         let TySyn::ConstExpr(name) = argument else { return Ok(()) };
-        let scalar = |ty: Ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char);
-        if !is_parameter(name)
-            && let Some(&constant) = self.const_index.get(name)
-            && let Some(expected) = self.const_decl_ty(declared).filter(|&ty| scalar(ty))
-            && let actual = self.consts[constant as usize].ty
-            && scalar(actual) && actual != expected
-        {
+        if is_parameter(name) {
+            return Ok(());
+        }
+        let Some(&constant) = self.const_index.get(name) else { return Ok(()) };
+        let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
+            return Ok(());
+        };
+        let resolved = self.consts[constant as usize].ty;
+        // Layout can resolve a const argument before the constant's declared type is available.
+        // Use the declaration in that case without resolving types that themselves require layout.
+        let actual = match resolved {
+            Ty::Unit => self.early_syn.get(&constant).and_then(|syn| {
+                self.early_prim_ty(syn).or_else(|| match syn {
+                    TySyn::Ref(mutable, inner) => Some(Ty::Ref(*mutable, intern(self.early_prim_ty(inner)?))),
+                    _ => None,
+                })
+            }),
+            Ty::Param(HOLE) => None,
+            ty => Some(ty),
+        };
+        if let Some(actual) = actual.filter(|ty| *ty != expected) {
             return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(expected), self.tn(actual)));
         }
         Ok(())
