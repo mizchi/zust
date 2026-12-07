@@ -5918,13 +5918,22 @@ impl Inf<'_> {
             // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
             _ => {
                 let d = self.deref_expr(r);
-                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
-                    Some(id) => {
-                        self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
-                        self.apply_recv(Some(id), avs, d)
+                let Some(ty) = self.resolve(d) else { return self.var() };
+                let (id, receiver) = if let Some(id) = self.prog.prim_self_method(ty, n) {
+                    (id, d)
+                } else if let Ty::Array(element, _) = ty {
+                    // The method lookup can unsize an array to the slice that implements the trait.
+                    let slice = Ty::Slice(element);
+                    if Program::std_inherent(slice, n) {
+                        return self.var();
                     }
-                    None => self.var(),
-                }
+                    let Some(id) = self.prog.prim_self_method(slice, n) else { return self.var() };
+                    (id, self.with(Shape::Slc(el)))
+                } else {
+                    return self.var();
+                };
+                self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+                self.apply_recv(Some(id), avs, receiver)
             }
         }
     }
