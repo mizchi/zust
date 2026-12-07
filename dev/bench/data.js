@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796605444662,
+  "lastUpdate": 1796605450068,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -195784,6 +195784,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 247.324,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4fd8c887dd3c584b83981b3d55268645c3cd9f07",
+          "message": "Use a generic NonZero type for the integer aliases (#1220)\n\n* Use a generic NonZero type for the integer aliases\n\n* Handle char in NonZero and preserve C ABI diagnostics\n\n* Use user source for NonZero FFI shadowing",
+          "timestamp": "2026-12-07T09:49:48+09:00",
+          "tree_id": "3d5821f632b51c0f249a49c8e3e26fb63eae6bb9",
+          "url": "https://github.com/mizchi/zust/commit/4fd8c887dd3c584b83981b3d55268645c3cd9f07"
+        },
+        "date": 1796605449235,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.791,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.21,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.875,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 27.378,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.193,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.361,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.857,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 381.64,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 238.781,
             "unit": "MiB"
           }
         ]
