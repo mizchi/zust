@@ -17,6 +17,25 @@ pub struct CallOrigin {
 mod tests {
     use super::*;
 
+    /// The text form of the spans (kept in the expansion cache) reads back as the same spans, metavariables and
+    /// external contexts included
+    #[test]
+    fn spans_read_back_from_their_text() {
+        let mut spans = MacroSpans::new(2021);
+        let template = spans.expansion(2018, true);
+        let other = spans.expansion(2024, false);
+        spans.replace(4, 2, 5, [(0, template.into()), (2, TokenOrigin { context: other, metavariable: Some(template) })]);
+        spans.append(40, 10, 2015, None);
+        let text = spans.to_text();
+        assert!(!text.contains('\n'));
+        let back = MacroSpans::from_text(&text).unwrap();
+        assert_eq!(back.to_text(), text);
+        assert_eq!((back.root, &back.changes, back.next_expansion), (spans.root, &spans.changes, spans.next_expansion));
+        assert!(MacroSpans::from_text(&MacroSpans::new(2018).to_text()).is_some_and(|s| s.changes.is_empty()));
+        assert!(MacroSpans::from_text("x").is_none());
+        assert!(MacroSpans::from_text("1 2021.0.2").is_none());
+    }
+
     #[test]
     fn edits_keep_the_origins_of_retained_interface_tokens() {
         let src = "use std::println as print;\nfn discard() { 2; }\npub fn retain<T>() { print!(\"hi\"); env(); }\n";
@@ -94,6 +113,57 @@ impl MacroSpans {
             changes: Vec::new(),
             next_expansion: 1,
         }
+    }
+
+    /// The text form kept with a crate's cached expansion (`<crate>.prep`), on one line: the next expansion's id, the
+    /// root's origin, then each change as its offset and origin. from_text reads it back
+    pub fn to_text(&self) -> String {
+        use std::fmt::Write;
+        let context = |out: &mut String, c: Context| {
+            let _ = write!(out, "{}.{}.{}", c.edition, c.expansion, c.external as u8);
+        };
+        let origin = |out: &mut String, o: TokenOrigin| {
+            context(out, o.context);
+            if let Some(m) = o.metavariable {
+                out.push('/');
+                context(out, m);
+            }
+        };
+        let mut out = format!("{} ", self.next_expansion);
+        origin(&mut out, self.root);
+        for &(at, o) in &self.changes {
+            let _ = write!(out, " {at}:");
+            origin(&mut out, o);
+        }
+        out
+    }
+
+    /// The spans to_text wrote, or None if the text is not such
+    pub fn from_text(s: &str) -> Option<Self> {
+        let context = |t: &str| -> Option<Context> {
+            let mut p = t.split('.');
+            let c = Context { edition: p.next()?.parse().ok()?, expansion: p.next()?.parse().ok()?, external: match p.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            } };
+            p.next().is_none().then_some(c)
+        };
+        let origin = |t: &str| -> Option<TokenOrigin> {
+            Some(match t.split_once('/') {
+                Some((c, m)) => TokenOrigin { context: context(c)?, metavariable: Some(context(m)?) },
+                None => context(t)?.into(),
+            })
+        };
+        let mut words = s.split(' ');
+        let next_expansion = words.next()?.parse().ok()?;
+        let root = origin(words.next()?)?;
+        let mut changes = vec![];
+        for w in words {
+            let (at, o) = w.split_once(':')?;
+            changes.push((at.parse().ok()?, origin(o)?));
+        }
+        Some(Self { root, changes, next_expansion })
     }
 
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
