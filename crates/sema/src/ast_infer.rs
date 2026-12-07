@@ -3040,6 +3040,18 @@ impl Inf<'_> {
             [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
             _ => "",
         };
+        // These macros have the same inference as a raw borrow of the place.
+        let pointer_macro = match p.segs.as_slice() {
+            [name] => name.name.as_str(),
+            [ptr, name] if ptr.name == "ptr" => name.name.as_str(),
+            [root, ptr, name] if matches!(root.name.as_str(), "core" | "std") && ptr.name == "ptr" => name.name.as_str(),
+            _ => "",
+        };
+        if matches!(pointer_macro, "addr_of" | "addr_of_mut") {
+            let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
+            let [place] = arguments.as_slice() else { return self.var() };
+            return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+        }
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
