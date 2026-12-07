@@ -3411,7 +3411,26 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__StrError", "__exr_box", "__exr_str_error", "__err_mark", "String", "format", "Display", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
-    if sc.has("fn main() -> Result") {
+    if (need.contains("Result") || need.contains("__p_Result"))
+        && user_items.iter().filter(|it| it.kind == ItemKind::Normal).any(|it| {
+            crate::lexer::prelude_item_name(user_src, &it.idents, true, None) == Some("main") && {
+                let item = &user_src.as_bytes()[it.start..it.end];
+                let tokens = crate::lexer::tokenize(item);
+                let token_text = |&(_, a, b): &(u8, usize, usize)| &item[a..b];
+                tokens.windows(6).enumerate().any(|(start, signature)| {
+                    if !signature.iter().map(token_text).eq([b"fn".as_slice(), b"main", b"(", b")", b"-", b">"]) {
+                        return false;
+                    }
+                    // An extern entry point uses its declared ABI, rather than Rust's Result-based exit.
+                    let prefix = &tokens[..start];
+                    match prefix {
+                        [.., qualifier, (2, _, _)] | [.., qualifier] => token_text(qualifier) != b"extern",
+                        [] => true,
+                    }
+                })
+            }
+        })
+    {
         need.extend(["__exr_main_err", "process_exit", "eprintln", "__exr_eprint", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
