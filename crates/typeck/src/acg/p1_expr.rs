@@ -2965,12 +2965,12 @@ impl Cx<'_> {
                         self.try_into_hint = Some(t);
                         // (taken by a builtin integer's try_into; one that is not (a type's own `try_into`) leaves it,
                         // so it is cleared after the `?`, not left for a later try_into)
-                        let r = self.try_(e);
+                        let r = self.try_(e, expected);
                         self.try_into_hint = None;
                         return r;
                     }
                 }
-                self.try_(e)
+                self.try_(e, expected)
             }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {
