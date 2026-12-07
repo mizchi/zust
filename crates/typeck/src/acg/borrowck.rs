@@ -3195,7 +3195,8 @@ impl Cx<'_> {
             let at_arm = self.bk.arm_at.filter(|_| p.owned_len() == p.proj.len());
             let sp = at_arm.or(self.bk.scrut_place.as_ref().map(|x| x.1)).unwrap_or(super::SP);
             let a = if self.bk.guard_arm { Acc::Read } else { Acc::Move };
-            self.bk_acc_place(p, a, sp);
+            // The binding already holds the scrutinee sources appropriate to its type.
+            self.bk_ev(Ev::Acc(p, a, sp));
         }
     }
 
