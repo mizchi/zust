@@ -9941,6 +9941,11 @@ impl Program {
                     let result = eval(&part, depth + 1, It::of_ty(element).or(want));
                     return if other { result.map_err(unplaced) } else { result };
                 }
+                if op == "*" && let Some(env) = env
+                    && self.const_operand_ty(x, env, None).is_some_and(|ty| !matches!(ty, Ty::Ref(..) | Ty::Ptr(..)))
+                {
+                    return Err("cannot dereference a non-pointer constant (E0614)".into());
+                }
                 let (v, t) = eval(x, depth, want)?;
                 match (op.as_str(), t) {
                     ("!" | "-", Some(ty)) if ty == It::CHAR => Err("unsupported operator on a character constant".into()),
