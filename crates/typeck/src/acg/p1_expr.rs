@@ -3547,7 +3547,11 @@ impl Cx<'_> {
         // (`&(42,).0` / `&NUMS[i]`: a field or an element of a constant is borrowed out of the constant promoted to
         // static data, `&(*&B).f` / `&(*&B)[i]`, so the reference outlives the function)
         // (`&CONST`: the constant's own static data, not a copy in this frame)
-        if !m && matches!(strip_paren(rexpr), Expr::Path(..)) && self.const_of(strip_paren(rexpr)).is_some() && self.const_pure(strip_paren(rexpr), 0) {
+        if !m && matches!(strip_paren(rexpr), Expr::Path(..))
+            && let Some(constant) = self.const_of(strip_paren(rexpr)).map(|id| &self.prog.consts[id as usize])
+            && (self.const_pure(strip_paren(rexpr), 0) || (constant.stat.is_none()
+                && matches!(constant.ty, Ty::Struct(id) if self.std_struct_name(id) == "RawWakerVTable")))
+        {
             let inner_exp = match expected {
                 Some(Ty::Ref(_, i)) if !matches!(i, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) => Some(*i),
                 _ => None,

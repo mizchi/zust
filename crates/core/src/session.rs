@@ -11924,8 +11924,9 @@ fn fn_ast(a: &Analysis, body: u32) -> R<ItemFn> {
             Some(spans) => crate::parse::parse_file_with_macro_spans(source, spans, it.start),
             None => crate::parse::parse_file(source),
         }.map_err(|error| relocate(error, it, &a.src))?;
-        let Some(crate::parse::Item { kind: crate::parse::ItemKind::Static(_, _, _, initializer), .. }) = file.items.into_iter().next() else {
-            return Err("internal: initializer of static callback missing".into());
+        let initializer = match file.items.into_iter().next().map(|item| item.kind) {
+            Some(crate::parse::ItemKind::Const(_, _, Some(initializer)) | crate::parse::ItemKind::Static(_, _, _, initializer)) => initializer,
+            _ => return Err("internal: initializer of callback missing".into()),
         };
         let block = Block { stmts: vec![Stmt::Expr(initializer, false)], spos: Default::default() };
         let closures = crate::ast_closure::closures_of(&block);

@@ -1643,6 +1643,15 @@ impl Cx<'_> {
     pub(crate) fn macro_(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
         let name = p.segs.last().map(|s| s.name.clone()).unwrap_or_default();
         match name.as_str() {
+            crate::ast_summary::STATIC_CALLBACK_MACRO => {
+                let Some(ty @ Ty::Fn(_)) = expected else {
+                    return err(SP, "an initializer callback needs a function pointer type");
+                };
+                let callback = Expr::Macro(p.clone(), g.clone(), Default::default());
+                let data = crate::ast_consteval::eval(self.prog, &callback, ty)?;
+                let address = self.data_addr_val(data)?;
+                Ok((Some(self.b.ins().load(PTR, mf(), address, 0)), ty))
+            }
             "vec" => self.vec_macro(p, g, expected),
             "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln" => self.fmt_macro(p, g, &name),
             // `dbg!(e)`: prints `[file:line:col] e = {:#?}` to stderr and returns e
@@ -2196,6 +2205,25 @@ impl Cx<'_> {
     /// `e?`: returns None for an Option, Err(e) for a Result, as it is
     pub(crate) fn try_(&mut self, t: &Expr) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
+        if let Some((output, optional)) = self.peek(texpr).and_then(|ty| self.prog.poll_try_output(ty)) {
+            let source = if optional {
+                "match () {
+                    ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled)) =>
+                        ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled?)),
+                    ::core::task::Poll::Ready(::core::option::Option::None) =>
+                        ::core::task::Poll::Ready(::core::option::Option::None),
+                    ::core::task::Poll::Pending => ::core::task::Poll::Pending,
+                }"
+            } else {
+                "match () {
+                    ::core::task::Poll::Ready(__exr_polled) => ::core::task::Poll::Ready(__exr_polled?),
+                    ::core::task::Poll::Pending => ::core::task::Poll::Pending,
+                }"
+            };
+            let Expr::Match(_, arms) = crate::parse::parse_expr_at(source, expr_start(texpr))? else { unreachable!() };
+            let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
+            return self.expr(expression, Some(output));
+        }
         let Some(place) = self.scrutinee(texpr)? else {
             return Ok((None, Ty::Never));
         };
