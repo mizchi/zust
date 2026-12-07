@@ -4042,6 +4042,11 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            if flows && let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev
+                && self.bk_separate_tuple_receiver(id)
+            {
+                self.bk.tuple_call_receiver = Some((e as *const Expr as usize, *loan));
+            }
             // (a receiver written as a borrow (`(&mut x).with(|v| x = ..)`): its loan lasts while the arguments are
             // evaluated, when they name x)
             if ev.is_none() {
