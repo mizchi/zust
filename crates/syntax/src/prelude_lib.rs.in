@@ -19696,6 +19696,12 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
+fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    Hash::hash(x, &mut state);
+    state.finish()
+}
+
 fn __exr_hash_bytes<G>(b: &[u8]) -> u64 {
     // FNV-1a
     let mut h: u64 = 0xcbf29ce484222325;
@@ -20540,6 +20546,17 @@ impl<T, S> HashSet<T, S> {
     }
     pub fn insert(&mut self, x: T) -> bool {
         self.m.insert(x, ()).is_none()
+    }
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        if !self.m.is_empty() {
+            let (index, found) = self.m.find(&x);
+            if found {
+                // Equal keys hash to the same probe sequence.
+                return Some(unsafe { core::mem::replace(&mut *self.m.__ks().add(index), x) });
+            }
+        }
+        self.m.insert(x, ());
+        None
     }
     pub fn contains(&self, x: &T) -> bool {
         self.m.contains_key(x)
