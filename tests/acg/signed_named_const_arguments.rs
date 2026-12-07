@@ -1,0 +1,20 @@
+const BELOW: i128 = -1;
+const WIDE: u128 = (1u128 << 120) + 7;
+
+trait Tag<const ID: i128> {
+    fn code(&self) -> u8;
+}
+
+struct Value<const KEY: u128>;
+
+impl Tag<{ BELOW }> for Value<{ WIDE }> {
+    fn code(&self) -> u8 { 17 }
+}
+
+fn take<T: Tag<{ -1 }>>(v: T) -> u8 {
+    v.code()
+}
+
+fn main() {
+    println!("{}", take(Value::<{ WIDE }>));
+}

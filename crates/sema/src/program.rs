@@ -2902,7 +2902,7 @@ impl Program {
                 if let Some(r) = &sm.adt_regions {
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
                 }
-                // (the declared types of its const parameters other than usize, by the parameter's place)
+                // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
                     let decl = bs.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
                     if let (Some(d), Some(k)) = (decl, sm.adt_generics.iter().position(|g| g == pn)) {
@@ -3994,10 +3994,28 @@ impl Program {
         // impls record whether their self type is unsized.
         let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
         let mut other_impls: Vec<(String, usize, bool)> = vec![];
+        let trait_const_types: FxMap<&str, Vec<(usize, &str)>> = sums.iter().filter_map(|summary| {
+            let name = summary.trait_decl.as_deref()?;
+            let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
+                .filter_map(|(index, (_, bounds))| {
+                    let declared = bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
+                    let ty = declared.or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))?;
+                    Some((index, ty))
+                }).collect();
+            (!parameters.is_empty()).then_some((name, parameters))
+        }).collect();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
+            if let Some(declarations) = trait_const_types.get(tr.as_str()) {
+                for &(index, declared) in declarations {
+                    if let Some(argument) = sm.impl_trait_args.get(index) {
+                        p.check_named_const_argument(argument, declared, &|name| sm.impl_generics.iter().any(|g| g.0 == name))
+                            .map_err(|error| format!("{}:1: {error}", it.line))?;
+                    }
+                }
+            }
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
             }
@@ -7897,7 +7915,10 @@ impl Program {
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
             }
-            TySyn::ConstExpr(text) => Ty::const_argument(self.const_argument_value(text)?),
+            TySyn::ConstExpr(text) => match names(text) {
+                Some(value) => value,
+                None => Ty::const_argument(self.const_argument_value(text)?),
+            },
             TySyn::Named(n) => {
                 if let Some(t) = names(n) {
                     return Ok(t);
@@ -7987,6 +8008,13 @@ impl Program {
                 };
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
+                if let Some(declarations) = self.const_param_tys.get(&id) {
+                    for (index, declared) in declarations {
+                        if let Some(argument) = args.get(*index) {
+                            self.check_named_const_argument(argument, declared, &|name| names(name).is_some())?;
+                        }
+                    }
+                }
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
@@ -8160,6 +8188,19 @@ impl Program {
             return Err(format!("constant `{name}` is negative"));
         }
         Ok(v as u64)
+    }
+
+    fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
+        let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        if !is_parameter(name)
+            && let Some(&constant) = self.const_index.get(name)
+            && let Some(expected) = self.const_decl_ty(declared).and_then(It::of_ty)
+            && let Some(actual) = It::of_ty(self.consts[constant as usize].ty)
+            && actual != expected
+        {
+            return Err(format!("mismatched types: expected `{}`, found `{}`", expected.name(), actual.name()));
+        }
+        Ok(())
     }
 
     /// Primitive integer bounds carry all 128 value bits. Array lengths still use `const_usize`.
