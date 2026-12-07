@@ -1692,6 +1692,50 @@ fn main() {
 }
 
 #[test]
+fn workspace_macro_tail_temporaries_use_the_braces_edition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("macro_tail_editions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! wrap {
+    ($value:expr) => {{ $value }};
+}
+#[macro_export]
+macro_rules! forward {
+    ($value:expr) => { $value };
+}
+"#).unwrap();
+    let ws = dir.join("ws.txt");
+    for (definition, consumer) in [(2021, 2024), (2024, 2021)] {
+        std::fs::write(&ws, format!("lib fixtures macros.rs edition={definition}\nbin app app.rs fixtures edition={consumer}\n")).unwrap();
+        let crates = zustc::session::read_workspace(&ws).unwrap();
+        for (mode, expression, edition) in [
+            ("wrapped", "fixtures::wrap!(pass(&String::from(\"hello\")))", definition),
+            ("forwarded", "fixtures::forward!({ pass(&String::from(\"hello\")) })", consumer),
+        ] {
+            std::fs::write(dir.join("app.rs"), format!(r#"
+fn pass(s: &String) -> &str {{ s.as_str() }}
+fn consume(s: &str) {{ println!("{{}}", s); }}
+fn main() {{ consume({expression}); }}
+"#)).unwrap();
+            let target = dir.join(format!("{definition}-{consumer}-{mode}"));
+            let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+            let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+            assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{mode}: {check:?}");
+            if edition >= 2024 {
+                assert_eq!(check[1].errors.len(), 1, "{mode}: {check:?}");
+                assert!(format!("{:?}", check[1].errors[0]).contains("E0716"), "{mode}: {check:?}");
+            } else {
+                assert!(check[1].errors.is_empty(), "{mode}: {check:?}");
+                session.build_workspace(&crates, &target).unwrap();
+                let (out, err, code) = run(&target.join("app"), &dir, 0);
+                assert_eq!((out.as_str(), code), ("hello\n", Some(0)), "{mode}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_environment_calls_use_macro_span_edition() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("env_call_macro_editions");
     std::fs::create_dir_all(&dir).unwrap();
