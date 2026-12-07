@@ -220,12 +220,9 @@ worker は呼び出し位置の span を持つトークン木を受け取り、�
 `thiserror-impl` 2.0.21 の worker は、ユニット構造体と、フィールドを位置や名前でメッセージに
 差し込む構造体や enum を展開できる。ツールチェーンのサーバーを無効にしても実行結果は Cargo と一致し、
 同じ設定でリアルワールドの `errors` ベンチマークも期待どおりの出力になる。
-`serde_derive` 1.0.229 は、フィールドのイテレータと借用した `TokenStream` を使う `quote!` の反復、
-借用した集合の `flat_map`、空の `vec![]` を分岐に持つ `match` の結果を借用する箇所を通過した。
-借用フィールドを返すボックス化イテレータも `Iterator::any` を通過する。worker のビルドは
-`struct_from_ast` に渡した variant 属性の一時借用と、`syn::meta::parser` のコールバックの
-キャプチャも通過した。リアルワールドの `derive` ベンチマークは、`get_ser_and_de` が
-ネストしたメタデータをジェネリックなコールバックに渡す箇所で止まる。
+zustc でビルドした `serde_derive` 1.0.229 の worker は、リアルワールドの `derive` ベンチマークで
+`Serialize` と `Deserialize` をそれぞれ 26 回展開する。ツールチェーンの proc-macro サーバーを
+無効にしても、JSON の往復変換や不正入力の拒否を含む実行結果が、ベンチマークの期待値と一致する。
 `yoke-derive` 0.8.4 は、借用フィールドを持つ構造体の `Yokeable` を展開できる。
 ツールチェーンのサーバーを無効にしても、実行結果は Cargo と一致する。
 `icu_normalizer` 2.4.0 の調査構成も、`yoke-derive` を worker で実行し、
