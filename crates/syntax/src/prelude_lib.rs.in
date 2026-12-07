@@ -1,6 +1,56 @@
 
 pub struct PanicInfo {
-    _private: u8,
+    _location: *const u8,
+}
+
+impl PanicInfo {
+    pub fn location(&self) -> Option<&Location<'static>> {
+        if self._location.is_null() { None } else { Some(unsafe { &*(self._location as *const Location<'static>) }) }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "pthread_once"]
+    fn __exr_panic_pthread_once(once: *mut i32, init: fn()) -> i32;
+}
+
+static mut __EXR_PANIC_CALLER_ONCE: i32 = 0;
+static mut __EXR_PANIC_CALLER_KEY: u32 = u32::MAX;
+
+extern "C" fn __exr_init_panic_caller() {
+    let mut key = 0u32;
+    if unsafe { __exr_pthread_key_create(&mut key as *mut u32, 0usize as *const u8) } == 0 {
+        unsafe { __EXR_PANIC_CALLER_KEY = key; }
+    }
+}
+
+// Consumed on entry to the tracked function so an indirect call within that function cannot reuse it.
+fn __exr_swap_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        if __exr_panic_pthread_once(&raw mut __EXR_PANIC_CALLER_ONCE, __exr_init_panic_caller) != 0 {
+            return 0usize as *mut u8;
+        }
+        let key = __EXR_PANIC_CALLER_KEY;
+        if key == u32::MAX {
+            return 0usize as *mut u8;
+        }
+        let old = __exr_pthread_getspecific(key);
+        if __exr_pthread_setspecific(key, location) != 0 {
+            __exr_abort();
+        }
+        old
+    }
+}
+
+// The wasm backend uses unshared linear memory.
+static mut __EXR_WASM_PANIC_CALLER: *mut u8 = 0usize as *mut u8;
+
+fn __exr_swap_wasm_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        let old = __EXR_WASM_PANIC_CALLER;
+        __EXR_WASM_PANIC_CALLER = location;
+        old
+    }
 }
 
 unsafe extern "C" {
@@ -212,13 +262,11 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
-pub unsafe fn __core_read_volatile<T: Copy>(p: *const T) -> T {
-    unsafe { *p }
+pub unsafe fn __core_read_volatile<T>(p: *const T) -> T {
+    unsafe { p.read_volatile() }
 }
-pub unsafe fn __core_write_volatile<T: Copy>(p: *mut T, v: T) {
-    unsafe {
-        *p = v;
-    }
+pub unsafe fn __core_write_volatile<T>(p: *mut T, v: T) {
+    unsafe { p.write_volatile(v) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1378,6 +1426,11 @@ impl<T> Vec<T> {
         self.len += other.len;
         other.len = 0;
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> Self {
+        let mut values = Vec::new();
+        values.extend(source.into_iter());
+        values
+    }
     // `v.extend(it)`。イテレータでない引数 (Vec / 配列 / 参照) は codegen が into_iter / iter にする
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
@@ -1783,6 +1836,17 @@ impl<T> Vec<T> {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, make: F) {
+        if n <= self.len {
+            self.truncate(n);
+            return;
+        }
+        self.reserve(n - self.len);
+        let mut make = make;
+        while self.len < n {
+            self.push(make());
+        }
+    }
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, f: F) {
         let mut f = f;
         __exr_merge_sort(self.ptr, self.len, |a: &T, b: &T| __exr_ord_i32::<()>(&f(a, b)) < 0);
@@ -1938,6 +2002,18 @@ fn __exr_slice_split_at_mut_checked<T>(s: &mut [T], mid: usize) -> Option<(&mut 
     } else {
         None
     }
+}
+
+fn __exr_slice_as_ptr_range<T>(slice: &[T]) -> Range<*const T> {
+    let start = slice.as_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
+}
+
+fn __exr_slice_as_mut_ptr_range<T>(slice: &mut [T]) -> Range<*mut T> {
+    let start = slice.as_mut_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
 }
 
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
@@ -2206,6 +2282,14 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some(&*(s.as_ptr().add(len - N) as *const [T; N])) }
 }
 
 fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
@@ -5192,9 +5276,9 @@ pub struct Iter<T> {
     i: usize,
 }
 
-impl<T> Iterator for Iter<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
+impl<'a, T: 'a> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<&'a T> {
         if self.i < self.len {
             let p = unsafe { &*self.ptr.add(self.i) };
             self.i += 1;
@@ -5205,7 +5289,7 @@ impl<T> Iterator for Iter<T> {
     }
 }
 
-impl<T> Iter<T> {
+impl<'a, T: 'a> Iter<'a, T> {
     pub fn len(&self) -> usize {
         self.len - self.i
     }
@@ -5213,11 +5297,11 @@ impl<T> Iter<T> {
     pub fn size_hint(&self) -> (usize, Option<usize>) {
         (self.len - self.i, Some(self.len - self.i))
     }
-    pub fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &'a [T] {
         let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr };
         unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
-    pub fn next_back(&mut self) -> Option<&T> {
+    pub fn next_back(&mut self) -> Option<&'a T> {
         if self.i < self.len {
             self.len -= 1;
             Some(unsafe { &*self.ptr.add(self.len) })
@@ -5226,7 +5310,7 @@ impl<T> Iter<T> {
         }
     }
     // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
-    pub fn clone(&self) -> Iter<T> {
+    pub fn clone(&self) -> Iter<'a, T> {
         Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
@@ -5267,7 +5351,7 @@ impl<T> Iterator for IterMut<T> {
     }
 }
 
-fn __exr_slice_iter<T>(s: &[T]) -> Iter<T> {
+fn __exr_slice_iter<'a, T>(s: &'a [T]) -> Iter<'a, T> {
     Iter {
         ptr: s.as_ptr(),
         len: s.len(),
@@ -5526,7 +5610,7 @@ impl<T> Drop for IntoIter<T> {
 }
 
 impl<T> Vec<T> {
-    pub fn iter(&self) -> Iter<T> {
+    pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             ptr: self.ptr as *const T,
             len: self.len,
@@ -8803,14 +8887,15 @@ pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
     }
 }
 
-pub fn __exr_fs_write<P, C>(path: P, contents: C) -> Result<(), IoError> {
+// (std's `C: AsRef<[u8]>`: a type of the program's too, tokio's `OwnedBuf` of `tokio::fs::write`, #743)
+pub fn __exr_fs_write<P, C: AsRef<[u8]>>(path: P, contents: C) -> Result<(), IoError> {
     let c = __exr_checked_fs_path(path.__as_bytes())?;
     // O_WRONLY | O_CREAT | O_TRUNC, 0o666
     let fd = unsafe { __exr_open(c.as_ptr(), 0x241, 0o666) };
     if fd < 0 {
         return Err(IoError::last_os_error());
     }
-    let b = contents.__as_bytes();
+    let b: &[u8] = contents.as_ref();
     let mut off = 0;
     while off < b.len() {
         let n = unsafe { __exr_write(fd, b.as_ptr().add(off), b.len() - off) };
@@ -17038,24 +17123,237 @@ pub fn __exr_future_poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> _
     __PollFn { f, _t: None }
 }
 
-// (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll runs it to the end (an `.await` in
-// it polls where it stands). This is also the representation of an opaque future result.
+// (an `async fn`'s / `async { .. }`'s value: its body, kept until the first poll. The first poll runs it on a stack
+// of its own (a coroutine, __Coro): an `.await` in it that finds its future pending switches back to the poll, which
+// gives Pending, and the next poll switches to it again, to poll that future once more. Where there is no such stack
+// (wasm, or no memory for one) the first poll runs the body to its end, an `.await` in it polling where it stands.
+// This is also the representation of an opaque future result.
 pub struct __AsyncFut<T> {
     f: Box<dyn FnMut(&mut Context<'_>) -> Poll<T>>,
 }
 impl<T> Future for __AsyncFut<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        (unsafe { self.get_unchecked_mut() }.f)(cx)
+        let me = unsafe { self.get_unchecked_mut() };
+        // (whether the poll is an `.await`'s of this future, which it marked: then its body, not begun, runs where
+        // the `.await` stands, on the stack of the body that awaits. By the address and the type: a future that holds
+        // this one first (`Timeout { value, .. }`) has its address, and polls more than this one while it waits)
+        let at = me as *mut __AsyncFut<T> as *mut u8;
+        unsafe {
+            let tc = __exr_coro_tls();
+            let inline = (*tc).inline == at && (*tc).inline_ty == TypeId::of::<__AsyncFut<T>>() && !(*tc).coro.is_null();
+            (*tc).inline = if inline { 1usize as *mut u8 } else { 0usize as *mut u8 };
+        }
+        (me.f)(cx)
     }
 }
 unsafe impl<T> Send for __AsyncFut<T> {}
 unsafe impl<T> Sync for __AsyncFut<T> {}
+
+unsafe extern "C" {
+    #[link_name = "getcontext"]
+    fn __exr_getcontext(u: *mut u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "makecontext"]
+    fn __exr_makecontext(u: *mut u8, f: extern "C" fn(), argc: i32);
+}
+unsafe extern "C" {
+    #[link_name = "swapcontext"]
+    fn __exr_swapcontext(from: *mut u8, to: *mut u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "mmap"]
+    fn __exr_mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+}
+unsafe extern "C" {
+    #[link_name = "munmap"]
+    fn __exr_munmap(a: *mut u8, n: usize) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "mprotect"]
+    fn __exr_mprotect(a: *mut u8, n: usize, prot: i32) -> i32;
+}
+// (an async body's stack: 1 MiB reserved, its pages made as it reaches them, the lowest one a guard)
+const __EXR_CORO_STACK: usize = 1048576;
+// (room for one libc ucontext_t: 936 bytes on x86-64, 4560 on AArch64)
+const __EXR_CORO_UC: usize = 5120;
+// An async body running on its own stack: the poll's saved context then the body's at `uc` (malloc's, so 16-aligned),
+// the stack, the poll's `&mut Context` while it runs, the body until it begins, and the body that ran on this
+// thread before this one was switched to (bodies poll bodies)
+struct __Coro {
+    uc: *mut u8,
+    stack: *mut u8,
+    cx: *mut u8,
+    run: Option<Box<dyn FnOnce()>>,
+    done: bool,
+    prev: *mut __Coro,
+}
+// What a thread keeps for the async bodies: the body running on it (null: none), whether the next poll of an
+// `__AsyncFut` is an `.await`'s of it (the awaited future's address and type, then 1 for yes), and the freed stacks
+// kept for the next bodies, unmapped when the thread ends
+struct __CoroTls {
+    coro: *mut __Coro,
+    inline: *mut u8,
+    inline_ty: TypeId,
+    stacks: Vec<*mut u8>,
+}
+impl Drop for __CoroTls {
+    fn drop(&mut self) {
+        loop {
+            match self.stacks.pop() {
+                Some(p) => unsafe {
+                    __exr_munmap(p, __EXR_CORO_STACK);
+                },
+                None => break,
+            }
+        }
+    }
+}
+static __EXR_CORO_KEY: __TlsKey = __TlsKey::new();
+fn __exr_coro_tls() -> *mut __CoroTls {
+    let slot = __exr_tls_slot::<__CoroTls>(&__EXR_CORO_KEY);
+    unsafe {
+        if slot.is_null() {
+            __exr_tls_destroyed();
+        }
+        if (*slot).is_none() {
+            *slot = Some(__CoroTls { coro: 0usize as *mut __Coro, inline: 0usize as *mut u8, inline_ty: TypeId { t: 0 }, stacks: Vec::new() });
+            __exr_tls_made::<__CoroTls>(&__EXR_CORO_KEY);
+        }
+        match &mut *slot {
+            Some(t) => t as *mut __CoroTls,
+            None => 0usize as *mut __CoroTls,
+        }
+    }
+}
+fn __exr_coro_stack() -> *mut u8 {
+    unsafe {
+        let tc = __exr_coro_tls();
+        if let Some(p) = (*tc).stacks.pop() {
+            return p;
+        }
+        // (PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, the same on both Linux ABIs)
+        let p = __exr_mmap(0usize as *mut u8, __EXR_CORO_STACK, 3, 16418, -1, 0);
+        if p as usize == usize::MAX {
+            return 0usize as *mut u8;
+        }
+        __exr_mprotect(p, 4096, 0);
+        p
+    }
+}
+// (a coroutine ready to run its body, or null where there is none to have)
+fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce()>> {
+    unsafe {
+        let uc = __exr_malloc(2 * __EXR_CORO_UC);
+        if uc.is_null() {
+            return Err(run);
+        }
+        let co = uc.add(__EXR_CORO_UC);
+        if __exr_getcontext(co) != 0 {
+            __exr_free(uc);
+            return Err(run);
+        }
+        let stack = __exr_coro_stack();
+        if stack.is_null() {
+            __exr_free(uc);
+            return Err(run);
+        }
+        // (ucontext_t's uc_link (8), uc_stack.ss_sp (16) and uc_stack.ss_size (32), the same on both Linux ABIs)
+        *(co.add(8) as *mut usize) = 0;
+        *(co.add(16) as *mut *mut u8) = stack;
+        *(co.add(32) as *mut usize) = __EXR_CORO_STACK;
+        __exr_makecontext(co, __exr_coro_entry, 0);
+        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro })))
+    }
+}
+extern "C" fn __exr_coro_entry() {
+    unsafe {
+        let co = (*__exr_coro_tls()).coro;
+        if let Some(run) = (*co).run.take() {
+            run();
+        }
+        // (the body may have been resumed on another thread: this one's current body is still co)
+        let co = (*__exr_coro_tls()).coro;
+        (*co).done = true;
+        __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
+    }
+}
+// (switches to the body, with the poll's context, until it ends (true) or waits (false))
+fn __exr_coro_resume(co: *mut __Coro, cx: &mut Context<'_>) -> bool {
+    unsafe {
+        let tc = __exr_coro_tls();
+        (*co).cx = cx as *mut Context<'_> as *mut u8;
+        (*co).prev = (*tc).coro;
+        (*tc).coro = co;
+        __exr_swapcontext((*co).uc, (*co).uc.add(__EXR_CORO_UC));
+        (*tc).coro = (*co).prev;
+        (*co).done
+    }
+}
+// (the body that waits switches back to its poll)
+fn __exr_coro_suspend(co: *mut __Coro) {
+    unsafe {
+        __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
+    }
+}
+// A coroutine's owner, in the future's poll closure: dropping it frees the coroutine. The stack of a body that waits
+// is not freed (it holds the body's values, which are not dropped, and what they lent may still be reached)
+struct __CoroOwner {
+    co: *mut __Coro,
+}
+impl Drop for __CoroOwner {
+    fn drop(&mut self) {
+        let co = self.co;
+        if co.is_null() {
+            return;
+        }
+        self.co = 0usize as *mut __Coro;
+        unsafe {
+            if (*co).done || (*co).run.is_some() {
+                let tc = __exr_coro_tls();
+                if (*tc).stacks.len() < 16 {
+                    (*tc).stacks.push((*co).stack);
+                } else {
+                    __exr_munmap((*co).stack, __EXR_CORO_STACK);
+                }
+            }
+            __exr_free((*co).uc);
+            drop(Box::from_raw(co));
+        }
+    }
+}
 pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
     let mut f = Some(f);
-    __AsyncFut { f: Box::new(move |_cx: &mut Context<'_>| {
-        let f = f.take().expect("`async fn` resumed after completion");
-        Poll::Ready(f())
+    let mut owner = __CoroOwner { co: 0usize as *mut __Coro };
+    let mut out: Box<Option<T>> = Box::new(None);
+    __AsyncFut { f: Box::new(move |cx: &mut Context<'_>| {
+        let inline = unsafe {
+            let tc = __exr_coro_tls();
+            let i = !(*tc).inline.is_null();
+            (*tc).inline = 0usize as *mut u8;
+            i
+        };
+        if owner.co.is_null() {
+            let f = f.take().expect("`async fn` resumed after completion");
+            if inline {
+                return Poll::Ready(f());
+            }
+            let slot: *mut Option<T> = &mut *out;
+            match __exr_coro_new(Box::new(move || unsafe { *slot = Some(f()); })) {
+                Ok(co) => owner.co = co,
+                Err(run) => {
+                    run();
+                    return Poll::Ready(out.take().unwrap());
+                }
+            }
+        }
+        if !__exr_coro_resume(owner.co, cx) {
+            return Poll::Pending;
+        }
+        // (freed now: a later poll finds no body to begin and panics)
+        drop(core::mem::replace(&mut owner, __CoroOwner { co: 0usize as *mut __Coro }));
+        Poll::Ready(out.take().expect("`async fn` resumed after completion"))
     }) }
 }
 // (a non-`move` `async |a| body`'s future: the call's arguments move in, the body uses what the closure captures)
@@ -17098,21 +17396,30 @@ impl<F: Future> Future for AssertUnwindSafe<F> {
 // (`fut.await` of a future the program implements or gets (not an async fn's result, which is its value): polled
 // where it stands, with a no-op waker, until it is ready. A future that stays pending until another thread wakes it
 // waits for that thread, yielding to it)
+// In an async body on its own stack, the future is polled with the body's poll's context, and while it is pending
+// the body switches back to that poll (which gives Pending) until it is polled again
 pub fn __exr_await<F: Future>(mut f: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        match Future::poll(unsafe { Pin::new_unchecked(&mut f) }, &mut cx) {
-            Poll::Ready(v) => return v,
-            Poll::Pending => __core_yield_now(),
-        }
-    }
+    __exr_await_mut(&mut f)
 }
 pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
+    let mut noop = Context::from_waker(Waker::noop());
     loop {
-        match F::poll(unsafe { Pin::new_unchecked(&mut *f) }, &mut cx) {
+        let co = unsafe { (*__exr_coro_tls()).coro };
+        let cx: &mut Context<'_> = if co.is_null() { &mut noop } else { unsafe { &mut *((*co).cx as *mut Context<'_>) } };
+        // (an async fn's future, not begun, runs its body here: see `__AsyncFut`'s poll)
+        unsafe {
+            let tc = __exr_coro_tls();
+            (*tc).inline = f as *mut F as *mut u8;
+            (*tc).inline_ty = TypeId::of::<F>();
+        }
+        let r = F::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx);
+        unsafe {
+            (*__exr_coro_tls()).inline = 0usize as *mut u8;
+        }
+        match r {
             Poll::Ready(v) => return v,
-            Poll::Pending => __core_yield_now(),
+            Poll::Pending if co.is_null() => __core_yield_now(),
+            Poll::Pending => __exr_coro_suspend(co),
         }
     }
 }
@@ -18517,6 +18824,11 @@ pub trait IntoIterator {
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
 pub trait AsRef {
     fn as_ref(&self) -> &Self;
+}
+impl AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 pub trait AsMut {
     fn as_mut(&mut self) -> &mut Self;

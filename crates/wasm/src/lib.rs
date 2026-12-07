@@ -1433,7 +1433,9 @@ fn simd_opcode(l: Lane, op: VOp) -> Result<u32, String> {
         VOp::RelaxedDot => 0x112,
         VOp::RelaxedDotAdd => 0x113,
         // (no fused multiply-add in wasm SIMD but the relaxed one; no vector wider than 128 bits to split or join)
-        VOp::Fma | VOp::Half(_) | VOp::Concat => return Err(format!("wasm32: no {op:?} in wasm SIMD")),
+        VOp::Fma | VOp::X86HalfToFloat | VOp::X86FloatToHalf(_) | VOp::Half(_) | VOp::Concat => {
+            return Err(format!("wasm32: no {op:?} in wasm SIMD"));
+        }
     })
 }
 
@@ -2359,6 +2361,13 @@ const BUILTINS: &[&str] = &[
     "pthread_key_create",
     "pthread_getspecific",
     "pthread_setspecific",
+    // (an async body's own stack: there is none, getcontext fails, so the body runs where its first poll stands)
+    "getcontext",
+    "makecontext",
+    "swapcontext",
+    "mmap",
+    "munmap",
+    "mprotect",
 ];
 
 /// Where the built-ins keep their state: the free-list heads, errno, strerror's text
@@ -2538,6 +2547,28 @@ fn builtin_body(name: &str, lay: &Layout, idx: &dyn Fn(&str) -> u32) -> (Vec<u8>
         "sched_yield" => {
             a.o(&[0x41, 0]);
             (vec![], vec![T_I32], vec![])
+        }
+        // (the prelude's async bodies ask for a context and a stack of their own: neither is to be had)
+        "getcontext" => {
+            a.o(&[0x41, 0x7F]);
+            (vec![T_I64], vec![T_I32], vec![])
+        }
+        "swapcontext" => {
+            a.o(&[0x41, 0x7F]);
+            (vec![T_I64, T_I64], vec![T_I32], vec![])
+        }
+        "makecontext" => (vec![T_I64, T_I64, T_I32], vec![], vec![]),
+        "mmap" => {
+            a.k(-1);
+            (vec![T_I64, T_I64, T_I32, T_I32, T_I32, T_I64], vec![T_I64], vec![])
+        }
+        "munmap" => {
+            a.o(&[0x41, 0]);
+            (vec![T_I64, T_I64], vec![T_I32], vec![])
+        }
+        "mprotect" => {
+            a.o(&[0x41, 0]);
+            (vec![T_I64, T_I64, T_I32], vec![T_I32], vec![])
         }
         "pthread_key_create" => {
             a.o(&[0x41, 0]);

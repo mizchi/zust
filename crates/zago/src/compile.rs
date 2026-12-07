@@ -14,6 +14,7 @@ use crate::platform::Target;
 use crate::resolve::{self, Graph, Mode, Node, Opts};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use zust_core::pm::Artifact;
 use zust_core::session::{CrateCheck, CrateSpec, Options, Session, parse_edition};
 
 type R<T> = Result<T, String>;
@@ -33,6 +34,8 @@ pub struct BuildOpts {
     pub no_cache: bool,
     /// `--build-script-compiler`
     pub bs_compiler: Compiler,
+    /// `--experimental-proc-macro`: package to build with the zustc host worker.
+    pub experimental_proc_macro: Option<String>,
     /// `zago test`: also the selected packages' test crates (their lib's and bins' unit tests, their integration
     /// tests), with the dev-dependencies
     pub test: bool,
@@ -111,6 +114,76 @@ fn uses_proc_macro(root: &Path) -> bool {
     let toks = zust_core::lexer::tokenize(src.as_bytes());
     let t = |k: usize| toks.get(k).map_or("", |x| &src[x.1..x.2]);
     (0..toks.len()).any(|k| t(k) == "extern" && t(k + 1) == "crate" && t(k + 2) == "proc_macro")
+}
+
+fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node) -> R<Artifact> {
+    let mut crates = bs.proc_macro_worker_specs(pm)?;
+    let mut spec = crates.pop().expect("the host graph contains the proc macro");
+    let mut opts = Options { backend: native_backend(), no_cache: o.no_cache, opt: o.release, ..Options::default() };
+    if let Some(jobs) = o.jobs {
+        opts.jobs = jobs;
+    }
+    let mut cfg = opts.cfg_of(&spec.features, &spec.cfgs, &spec.env);
+    cfg.edition = spec.edition.unwrap_or(opts.edition);
+    cfg.crate_name = Some(spec.name.clone());
+    let (src, _) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
+    let macros = proc_macro_stub::macros_of(&src);
+    if !macros.attributes.is_empty() || !macros.functions.is_empty() {
+        return Err("the experimental worker supports derive-only crates".into());
+    }
+    let (mut text, entries) = proc_macro_stub::worker_input(&src)?;
+    text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
+    for entry in &entries {
+        text.push_str(&format!("        {:?} => {}(input),\n", entry.name, entry.function));
+    }
+    text.push_str("        _ => panic!(\"unknown derive requested by the compiler\"),\n    }\n}\nfn main() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
+    let dir = bs.out.join("proc-macro-workers").join(&spec.name);
+    let root = dir.join("main.rs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if std::fs::read_to_string(&root).ok().as_deref() != Some(&text) {
+        std::fs::write(&root, text).map_err(|e| format!("{}: {e}", root.display()))?;
+    }
+    let shim = include_str!("proc_macro_worker.rs.in");
+    let shim_root = dir.join("proc_macro.rs");
+    if std::fs::read_to_string(&shim_root).ok().as_deref() != Some(shim) {
+        std::fs::write(&shim_root, shim).map_err(|e| format!("{}: {e}", shim_root.display()))?;
+    }
+    for c in &mut crates {
+        if uses_proc_macro(&c.root) {
+            c.deps.push("proc_macro".into());
+        }
+    }
+    crates.push(CrateSpec {
+        name: "proc_macro".into(),
+        display: shim_root.display().to_string(),
+        root: shim_root,
+        lib: true,
+        edition: Some(2024),
+        deps: vec![],
+        aliases: vec![],
+        features: vec![],
+        exe: None,
+        cfgs: vec![],
+        env: vec![],
+        proc_macro: None,
+        proc_macro_key: None,
+        shared: false,
+        test: false,
+    });
+    let name = spec.name.clone();
+    spec.display = root.display().to_string();
+    spec.root = root;
+    spec.lib = false;
+    spec.exe = Some("worker".into());
+    spec.deps.push("proc_macro".into());
+    crates.push(spec);
+    let started = std::time::Instant::now();
+    let report = Session::new(opts).build_workspace(&crates, &dir)?;
+    if o.time {
+        let action = if report.linked != 0 { "built by zustc" } else { "reused" };
+        eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(Artifact::Worker { path: dir.join("worker"), derives: entries.into_iter().map(|entry| entry.name).collect() })
 }
 
 fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
@@ -241,6 +314,17 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             lib_names.insert(package, name);
         }
     }
+    let native_pm = if let Some(name) = &o.experimental_proc_macro {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("the experimental proc-macro worker requires a Linux x86-64 host".into());
+        }
+        let Some(&node) = pms.iter().find(|n| g.pkgs[n.0].m.name == *name) else {
+            return Err(format!("`{name}` is not an active proc-macro dependency"));
+        };
+        Some(node)
+    } else {
+        None
+    };
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
     bs.time = o.time;
@@ -302,13 +386,14 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         });
     }
     if !pms.is_empty() {
-        let run_pm = zust_core::pm::server_path().is_some();
+        let dylibs: Vec<_> = pms.iter().copied().filter(|n| Some(*n) != native_pm).collect();
+        let run_pm = !dylibs.is_empty() && zust_core::pm::server_path().is_some();
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
         // (all their host libraries first, as one graph, so that rustc builds those of different proc macros side by
         //  side. A failure is left for each proc macro's own build below to report)
-        if run_pm && pms.len() > 1 {
-            let _ = bs.prebuild_proc_macros(&pms);
+        if run_pm && dylibs.len() > 1 {
+            let _ = bs.prebuild_proc_macros(&dylibs);
         }
         for &pn in &pms {
             let p = pn.0;
@@ -333,11 +418,16 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             };
             // (its root with its features: `#[cfg_attr(feature = "x", proc_macro_attribute)]`)
             let cfg = zust_core::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
-            let m = proc_macro_stub::macros_of(&zust_core::cfg::strip(&src, &cfg).unwrap_or(src));
+            let src = zust_core::cfg::strip(&src, &cfg).unwrap_or(src);
+            let m = proc_macro_stub::macros_of(&src);
             let stub = stub_dir.join(format!("{}.rs", lib.name));
-            // (its macros run when rustc builds it and the toolchain's proc-macro server is there: zustc asks the
-            //  server. Otherwise its uses are errors, below)
-            let dylib = match (run_pm && !failed).then(|| bs.proc_macro_dylib(pn)) {
+            let built = if Some(pn) == native_pm && !failed {
+                Some(build_proc_macro_worker(&mut bs, o, pn)
+                    .map_err(|e| format!("experimental proc macro `{}`: {e}", pk.name)))
+            } else {
+                (run_pm && !failed).then(|| bs.proc_macro_dylib(pn).map(Artifact::Dylib))
+            };
+            let artifact = match built {
                 Some(Ok(d)) => Some(d),
                 Some(Err(e)) => match errs.as_mut() {
                     Some(v) => {
@@ -349,18 +439,26 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 },
                 None => None,
             };
-            let text = match &dylib {
-                Some(_) => format!("// (zago: `{}` is a proc-macro crate: rustc builds it, the toolchain's proc-macro server runs its macros)\n", pk.name),
+            let text = match &artifact {
+                Some(Artifact::Dylib(_)) => format!("// (zago: `{}` is a proc-macro crate: rustc builds it, the toolchain's proc-macro server runs its macros)\n", pk.name),
+                Some(Artifact::Worker { .. }) => format!("// (zago: `{}` is a proc-macro crate run by a zustc-built worker)\n", pk.name),
                 None => proc_macro_stub::stub_text(&pk.name, &m),
             };
             if std::fs::read_to_string(&stub).ok().as_deref() != Some(text.as_str()) {
                 std::fs::write(&stub, &text).map_err(|e| format!("{}: {e}", stub.display()))?;
             }
             if o.verbose {
-                match &dylib {
-                    Some(d) => eprintln!("note: `{} v{}` is a proc-macro crate: {}", pk.name, pk.version, d.display()),
+                match &artifact {
+                    Some(d) => eprintln!("note: `{} v{}` is a proc-macro crate: {}", pk.name, pk.version, d.path().display()),
                     None => eprintln!("note: `{} v{}` is a proc-macro crate: built as a stub, as the toolchain has no proc-macro server (mizchi/zust#29)", pk.name, pk.version),
                 }
+            }
+            let proc_macro_key = match &artifact {
+                Some(Artifact::Dylib(path)) => Some(bs.artifact_id(path)),
+                _ => None,
+            };
+            if artifact.is_none() && !failed {
+                pm_macros.push((p, m));
             }
             crates.push(CrateSpec {
                 name: lib.name.clone(),
@@ -374,14 +472,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 exe: None,
                 cfgs: vec![],
                 env: vec![],
-                proc_macro: dylib.clone(),
-                proc_macro_key: dylib.as_ref().map(|d| bs.artifact_id(d)),
+                proc_macro: artifact,
+                proc_macro_key,
                 shared: false,
                 test: false,
             });
-            if dylib.is_none() && !failed {
-                pm_macros.push((p, m));
-            }
         }
     }
     let n_stubs = crates.len();
@@ -741,8 +836,10 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
         for (k, v) in &c.env {
             e.push_str(&format!(" env={}={}", esc(k), if redact { "…".to_string() } else { esc(v) }));
         }
-        if let Some(p) = &c.proc_macro {
-            e.push_str(&format!(" pm={}", esc(&p.display().to_string())));
+        match &c.proc_macro {
+            Some(Artifact::Dylib(p)) => e.push_str(&format!(" pm={}", esc(&p.display().to_string()))),
+            Some(Artifact::Worker { path, derives }) => e.push_str(&format!(" pm-worker={}={}", esc(&derives.join(",")), esc(&path.display().to_string()))),
+            None => {}
         }
         if c.test {
             e.push_str(" test=true");

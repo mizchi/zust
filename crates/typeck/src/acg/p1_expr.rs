@@ -43,6 +43,7 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
             quals: vec![],
         },
         block: Block { stmts, spos: Default::default() },
+        declaration: SP,
     }
 }
 
@@ -1791,15 +1792,7 @@ impl Cx<'_> {
                     None => self.block(b, expected),
                 };
                 self.unsafe_ok -= *uns as u32;
-                // (a value that holds what the block's locals hold (bk_block_value), used here, after them: a match's
-                // scrutinee, a receiver, an argument. Not one a statement discards)
-                let key = b as *const crate::parse::Block as usize;
-                if self.bk_on() && self.bk.stmt_block != key {
-                    if let Some(&t) = self.bk.block_val.get(&key) {
-                        self.bk_ev(borrowck::Ev::Acc(borrowck::BPlace { local: t, proj: vec![] }, borrowck::Acc::Read, borrowck::pos(e)));
-                        self.bk.src(borrowck::Src::Local(t));
-                    }
-                }
+                self.bk_use_block_value(b, e);
                 r
             }
             // (`[a, a]` after `let a = foo;` (foo generic): the fn foo)
@@ -3149,6 +3142,10 @@ impl Cx<'_> {
                         _ => true,
                     }
             }
+            // (a generic constant whose value in this instance is known (promoted_const_values): an integer of its type)
+            (Expr::Path(..), t) if self.promote_consts.iter().any(|c| c.0 == e as *const Expr as usize) => {
+                self.const_of(e).is_none_or(|ci| self.prog.consts[ci as usize].ty != t)
+            }
             (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
                 // (a named constant: of the type expected (its declared one), and what its value builds)
                 Some(c) if c.stat.is_none() => {
@@ -3379,6 +3376,40 @@ impl Cx<'_> {
         out
     }
 
+    /// The integer constants generic over an impl's parameters that a constant value names (in a field of a struct
+    /// literal, an element of a tuple or an array, an operand): their values in this instance, evaluated with the
+    /// parameters bound as the path binds them, by the path expression's address (promote_val)
+    fn promoted_const_values(&self, e: &Expr) -> Vec<(usize, i128)> {
+        let mut out = vec![];
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(x) = stack.pop() {
+            match strip_paren(x) {
+                Expr::Struct(_, fs, None) => stack.extend(fs.iter().map(|f| &f.1)),
+                Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter()),
+                Expr::Call(_, xs) => stack.extend(xs.iter()),
+                Expr::Ref(false, y) | Expr::Cast(y, _) | Expr::Unary(_, y, _) => stack.push(y),
+                Expr::Binary(_, a, b, _) => stack.extend([&**a, &**b]),
+                p @ Expr::Path(..) => {
+                    let Some(ci) = self.const_of(p) else { continue };
+                    let c = &self.prog.consts[ci as usize];
+                    if c.stat.is_some() || !c.ty.is_int() || !self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params) {
+                        continue;
+                    }
+                    let Some((_, _, bound)) = self.generic_const_inst(p, ci, None) else { continue };
+                    let n = self.prog.const_generics[&ci].params.len();
+                    if bound.len() != n || bound.iter().any(|b| self.prog.has_param(b.1)) {
+                        continue;
+                    }
+                    if let Ok(v) = self.prog.const_int_with_params(&c.name, bound) {
+                        out.push((p as *const Expr as usize, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -3398,10 +3429,10 @@ impl Cx<'_> {
             _ => None,
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
-        let dv = if self.promote_fns.is_empty() {
+        let dv = if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
             crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
         } else {
-            crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone()).ok()?
+            crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
         };
         // (what it points to is static data too: a string's bytes, the elements of a `&[..]` in it, the fns, statics
         // and vtables it names (Cx::data_addr_val))
@@ -3870,6 +3901,9 @@ impl Cx<'_> {
         // (the instances of the generic fns it names by a turbofish, for the promoted data: `&Vtable { drop:
         // object_drop::<E> }` in a generic fn, anyhow's ErrorVTable)
         let promote_fns = if mark.is_some() { self.promoted_fn_instances(rexpr) } else { vec![] };
+        // (and the values of the generic constants it names, as this instance binds their parameters: `&Vtable {
+        // trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`, tokio's task vtable)
+        let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
@@ -3880,8 +3914,10 @@ impl Cx<'_> {
         // type the lowering gave it. What was lowered is then forgotten (lower_rollback)
         if let Some(mark) = mark {
             self.promote_fns = promote_fns;
+            self.promote_consts = promote_consts;
             let promoted = self.promote_val(rexpr, Some(t));
             self.promote_fns.clear();
+            self.promote_consts.clear();
             if let Some((dv, pt)) = promoted {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
@@ -3910,6 +3946,19 @@ impl Cx<'_> {
             self.bk_temp_borrow(rexpr, m, t);
         }
         Ok((Some(a), Ty::Ref(m, intern(t))))
+    }
+
+    fn bk_use_block_value(&mut self, block: &crate::parse::Block, expr: &Expr) {
+        // A block value can carry borrows from its locals when it is used after they are dropped.
+        let key = block as *const crate::parse::Block as usize;
+        if self.bk_on() && self.bk.stmt_block != key
+            && let Some(&local) = self.bk.block_val.get(&key)
+        {
+            self.bk_ev(borrowck::Ev::Acc(
+                borrowck::BPlace { local, proj: vec![] }, borrowck::Acc::Read, borrowck::pos(expr),
+            ));
+            self.bk.src(borrowck::Src::Local(local));
+        }
     }
 
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
@@ -4056,11 +4105,22 @@ impl Cx<'_> {
         if let Some(base) = rest {
             let effects = |x: &Expr| !matches!(strip_paren(x), Expr::Lit(..) | Expr::Path(..) | Expr::Closure(..) | Expr::Ref(..) | Expr::Unary(..));
             if sfields.iter().any(|(_, x)| effects(x)) && !matches!(strip_paren(base), Expr::Path(..)) {
+                let instance = expected.into_iter().chain(self.peek(base)).find_map(|t| match t {
+                    Ty::Struct(s) if self.prog.base_of(s) == self.prog.base_of(sid) && !self.prog.has_param(t) => Some(s),
+                    _ => None,
+                }).unwrap_or(sid);
                 let mut stmts = vec![];
                 let mut nfields = vec![];
+                let mut hints = vec![];
                 for (i, (f, x)) in sfields.iter().enumerate() {
                     if effects(x) {
                         let n = format!("__exr_sf{i}");
+                        // Keep the field's expected type when the initializer moves to a synthetic let.
+                        if let Some((_, ty, _)) = self.prog.structs[instance as usize].fields.iter().find(|(name, ..)| name == f)
+                            && !self.prog.has_param(*ty)
+                        {
+                            hints.push((stmts.len(), *ty));
+                        }
                         stmts.push(crate::parse::Stmt::Let(Pat::Ident(false, false, n.clone(), None), None, Some(x.clone()), None, Default::default()));
                         nfields.push((f.clone(), path_expr(&n)));
                     } else {
@@ -4069,7 +4129,15 @@ impl Cx<'_> {
                 }
                 stmts.push(crate::parse::Stmt::Expr(Expr::Struct(path.clone(), nfields, Some(base.clone())), false));
                 let ne: &Expr = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
-                return self.expr(ne, expected);
+                let Expr::Block(_, _, block) = ne else { unreachable!() };
+                for (i, ty) in hints {
+                    self.lets.insert(crate::ast_infer::stmt_key(&block.stmts[i]), ty);
+                }
+                // An initializer that diverges makes the struct update diverge even
+                // though the synthetic tail still has to be type checked.
+                let result = self.lower_block(block, expected, true);
+                self.bk_use_block_value(block, ne);
+                return result;
             }
         }
         if let Some(base) = rest {
@@ -4333,9 +4401,7 @@ impl Cx<'_> {
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = cd.moved.get(i).copied().unwrap_or(false)
-                || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| !names.is_empty() && self.call_moves_capture(e, n))
-                || prog.moved_by_name(t) && crate::ast_closure::gives_away(c, n, &|m| prog.method_takes_self(t, m));
+            let by_move = cd.moved.get(i).copied().unwrap_or(false) || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
             let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
             sol[cd.n_parent + i] = Some(ct);
@@ -4639,7 +4705,9 @@ impl Cx<'_> {
                             })),
                             _ => false,
                         };
-                        if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
+                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, i| {
+                            self.bk_short_shared_arg(call, i)
+                        }) {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);
@@ -5018,7 +5086,7 @@ impl Cx<'_> {
         let supers = plain_vtable_supers(self.prog, g);
         let slot = supers.iter().position(|&name| name == w)?;
         let table = self.b.ins().load(PTR, mf(), fat, 8);
-        let offset_slot = self.prog.dyn_methods(g).len() + 3 + slot;
+        let offset_slot = self.prog.dyn_vtable_methods(g).count() + 3 + slot;
         let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
         let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
         let upcast = self.b.ins().iadd(table, offset);
@@ -5218,6 +5286,9 @@ impl Cx<'_> {
                 return err(span, m);
             }
             for &d in &decls {
+                if !self.prog.dyn_method_has_slot(d) {
+                    continue;
+                }
                 let ds = &self.prog.sigs[d as usize];
                 // (a method dyn cannot call (`self` by value, no `self`, `where Self: Sized`, generics of its own) has
                 // no entry: it is an error only where it is called through dyn. `self: Box<Self>` takes the box)
@@ -5317,9 +5388,9 @@ impl Cx<'_> {
         if supers.is_empty() {
             return Ok(original);
         }
-        let root_methods = self.prog.dyn_methods(root);
+        let root_methods: Vec<_> = self.prog.dyn_vtable_methods(root).collect();
         let layout: Vec<_> = std::iter::once((root, root_methods.clone(), supers.clone()))
-            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_methods(tr), plain_vtable_supers(self.prog, tr))))
+            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_vtable_methods(tr).collect(), plain_vtable_supers(self.prog, tr))))
             .collect();
         let mut slots = std::collections::BTreeMap::new();
         let mut total = 0;
@@ -5439,10 +5510,18 @@ impl Cx<'_> {
             }
         }
         let sr = self.b.import_signature(clif_sig(&sig));
-        if let Indirect::Vtable { caller: Some(pos), .. } = callee {
-            let (line, column) = self.loc(pos);
-            self.store_tc_caller(((line as i64) << 16) | column as i64);
-        }
+        let previous = if let Indirect::Vtable { caller: Some(pos), .. } = callee {
+            if self.custom_panic_caller_helper().is_some() {
+                let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+                self.swap_custom_panic_caller(location)
+            } else {
+                let (line, column) = self.loc(pos);
+                self.store_tc_caller(((line as i64) << 16) | column as i64);
+                None
+            }
+        } else {
+            None
+        };
         let call = if has_fat(&sig) {
             let args = self.abi_args(&sig, &cv);
             self.b.ins().call_indirect(sr, fp, &args)
@@ -5453,6 +5532,9 @@ impl Cx<'_> {
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), ret));
@@ -5681,9 +5763,25 @@ impl Cx<'_> {
             && named.as_deref().is_none_or(|trait_name| trait_name == "Iterator")
             && let Some(id) = self.prog.boxed_dyn_iterator_method(ty, name)
         {
-            let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             let args: Vec<&Expr> = margs.iter().collect();
             let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))) {
+                let receiver = Ty::Ref(true, intern(ty));
+                let first_temp = self.bk.call_temps.len();
+                if self.bk_on() {
+                    self.bk_mut_use(recv);
+                    let flows = self.bk_ret_from(id, 0);
+                    if let Some(borrow) = self.bk_recv_ev(recv, receiver, flows)
+                        && let Some(reservation) = self.reserve_method_receiver(&borrow)
+                    {
+                        self.bk.activate = Some((borrow, reservation));
+                    }
+                }
+                let result = self.call_fn(id, Some((fat, receiver)), &args, tf, expected, SP);
+                self.bk_call_temps_end(first_temp);
+                return result;
+            }
+            let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
         }
         let of_named = |d: u32| named.as_ref().is_none_or(|n| self.prog.names[d as usize].rsplit_once("::").is_some_and(|(t, _)| t == n));
@@ -5889,6 +5987,10 @@ impl Cx<'_> {
         }
         let args: Vec<&Expr> = margs.iter().collect();
         let decl = decls[idx];
+        if !self.prog.dyn_method_has_slot(decl) {
+            return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
+        }
+        let slot = decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count();
         // (the receiver is borrowed by `&self` / `&mut self`, and a result that borrows from self holds the loan:
         // `let y = x.f1(); x.f2(); y.use_ref();` with x a `&mut dyn Foo` is E0499)
         // (a `&mut self` receiver whose arguments name it (`x.set(x.get())`): two-phase, as a method of a struct's. A
@@ -5916,9 +6018,10 @@ impl Cx<'_> {
                 }
             }
         }
-        let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let caller = ((self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+            && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
         let r = self.indirect_call(
-            Indirect::Vtable { object: fat, index: idx, caller, pinned: pin.is_some() },
+            Indirect::Vtable { object: fat, index: slot, caller, pinned: pin.is_some() },
             &ps, ret, &args, SP,
         );
         if let Some((recv, flows, t0)) = two_phase {

@@ -191,6 +191,66 @@ proc macro を使うと、何もビルドする前にエラーになる:
     は、その feature が有効なら数える;
 - 関数のようなマクロ (`html!(..)`) は、#29 を示す `compile_error!` に展開する。
 
+### zustc でビルドする実験的な derive worker
+
+既定ではツールチェーンのサーバーを使う。Linux x86-64 ホストで
+`zago build --experimental-proc-macro <package> --time` を指定すると、一つの依存を
+[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは複数の derive を
+公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
+最初の展開時に worker を起動する。ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と
+同じリゾルバと実行処理で扱う。スクリプトをビルドするコンパイラは `--build-script-compiler` で選ぶ。
+ホスト用ライブラリ自体が proc-macro crate である場合は未対応。
+
+worker は呼び出し位置の span を持つトークン木を受け取り、空のストリームか、
+`TokenStream::from_str` で作った生成ソースを返す。worker のホスト依存では `proc-macro2` の
+フォールバックのパーサーとフォーマッターを使い、テキストで受け渡す。ほかの proc-macro パッケージは
+ツールチェーンのサーバーを使う。計測にはホスト側のビルド、worker の起動、転送、マクロの実行、
+出力の変換が含まれる。
+
+統合テストの derive は `proc-macro2` 1.0.107、`syn` 3.0.10、`quote` 1.0.47 を使う。
+`syn` が入力を読み、`quote!` で識別子を差し込んで worker から生成コードを返す。
+ツールチェーンのサーバーを無効にしても、アプリの出力は Cargo でビルドした場合と一致する。
+テストでは `--build-script-compiler zustc` を使う。`proc-macro2` のビルドスクリプトも zustc で
+ビルドするが、スクリプト自身の機能検出では rustc を呼び出す。 [worker のテスト](../../crates/zago/tests/zago.rs)
+
+`displaydoc` 0.2.7 は、ユニット構造体とフィールドをメッセージに差し込むタプル構造体で動く。
+各 derive は個別に実行し、実行ファイルの出力を Cargo と比較する。両方を同じモジュールに置くと、
+生成した補助トレイトのスコープを分けられず、zago のどちらの経路でも失敗する。
+
+`thiserror-impl` 2.0.21 の worker は、ユニット構造体、位置指定でフィールドをメッセージに差し込む
+enum、名前でフィールドを差し込む enum を展開できる。ツールチェーンのサーバーを無効にしても、
+ユニット構造体は `unavailable`、2 つの enum はどちらも `invalid value 42 / unavailable` を出力し、Cargo と一致する。
+`serde_derive` 1.0.229 は、借用した `BTreeSet<Name>` を走査する `for` ループを通過した。
+次はフィールドを変換するイテレータと借用した `TokenStream` を同じ `quote!` の反復に渡す箇所で止まる。
+`yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する `collect()` を通過した。
+調査対象の `icu_normalizer` 構成では、worker をビルドするときに `synstructure` 由来のコードで
+`syn::WherePredicate` と `&syn::WherePredicate` の型不一致が出る。
+
+2026-12-07 の最初の実験では、依存のない `Describe` のテストを Apple Silicon 上の Colima の
+Linux x86-64 コンテナ（Rosetta）で実行した。`zago build --offline --time -j 1` の実時間を、
+経路を交互に切り替えながら各 5 回測った中央値を示す。初回は毎回新しい target ディレクトリを使い、
+共有ストアを無効にした。
+
+| 条件 | ツールチェーンのサーバー | zustc の worker |
+| --- | ---: | ---: |
+| 空の target | 1,584 ms | 716 ms |
+| 変更なし | 218 ms | 35 ms |
+| derive の入力の外を編集 | 697 ms | 322 ms |
+| derive の入力を編集 | 653 ms | 333 ms |
+
+変更なしのビルドでは worker の実行ファイルを再利用し、展開は 0 回。展開キャッシュはクレート単位なので、
+どちらの編集でも二つの derive を再展開する。これらの実時間はツールの起動を含む。この環境で
+`rustc --print sysroot` 単体は 114 ms だった（5 回の中央値）。
+
+`syn` と `quote` を使う derive も同じ環境で測った。共有ストアを無効にし、初回は毎回新しい target
+ディレクトリを使って、経路を交互に各 3 回測った中央値を示す。編集では生成されたメソッドの呼び出し側だけを変更した。
+
+| 条件 | ツールチェーンのサーバー | zustc の worker |
+| --- | ---: | ---: |
+| 空の target | 8,796 ms | 5,839 ms |
+| 変更なし | 258 ms | 174 ms |
+| derive の入力の外を編集 | 697 ms | 446 ms |
+
 ## プロジェクトが共有するストア
 
 `ZUST_STORE=1` (か `ZUST_STORE=<ディレクトリ>`) にすると、registry のパッケージのクレートをプロジェクトと target

@@ -463,6 +463,7 @@ pub struct ItemFn {
     pub attrs: Vec<String>,
     pub sig: crate::parse::FnSig,
     pub block: crate::parse::Block,
+    pub declaration: Sp,
 }
 
 /// panic の trap の最初のコード (1〜4 はほかの trap)。関数ごとに 245 か所まで場所を覚える
@@ -614,6 +615,7 @@ impl<'p> Cx<'p> {
             caller_loc: false,
             caller_locs: vec![],
             caller_in: None,
+            custom_panic_caller: None,
             self_sid: None,
             sret: None,
             fresh: Default::default(),
@@ -701,6 +703,7 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             promote_fns: vec![],
+            promote_consts: vec![],
             try_into_hint: None,
             bound_call: 0,
             distinguish_bound_receivers: false,
@@ -1640,6 +1643,8 @@ pub struct Cx<'p> {
     /// called), stored back before
     /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
     pub caller_in: Option<(Value, Value)>,
+    /// The incoming panic location in a tracked function in a program with a custom panic handler.
+    custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
@@ -1816,6 +1821,8 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// The instances of the generic fns the value being promoted names (promoted_fn_instances)
     pub promote_fns: Vec<(usize, u32)>,
+    /// The values of the generic associated constants it names, in this instance (promoted_const_values)
+    pub promote_consts: Vec<(usize, i128)>,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
     /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
@@ -3599,6 +3606,9 @@ impl Cx<'_> {
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
                 self.caller_in = Some((v, t));
             }
+        } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {
+            let empty = self.b.ins().iconst(PTR, 0);
+            self.custom_panic_caller = self.swap_custom_panic_caller(empty).map(|location| (location, f.declaration));
         }
         if let Some(Stmt::Expr(e, false)) = f.block.stmts.last() {
             self.mark_ret_call(e);
@@ -3889,8 +3899,12 @@ impl Cx<'_> {
     }
 
     pub fn block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+        self.lower_block(blk, expected, false)
+    }
+
+    fn lower_block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         let saved = self.stmt_i;
-        let r = self.block_stmts(blk, expected);
+        let r = self.block_stmts(blk, expected, propagate_divergence);
         match r {
             // (back to the statement that holds the block)
             Ok(v) => {
@@ -3918,7 +3932,7 @@ impl Cx<'_> {
         }
     }
 
-    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         fn breaks_value(e: &Expr, depth: u32) -> bool {
             if depth > 64 || matches!(e, Expr::Closure(..)) {
                 return false;
@@ -3956,7 +3970,7 @@ impl Cx<'_> {
                 }
             }
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
-            return self.block_stmts(nb, expected);
+            return self.block_stmts(nb, expected, propagate_divergence);
         }
         self.scopes.push(vec![]);
         // (before edition 2024, the tail's temporaries outlive the block's locals: dropped after them, at the block's end.
@@ -4843,7 +4857,7 @@ impl Cx<'_> {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;
-        if diverged && result.1 == Ty::Unit {
+        if diverged && (propagate_divergence || result.1 == Ty::Unit) {
             result = (None, Ty::Never);
         }
         Ok(result)
@@ -5767,7 +5781,10 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     // (or a bound whose trait bounds an associated type, where a name several traits declare is called on a value of
     // it: `map.end()` of `S::SerializeMap` (assoc_bound_method_call))
     let assoc_receiver = || !prog.multi_trait_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.has_assoc_bounds(b.split('<').next().unwrap_or(b).trim())));
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() {
+    let user_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
+        prog.user_traits.contains(bound.split('<').next().unwrap_or(bound).trim())
+    }));
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() {
         return vec![];
     }
     let mut out = vec![];

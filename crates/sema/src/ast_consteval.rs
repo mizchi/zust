@@ -32,13 +32,19 @@ thread_local! {
     /// The instances of generic fns the paths of a promoted value name (by the path expression's address): set by
     /// the lowering of a generic fn's body, which knows the type arguments (`&Vtable { drop: object_drop::<E> }`)
     static FN_INSTANCES: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The values of the generic associated constants the paths of a promoted value name, in the instance being
+    /// lowered (by the path expression's address): `&Vtable { trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`
+    static CONST_INSTANCES: std::cell::RefCell<Vec<(usize, i128)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Evaluates e (eval) with the instances of the generic fns its paths name (FN_INSTANCES)
-pub fn eval_with_instances(prog: &Program, e: &Expr, ty: Ty, instances: Vec<(usize, u32)>) -> R<DataVal> {
+/// Evaluates e (eval) with the instances of the generic fns its paths name (FN_INSTANCES) and the values of the
+/// generic constants they name (CONST_INSTANCES)
+pub fn eval_with_instances(prog: &Program, e: &Expr, ty: Ty, instances: Vec<(usize, u32)>, consts: Vec<(usize, i128)>) -> R<DataVal> {
     FN_INSTANCES.with(|f| *f.borrow_mut() = instances);
+    CONST_INSTANCES.with(|f| *f.borrow_mut() = consts);
     let r = eval(prog, e, ty);
     FN_INSTANCES.with(|f| f.borrow_mut().clear());
+    CONST_INSTANCES.with(|f| f.borrow_mut().clear());
     r
 }
 
@@ -221,6 +227,24 @@ pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a s
     // that must be independent of the impl's type parameters.
     let init_uses_params = prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params);
     (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !init_uses_params).then_some((ci, key.as_str()))
+}
+
+/// `<Type as Trait>::NAME` of a named type (`<RawMutex as lock_api::RawMutex>::INIT`): the trait impl's const, under
+/// its qualified name where an inherent const took the plain one, else under `Type::NAME`, as eval_const_int reads it.
+/// Its index and name
+pub(crate) fn qualified_assoc_const<'a>(prog: &'a Program, q: &crate::parse::Ty, p: &Path) -> Option<(u32, &'a str)> {
+    let crate::parse::Ty::Path(None, tp) = q else { return None };
+    let [ty] = &tp.segs[..] else { return None };
+    let [.., tr, name] = &p.segs[..] else { return None };
+    if tp.global || ty.name == "Self" || !ty.args.is_empty() || ty.fn_args.is_some() || !name.args.is_empty() || name.fn_args.is_some() {
+        return None;
+    }
+    let qualified = format!("{} as {}::{}", ty.name, tr.name, name.name);
+    let plain = format!("{}::{}", ty.name, name.name);
+    let (key, &ci) = prog.const_index.get_key_value(qualified.as_str())
+        .or_else(|| prog.const_index.get_key_value(plain.as_str()).filter(|(_, ci)| !prog.const_group.contains_key(ci)))?;
+    let init_uses_params = prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params);
+    (prog.consts[ci as usize].stat.is_none() && !init_uses_params).then_some((ci, key.as_str()))
 }
 
 /// A literal's text as bytes, each CR LF a LF: rustc reads a source file with its line ends normalized, so a string that
@@ -709,10 +733,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         }
     }
     // Other consts / statics are followed by name (an associated const of a named type too, hashbrown's `Tag::EMPTY`)
-    if let Expr::Path(None, p) = e {
-        let declared = ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
-            .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
-            .or_else(|| assoc_const(prog, p));
+    // (and `<Type as Trait>::NAME`: parking_lot's `const_mutex`, `Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT,
+    // val)`, of tokio's `static ORPHAN_QUEUE`, #743)
+    if let Expr::Path(q, p) = e {
+        if ty.is_int()
+            && let Some(x) = CONST_INSTANCES.with(|c| c.borrow().iter().find(|c| c.0 == e as *const Expr as usize).map(|c| c.1))
+        {
+            put_int(v, off, ty.bits() / 8, x);
+            return Ok(());
+        }
+        let declared = match q {
+            Some(q) => qualified_assoc_const(prog, q, p),
+            None => ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
+                .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
+                .or_else(|| assoc_const(prog, p)),
+        };
         if let Some((ci, id)) = declared {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {

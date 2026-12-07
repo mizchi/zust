@@ -3040,6 +3040,18 @@ impl Inf<'_> {
             [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
             _ => "",
         };
+        // These macros have the same inference as a raw borrow of the place.
+        let pointer_macro = match p.segs.as_slice() {
+            [name] => name.name.as_str(),
+            [ptr, name] if ptr.name == "ptr" => name.name.as_str(),
+            [root, ptr, name] if matches!(root.name.as_str(), "core" | "std") && ptr.name == "ptr" => name.name.as_str(),
+            _ => "",
+        };
+        if matches!(pointer_macro, "addr_of" | "addr_of_mut") {
+            let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
+            let [place] = arguments.as_slice() else { return self.var() };
+            return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+        }
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
@@ -3107,19 +3119,26 @@ impl Inf<'_> {
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
-            if !self.margs.contains_key(&k) {
-                if let Some((x, _, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+            if let Some((x, pat, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+                let ki = *self.margs.entry(k).or_insert_with(|| {
                     let ki = self.keep.len();
                     self.keep.push(vec![x]);
-                    self.margs.insert(k, ki);
-                }
-            }
-            if let Some(&ki) = self.margs.get(&k) {
+                    ki
+                });
                 let x: *const Expr = &self.keep[ki][0];
                 self.pos_record += 1;
                 // SAFETY: keep の要素は推論の終わりまで動かさない
-                self.expr(unsafe { &*x });
+                let value = self.expr(unsafe { &*x });
                 self.pos_record -= 1;
+                // The pattern can constrain the scrutinee, for example
+                // `Some([a, b])` sets the const length of `slice.last_chunk()`.
+                self.scopes.push(vec![]);
+                self.no_record += 1;
+                let position_records = std::mem::take(&mut self.pos_record);
+                self.pat(&pat, value, None);
+                self.pos_record = position_records;
+                self.no_record -= 1;
+                self.scopes.pop();
             }
             return self.known(Ty::Bool);
         }
@@ -4983,18 +5002,20 @@ impl Inf<'_> {
         }
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
-        let recv_root = self.find(r);
-        if matches!(self.shape[recv_root as usize], Some(Shape::Bx(_) | Shape::Known(Ty::Box(_))))
-            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(r)
+        let mut root = self.find(rv);
+        let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
+            .then(|| self.auto_deref(r, None).0);
+        if let Some(boxed) = boxed
+            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
+            && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
         {
-            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            let avs = self.argument_vars(args, Some(id), Some(boxed), tf, None, expected);
             self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
-            let result = self.apply_recv(Some(id), avs, r);
+            let result = self.apply_recv(Some(id), avs, boxed);
             self.turbofish = None;
             return result;
         }
-        let mut root = self.find(rv);
         if n == "replace" && let [value] = args
             && let Some(Shape::Ptr(true, elem)) = self.shape[root as usize]
         {
@@ -5131,6 +5152,12 @@ impl Inf<'_> {
             }
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
+        if callee.is_none() && n == "last_chunk" && args.is_empty()
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            return self.seq_method(rv, elem, n, tf, args);
+        }
         // (a method of an impl for a reference to the struct, `impl Deserializer for &mut De`'s `d.m()`: Self is the
         // reference the receiver is, or the one the call takes of it (`De::__ref_m`, as the lowering calls it))
         if callee.is_none() && !(self.prog.ref_impls.is_empty() && self.prog.ref_impl_pats.is_empty()) {
@@ -5751,27 +5778,31 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &[GArg], args: &[Expr]) -> u32 {
+    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
         }
+        let written_chunk_length = || match tf.as_slice() {
+            [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
+            [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
+            _ => None,
+        }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
+            "last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let array = if tf.is_empty() {
                     let length = self.var();
                     self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
                 } else {
-                    let length = match tf {
-                        [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
-                        [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
-                        _ => None,
-                    }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
-                    let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                    let Some(Ty::Array(Ty::Unit, length)) = written_chunk_length() else { return self.var() };
                     self.with(Shape::Arr(el, length))
                 };
+                if n == "last_chunk" {
+                    let chunk = self.with(Shape::Ref(false, array));
+                    return self.option_of(chunk);
+                }
                 let mutable = n.ends_with("_mut");
                 let chunks = self.with(Shape::Slc(array));
                 let remainder = self.with(Shape::Slc(el));
@@ -5802,7 +5833,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -5918,10 +5949,22 @@ impl Inf<'_> {
             // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
             _ => {
                 let d = self.deref_expr(r);
-                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
-                    Some(id) => self.apply_recv(Some(id), avs, d),
-                    None => self.var(),
-                }
+                let Some(ty) = self.resolve(d) else { return self.var() };
+                let (id, receiver) = if let Some(id) = self.prog.prim_self_method(ty, n) {
+                    (id, d)
+                } else if let Ty::Array(element, _) = ty {
+                    // The method lookup can unsize an array to the slice that implements the trait.
+                    let slice = Ty::Slice(element);
+                    if Program::std_inherent(slice, n) {
+                        return self.var();
+                    }
+                    let Some(id) = self.prog.prim_self_method(slice, n) else { return self.var() };
+                    (id, self.with(Shape::Slc(el)))
+                } else {
+                    return self.var();
+                };
+                self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+                self.apply_recv(Some(id), avs, receiver)
             }
         }
     }

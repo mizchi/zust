@@ -1400,9 +1400,8 @@ pub struct CrateSpec {
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
-    /// (a proc-macro crate, which zago builds as a stub library of its name: the dylib rustc built from it. The
-    /// crates that reach it use its macros (crate::pm, the toolchain's proc-macro server runs them). `pm=PATH`)
-    pub proc_macro: Option<std::path::PathBuf>,
+    /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=DERIVES=PATH`).
+    pub proc_macro: Option<crate::pm::Artifact>,
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
     /// of the dylib's path and time, which name the project
     pub proc_macro_key: Option<String>,
@@ -1486,6 +1485,14 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
         }
         let edition = w[3..].iter().find_map(|s| s.strip_prefix("edition=")).map(parse_edition)
             .transpose().map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
+        let proc_macro = if let Some(value) = w[3..].iter().find_map(|s| s.strip_prefix("pm-worker=")) {
+            let (derives, p) = value.split_once('=').filter(|(derives, p)| !derives.is_empty() && !p.is_empty())
+                .ok_or_else(|| format!("{}:{}: expected `pm-worker=DERIVE[,DERIVE...]=PATH`", path.display(), i + 1))?;
+            let derives = ws_unescape(derives).split(',').map(str::to_string).collect();
+            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), derives })
+        } else {
+            w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| crate::pm::Artifact::Dylib(dir.join(ws_unescape(p))))
+        };
         out.push(CrateSpec {
             name: w[1].to_string(),
             root: dir.join(w[2]),
@@ -1511,7 +1518,7 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 })
                 .collect(),
             env: w[3..].iter().filter_map(|s| s.strip_prefix("env=")).filter_map(|s| s.split_once('=')).map(|(k, v)| (ws_unescape(k), ws_unescape(v))).collect(),
-            proc_macro: w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| dir.join(ws_unescape(p))),
+            proc_macro,
             proc_macro_key: None,
             shared: false,
             test: w[3..].contains(&"test=true"),
@@ -1716,7 +1723,12 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
-    } else if let Some(p) = &c.proc_macro {
+    } else if let Some(artifact) = &c.proc_macro {
+        if let crate::pm::Artifact::Worker { derives, .. } = artifact {
+            h.add("proc-macro worker");
+            h.add(derives);
+        }
+        let p = artifact.path();
         h.add(p.as_os_str());
         if let Ok(m) = std::fs::metadata(p) {
             h.add(&m.len());
@@ -2485,6 +2497,7 @@ impl Session {
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
         if reuse && !stale.is_empty() {
             let t2 = now_ns();
+            let mut pm_workers = crate::pm::Workers::default();
             let mut need = vec![false; crates.len()];
             let mut need_dep = vec![false; crates.len()];
             for &(i, _) in &stale {
@@ -2545,7 +2558,7 @@ impl Session {
                         }
                     }
                     if let Some(p) = &crates[j].proc_macro {
-                        match crate::pm::load(&crates[j].name, p) {
+                        match pm_workers.load(&crates[j].name, p, self.opts.time) {
                             Ok(l) => pms.push(l),
                             Err(e) => {
                                 pm_err = Some(format!("the proc-macro crate `{}`: {e}", crates[j].name));
