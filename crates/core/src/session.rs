@@ -1123,6 +1123,9 @@ pub struct Session {
     /// file's)
     #[cfg(feature = "build")]
     ws_table: Vec<(String, Vec<(String, Vec<TypeSeg>)>)>,
+    /// The workspace's dependency crates' prepared interfaces, by crate (ZUSTC_RMETA: prep::rmeta)
+    #[cfg(feature = "build")]
+    ws_rmeta: Vec<Option<std::sync::Arc<crate::prep::Rmeta>>>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -1151,7 +1154,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, checking: false, const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first

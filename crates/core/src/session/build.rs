@@ -1759,6 +1759,37 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
     src
 }
 
+/// The extern prelude's names of crate i's source (ws_source): `owner:alias=crate` for i and each of its dependency
+/// crates, scoped to the crate that declares the dependency
+fn externs_of(
+    crates: &[CrateSpec], loaded: &[Option<(String, crate::srcmap::SrcMap)>], dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
+    i: usize, deps: &[usize], default_edition: u16,
+) -> Vec<String> {
+    let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(default_edition);
+    // Names in the extern prelude are scoped to the crate that declares
+    // the dependency, including dependencies that keep their own name.
+    let mut externs: Vec<String> = vec![];
+    for &k in deps.iter().chain(std::iter::once(&i)) {
+        let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
+        externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
+        if effective_edition(&crates[k]) >= 2018 {
+            externs.extend(crates[k].deps.iter().filter(|dep| !crates[k].aliases.iter().any(|(_, target)| target == *dep))
+                .map(|name| format!("{owner}:{name}={name}")));
+        }
+        // (and the names its root gives them: `extern crate serde_core as serde;`. The item names the dependency
+        // as the crate does, so by its own alias for one too)
+        let its = if k == i { loaded[k].as_ref() } else { dep_loaded[k].as_ref().or(loaded[k].as_ref()) };
+        for (a, n) in its.iter().flat_map(|x| x.1.crate_aliases.iter()) {
+            let n = crates[k].aliases.iter().find(|x| x.0 == *n).map_or(n, |x| &x.1);
+            let entry = format!("{owner}:{a}={n}");
+            if !externs.contains(&entry) {
+                externs.push(entry);
+            }
+        }
+    }
+    externs
+}
+
 fn n_lines(s: &str) -> u32 {
     s.as_bytes().iter().filter(|&&c| c == b'\n').count() as u32
 }
@@ -1808,7 +1839,9 @@ impl Session {
             let pruned;
             let mut spans = m.macro_spans.clone();
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
-                (Some(reach), Some(its)) if !no_prune => {
+                // (not a dependency with a prepared interface (ZUSTC_RMETA): its chunks' results are those of its whole
+                // interface, which pruning changes (qualify_glob_variants: an enum it blanks shares no variant))
+                (Some(reach), Some(its)) if !no_prune && self.ws_rmeta.get(j).is_none_or(Option::is_none) => {
                     let mut keep = vec![false; its.len()];
                     for &(jj, k) in reach {
                         if jj == j {
@@ -1857,27 +1890,7 @@ impl Session {
             }
             ranges[k].2 = vis;
         }
-        // Names in the extern prelude are scoped to the crate that declares
-        // the dependency, including dependencies that keep their own name.
-        let mut externs: Vec<String> = vec![];
-        for &k in deps.iter().chain(std::iter::once(&i)) {
-            let owner = if crates[k].lib { crates[k].name.as_str() } else { "" };
-            externs.extend(crates[k].aliases.iter().map(|(a, n)| format!("{owner}:{a}={n}")));
-            if effective_edition(&crates[k]) >= 2018 {
-                externs.extend(crates[k].deps.iter().filter(|dep| !crates[k].aliases.iter().any(|(_, target)| target == *dep))
-                    .map(|name| format!("{owner}:{name}={name}")));
-            }
-            // (and the names its root gives them: `extern crate serde_core as serde;`. The item names the dependency
-            // as the crate does, so by its own alias for one too)
-            let its = if k == i { loaded[k].as_ref() } else { dep_loaded[k].as_ref().or(loaded[k].as_ref()) };
-            for (a, n) in its.iter().flat_map(|x| x.1.crate_aliases.iter()) {
-                let n = crates[k].aliases.iter().find(|x| x.0 == *n).map_or(n, |x| &x.1);
-                let entry = format!("{owner}:{a}={n}");
-                if !externs.contains(&entry) {
-                    externs.push(entry);
-                }
-            }
-        }
+        let externs = externs_of(crates, loaded, dep_loaded, i, deps, self.opts.edition);
         let dep_editions = if deps.iter().any(|&j| effective_edition(&crates[j]) != edition) {
             deps.iter().map(|&j| effective_edition(&crates[j])).collect()
         } else {
@@ -1898,7 +1911,67 @@ impl Session {
             dep_editions,
             standalone_path: false,
         };
+        self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
+        self.sel.prep.rmeta_from = own_lines as usize;
         src
+    }
+
+    /// The prepared interfaces (prep::rmeta) of the crates `need` marks, in dependency order: each one's interface
+    /// preprocessed after its dependencies' (as a dependent's source has them, unpruned), their chunks taken from
+    /// theirs. None for a crate whose text or a dependency's carries macro spans (prep_with_spans prepares those whole)
+    fn ws_rmetas(
+        &self, crates: &[CrateSpec], loaded: &[Option<(String, crate::srcmap::SrcMap)>], dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
+        order: &[usize], all_deps: &dyn Fn(usize) -> Vec<usize>, need: &[bool], out_dir: &std::path::Path,
+    ) -> R<Vec<Option<std::sync::Arc<crate::prep::Rmeta>>>> {
+        let mut out: Vec<Option<std::sync::Arc<crate::prep::Rmeta>>> = vec![None; crates.len()];
+        for &j in order {
+            if !need[j] {
+                continue;
+            }
+            let deps = all_deps(j);
+            let text_of = |k: usize| dep_loaded[k].as_ref().or(loaded[k].as_ref());
+            if deps.iter().chain(std::iter::once(&j)).any(|&k| text_of(k).is_none_or(|t| t.1.macro_spans.is_some())) {
+                continue;
+            }
+            // (as ws_source joins them, each interface and a newline. Without its own text and the newline after it: a
+            // chunk starts at a line's first token after another token only, and the first one's would take that line)
+            let mut src = String::new();
+            for &k in &deps {
+                src.push_str(&text_of(k).unwrap().0);
+                src.push('\n');
+            }
+            let from = n_lines(&src) as usize;
+            src.push_str(&text_of(j).unwrap().0);
+            src.push('\n');
+            let mut names: Vec<String> = deps.iter().chain(std::iter::once(&j)).map(|&k| crates[k].name.clone()).collect();
+            names.extend(externs_of(crates, loaded, dep_loaded, j, &deps, self.opts.edition));
+            let c = &crates[j];
+            let mut cfg = self.opts.cfg_of(&c.features, &c.cfgs, &c.env);
+            cfg.edition = c.edition.unwrap_or(self.opts.edition);
+            // (kept in out_dir/<name>.rmeta: the key of what it was made from, then it (prep::Rmeta::to_bytes))
+            let mut h = KeyHasher::new();
+            h.add(&self.cid);
+            h.add(&src);
+            h.add(&names);
+            h.add(&format!("{cfg:?}"));
+            h.add(&deps.iter().map(|&k| out[k].is_some()).collect::<Vec<bool>>());
+            let key = h.finish().to_le_bytes();
+            let path = out_dir.join(format!("{}.rmeta", c.name).as_str());
+            if !self.opts.no_cache {
+                if let Some(r) = std::fs::read(path.as_path()).ok().filter(|b| b.starts_with(&key)).and_then(|b| crate::prep::Rmeta::from_bytes(&b[key.len()..])) {
+                    out[j] = Some(std::sync::Arc::new(r));
+                    continue;
+                }
+            }
+            let dep_rmeta: Vec<_> = deps.iter().filter_map(|&k| out[k].clone()).collect();
+            out[j] = crate::prep::rmeta(&src, &names, Some(&cfg), &dep_rmeta, from)?.map(std::sync::Arc::new);
+            if let (false, Some(r)) = (self.opts.no_cache, &out[j]) {
+                let mut b = key.to_vec();
+                b.extend_from_slice(&r.to_bytes());
+                let _ = std::fs::write(path.as_path(), b);
+            }
+        }
+        Ok(out)
     }
 
     /// check_workspace's crate: its errors, as `file:line:col: message` (relocated as build_one's error is: one in a
@@ -2744,6 +2817,22 @@ impl Session {
             dep_items_all = dep_items;
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms", "(fp2)", (now_ns() - t3) as f64 / 1e6);
+            }
+        }
+        // (ZUSTC_RMETA: the stale crates' dependencies' interfaces prepared once, here, for every dependent and fork;
+        // none from an earlier build of this session)
+        self.ws_rmeta = vec![];
+        if std::env::var_os("ZUSTC_RMETA").is_some() {
+            let t = now_ns();
+            let mut need = vec![false; crates.len()];
+            for &(i, _) in &stale {
+                for j in all_deps(i) {
+                    need[j] = true;
+                }
+            }
+            self.ws_rmeta = self.ws_rmetas(crates, &own_v, &dep_v, &order, &all_deps, &need, out_dir)?;
+            if self.opts.time {
+                eprintln!("  {:<12} {:>8.2} ms", "(rmeta)", (now_ns() - t) as f64 / 1e6);
             }
         }
         // (crates use only each other's sources (not the .o), so the stale ones are forked and compiled concurrently)

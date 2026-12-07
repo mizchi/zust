@@ -372,6 +372,8 @@ Markdown を変えたコミットでは、フックが `scripts/docs_check.sh --
 | `ZUSTC_IR_VERIFY=1` | 組み立て直した命令の値の型が、型検査の記録と同じかを確かめる |
 | `ZUSTC_CLIF_VERIFY=1` / `ZUSTC_CLIF_DUMP=1` | Cranelift の IR を検証する / 出す |
 | `ZUSTC_PREP_VERIFY=1` | 前処理の差分の結果を、全部やり直した結果と比べる |
+| `ZUSTC_RMETA=1` | workspace のビルドで、依存クレートのインターフェースを一度だけ前処理し (出力先の `<クレート>.rmeta`)、その chunk を依存するクレートの前処理で使い回す |
+| `ZUSTC_RMETA_VERIFY=1` | `ZUSTC_RMETA=1` のとき、その前処理を全部やり直した結果と比べる |
 | `ZUSTC_CHECK_FORK_MIN=N` | `check` が関数の wave を子プロセスに分けるのは、子 1 つあたり N 個以上あるときだけ (既定 32)。`1` にするとほぼすべての wave で fork し、診断が `-j 1` と同じかを試せる |
 | `ZUSTC_BUILD_PAR_MIN=N` | ビルドが wave の関数を fork した子でコンパイルするのは、子 1 つあたり N 個以上あるときだけ (既定 16)。`1` にするとほぼすべての wave を分け、.o が `-j 1` と同じかを試せる |
 | `ZUSTC_NO_POLONIUS=1` | Polonius Alpha と違うところで borrow check を NLL の規則にする (#1): 返される reborrow は関数の終わりまで生き、ローカルの一部への代入は借用を kill しない |
