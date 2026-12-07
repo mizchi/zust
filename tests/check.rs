@@ -6651,6 +6651,32 @@ fn an_explicit_crate_forbid_applies_to_active_item_lint_levels() {
     }
 }
 
+#[test]
+fn explicit_reference_outlives_bounds_apply_to_impl_members() {
+    let source = r#"
+use std::io::Write;
+use std::sync::Arc;
+
+trait MakeWriter<'a> {
+    type Writer: Write;
+    fn make(&'a self) -> Self::Writer;
+}
+
+impl<'a, W> MakeWriter<'a> for Arc<W> where &'a W: Write + 'a {
+    type Writer = &'a W;
+    fn make(&'a self) -> Self::Writer { self }
+}
+
+fn main() {}
+"#;
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let missing = source.replace("Write + 'a", "Write");
+    let diagnostics = check(&missing);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0309")), "{diagnostics:?}");
+}
+
 /// A method of an impl for a reference (`impl<T: Buf> Buf for &mut T`): its `&'b self` is `&'b &'_ mut T`, so `T: 'b`
 /// holds in the body (bytes' forwarding `chunks_vectored`), and a real region error there is still reported
 #[test]

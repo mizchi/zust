@@ -4482,6 +4482,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             // the owner's own)
             let mut k = crate::wf::Known::default();
             k.tparams = g.params.iter().filter_map(|p| if let GParam::Ty(n, _, _) = p { Some(n.clone()) } else { None }).collect();
+            k.add_reference_outlives(g);
             k.implied(self_ty, 0);
             if let Some((_, tp)) = tr {
                 for s in &tp.segs {

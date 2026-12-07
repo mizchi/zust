@@ -116,6 +116,20 @@ impl Known {
                 _ => {}
             }
         }
+        self.add_reference_outlives(g);
+    }
+
+    /// An explicit `&'a T: 'b` bound also constrains the reference's contents.
+    pub(crate) fn add_reference_outlives(&mut self, g: &Generics) {
+        for (ty, bounds) in &g.preds {
+            if matches!(ty, PTy::Ref(..)) {
+                for bound in bounds {
+                    if let Bound::Lifetime(region) = bound {
+                        self.imply_outlives(ty, region);
+                    }
+                }
+            }
+        }
     }
 
     fn bounds(&mut self, n: &str, bs: &[Bound]) {
