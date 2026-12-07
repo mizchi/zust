@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796657201354,
+  "lastUpdate": 1796657777203,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -147710,6 +147710,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.57,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "32f97bd8289f20827a51ebfed27b60780c898c2b",
+          "message": "Real-world benchmark apps: derive, errors, async, service (#1355)\n\n* Real-world benchmark apps (serde, thiserror/anyhow, tokio/futures, a service) and bench/realworld.py\n\nFour application-shaped programs over popular crates in cratebench/realworld/apps/ (derive, errors, async,\nservice; Cargo.lock pins every crate) and bench/realworld.py, which times their cold, no-op and edit builds\nunder zago, counts instructions by process (cachegrind: zago, proc-macro server, rustc, build scripts, linker),\nshows the stages of an edit build, and times the same scenarios with cargo for comparison.\n\nReport: docs/reports/2026-12-07-02-realworld-bench.md (and the Japanese version). Edits cost 7-18x cargo's\nonce tokio, regex and chrono are in the graph, almost all of it zustc's work over the dependencies' text; the\nproc-macro server is under 1%. The apps work around the bugs found (mizchi/zust#1337-#1350, #743, #250).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld.py: count instructions in builds under valgrind only\n\nzustc keys its caches by the compiler's identity (the stat of /proc/self/exe), which under valgrind is valgrind's.\nThe edit builds were counted right after native ones, so each count was mostly every dependency's functions\ncompiled again (and the build scripts run again): 3-4x the edit's own work. Times are taken first, all native;\nthen the counts, in builds under valgrind only, after one that is not counted; edit-type on top of edit-app.\n\nThe report's tables and findings are redone with the corrected counts (service's edit-app: 47.6 G, not 143 G;\nedit-type is 25-30% over edit-app where the type has proc-macro derives; build scripts do not run again on an edit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T15:22:55Z",
+          "tree_id": "036eb8a93e3f16359754034c314d664356d26356",
+          "url": "https://github.com/mizchi/zust/commit/32f97bd8289f20827a51ebfed27b60780c898c2b"
+        },
+        "date": 1796657775846,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 139.377,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.748,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.705,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.859,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 29.332,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.681,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 805.675,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 627.52,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.679,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 69.876,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 204.87,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 62.008,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.566,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 625.756,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3974.662,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 54.519,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 95.327,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.897,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 53.417,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.131,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 144.735,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.896,
             "unit": "ms"
           }
         ]
