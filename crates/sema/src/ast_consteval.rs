@@ -477,8 +477,11 @@ fn const_slice_from_byte_parts(prog: &Program, e: &Expr, element: Ty, depth: u32
         Ty::U8 | Ty::I8 | Ty::Array(Ty::U8, _) => true,
         Ty::Struct(id) => {
             let record = &prog.structs[id as usize];
-            !record.is_enum && matches!(record.fields.as_slice(), [(_, Ty::Array(Ty::U8, size), 0)] if *size == width)
-                && prog.implements(element, "Copy")
+            !record.is_enum && prog.implements(element, "Copy") && match record.fields.as_slice() {
+                [(_, Ty::U8 | Ty::I8, 0)] => width == 1,
+                [(_, Ty::Array(Ty::U8, size), 0)] => *size == width,
+                _ => false,
+            }
         }
         _ => false,
     };
@@ -613,12 +616,26 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
                 && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
-            if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
+            let name = (!variant).then(|| prog.const_fn_name(p).or_else(|| {
+                // The standard NonNull constructor stores the pointer unchanged.
+                if !PROMOTING_REFERENCE.get() || !p.segs.last().is_some_and(|item| item.name == "new_unchecked")
+                    || !matches!(ty, Ty::Struct(id) if prog.struct_index.get("NonNull") == Some(&prog.base_of(id)))
+                {
+                    return None;
+                }
+                let id = prog.fn_by_p(&crate::program::PPath::of(p), None)?;
+                let name = prog.names[id as usize].as_str();
+                (name == "NonNull::new_unchecked"
+                    && prog.item_of[id as usize].is_some_and(|item| item >= prog.prelude_from)
+                    && prog.const_fns.contains_key(name)).then_some(name)
+            })).flatten();
+            if let Some(name) = name {
                 if !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char) {
                     let (ps, body) = &prog.const_fns[name];
                     let associated = p.segs.len() >= 2;
                     let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
-                    let args_typed = (associated || array).then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
+                    let args_typed = (associated || array || PROMOTING_REFERENCE.get())
+                        .then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
                     let args = args_typed.as_deref().unwrap_or(args);
                     let error = match inline_const_fn(prog, ps, body, args) {
                         Ok(tail) => match write(prog, &tail, ty, v, off, depth + 1) {

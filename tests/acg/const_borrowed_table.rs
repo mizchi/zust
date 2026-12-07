@@ -59,6 +59,14 @@ impl Element for u8 {
     type Repr = Pair;
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Octet(u8);
+
+impl Element for i8 {
+    type Repr = Octet;
+}
+
 struct Packed<T: Element>(NonNull<[T::Repr]>);
 
 impl<T: Element> Packed<T> {
@@ -75,6 +83,12 @@ impl<T: Element> Packed<T> {
 }
 
 const PACKED: &Packed<u8> = &Packed::from_bytes(b"cdef");
+const OCTETS: &Packed<i8> = &Packed::from_bytes(b"fg");
+
+#[inline(never)]
+fn octets() -> &'static Packed<i8> {
+    OCTETS
+}
 
 struct Fields {
     replaced: &'static str,
@@ -96,14 +110,21 @@ const fn make_bits() -> Bits {
 
 const BITS: &Bits = &make_bits();
 
+const fn from_bits(bits: u8) -> Bits {
+    Bits { widened: (!bits) as u16 }
+}
+
+const FROM_BITS: &Bits = &from_bits(255);
+
 fn main() {
     let first = get::<Marker>();
+    let octets = octets();
     let seed = churn(7);
     let Data::Table(table) = first;
     println!("{} {}", seed, table.at(1));
     let pair = unsafe { PACKED.0.as_ref()[1] };
-    println!("{:?}", pair.0);
+    println!("{:?} {}", pair.0, unsafe { octets.0.as_ref()[1].0 });
     println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
     println!("{} {}", DURATION.as_secs(), DURATION.subsec_nanos());
-    println!("{}", BITS.widened);
+    println!("{} {}", BITS.widened, FROM_BITS.widened);
 }
