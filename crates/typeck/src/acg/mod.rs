@@ -4865,8 +4865,8 @@ impl Cx<'_> {
             return Some(t);
         }
         // (書き換えで複製した式は、同じ形の式の型で引く。形が同じで型の違う式があれば使わない)
-        if !self.texts.is_empty() && !matches!(e, Expr::Path(..)) {
-            if let Some(&Some(t)) = self.texts.get(&crate::ast_infer::expr_hash(e)) {
+        if !self.texts.types.is_empty() && !matches!(e, Expr::Path(..)) {
+            if let Some(&Some(t)) = self.texts.types.get(&crate::ast_infer::expr_hash(e)) {
                 return Some(t);
             }
         }

@@ -23,6 +23,11 @@ fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> (PathBuf, PathBuf) {
     (from, to)
 }
 
+fn own_path(path: &Path, text: &str) -> (PathBuf, String) {
+    let path = path;
+    (path.to_owned(), text.to_owned())
+}
+
 fn make<T: Default>() -> Vec<T> {
     std::iter::repeat_with(T::default).take(2).collect()
 }
@@ -65,6 +70,8 @@ fn main() {
     }
 
     println!("{:?}", rename("a/b", "c"));
+    let (path, text) = own_path(Path::new("nested/a"), "plain");
+    println!("{} {} {}", path.display(), text, Path::new("direct/b").to_owned().display());
     let owned: Vec<PathBuf> = vec![Path::new("x"), Path::new("y/z")].into_iter().map(Path::to_owned).collect();
     println!("{owned:?} {}", owned[1].join("w").display());
 

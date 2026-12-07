@@ -11,6 +11,7 @@ true
 a
 b
 ("a/b", "c")
+nested/a plain direct/b
 ["x", "y/z"] y/z/w
 true
 true

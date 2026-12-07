@@ -2491,6 +2491,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if need.contains("ancestors") || need.contains("Ancestors") {
             need.extend(["ancestors", "Ancestors", "parent", "FusedIterator"]);
         }
+        if sc.has("to_owned") {
+            need.insert("to_path_buf");
+        }
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
