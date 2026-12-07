@@ -610,7 +610,7 @@ fn owner(h: usize) -> Option<&'static str> {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -2893,6 +2893,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
+        }
+    }
+    for (name, iterator, constructor) in [
+        ("rchunks", "RChunks", "__exr_slice_rchunks"),
+        ("rchunks_exact", "RChunksExact", "__exr_slice_rchunks_exact"),
+        ("rchunks_mut", "RChunksMut", "__exr_slice_rchunks_mut"),
+        ("rchunks_exact_mut", "RChunksExactMut", "__exr_slice_rchunks_exact_mut"),
+    ] {
+        if need.contains(name) || need.contains(iterator) {
+            need.extend([iterator, constructor, "Iterator", "next", "DoubleEndedIterator", "next_back",
+                         "ExactSizeIterator", "len", "split_at", "__exr_slice_split_at", "split_at_mut",
+                         "__exr_slice_split_at_mut", "replace", "div_ceil"]);
         }
     }
     if need.contains("Split") && sc.has("slice::Split") {
