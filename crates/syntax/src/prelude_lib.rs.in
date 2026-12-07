@@ -8803,14 +8803,15 @@ pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
     }
 }
 
-pub fn __exr_fs_write<P, C>(path: P, contents: C) -> Result<(), IoError> {
+// (std's `C: AsRef<[u8]>`: a type of the program's too, tokio's `OwnedBuf` of `tokio::fs::write`, #743)
+pub fn __exr_fs_write<P, C: AsRef<[u8]>>(path: P, contents: C) -> Result<(), IoError> {
     let c = __exr_checked_fs_path(path.__as_bytes())?;
     // O_WRONLY | O_CREAT | O_TRUNC, 0o666
     let fd = unsafe { __exr_open(c.as_ptr(), 0x241, 0o666) };
     if fd < 0 {
         return Err(IoError::last_os_error());
     }
-    let b = contents.__as_bytes();
+    let b: &[u8] = contents.as_ref();
     let mut off = 0;
     while off < b.len() {
         let n = unsafe { __exr_write(fd, b.as_ptr().add(off), b.len() - off) };

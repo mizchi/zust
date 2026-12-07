@@ -3695,6 +3695,26 @@ impl Cx<'_> {
                 }
                 self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c, sid))
             });
+            // (an override in a trait impl for another instance is not this receiver's: the trait's default, when this
+            // instance's impl of the trait does not override it (`impl Schedule for Arc<current_thread::Handle>` without
+            // `yield_now`, beside multi_thread's `impl Schedule for Arc<Handle>` with one: tokio's `Harness::poll`, #743))
+            let own = match own {
+                Some(id) if self.trait_impl_of_other_instance(id, sid) => {
+                    // (the default of the override's trait, which this instance implements (the solver's answer, with
+                    // the impl's bounds): not of an impl whose bounds fail, `Stream::size_hint` of `impl<P: DerefMut>
+                    // Stream for Pin<P>` on a `Pin<&dyn Body>`, which goes on to what the pin derefs to)
+                    let tr = self.prog.sigs[id as usize].impl_trait.clone();
+                    self.prog.impl_default_method(sid, &name).filter(|&d| {
+                        let dt = self.prog.sigs[d as usize].trait_of.as_deref();
+                        fits_pin(d, sid) && dt.is_some() && dt == tr.as_deref()
+                            && dt.is_some_and(|t| {
+                                let t = t.split('<').next().unwrap_or(t).trim();
+                                self.prog.tdb.user.contains(t) && self.prog.tdb.select(self.prog, Ty::Struct(sid), t, None).is_some()
+                            })
+                    }).or(Some(id))
+                }
+                own => own,
+            };
             let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid))).filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;

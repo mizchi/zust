@@ -1,3 +1,4 @@
+// A parenthesized call of a const fn generic over a type its body does not name: one value for every argument
 struct S(u8);
 
 impl S {

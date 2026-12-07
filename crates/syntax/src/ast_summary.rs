@@ -4654,9 +4654,26 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     Ok(())
 }
 
+/// Whether text holds name as a word of its own (not part of a longer identifier)
+fn names_word(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(word) && !text[i + name.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Store a const fn's body and parameter types for the evaluator.
 fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
-    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") {
+    // (a fn generic over types whose body names none of them is one value for every argument: parking_lot's `const fn
+    // const_mutex<T>(val: T) -> Mutex<T> { Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT, val) }`, of tokio's
+    // `static ORPHAN_QUEUE`, #743)
+    let type_params: Option<Vec<&str>> = fs.generics.params.iter().map(|g| match g {
+        GParam::Lifetime(_) => Some(""),
+        GParam::Ty(n, _, None) => Some(n.as_str()),
+        _ => None,
+    }).collect();
+    let body_free_of_params = type_params.as_ref().is_some_and(|ns| ns.iter().filter(|n| !n.is_empty()).all(|n| !names_word(&item.init_text, n)));
+    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
@@ -4683,7 +4700,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     if receiver {
         ps.insert(0, "self".to_string());
     }
-    let pts = fs.params.iter().map(|(_, t)| tn(t)).collect();
+    let pts = fs.params.iter().map(|(_, t)| tn(t)).map(|t| if type_params.as_ref().is_some_and(|ns| ns.contains(&t.as_str())) { String::new() } else { t }).collect();
     sm.const_fn_tys.push((name.to_string(), pts, fs.ret.as_ref().map_or(String::new(), tn)));
     sm.const_fns.push((name.to_string(), ps, item.init_text.clone()));
 }
