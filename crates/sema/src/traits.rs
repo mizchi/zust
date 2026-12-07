@@ -1724,6 +1724,14 @@ impl Cx<'_> {
             return Err(());
         }
         self.steps += 1;
+        if let Ty::Struct(id) = subject
+            && let Some(bounds) = &self.p.structs[id as usize].placeholder
+            && bounds.iter().any(|bound| self.p.bound_implies(bound, &[name], false, 0))
+        {
+            // An open goal may be satisfied by the caller's environment even
+            // when no impl clause can provide an argument for it.
+            return Err(());
+        }
         let Some(clauses) = self.db.clauses.get(name) else { return Ok(None) };
         let mut found = None;
         for clause in clauses {
