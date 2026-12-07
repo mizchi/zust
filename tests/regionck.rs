@@ -9582,3 +9582,23 @@ struct P<'a, T: Tr> { x: for<'x> fn(&'x T), next: Option<Box<P<'a, T::X>>>, p: s
 fn main() {}
 "#, &[], "no error");
 }
+
+#[test]
+fn part114_lifetime_and_generic_argument_syntax() {
+    // (rustc's parser rejects a lifetime named by a keyword wherever it reads one: in cfg'd-out code and in a macro's
+    // `$i:item` it drops (parser/cfg-keyword-lifetime), not in a `tt` / `lifetime` fragment, a macro call's or an
+    // attribute's tokens, nor `'r#ref` / `'static` / `'_` / a weak keyword's. Arguments after a constraint
+    // (suggestions/suggest-move-types), a lifetime argument after a type one (parser/issues/issue-14303-fncall) and
+    // lifetime arguments to a struct that has none (box/box-lifetime-argument-not-allowed). Each as rustc 1.97)
+    errors_at("#[cfg(false)]\nfn hello() -> &'ref () {}\nfn main() {}\n", &[(2, "lifetimes cannot use keyword names")], "cfg'd out");
+    errors_at("macro_rules! m { ($i:item) => {} }\nm! {\n    fn hello() -> &'self () {}\n}\nfn main() {}\n", &[(3, "lifetimes cannot use keyword names")], "an item fragment");
+    errors_at("fn f<'ref>(x: &'ref u8) {}\nfn main() {}\n", &[(1, "lifetimes cannot use keyword names")], "a parameter");
+    errors_at("macro_rules! m { ($e:expr) => {} }\nfn main() {\n    m!(loop { break 'ref; });\n}\n", &[(3, "labels cannot use keyword names")], "a label in an expr fragment");
+    errors_at("#[cfg(false)] fn a() -> &'r#ref () {}\n#[cfg(false)] fn b() -> &'static () {}\n#[cfg(false)] fn c() -> &'_ () {}\n#[cfg(false)] fn d() -> &'union () {}\n#[cfg(false)] fn e() -> &'default () {}\n#[cfg(false)] fn f() { m!('ref); }\nmacro_rules! tt { ($($t:tt)*) => {} }\ntt!('ref);\nmacro_rules! lt { ($l:lifetime) => {} }\nlt!('ref);\nmacro_rules! it { ($i:item) => {} }\nit!(fn g() { m!('ref); });\nit!(#[foo('ref)] fn h() {});\nfn main() {}\n", &[], "no keyword lifetime read");
+    errors_at("trait One<T> { type A; }\nstruct A<T, M: One<A = (), T>>(M, T);\nfn main() {}\n", &[(2, "generic arguments must come before the first constraint")], "an argument after a constraint");
+    errors_at("struct S<'a, T> { a: &'a T }\nfn foo<'a>(start: &'a usize) {\n    let _x = vec![S { a: start }].into_iter().collect::<Vec<S<_, 'a>>>();\n}\nfn main() {}\n", &[(3, "placeholder provided when a lifetime was expected")], "a placeholder before the lifetime");
+    errors_at("struct S<'a, T> { a: &'a T }\nfn main() {\n    let _x: Option<S<u8, 'static>> = None;\n}\n", &[(3, "type provided when a lifetime was expected")], "a type before the lifetime");
+    errors_at("struct Foo<'a> {\n    x: Box<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(2, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "Box");
+    errors_at("struct S<T>(T);\nstruct Foo<'a> {\n    x: S<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(3, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "a struct without lifetimes");
+    errors_at("use std::borrow::Cow;\ntrait One<T> { type A; }\ntrait Two<'a, T> { type A; type B; }\nstruct S<'a, T> { a: &'a T }\nstruct W<T, M: One<T, A = ()>>(T, M);\nstruct X<'a, T, M: Two<'a, T, A = (), B = u8>>(&'a T, M);\nstruct Y<'a> { x: S<'a, u8>, y: Cow<'a, str>, z: Box<dyn Fn(&'a u8) + 'a>, w: Vec<Box<S<'a, u8>>> }\nfn f<I: Iterator<Item = u8>>(i: I) -> impl Iterator<Item = u8> { i }\nfn h<'a>(x: &'a u8) -> Vec<S<'a, u8>> {\n    let v: Vec<S<'_, _>> = vec![S { a: x }];\n    v.into_iter().collect::<Vec<S<'a, u8>>>()\n}\nfn main() {}\n", &[], "arguments in order");
+}

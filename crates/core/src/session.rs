@@ -1777,6 +1777,24 @@ impl Session {
                     }
                 }
             }
+            // (and E0107 of a struct that declares no lifetime, given some, `Box<'a, isize>`
+            // (box/box-lifetime-argument-not-allowed): only an item that writes `Name<'` of a name not in adts)
+            let mut zero: Option<FxMap<&str, usize>> = None;
+            for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                if sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty() && sm.consts.is_empty() && sm.statics.is_empty() && sm.assocs.is_empty() {
+                    continue;
+                }
+                let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("<'")) else { continue };
+                if lifetime_args_of(text).any(|n| !adts.contains_key(n)) {
+                    let zero = zero.get_or_insert_with(|| zero_lifetime_structs(&items[..user_src], &sums[..user_src], &src));
+                    if lifetime_args_of(text).any(|n| zero.contains_key(n)) {
+                        let outer: Vec<String> = sm.assocs.iter().flat_map(|a| a.generics.iter().cloned()).collect();
+                        if let Some(e) = crate::ast_summary::hidden_lifetimes(&src, it, zero, &outer) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
             if !adts.is_empty() {
                 for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
                     let kind = !sm.structs.is_empty() || !sm.enums.is_empty() || !sm.aliases.is_empty() || !sm.consts.is_empty() || !sm.statics.is_empty() || !sm.assocs.is_empty();
@@ -4493,6 +4511,53 @@ fn deferred_after_parse(e: String, src: &str, later: &[SrcItem]) -> String {
         }
     }
     e
+}
+
+/// The names text writes generic arguments starting with a lifetime to, `Name<'`
+fn lifetime_args_of(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("<'").filter_map(|(at, _)| {
+        let head = text[..at].trim_end();
+        let n = head.bytes().rev().take_while(|&c| c.is_ascii_alphanumeric() || c == b'_').count();
+        (n > 0).then(|| &head[head.len() - n..])
+    })
+}
+
+/// The structs that declare no lifetime, for E0107 of one given some: the program's of a name no other type of it
+/// has, and std's `Box` where the program has none, and no `use` (`bumpalo::boxed::Box<'a, T>`) names it
+#[cold]
+#[inline(never)]
+fn zero_lifetime_structs<'s>(items: &[SrcItem], sums: &'s [Summary], src: &str) -> FxMap<&'s str, usize> {
+    // (name: its definitions, of a struct without lifetimes)
+    let mut defs: FxMap<&str, (u32, bool)> = Default::default();
+    for sm in sums {
+        let plain = sm.adt_regions.as_deref().is_none_or(|r| r.lts.is_empty());
+        for n in sm.structs.iter().map(|s| s.0.as_str()) {
+            let d = defs.entry(n).or_insert((0, true));
+            d.0 += 1;
+            d.1 &= plain;
+        }
+        for n in sm.enums.iter().map(|e| e.0.as_str()).chain(sm.aliases.iter().map(|a| a.0.as_str())).chain(sm.trait_decl.as_deref()) {
+            let d = defs.entry(n).or_insert((0, false));
+            d.0 += 1;
+            d.1 = false;
+        }
+    }
+    let uses: Vec<&str> = items.iter().filter_map(|it| src.get(it.start..it.end)).filter(|t| t.contains("use ")).collect();
+    // (a glob import may bring in another type of the name)
+    if uses.iter().any(|t| t.contains('*')) {
+        return Default::default();
+    }
+    let std_box = !defs.contains_key("Box");
+    let mut zero: FxMap<&str, usize> = defs.into_iter().filter(|&(_, (k, plain))| k == 1 && plain).map(|(n, _)| (n, 0)).collect();
+    if std_box {
+        zero.insert("Box", 0);
+    }
+    // (a struct named as one of std's is `__u_Cow`, where a `use` may bring in std's: `use std::borrow::Cow;`)
+    zero.retain(|n, _| {
+        let bare = n.strip_prefix("__u_").unwrap_or(n);
+        !uses.iter().any(|t| t.contains(bare))
+    });
+    zero
 }
 
 /// E0746 at the fn's return type (rustc's span), not its first line: `fn f() ->\n    dyn Tr`

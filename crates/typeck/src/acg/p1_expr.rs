@@ -195,6 +195,67 @@ impl Cx<'_> {
         }
     }
 
+    /// E0747 of a body's type that gives a struct or enum of the program's a lifetime argument after a type argument
+    /// (`Vec<S<_, 'a>>` with `struct S<'a, T>`, parser/issues/issue-14303-fncall): rustc infers the lifetimes at the
+    /// first type argument, and the lifetime then meets a type parameter, or no parameter is left for it
+    pub(crate) fn lifetime_args_order(&self, t: &crate::parse::Ty, depth: u32) -> R<()> {
+        use crate::parse::Ty as PTy;
+        if depth > 16 {
+            return Ok(());
+        }
+        match t {
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => self.lifetime_args_order(i, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|t| self.lifetime_args_order(t, depth + 1)),
+            PTy::Path(None, p) => {
+                if let [s] = p.segs.as_slice() && s.args.len() > 1 {
+                    let first = s.args.iter().position(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)));
+                    if first.is_some_and(|f| s.args[f..].iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
+                        self.misordered_lifetime_arg(&s.name, &s.args)?;
+                    }
+                }
+                for s in &p.segs {
+                    for a in &s.args {
+                        if let GArg::Ty(t) = a {
+                            self.lifetime_args_order(t, depth + 1)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// lifetime_args_order's error for `name<args>`, when name is a struct or enum of the program's (not the prelude's,
+    /// which may leave out parameters std's have) and the arguments are as many as its parameters of each kind (E0107
+    /// otherwise)
+    #[cold]
+    #[inline(never)]
+    fn misordered_lifetime_arg(&self, name: &str, args: &[GArg]) -> R<()> {
+        let Some(&sid) = self.prog.struct_index.get(name) else { return Ok(()) };
+        let b = self.prog.base_of(sid);
+        if self.prog.struct_item.get(b as usize).is_none_or(|&i| i >= self.prog.prelude_from) {
+            return Ok(());
+        }
+        let lts = self.prog.adt_regions.get(&b).map_or(0, |r| r.lts.len());
+        let tys = self.prog.structs[b as usize].generics.len();
+        let args: Vec<&GArg> = args.iter().filter(|a| !matches!(a, GArg::Bind(..))).collect();
+        let given = args.iter().filter(|a| matches!(a, GArg::Lifetime(_))).count();
+        // (a constant argument: its parameter may be a const one)
+        if lts == 0 || given != lts || args.len() - given != tys || args.iter().any(|a| matches!(a, GArg::Const(_))) {
+            return Ok(());
+        }
+        // (the lifetimes before the first type argument are its first ones; the type arguments after it take the
+        // type parameters until a lifetime comes)
+        let first = args.iter().position(|a| !matches!(a, GArg::Lifetime(_))).unwrap_or(0);
+        let next = args[first..].iter().position(|a| matches!(a, GArg::Lifetime(_))).map_or(args.len(), |k| first + k);
+        if next - first < tys {
+            return err(SP, "lifetime provided when a type was expected (E0747)");
+        }
+        let what = if matches!(args[first], GArg::Ty(crate::parse::Ty::Infer)) { "placeholder" } else { "type" };
+        err(SP, format!("{what} provided when a lifetime was expected (E0747)"))
+    }
+
     /// `Enum::<()>::V::<()>(..)` / `Alias::V::<()>(..)` / `Self::V::<()>(..)`: E0109 for type arguments on a variant
     /// when its type has them already, or is an alias or `Self` (`Enum::V::<()>` alone is fine)
     pub(crate) fn variant_targs_allowed(&self, p: &crate::parse::Path, kind: &str) -> R<()> {

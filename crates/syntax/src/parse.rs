@@ -1821,15 +1821,21 @@ impl Parser<'_> {
 
     // ------------------------------------------------ Paths, types
 
-    fn lifetime(&mut self) -> Option<String> {
-        match self.tok(0) {
-            Some(t) if t.kind == TokKind::Lifetime => {
-                let s = t.text.clone();
-                self.i += 1;
-                Some(s)
-            }
-            _ => None,
+    #[inline(always)]
+    fn lifetime(&mut self) -> R<Option<String>> {
+        if self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) { self.lifetime_here().map(Some) } else { Ok(None) }
+    }
+
+    fn lifetime_here(&mut self) -> R<String> {
+        let t = &self.toks[self.i];
+        // (rustc's `expect_lifetime`: a keyword's name is an error, also in cfg'd-out code
+        // (parser/cfg-keyword-lifetime); the raw `'r#ref` is a name, and an edition's own keyword (`'async`) is left alone)
+        if !t.joint && keyword_lifetime(&t.text[1..]) {
+            return Err(self.err_plain("lifetimes cannot use keyword names"));
         }
+        let s = t.text.clone();
+        self.i += 1;
+        Ok(s)
     }
 
     /// The contents of `<..>` (from after the opening `<`; eats up to the closing `>`)
@@ -1839,12 +1845,13 @@ impl Parser<'_> {
 
     fn generic_args_with_bindings(&mut self, allow_bindings: bool) -> R<Vec<GArg>> {
         let mut v = Vec::new();
+        let (list, mut constraint) = (self.i, false);
         loop {
             if self.eat_close_angle() {
                 return Ok(v);
             }
             let start = self.i;
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 v.push(GArg::Lifetime(l));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident)
                 && self.punct_at(1, "=")
@@ -1903,6 +1910,12 @@ impl Parser<'_> {
             }
             if !allow_bindings && !self.fragment && matches!(v.last(), Some(GArg::Bind(..))) {
                 self.defer(start, "associated item constraints are not allowed here (E0229)");
+            }
+            // (rustc's AST validation: `One<A = (), T>`, at the first argument (suggestions/suggest-move-types))
+            if matches!(v.last(), Some(GArg::Bind(..))) {
+                constraint = true;
+            } else if constraint && !self.fragment {
+                self.defer(if matches!(v[0], GArg::Bind(..)) { start } else { list }, "generic arguments must come before the first constraint");
             }
             if !self.eat_punct(",") {
                 if self.eat_close_angle() {
@@ -2057,7 +2070,7 @@ impl Parser<'_> {
     /// One bound (none when no bound starts here)
     fn bounds_one(&mut self) -> R<Vec<Bound>> {
         let mut v = Vec::new();
-        if let Some(l) = self.lifetime() {
+        if let Some(l) = self.lifetime()? {
             v.push(Bound::Lifetime(l));
         } else if self.is_open("(") {
             self.i += 1;
@@ -2158,7 +2171,7 @@ impl Parser<'_> {
     fn fragment_fn_param(&mut self) -> R<Ty> {
         let start = self.i;
         if self.eat_punct("&") {
-            self.lifetime();
+            self.lifetime()?;
         }
         self.eat_ident("mut");
         if self.eat_ident("self") {
@@ -2196,11 +2209,11 @@ impl Parser<'_> {
                 self.i += 1;
                 // A lifetime parameter may have bounds. Other kinds of parameters are checked after parsing.
                 while !self.eat_close_angle() {
-                    if let Some(l) = self.lifetime() {
+                    if let Some(l) = self.lifetime()? {
                         binder.push(l);
                         if self.eat_punct(":") {
                             let at = self.i;
-                            while self.lifetime().is_some() {
+                            while self.lifetime()?.is_some() {
                                 if !self.eat_punct("+") {
                                     break;
                                 }
@@ -2450,7 +2463,7 @@ impl Parser<'_> {
     }
 
     fn ty_ref_rest(&mut self) -> R<Ty> {
-        let l = self.lifetime();
+        let l = self.lifetime()?;
         let m = self.eat_ident("mut");
         Ok(Ty::Ref(l, m, Box::new(self.ty_no_bounds()?)))
     }
@@ -3650,7 +3663,7 @@ impl Parser<'_> {
                     return Err(e);
                 }
                 let lp = self.pos();
-                let l = self.lifetime();
+                let l = self.lifetime()?;
                 let pos = if l.is_some() { lp } else { kw };
                 let v = if self.expr_follows() && !(self.is_open("{") && !ss) { Some(Box::new(self.expr(ss)?)) } else { None };
                 return Ok(Expr::Break(l, v, pos));
@@ -3662,7 +3675,7 @@ impl Parser<'_> {
                     return Err(e);
                 }
                 let lp = self.pos();
-                let l = self.lifetime();
+                let l = self.lifetime()?;
                 return Ok(Expr::Continue(l.clone(), if l.is_some() { lp } else { kw }));
             }
             "let" => {
@@ -4016,7 +4029,7 @@ impl Parser<'_> {
             if self.fragment && self.is_punct("#") {
                 self.attrs()?;
             }
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 if self.eat_punct(":") {
                     // (`'a: 'b` as the where clause has it)
                     let bs = self.bounds()?;
@@ -4136,7 +4149,7 @@ impl Parser<'_> {
             if self.is_open("{") || self.is_punct(";") || self.is_punct("=") || self.at_end() {
                 break;
             }
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 self.expect_punct(":")?;
                 let bs = self.bounds()?;
                 g.preds.push((Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: l, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
@@ -4291,7 +4304,7 @@ impl Parser<'_> {
             self.attrs()?;
             if self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "&" | "mut" | "self")) {
                 let save = self.i;
-                let by_ref = self.eat_punct("&").then(|| self.lifetime());
+                let by_ref = if self.eat_punct("&") { Some(self.lifetime()?) } else { None };
                 let mutable = self.eat_ident("mut");
                 if self.is_ident("self") && !self.punct_at(1, "::") {
                     self.i += 1;
@@ -5547,6 +5560,12 @@ pub fn reserved_kw(s: &str, with_paths: bool) -> bool {
         _ => false,
     };
     core || (with_paths && matches!(s, "self" | "Self" | "crate" | "super" | "true" | "false" | "mut" | "ref"))
+}
+
+/// A lifetime's name (after the `'`) that is a keyword of every edition (`'ref`, `'self`; not `'static`)
+#[inline]
+pub(crate) fn keyword_lifetime(n: &str) -> bool {
+    (reserved_kw(n, true) && n != "static") || unused_kw(n)
 }
 
 /// A keyword reserved for the future in every edition (`let final = ();` is an error; `r#final` is a name)
