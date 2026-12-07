@@ -1149,8 +1149,16 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     out.insert(n);
                 }
             }
-            Expr::Macro(p, g, _) => {
+            Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
+                if name == "asm" {
+                    if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
+                        for operand in operands {
+                            visit(&operand.value, out, mm);
+                        }
+                    }
+                    return;
+                }
                 if matches!(name, "addr_of" | "addr_of_mut") {
                     if let Some(es) = crate::ast_closure::macro_args(g) {
                         if let Some(n) = es.first().and_then(root) {

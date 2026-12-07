@@ -1946,6 +1946,7 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
             b.op(0x1B);
             b.store_top(t);
         }
+        Op::AtomicNot(..) => return Err("wasm32: `lock not` inline assembly requires x86-64".into()),
         Op::Fence => {}
         Op::StackAddr(s, off) => {
             let so = b.slot.get(s.0 as usize).copied().unwrap_or(0) as i64;

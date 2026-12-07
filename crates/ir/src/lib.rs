@@ -522,6 +522,7 @@ pub enum Op {
     AtomicStore(Value, Value),
     AtomicRmw(AtomicOp, Value, Value),
     AtomicCas(Value, Value, Value),
+    AtomicNot(Type, Value),
     Fence,
 }
 
@@ -888,6 +889,10 @@ impl Recorder {
         let r = self.val(self.vt[new.0 as usize]);
         self.res.push(vec![r.0]);
         r
+    }
+    pub fn atomic_not(&mut self, t: Type, addr: Value) {
+        self.ops.push(Op::AtomicNot(t, addr));
+        self.res.push(vec![]);
     }
     pub fn fence(&mut self) {
         self.ops.push(Op::Fence);
