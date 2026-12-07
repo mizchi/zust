@@ -1074,6 +1074,7 @@ pub struct Program {
     pub alias_rcodes: FxMap<String, Vec<u8>>,
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
+    trait_params: FxMap<String, Vec<String>>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
     pub impl_targs: FxMap<String, Vec<(Ty, Vec<Ty>, usize)>>,
@@ -2422,6 +2423,7 @@ impl Program {
             alias_lts: FxMap::default(),
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
+            trait_params: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
             impl_targs_lts: HashSet::default(),
@@ -3946,7 +3948,11 @@ impl Program {
                     }).collect();
                     if !defaults.is_empty() { p.trait_object_defaults.insert(tr.clone(), defaults); }
                 }
-                p.trait_ngen.insert(tr.clone(), 1 + sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count());
+                let params: Vec<_> = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
+                p.trait_ngen.insert(tr.clone(), 1 + params.len());
+                if !params.is_empty() {
+                    p.trait_params.insert(tr.clone(), params);
+                }
             }
         }
         // (own parameters follow the impl's (impl_generics) or the trait's (`Self` and the trait's); one declared
@@ -6243,6 +6249,44 @@ impl Program {
             }
         }
         None
+    }
+
+    /// Bounds declared on the projection named by a type alias, with their declaration's bindings.
+    pub fn alias_projection_bounds(&self, written: &TySyn, caller: &TyEnv) -> Option<(&[String], TyEnv)> {
+        let (alias, args) = match written {
+            TySyn::Named(alias) => (alias, &[][..]),
+            TySyn::App(alias, args) => (alias, args.as_slice()),
+            _ => return None,
+        };
+        let (parameters, TySyn::Assoc(base, name)) = self.aliases.get(alias)? else { return None };
+        let (owner, trait_args, tr, member) = if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+            let (tr, name) = qualified.split_once('#')?;
+            let TySyn::Tuple(parts) = &**base else { return None };
+            let (owner, args) = parts.split_first()?;
+            (owner, args, tr, name)
+        } else {
+            let (name, tr) = crate::ast_types::split_trait_assoc(name);
+            (&**base, &[][..], tr?, name)
+        };
+        let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        let bounds = self.assoc_bounds.get(&(tr.to_string(), member.to_string()))?;
+        let trait_params = self.trait_params.get(tr).map_or(&[][..], Vec::as_slice);
+        if args.len() > parameters.len() || trait_args.len() != trait_params.len() {
+            return None;
+        }
+        let alias_edition = self.alias_editions.get(alias).copied().unwrap_or(self.edition);
+        let mut values = args.iter().map(|arg| self.resolve_env(arg, caller)).collect::<R<Vec<_>>>().ok()?;
+        if values.len() < parameters.len() {
+            self.fill_defaults(parameters, self.alias_defaults.get(alias)?, &mut values, alias_edition).ok()?;
+        }
+        let resolve = |ty| self.resolve_with_edition(ty, &|name| {
+            parameters.iter().position(|param| param == name).map(|i| values[i])
+        }, alias_edition).ok();
+        let params = trait_params.iter().cloned().zip(trait_args.iter().map(resolve))
+            .map(|(name, value)| Some((name, value?))).collect::<Option<_>>()?;
+        let bindings = TyEnv { self_sid: None, self_ty: Some(resolve(owner)?), params };
+        Some((bounds, bindings))
     }
 
     /// Whether trait sup is tr or one of its supertraits

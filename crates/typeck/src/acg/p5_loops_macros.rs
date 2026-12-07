@@ -4307,7 +4307,7 @@ impl Cx<'_> {
     /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
     /// the trait arguments are needed to select even a single constant of that name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<&[String]>) -> Option<u32> {
+    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
         if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
             return None;
         }
@@ -4320,10 +4320,10 @@ impl Cx<'_> {
                 let args = (!args.is_empty()).then_some(args.as_slice());
                 return self.prog.const_impl_matches(ci, Some(ty), Some(&segment.name), args).then_some(());
             }
-            if let Some(bounds) = bounds {
+            if let Some((bounds, environment)) = bounds {
                 return bounds.iter().any(|bound| {
                     let Some((trait_name, args)) = crate::ast_summary::bound_args(bound) else { return false };
-                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, &self.env).ok()).collect::<Option<Vec<_>>>() else { return false };
+                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, environment).ok()).collect::<Option<Vec<_>>>() else { return false };
                     let args = (!args.is_empty()).then_some(args.as_slice());
                     self.prog.const_impl_matches(ci, Some(ty), Some(&trait_name), args)
                 }).then_some(());
@@ -4333,6 +4333,26 @@ impl Cx<'_> {
         let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
         let one = matching.next()?;
         matching.next().is_none().then_some(one)
+    }
+
+    /// The bounds of the associated type that a qualified type alias names.
+    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<(&[String], TyEnv)> {
+        self.prog.aliases.get(&alias.name)?;
+        // A concrete alias uses ordinary associated item lookup, including inherent constants.
+        // Consult the projection's bounds only when the original signature leaves it abstract.
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let environment = TyEnv {
+            self_ty: sig.self_ty,
+            self_sid: None,
+            params: sig.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
+        };
+        let written = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: Default::default() });
+        let syntax = crate::ast_types::tysyn(&written, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+        let resolved = self.prog.resolve_env(&syntax, &environment).ok()?;
+        if !self.prog.has_param(resolved) {
+            return None;
+        }
+        self.prog.alias_projection_bounds(&syntax, &self.env)
     }
 
     /// Different traits can index the same associated constant under separate qualified keys.
@@ -4394,9 +4414,8 @@ impl Cx<'_> {
             let ty = if a == "Self" {
                 self.env.self_ty.or(self.self_sid.map(Ty::Struct))
             } else if parameter || self.prog.aliases.contains_key(&a) {
-                // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
-                let ty = crate::parse::Ty::Path(None, path_of(&a));
-                self.parse_ty(&ty).ok()
+                // Resolve the type namespace even when a local has the same name.
+                self.prog.path_self(p, &self.env)
             } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
                 // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
                 // its impl's const under the name the impl wrote)
@@ -4406,11 +4425,14 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
-            let bounds = parameter.then(|| {
+            let alias_bounds = self.alias_projection_bounds(&p.segs[0]);
+            let bounds = if parameter {
                 self.prog.sigs.get(self.root as usize)
                     .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
-                    .map_or(&[][..], |(_, bounds)| bounds.as_slice())
-            });
+                    .map(|(_, bounds)| (bounds.as_slice(), &self.env))
+            } else {
+                alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
+            };
             if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
                 && let Some(ci) = self.collection_const(t, &n, None, bounds)
             {
@@ -4423,7 +4445,7 @@ impl Cx<'_> {
                 Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
-            if let Some(bounds) = bounds
+            if let Some((bounds, _)) = bounds
                 && self.prog.const_by_last.get(&n).is_some_and(|items| items.len() > 1)
                 && let Some(ci) = self.const_from_bounds(&base, &n, bounds)
             {
@@ -4541,20 +4563,30 @@ impl Cx<'_> {
             _ => self.prog.path_self(p, &self.env),
         };
         let (mut tr, mut args) = (None, None);
-        if n == 2 && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
-            // (the fn's own bounds: `root`, also for a body inlined into another)
-            let g = &p.segs[0].name;
-            let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|x| x.0 == *g)).map(|x| x.1.clone()).unwrap_or_default();
+        if n == 2 {
+            // The declared bound selects the trait even when the concrete type implements
+            // another trait with a constant of the same name.
+            let owner = &p.segs[0].name;
+            let bounds = self.prog.sigs.get(self.root as usize)
+                .and_then(|sig| sig.generics.iter().find(|(name, _)| name == owner))
+                .map(|(_, bounds)| bounds.as_slice()).unwrap_or_default();
             let group = &self.prog.const_groups[self.prog.const_group[&ci] as usize];
             let of_group = |b: &str| {
                 let b = b.split('<').next().unwrap_or(b).trim();
                 let b = b.rsplit("::").next().unwrap_or(b);
                 group.iter().any(|c| self.prog.const_impls.get(c).is_some_and(|im| im.trait_name.as_deref() == Some(b)))
             };
-            if let Some(b) = bounds.iter().find(|b| of_group(b)) {
-                let (trn, a) = self.dyn_trait_args(b);
+            if let Some(b) = bounds.iter().find(|b| of_group(b)).cloned() {
+                let (trn, a) = self.dyn_trait_args(&b);
                 tr = Some(trn);
                 args = Some(a);
+            } else if let Some((bounds, environment)) = self.alias_projection_bounds(&p.segs[0])
+                && let Some(bound) = bounds.iter().find(|bound| of_group(bound))
+                && let Some((name, types)) = crate::ast_summary::bound_args(bound)
+                && let Some(types) = types.iter().map(|ty| self.prog.resolve_env(ty, &environment).ok()).collect()
+            {
+                tr = Some(name);
+                args = Some(types);
             }
         }
         self.prog.pick_const(ci, t, tr.as_deref(), args.as_deref(), expected)
