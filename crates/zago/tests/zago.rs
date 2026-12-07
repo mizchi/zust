@@ -184,6 +184,287 @@ fn proc_macros_run_like_cargo() {
     assert_eq!(got.lines().last(), Some("shared v2"), "{got}");
 }
 
+#[test]
+fn zustc_proc_macro_worker_matches_cargo() {
+    let sc = Scratch::new("proc-macro-worker");
+    let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nfn main() { println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndescribe = { path = \"describe\" }\n[workspace]\n"),
+        ("src/main.rs", app),
+        ("describe/Cargo.toml", "[package]\nname = \"describe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("describe/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{Delimiter, Spacing, TokenStream, TokenTree};
+
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    let mut tokens = input.into_iter();
+    tokens.next();
+    if let Some(TokenTree::Ident(ident)) = tokens.next() {
+        let name = ident.to_string();
+        if name == "Alpha" {
+            let mut joint = false;
+            if let Some(TokenTree::Group(group)) = tokens.next() {
+                if group.delimiter() == Delimiter::Brace {
+                    for token in group.stream() {
+                        if let TokenTree::Punct(punct) = token {
+                            joint |= punct.as_char() == ':' && punct.spacing() == Spacing::Joint;
+                        }
+                    }
+                }
+            }
+            if !joint {
+                return "compile_error!(\"Describe lost a joint colon\");".parse().unwrap();
+            }
+        }
+        if name != "Invalid" {
+            return format!("impl {name} {{ pub fn describe() -> &'static str {{ stringify!({name}) }} }}").parse().unwrap();
+        }
+    }
+    "compile_error!(\"Describe requires a valid name\");".parse().unwrap()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo-target");
+    let toolchain_target = sc.0.join("toolchain-target");
+    let zust_target = sc.0.join("zust-target");
+    let (ok, want, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    let (ok, toolchain, err) = zago(&["run"], &manifest, &toolchain_target);
+    assert!(ok, "zago toolchain server: {err}");
+    let (ok, got, err) = zago_no_pm(&["run", "--experimental-proc-macro", "describe", "--time"], &manifest, &zust_target);
+    assert!(ok, "zago worker: {err}");
+    assert_eq!(toolchain, want);
+    assert_eq!(got, want);
+    assert!(err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
+    assert_eq!(err.matches("started proc-macro worker").count(), 1, "{err}");
+    let exp = |target: &Path| {
+        let prep = std::fs::read_to_string(target.join("zust/debug/app.prep")).unwrap();
+        let mut parts = prep.splitn(4, '\n');
+        let own_len: usize = parts.nth(1).unwrap().parse().unwrap();
+        let own = &parts.nth(1).unwrap()[..own_len];
+        own.lines().filter_map(|line| line.split_once(zust_core::pm::MARK)).map(|(_, expanded)| {
+            zust_core::lexer::tokenize(expanded.as_bytes()).into_iter()
+                .map(|(_, start, end)| expanded[start..end].to_string()).collect::<Vec<_>>()
+        }).collect::<Vec<_>>()
+    };
+    let expansion = exp(&zust_target);
+    assert_eq!(expansion.len(), 2, "{expansion:?}");
+    assert_eq!(expansion, exp(&toolchain_target));
+
+    let (ok, _, err) = zago_no_pm(&["build", "--experimental-proc-macro", "describe", "--time"], &manifest, &zust_target);
+    assert!(ok && !err.contains("built by zustc") && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
+
+    let macro_source = sc.0.join("describe/src/lib.rs");
+    let edited = std::fs::read_to_string(&macro_source).unwrap().replace("stringify!({name})", "concat!(stringify!({name}), \\\"+\\\")");
+    std::fs::write(macro_source, edited).unwrap();
+    let (ok, changed, err) = zago_no_pm(&["run", "--experimental-proc-macro", "describe", "--time"], &manifest, &zust_target);
+    assert!(ok && err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
+    assert_eq!(changed, "Alpha+ Beta+\n");
+
+    sc.write(&[("src/main.rs", &app.replace("Alpha", "Invalid"))]);
+    let (cargo_ok, _, cargo_err) = cargo(&["check", "--offline"], &manifest, &cargo_target);
+    let (zust_ok, _, zust_err) = zago_no_pm(&["build", "--experimental-proc-macro", "describe"], &manifest, &zust_target);
+    assert!(!cargo_ok && cargo_err.contains("Describe requires a valid name"), "{cargo_err}");
+    assert!(!zust_ok && zust_err.contains("Describe requires a valid name"), "{zust_err}");
+}
+
+#[test]
+fn zustc_proc_macro_worker_builds_host_dependencies() {
+    let sc = Scratch::new("proc-macro-host-graph");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndescribe = { path = \"describe\" }\n[workspace]\n"),
+        ("src/main.rs", "use describe::{Describe, Double};\n#[derive(Describe, Double)] struct Example;\nfn main() { println!(\"{} {}\", Example::value(), Example::double()); }\n"),
+        ("describe/Cargo.toml", "[package]\nname = \"describe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nalias = { package = \"host-helper\", path = \"../helper\" }\n"),
+        ("describe/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+mod output;
+#[proc_macro_derive(Describe)]
+pub fn derive_describe(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("Example"));
+    output::make(alias::number()).parse().unwrap()
+}
+
+#[proc_macro_derive(Double)]
+pub fn derive_double(_: TokenStream) -> TokenStream {
+    let n = alias::number() * 2;
+    format!("impl Example {{ fn double() -> u32 {{ {n} }} }}").parse().unwrap()
+}
+"#),
+        ("describe/src/output.rs", "pub fn make(n: u32) -> String { format!(\"impl Example {{ fn value() -> u32 {{ {n} }} }}\") }\n"),
+        ("helper/Cargo.toml", "[package]\nname = \"host-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n"),
+        ("helper/src/lib.rs", "pub fn number() -> u32 { leaf::NUMBER + 2 }\n"),
+        ("leaf/Cargo.toml", "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n"),
+        ("leaf/build.rs", "fn main() { println!(\"cargo:rustc-cfg=from_build_script\"); }\n"),
+        ("leaf/src/lib.rs", "#[cfg(all(feature = \"extra\", from_build_script))]\npub const NUMBER: u32 = 40;\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, want, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    let target = sc.0.join("zust");
+    let args = ["run", "--experimental-proc-macro", "describe", "--build-script-compiler", "zustc", "--time"];
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok && err.contains("built by zustc") && err.contains("expanded Describe") && err.contains("expanded Double"), "{err}");
+    assert_eq!(got, want);
+    sc.write(&[("leaf/src/lib.rs", "#[cfg(all(feature = \"extra\", from_build_script))]\npub const NUMBER: u32 = 41;\n")]);
+    let (ok, got, err) = zago_no_pm(&args, &manifest, &target);
+    assert!(ok && err.contains("expanded Describe"), "{err}");
+    assert_eq!(got, "43 86\n");
+}
+
+#[test]
+fn zustc_proc_macro_worker_runs_syn_and_quote() {
+    let sc = Scratch::new("proc-macro-worker-bridge");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nbridge = { path = \"macro\" }\n[workspace]\n"),
+        ("src/main.rs", "#[derive(bridge::Bridge)] struct Example;\nfn main() { println!(\"{}\", Example::value42()); }\n"),
+        ("macro/Cargo.toml", "[package]\nname = \"bridge\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nproc-macro2 = \"=1.0.107\"\nquote = \"=1.0.47\"\nsyn = \"=3.0.10\"\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro_derive(Bridge)]
+pub fn derive_bridge(input: TokenStream) -> TokenStream {
+    let input = proc_macro2::TokenStream::from(input);
+    let input: syn::DeriveInput = syn::parse2(input).unwrap();
+    let name = input.ident;
+    let method = quote::format_ident!("{}{}", "value", 42u32);
+    quote::quote!(impl #name { fn #method() -> u32 { Some(42).unwrap() } }).into()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    let args = ["run", "--experimental-proc-macro", "bridge", "--build-script-compiler", "zustc", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("built by zustc") && err.contains("expanded Bridge"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn zustc_proc_macro_worker_runs_thiserror() {
+    let sc = Scratch::new("proc-macro-worker-thiserror");
+    sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nthiserror = \"=2.0.21\"\n[workspace]\n")]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let cases = [
+        (r#"#[derive(Debug, thiserror::Error)]
+#[error("unavailable")]
+struct AppError;
+fn main() { println!("{}", AppError); }
+"#, "unavailable\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+enum AppError {
+    #[error("invalid value {0}")]
+    Invalid(u32),
+    #[error("unavailable")]
+    Unavailable,
+}
+fn main() { println!("{} / {}", AppError::Invalid(42), AppError::Unavailable); }
+"#, "invalid value 42 / unavailable\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+enum AppError {
+    #[error("invalid value {value}")]
+    Invalid { value: u32 },
+    #[error("unavailable")]
+    Unavailable,
+}
+fn main() { println!("{} / {}", AppError::Invalid { value: 42 }, AppError::Unavailable); }
+"#, "invalid value 42 / unavailable\n"),
+    ];
+    let args = ["run", "--experimental-proc-macro", "thiserror-impl", "--build-script-compiler", "zustc", "--time"];
+    for (index, (source, expected)) in cases.into_iter().enumerate() {
+        sc.write(&[("src/main.rs", source)]);
+        if index == 0 {
+            let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+            assert!(ok, "cargo fetch: {err}");
+        }
+        let (ok, cargo_output, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+        assert!(ok, "cargo run: {err}");
+        assert_eq!(cargo_output, expected);
+        let (ok, actual, err) = zago_no_pm(&args, &manifest, &zust_target);
+        assert!(ok && err.contains("expanded Error"), "{err}");
+        if index == 0 {
+            assert!(err.contains("proc-macro worker thiserror_impl built by zustc"), "{err}");
+        }
+        assert_eq!(actual, cargo_output);
+    }
+}
+
+#[test]
+fn zustc_proc_macro_worker_runs_displaydoc() {
+    let sc = Scratch::new("proc-macro-worker-displaydoc");
+    sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndisplaydoc = \"=0.2.7\"\n[workspace]\n")]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let zust_target = sc.0.join("zust");
+    let cases = [
+        ("ready", "Example;", "Example", "ready\n"),
+        ("value {0}", "Example(u32);", "Example(42)", "value 42\n"),
+    ];
+    let args = ["run", "--experimental-proc-macro", "displaydoc", "--build-script-compiler", "zustc", "--time"];
+    for (i, (doc, item, expr, expected)) in cases.into_iter().enumerate() {
+        let source = format!("#[derive(displaydoc::Display)]\n/// {doc}\nstruct {item}\nfn main() {{ println!(\"{{}}\", {expr}); }}\n");
+        sc.write(&[("src/main.rs", &source)]);
+        if i == 0 {
+            let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+            assert!(ok, "cargo fetch: {err}");
+        }
+        let (ok, cargo_output, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+        assert!(ok, "cargo run: {err}");
+        assert_eq!(cargo_output, expected);
+        let (ok, actual, err) = zago_no_pm(&args, &manifest, &zust_target);
+        assert!(ok && err.contains("started proc-macro worker for Display") && err.contains("expanded Display"), "{err}");
+        if i == 0 {
+            assert!(err.contains("proc-macro worker displaydoc built by zustc"), "{err}");
+        }
+        assert_eq!(actual, cargo_output);
+    }
+}
+
+#[test]
+fn zustc_proc_macro_worker_returns_empty_streams() {
+    let sc = Scratch::new("proc-macro-worker-empty");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnoop = { path = \"macro\" }\n[workspace]\n"),
+        ("src/main.rs", "#[derive(noop::Empty, noop::EmptyGroup)]\nstruct Example {}\nfn main() { let _ = Example {}; println!(\"42\"); }\n"),
+        ("macro/Cargo.toml", "[package]\nname = \"noop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{TokenStream, TokenTree};
+
+#[proc_macro_derive(Empty)]
+pub fn empty(_: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+
+#[proc_macro_derive(EmptyGroup)]
+pub fn empty_group(input: TokenStream) -> TokenStream {
+    for tree in input {
+        if let TokenTree::Group(group) = tree {
+            return group.stream();
+        }
+    }
+    panic!("expected an empty struct body")
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    let (ok, actual, err) = zago_no_pm(&["run", "--experimental-proc-macro", "noop", "--time"], &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("expanded Empty:") && err.contains("expanded EmptyGroup:"), "{err}");
+    assert_eq!(actual, expected);
+}
+
 /// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script
 /// that writes to OUT_DIR, built into two target directories, gets the same names (and so the same rustc commands,
 /// which a cache in front of rustc can serve)

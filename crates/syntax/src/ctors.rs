@@ -149,6 +149,20 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     while k < toks.len() {
         if toks[k].0 == 0 {
             let end = match tok(k) {
+                // quote! also leaves identifier tokens in stringify! after expansion.
+                b"stringify" if is_sym(k + 1, b'!') && [b'(', b'[', b'{'].iter().any(|&c| is_sym(k + 2, c)) => {
+                    let mut depth = 1;
+                    let mut j = k + 3;
+                    while j < toks.len() && depth > 0 {
+                        if [b'(', b'[', b'{'].iter().any(|&c| is_sym(j, c)) {
+                            depth += 1;
+                        } else if [b')', b']', b'}'].iter().any(|&c| is_sym(j, c)) {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    j
+                }
                 b"use" => (k + 1..toks.len()).find(|&j| is_sym(j, b';')).unwrap_or(toks.len()),
                 b"impl" | b"trait" | b"struct" | b"enum" | b"union" => declaration_end(k + 1, toks.len(), is_sym),
                 b"fn" if toks.get(k + 1).is_some_and(|t| t.0 == 0) => declaration_end(k + 1, toks.len(), is_sym),

@@ -13,6 +13,15 @@ impl Inherent {
     fn from(value: Inherent) -> Self { Self(value.0 + 4) }
 }
 
+mod fallback {
+    pub struct Span(pub u32);
+}
+use crate::fallback as imp;
+
+fn from_fallback(inner: fallback::Span) -> imp::Span {
+    imp::Span::from(inner)
+}
+
 fn main() {
     let owned = String::from("owned");
     let same = String::from(owned);
@@ -26,4 +35,6 @@ fn main() {
     assert_eq!(identity, "identity");
     assert_eq!(from_other.0, "converted");
     assert_eq!(Inherent::from(Inherent(11)).0, 15);
+    assert_eq!(from_fallback(fallback::Span(42)).0, 42);
+    assert_eq!(fallback::Span::from(fallback::Span(43)).0, 43);
 }

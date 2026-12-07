@@ -7198,10 +7198,11 @@ impl Program {
         }
         let id = self.trait_fn_for("Iterator", method, ty)?;
         let sig = &self.sigs[id as usize];
-        // A consuming adapter takes the sized box itself, rather than its unsized target.
+        // These adapters run the default body with the sized box as `Self`.
         (sig.trait_of.as_deref() == Some("Iterator")
             && sig.has_self
-            && sig.params.first() == Some(&Ty::Param(0))
+            && (sig.params.first() == Some(&Ty::Param(0))
+                || matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Param(0)))) && !self.dyn_method_has_slot(id))
             && self.item_of.get(id as usize).copied().flatten().is_some_and(|item| item >= self.prelude_from))
             .then_some(id)
     }
@@ -7603,7 +7604,7 @@ impl Program {
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
-                    | "concat" | "join" | "first_chunk" | "split_first_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
+                    | "concat" | "join" | "first_chunk" | "last_chunk" | "split_first_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
@@ -16987,7 +16988,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
+    /// The declarations visible through a trait object, including methods that require a sized receiver.
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -16998,7 +16999,7 @@ impl Program {
                 continue;
             }
             seen.push(s.clone());
-            for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &d in self.traits.get(&s).into_iter().flatten() {
                 if !out.contains(&d) {
                     out.push(d);
                 }
@@ -17006,6 +17007,25 @@ impl Program {
             todo.extend(self.trait_supers.get(&s).cloned().unwrap_or_default());
         }
         out
+    }
+
+    /// Optional prelude adapters cannot shift the slots in a vtable shared by two crates.
+    pub fn dyn_method_has_slot(&self, decl: u32) -> bool {
+        let i = decl as usize;
+        if self.item_of[i].is_some_and(|item| item < self.prelude_from) {
+            return true;
+        }
+        let name = &self.names[i];
+        let name = name.strip_prefix("__p_").unwrap_or(name);
+        crate::prelude::ITERATOR_VTABLE_METHODS.iter().find_map(|&(trait_name, methods)| {
+            let member = name.strip_prefix(trait_name)?.strip_prefix("::")?;
+            // The owner is the prelude trait itself, not a nested item.
+            (!member.contains("::")).then(|| methods.contains(&member))
+        }).unwrap_or(true)
+    }
+
+    pub fn dyn_vtable_methods(&self, tr: &str) -> impl Iterator<Item = u32> + '_ {
+        self.dyn_methods(tr).into_iter().filter(move |&decl| self.dyn_method_has_slot(decl))
     }
 
     /// Whether `ty::from(x)` of a number type is std's `From::from` though the program has a `from` for ty: none of the

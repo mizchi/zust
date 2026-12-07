@@ -1426,6 +1426,11 @@ impl<T> Vec<T> {
         self.len += other.len;
         other.len = 0;
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> Self {
+        let mut values = Vec::new();
+        values.extend(source.into_iter());
+        values
+    }
     // `v.extend(it)`。イテレータでない引数 (Vec / 配列 / 参照) は codegen が into_iter / iter にする
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
@@ -2254,6 +2259,14 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some(&*(s.as_ptr().add(len - N) as *const [T; N])) }
 }
 
 fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
@@ -18566,6 +18579,11 @@ pub trait IntoIterator {
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
 pub trait AsRef {
     fn as_ref(&self) -> &Self;
+}
+impl AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 pub trait AsMut {
     fn as_mut(&mut self) -> &mut Self;

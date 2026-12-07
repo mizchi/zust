@@ -1167,16 +1167,32 @@ pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&st
 /// a print macro also creates no borrow that the closure's result can hold.
 /// The capture is the place n.fs (edition 2021's disjoint fields, `self.s`).
 pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
+    capture_uses_only(c, n, fs, true, &|_, _| false)
+}
+
+/// A capture is read by value or shared with a call that cannot retain the borrow.
+pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
-    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+    let shadowed = |name: &str| ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0);
+    if shadowed(n) {
         return false;
     }
     // (nor the value of a `let` that binds by reference (`let ref x = n;`), which borrows it)
     if let_ref_of(body, n, fs, 0) {
         return false;
     }
+    let short_borrow = |call: &Expr, i| {
+        if !short_borrow(call, i) {
+            return false;
+        }
+        let Expr::Call(callee, _) = call else { return true };
+        let Expr::Path(None, p) = unparen(callee) else { return false };
+        p.segs.first().is_some_and(|seg| {
+            p.global || (!ps.iter().any(|(p, _)| pat_binds_name(p, &seg.name)) && !binds_name_or_item(body, &seg.name, 0, true))
+        })
+    };
     let (mut ok, mut seen) = (true, false);
-    value_walk(body, n, fs, &mut ok, &mut seen, 0);
+    value_walk(body, n, fs, by_value, &short_borrow, &mut ok, &mut seen, 0);
     ok && seen
 }
 
@@ -1241,7 +1257,7 @@ fn is_path(e: &Expr, n: &str, fs: &[String]) -> bool {
     }
 }
 
-fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, d: u32) {
+fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1258,10 +1274,10 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, 
         Expr::Let(pat, x) if rooted_at(x, n, fs) && pat_binds_by_ref(pat) => *ok = false,
         Expr::Macro(path, args, pos) => {
             if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
-                if let Some(arguments) = print_value_arguments(path, args, pos.at) {
+                if let Some(arguments) = print_value_arguments(path, args, pos.at).filter(|_| by_value) {
                     *seen = true;
                     for argument in &arguments {
-                        value_walk(argument, n, fs, ok, seen, d + 1);
+                        value_walk(argument, n, fs, by_value, short_borrow, ok, seen, d + 1);
                     }
                 } else {
                     *ok = false;
@@ -1275,8 +1291,21 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, 
                 *ok = false;
             }
         }
-        x if is_path(x, n, fs) => *seen = true,
-        _ => each_child(e, &mut |c| value_walk(c, n, fs, ok, seen, d + 1)),
+        Expr::Call(callee, args) | Expr::MethodCall(callee, _, _, args, _) => {
+            value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            for (i, arg) in args.iter().enumerate() {
+                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, i) {
+                    *seen = true;
+                } else {
+                    value_walk(arg, n, fs, by_value, short_borrow, ok, seen, d + 1);
+                }
+            }
+        }
+        x if is_path(x, n, fs) => {
+            *ok = by_value;
+            *seen = true;
+        }
+        _ => each_child(e, &mut |c| value_walk(c, n, fs, by_value, short_borrow, ok, seen, d + 1)),
     }
 }
 
@@ -1411,34 +1440,39 @@ fn pat_binds_name(p: &Pat, n: &str) -> bool {
 
 /// A pattern in e (a `let`, a match arm, a `for`, a closure's parameter) binds the name n
 pub fn binds_name(e: &Expr, n: &str, d: u32) -> bool {
+    binds_name_or_item(e, n, d, false)
+}
+
+fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
     if d > 64 {
         return true;
     }
     // (a `let .. else`'s block is a block too: its lets bind names, as any block's)
-    fn block_binds(b: &crate::parse::Block, n: &str, d: u32) -> bool {
+    fn block_binds(b: &crate::parse::Block, n: &str, d: u32, items: bool) -> bool {
         if d > 64 {
             return true;
         }
         b.stmts.iter().any(|s| match s {
-            Stmt::Let(p, _, init, els, ..) => pat_binds_name(p, n) || init.as_ref().is_some_and(|x| binds_name(x, n, d + 1)) || els.as_ref().is_some_and(|b| block_binds(b, n, d + 1)),
-            Stmt::Expr(x, _) => binds_name(x, n, d + 1),
-            _ => false,
+            Stmt::Let(p, _, init, els, ..) => pat_binds_name(p, n) || init.as_ref().is_some_and(|x| binds_name_or_item(x, n, d + 1, items)) || els.as_ref().is_some_and(|b| block_binds(b, n, d + 1, items)),
+            Stmt::Expr(x, _) => binds_name_or_item(x, n, d + 1, items),
+            Stmt::Item(_) => items,
         })
     }
-    let block = |b: &crate::parse::Block| block_binds(b, n, d);
+    let block = |b: &crate::parse::Block| block_binds(b, n, d, items);
+    let binds = |x: &Expr| binds_name_or_item(x, n, d + 1, items);
     match e {
-        Expr::Closure(_, ps, _, b, _) => ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(b, n, d + 1),
-        Expr::Let(p, x) => pat_binds_name(p, n) || binds_name(x, n, d + 1),
+        Expr::Closure(_, ps, _, b, _) => ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds(b),
+        Expr::Let(p, x) => pat_binds_name(p, n) || binds(x),
         Expr::Match(x, arms) => {
-            binds_name(x, n, d + 1) || arms.iter().any(|a| pat_binds_name(&a.pat, n) || a.guard.as_ref().is_some_and(|g| binds_name(g, n, d + 1)) || binds_name(&a.body, n, d + 1))
+            binds(x) || arms.iter().any(|a| pat_binds_name(&a.pat, n) || a.guard.as_ref().is_some_and(binds) || binds(&a.body))
         }
-        Expr::For(_, p, it, b) => pat_binds_name(p, n) || binds_name(it, n, d + 1) || block(b),
+        Expr::For(_, p, it, b) => pat_binds_name(p, n) || binds(it) || block(b),
         Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b),
-        Expr::If(c, t, el) => binds_name(c, n, d + 1) || block(t) || el.as_ref().is_some_and(|x| binds_name(x, n, d + 1)),
-        Expr::While(_, c, b) => binds_name(c, n, d + 1) || block(b),
+        Expr::If(c, t, el) => binds(c) || block(t) || el.as_deref().is_some_and(binds),
+        Expr::While(_, c, b) => binds(c) || block(b),
         _ => {
             let mut found = false;
-            each_child(e, &mut |c| found = found || binds_name(c, n, d + 1));
+            each_child(e, &mut |c| found = found || binds(c));
             found
         }
     }
