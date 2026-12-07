@@ -10133,3 +10133,43 @@ async fn k(x: &'static str) { require_static(async move { x.len() }); }
 fn main() {}
 "#, &[], "no error");
 }
+
+#[test]
+fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
+    // (a call of a fn whose `impl Trait` result captures no lifetime holds no region of its arguments, whatever its
+    // hidden type: before edition 2024 a result whose bounds name none, in every edition one written `+ 'static`.
+    // regex-syntax 0.8's hir/translate.rs returns `ascii_class(kind).map(..)` from such a fn, and ascii_class's hidden
+    // type `Copied<slice::Iter<'static, _>>` has the region of the prelude's slice iterator, which elision gave the
+    // argument's. In edition 2024 a result that names none captures the argument's lifetime, and returning it where
+    // 'static is required is an error. Each as rustc 1.97)
+    let e = "lifetime may not live long enough";
+    let class = "fn class(k: &u8) -> impl Iterator<Item = (u8, u8)> {\n    let s: &'static [(u8, u8)] = if *k == 0 { &[(1, 2)] } else { &[(3, 4)] };\n    s.iter().copied()\n}\n";
+    let cases: &[(&str, &str, Option<usize>)] = &[
+        ("regex-syntax's", "fn chars(k: &u8) -> impl Iterator<Item = (char, char)> {\n    class(k).map(|(s, e)| (char::from(s), char::from(e)))\n}\nfn main() { for (a, b) in chars(&0) { println!(\"{a}{b}\"); } }\n", None),
+        ("returned as it is", "fn again(k: &u8) -> impl Iterator<Item = (u8, u8)> { class(k) }\nfn main() { for (a, b) in again(&0) { println!(\"{a}{b}\"); } }\n", None),
+        ("where 'static is written", "fn st(k: &u8) -> impl Iterator<Item = (u8, u8)> + 'static { class(k) }\nfn main() { for (a, b) in st(&0) { println!(\"{a}{b}\"); } }\n", Some(5)),
+        ("a method's receiver", "struct S(u8);\nimpl S {\n    fn it(&self) -> impl Iterator<Item = u8> {\n        let s: &'static [u8] = if self.0 == 0 { &[1] } else { &[2] };\n        s.iter().copied()\n    }\n}\nfn st(s: &S) -> impl Iterator<Item = u8> + 'static { s.it() }\nfn main() { for x in st(&S(0)) { println!(\"{x}\"); } }\n", Some(12)),
+    ];
+    for &(what, rest, err_2024) in cases {
+        let src = format!("{class}{rest}");
+        let d = check_ed(&src, 2021);
+        assert!(d.is_empty(), "{what}, edition 2021\n{d:?}");
+        let d = check_ed(&src, 2024);
+        match err_2024 {
+            None => assert!(d.is_empty(), "{what}, edition 2024\n{d:?}"),
+            Some(line) => assert!(d.len() == 1 && d[0].0 == line && d[0].1.contains(e), "{what}, edition 2024\n{d:?}"),
+        }
+    }
+    // (a method whose result maps a call of class: no error in edition 2021. In edition 2024 rustc rejects `st`, as
+    // the method's result captures the receiver's lifetime through class's; zustc does not see it there yet, on main
+    // as here)
+    let src = format!("{class}struct S(u8);\nimpl S {{\n    fn it(&self) -> impl Iterator<Item = u8> {{ class(&self.0).map(|p| p.0) }}\n}}\nfn st(s: &S) -> impl Iterator<Item = u8> + 'static {{ s.it() }}\nfn main() {{ for x in st(&S(0)) {{ println!(\"{{x}}\"); }} }}\n");
+    let d = check_ed(&src, 2021);
+    assert!(d.is_empty(), "a method mapping class, edition 2021\n{d:?}");
+    // (a result written `+ 'static`: its call holds no region of the argument in edition 2024 too)
+    let src = "fn class(k: &u8) -> impl Iterator<Item = u8> + 'static {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn st(k: &u8) -> impl Iterator<Item = u8> + 'static { class(k).map(|x| x + 1) }\nfn main() { for x in st(&0) { println!(\"{x}\"); } }\n";
+    for ed in [2021, 2024] {
+        let d = check_ed(src, ed);
+        assert!(d.is_empty(), "+ 'static, edition {ed}\n{d:?}");
+    }
+}

@@ -5877,6 +5877,14 @@ impl Cx<'_> {
             (false, false, Some(v), _) | (false, false, None, Some(v)) => v,
             _ => me.var(),
         });
+        // (an `impl Trait` result that captures no lifetime of the caller's (Program::opaque_static): its regions are
+        // 'static, as the callee's body is checked to give them (rg_begin), not the arguments' by elision)
+        let rtr = match prog.opaque_static.get(&id) {
+            Some(&st) if st || (prog.edition_of_fn(id) < 2024 && !sig0.is_generic() && sig0.trait_of.is_none() && sig0.impl_trait.is_none()) => {
+                rtr.map(|t| vec![STATIC; t.len()])
+            }
+            _ => rtr,
+        };
         if let Some(rtr) = rtr {
             if count(prog, ret, 0) == Some(rtr.len()) {
                 // (the result's type is well formed, which the callee assumes of it: the caller proves what a struct
