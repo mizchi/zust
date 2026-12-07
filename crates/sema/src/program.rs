@@ -6615,11 +6615,18 @@ impl Program {
             if summary.adt_defaults.is_empty() {
                 continue;
             }
-            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            let trait_parameters = summary.trait_decl.as_ref().map(|_| {
+                summary.trait_generics.iter().filter(|(name, _)| !name.starts_with('#'))
+                    .map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            });
+            let parameters = trait_parameters.as_ref().unwrap_or_else(|| {
+                summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics)
+            });
+            let bounds = if trait_parameters.is_some() { &summary.trait_generics } else { &summary.adt_bounds };
             for (index, default) in summary.adt_defaults.iter().enumerate() {
                 let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
-                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                    bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
                         declared_const_param(bounds)
                     })
                 });

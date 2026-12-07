@@ -61,6 +61,10 @@ impl<Source> Measure<Source> for () {
 
 struct Wrap<T>(T);
 
+// A struct default also enables checking the trait's const expression.
+struct Marker<T = ()>(T);
+trait SignedDefault<const N: i32 = { 0 - 1 }> {}
+
 impl<T> Measure<(T, u8)> for Wrap<T> {
     const WIDTH: usize = core::mem::size_of::<T>();
 }
