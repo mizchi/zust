@@ -394,7 +394,8 @@ struct ScalarConstFn {
     parameters: Vec<String>,
     argument_types: Vec<TySyn>,
     result: TySyn,
-    generics: Vec<String>,
+    generics: Vec<(String, Vec<String>)>,
+    line: usize,
     body: String,
 }
 
@@ -1002,6 +1003,7 @@ pub struct Program {
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     const_scalar_fns: FxMap<String, ScalarConstFn>,
+    scalar_const_copy_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<(Ty, usize)>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
@@ -2504,6 +2506,7 @@ impl Program {
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
             const_scalar_fns: Default::default(),
+            scalar_const_copy_checks: None,
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
@@ -2598,7 +2601,7 @@ impl Program {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name) {
                         p.const_scalar_fns.insert(name.to_string(), ScalarConstFn {
                             parameters: ps.clone(), argument_types: sig.params.clone(), result: sig.ret.clone(),
-                            generics: sig.generics.iter().map(|(name, _)| name.clone()).collect(), body: b.clone(),
+                            generics: sig.generics.clone(), line: items[si].line, body: b.clone(),
                         });
                     }
                     continue;
@@ -2706,6 +2709,9 @@ impl Program {
                     }
                 }
             }
+        }
+        if !p.const_scalar_fns.is_empty() {
+            p.scalar_const_copy_checks = Some(Default::default());
         }
         if !p.const_fn_specializations.is_empty() {
             for (name, sig) in sums.iter().flat_map(|sm| &sm.fns) {
@@ -4999,6 +5005,13 @@ impl Program {
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        if let Some(checks) = p.scalar_const_copy_checks.take() {
+            for &(ty, line) in checks.lock().unwrap().iter() {
+                if !p.implements(ty, "Copy") {
+                    return Err(format!("{line}:1: the trait bound `{}: Copy` is not satisfied (E0277)", p.tn(ty)));
+                }
+            }
+        }
         Ok(p)
     }
 
@@ -9437,7 +9450,7 @@ impl Program {
         }
         let empty_env = TyEnv::default();
         let env = Some(env.unwrap_or(&empty_env));
-        let names: Vec<_> = function.generics.iter().map(String::as_str).collect();
+        let names: Vec<_> = function.generics.iter().map(|(name, _)| name.as_str()).collect();
         let result = self.resolve_g(&function.result, &names).ok()?;
         let templates = function.argument_types.iter().map(|ty| self.resolve_g(ty, &names).ok()).collect::<Option<Vec<_>>>()?;
         let scalar = |ty| if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
@@ -9470,6 +9483,23 @@ impl Program {
         let output = scalar(self.subst(result, &types))?;
         let inputs = templates.iter().map(|&ty| scalar(self.subst(ty, &types))).collect::<Option<Vec<_>>>()?;
         Some((|| {
+            let mut deferred_copy_checks = Vec::new();
+            for (&ty, (_, bounds)) in types.iter().zip(&function.generics) {
+                if !bounds.iter().any(|bound| bound == "Copy") {
+                    continue;
+                }
+                // A constant used in a field's type can be folded before the
+                // program registers the struct's Copy impls. Check those after layout.
+                let mut element = ty;
+                while let Ty::Array(inner, _) = element {
+                    element = *inner;
+                }
+                if matches!(element, Ty::Struct(_)) && self.scalar_const_copy_checks.is_some() {
+                    deferred_copy_checks.push((ty, function.line));
+                } else if !self.implements(ty, "Copy") {
+                    return Err(format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.tn(ty)));
+                }
+            }
             let mut values = Vec::with_capacity(args.len());
             for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
                 let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call", env)?;
@@ -9478,12 +9508,15 @@ impl Program {
             let Expr::Block(_, _, body) = crate::parse::parse_expr(&function.body)? else { return Err("unsupported const fn".into()) };
             let environment = TyEnv {
                 self_sid: None, self_ty: None,
-                params: function.generics.iter().cloned().zip(types.iter().copied()).collect(),
+                params: names.iter().zip(&types).map(|(&name, &ty)| (name.to_string(), ty)).collect(),
             };
             let (value, actual) = self.eval_block_env(&body, &mut values, depth + 1, Some(output), true, Some(&environment))
                 .map_err(|error| placed_at(unplaced(error), path.pos))?;
             if actual.is_some_and(|actual| actual.name() != output.name()) {
                 return Err(placed_at("mismatched return type in constant call".into(), path.pos));
+            }
+            if !deferred_copy_checks.is_empty() && let Some(checks) = &self.scalar_const_copy_checks {
+                checks.lock().unwrap().extend(deferred_copy_checks);
             }
             Ok((output.wrap(value), Some(output)))
         })())
