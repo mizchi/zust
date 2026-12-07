@@ -145,6 +145,20 @@ pub fn eval_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
     eval(prog, &e, ty)
 }
 
+thread_local! {
+    static REQUIRE_CONSTRUCTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A promotion can fall back to lowering if a constructor lacks a constant implementation.
+pub fn eval_promoted_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
+    REQUIRE_CONSTRUCTOR.with(|required| {
+        let previous = required.replace(true);
+        let result = eval_src(prog, src, ty);
+        required.set(previous);
+        result
+    })
+}
+
 pub fn eval(prog: &Program, e: &Expr, ty: Ty) -> R<DataVal> {
     eval_at(prog, e, ty, 0)
 }
@@ -947,10 +961,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if vi.is_none() {
                         let base = prog.base_of(sid);
-                        let constructor = if matches!(&**f, Expr::Paren(_)) {
-                            // Parentheses can wrap any callable, including an unsupported const fn.
-                            let path = crate::program::PPath::of(p);
-                            prog.struct_by_p(&path, Some(base)) == Some(base) && prog.fn_by_p(&path, Some(base)).is_none()
+                        let constructor = if matches!(&**f, Expr::Paren(_)) || REQUIRE_CONSTRUCTOR.get() {
+                            // A promotion must establish that the call constructs this tuple struct.
+                            let mut path = crate::program::PPath::of(p);
+                            if let Some(item) = path.segs.last_mut() {
+                                item.args = false;
+                            }
+                            prog.struct_by_p(&path, Some(base)) == Some(base)
+                                && prog.fn_by_p(&path, Some(base)).is_none()
+                                && args.len() == sd.fields.len()
                         } else {
                             // The prelude uses qualified constructor shims with no recorded const body.
                             let name = prog.structs[base as usize].name.split('<').next().unwrap_or("");

@@ -85,6 +85,8 @@ struct Fields {
 const ORIGINAL: Fields = Fields { replaced: "old", inherited: "kept", count: 2 };
 const UPDATED: &Fields = &Fields { replaced: "new", ..ORIGINAL };
 
+const DURATION: &std::time::Duration = &std::time::Duration::from_millis(1500);
+
 fn main() {
     let first = get::<Marker>();
     let seed = churn(7);
@@ -93,4 +95,5 @@ fn main() {
     let pair = unsafe { PACKED.0.as_ref()[1] };
     println!("{:?}", pair.0);
     println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
+    println!("{} {}", DURATION.as_secs(), DURATION.subsec_nanos());
 }

@@ -1024,7 +1024,7 @@ impl Cx<'_> {
         if matches!(t, Ty::Ref(false, Ty::Struct(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
             && !prog.const_generics.contains_key(&ci)
-            && let Ok(data) = crate::ast_consteval::eval_src(prog, &src, t)
+            && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
             let address = self.data_addr_val(data)?;
