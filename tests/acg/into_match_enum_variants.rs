@@ -25,6 +25,35 @@ fn convert(input: &str) -> Cow<'_, str> {
     }
 }
 
+struct Choice(u16);
+
+enum Decision<T> {
+    Value(T),
+}
+
+impl Choice {
+    fn into<T: Default>(&self) -> Decision<T> {
+        Decision::Value(T::default())
+    }
+}
+
+impl From<&Choice> for Decision<u8> {
+    fn from(choice: &Choice) -> Self {
+        Self::Value(choice.0 as u8)
+    }
+}
+
+fn word(value: u16) -> u16 {
+    value + 10
+}
+
+fn inherent(value: &Choice) -> u16 {
+    match value.into() {
+        Decision::Value(value) => word(value),
+    }
+}
+
 fn main() {
     println!("{} {}", convert("abc"), convert(""));
+    println!("{}", inherent(&Choice(7)));
 }

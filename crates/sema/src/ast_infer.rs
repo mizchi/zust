@@ -815,7 +815,10 @@ impl Inf<'_> {
         let receiver_id = receiver.as_ref() as *const Expr as usize;
         let source_var = self.lets[mark..].iter().rev().find(|&&(expr, _)| expr == receiver_id)?.1;
         let source = self.resolve(source_var)?;
-        if matches!(source, Ty::Struct(sid) if self.prog.self_method(sid, method).is_some())
+        let receiver_base = Self::strip_refs_ty(source);
+        // Leave ordinary method lookup in charge of receivers that can reach another `into`.
+        if matches!(receiver_base, Ty::Box(_))
+            || matches!(receiver_base, Ty::Struct(sid) if self.prog.self_method(sid, method).is_some() || self.prog.has_deref(sid))
             || self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, _, n)| {
                 self.prog.match_ty_exact(*input, source, &mut vec![None; *n])
             })
@@ -2714,7 +2717,8 @@ impl Inf<'_> {
                 let expected = self.aggregate_var(e);
                 let mark = self.lets.len();
                 let sv = self.expr(x);
-                if self.resolve(sv).is_none() && let Some(ty) = self.match_into_type(x, arms, mark) {
+                let root = self.find(sv);
+                if self.shape[root as usize].is_none() && let Some(ty) = self.match_into_type(x, arms, mark) {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
