@@ -2220,6 +2220,30 @@ fn __exr_slice_as_chunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [[T; N]], 
     }
 }
 
+fn __exr_slice_as_rchunks<const N: usize, T>(s: &[T]) -> (&[T], &[[T; N]]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let remainder = len % N;
+    let ptr = s.as_ptr();
+    unsafe {
+        (core::slice::from_raw_parts(ptr, remainder), core::slice::from_raw_parts(ptr.add(remainder) as *const [T; N], len / N))
+    }
+}
+
+fn __exr_slice_as_rchunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [T], &mut [[T; N]]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let remainder = len % N;
+    let ptr = s.as_mut_ptr();
+    unsafe {
+        (core::slice::from_raw_parts_mut(ptr, remainder), core::slice::from_raw_parts_mut(ptr.add(remainder) as *mut [T; N], len / N))
+    }
+}
+
 pub struct ChunksMut<T> {
     ptr: *mut T,
     len: usize,

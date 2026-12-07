@@ -153,6 +153,8 @@ impl Cx<'_> {
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
+            "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
+            "as_rchunks_mut" => Some(("__exr_slice_as_rchunks_mut", true)),
             "to_vec" => Some(("__exr_slice_to_vec", false)),
             "copy_from_slice" => Some(("__exr_slice_copy_from", true)),
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
@@ -483,7 +485,8 @@ impl Cx<'_> {
                 }
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
-                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
+                        | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }

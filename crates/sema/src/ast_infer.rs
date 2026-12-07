@@ -5681,21 +5681,22 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "as_chunks" | "as_chunks_mut" if avs.is_empty() => {
+            "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let length = match tf {
                     [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
                     [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
                     _ => None,
                 }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
                 let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
-                let mutable = n == "as_chunks_mut";
+                let mutable = n.ends_with("_mut");
                 let array = self.with(Shape::Arr(el, length));
                 let chunks = self.with(Shape::Slc(array));
                 let remainder = self.with(Shape::Slc(el));
                 let chunks = self.with(Shape::Ref(mutable, chunks));
                 let remainder = self.with(Shape::Ref(mutable, remainder));
                 let tuple = self.prog.tuple_base(2);
-                self.adt(tuple, vec![chunks, remainder])
+                let fields = if n.starts_with("as_rchunks") { vec![remainder, chunks] } else { vec![chunks, remainder] };
+                self.adt(tuple, fields)
             }
             "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
                 Some(id) => self.apply_seq_helper(id, el, avs),
