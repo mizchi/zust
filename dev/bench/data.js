@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796612704024,
+  "lastUpdate": 1796612709084,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -320675,6 +320675,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fb17e6402cee921df4720b7ca417475881e64fce"
         },
         "date": 1796612092788,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d4f3410c5cc73499a1adf53ff6d3202b86202c7",
+          "message": "Build and run memchr 2.8.4 with nested projected methods (#1231)\n\n* Resolve projected trait method values in memchr\n\n* Preserve inherent methods on concrete projections\n\n* Record the crate edit cost of the std panic runtime",
+          "timestamp": "2026-12-07T11:53:08+09:00",
+          "tree_id": "82043583650eddf88dbeb3860582901fe185ae1d",
+          "url": "https://github.com/mizchi/zust/commit/6d4f3410c5cc73499a1adf53ff6d3202b86202c7"
+        },
+        "date": 1796612708482,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
