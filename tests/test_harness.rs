@@ -140,8 +140,12 @@ fn main_with_parameters() {
 fn main_with_result_alias() {
     let d = dir("main_with_result_alias");
     let src = d.join("main.rs");
-    for result in ["Ok(())", r#"Err("alias failure")"#] {
-        std::fs::write(&src, format!("type R<T> = Result<T, &'static str>;\nfn main /* entry */ ()->R<()> {{ {result} }}\n")).unwrap();
+    for (prelude, result) in [
+        ("", "Ok(())"),
+        ("", r#"Err("alias failure")"#),
+        ("#![no_std]\nextern crate std;\n", r#"Err("alias failure")"#),
+    ] {
+        std::fs::write(&src, format!("{prelude}type R<T> = Result<T, &'static str>;\nfn main /* entry */ ()->R<()> {{ {result} }}\n")).unwrap();
         let z = d.join("zust");
         let r = d.join("rust");
         let o = Command::new(ZUSTC).arg("--no-cache").arg(&src).arg("-o").arg(&z).output().unwrap();
