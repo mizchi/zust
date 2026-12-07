@@ -1799,6 +1799,7 @@ impl Cx<'_> {
                 let id = self.fn_item(e).unwrap();
                 self.fn_value(e, id, expected)
             }
+            Expr::Path(Some(owner), _) if matches!(&**owner, crate::parse::Ty::Path(Some(_), _)) => self.path_value(e, expected),
             Expr::Path(..) | Expr::Field(..) => {
                 // (reading a union field needs `unsafe`, E0133; writing one does not)
                 if let Expr::Field(b, _, sp) = e {

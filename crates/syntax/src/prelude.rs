@@ -2086,8 +2086,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("async") {
         need.insert("__AsyncFut");
     }
-    // (a std program always uses the panic handler, so it gets the prelude even when it uses nothing)
-    let no_std = sc.has("no_std");
+    // A dependency's inner attributes can appear after the root crate's items in the flattened source.
+    // Only the root crate selects whether the executable needs the std panic runtime.
+    let no_std = user_items.iter()
+        .take_while(|item| item.kind == crate::lexer::ItemKind::InnerAttr)
+        .any(|item| matches!(item.idents.as_slice(), &[(start, end)] if &user_src[start as usize..end as usize] == "no_std"));
     if need.is_empty() && no_std {
         return String::new();
     }
@@ -4038,6 +4041,18 @@ fn shadowed_defs_take_item_constants_not_pointer_types() {
     assert!(defs("struct S;\nimpl S { const OS: u8 = 1; }\n").is_empty());
     assert_eq!(defs("#[allow(dead_code)]\n/// the arch\npub(crate) const ARCH: u8 = 1;\n"), ["ARCH"]);
     assert!(defs("const fn OS() -> u8 { 1 }\nfn f() { let p: *const u8 = std::ptr::null(); }\n").is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_root_crate_can_disable_std() {
+    let selects_runtime = |source: &str| {
+        let items = crate::lexer::split(source).unwrap();
+        select(source, &items).contains("fn __exr_rt_init")
+    };
+    assert!(selects_runtime("fn main() {}\n#![no_std]\npub fn dependency() {}\n"));
+    assert!(!selects_runtime("#![no_std]\nfn main() {}\n"));
+    assert!(selects_runtime("fn main() { let no_std = true; }\n"));
 }
 
 #[cfg(test)]
