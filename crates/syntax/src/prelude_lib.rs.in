@@ -3311,6 +3311,12 @@ impl String {
     pub fn reserve_exact(&mut self, extra: usize) {
         self.vec.reserve_exact(extra);
     }
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), TryReserveError> {
+        self.vec.try_reserve(extra)
+    }
+    pub fn try_reserve_exact(&mut self, extra: usize) -> Result<(), TryReserveError> {
+        self.vec.try_reserve_exact(extra)
+    }
     pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
         self.vec.clear();
