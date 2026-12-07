@@ -2328,7 +2328,13 @@ impl Cx<'_> {
                     let (Some(place), Some(x), _) = *first else { return bad_operands() };
                     let result = match rest {
                         [] => self.b.ins().sqrt(x),
-                        [(_, Some(y), _), (_, Some(z), _)] => self.b.ins().fma(x, *y, *z),
+                        [(_, Some(y), _), (_, Some(z), _)] => {
+                            // Both backends use libm's single-rounding operation for the asm.
+                            let symbol = if expected == Ty::F32 { "fmaf" } else { "fma" };
+                            let function = self.b.import_function(symbol, vec![clif_ty(expected).unwrap()]);
+                            let call = self.b.ins().call(function, &[x, *y, *z]);
+                            self.b.inst_results(call)[0]
+                        }
                         _ => return bad_operands(),
                     };
                     self.write(place, Some(result));
