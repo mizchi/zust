@@ -16280,6 +16280,18 @@ impl Program {
     }
 
     pub fn struct_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
+        // A braced `fmt::Error {}` uses the same unit struct as the bare constructor.
+        if let [prefix @ .., module, name] = p.segs.as_slice()
+            && name.name == "Error" && !name.args && module.name == "fmt" && !module.args
+            && match prefix {
+                [] => !p.global && !self.struct_index.contains_key("fmt__Error"),
+                [root] => !root.args && matches!(root.name.as_str(), "std" | "core"),
+                _ => false,
+            }
+        {
+            let name = crate::types::std_unit_name(&[module.name.as_str(), name.name.as_str()]);
+            return self.struct_index.get(name).copied();
+        }
         // `std::cmp::Reverse` / `core::cmp::Ordering` and the like by the last segment (a prelude type)
         if p.segs.len() > 1 && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") {
             // (std::process's types, whose prelude names are not std's, as the type paths are read:
