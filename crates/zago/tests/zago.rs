@@ -370,6 +370,15 @@ enum AppError {
 }
 fn main() { println!("{} / {}", AppError::Invalid(42), AppError::Unavailable); }
 "#, "invalid value 42 / unavailable\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+enum AppError {
+    #[error("invalid value {value}")]
+    Invalid { value: u32 },
+    #[error("unavailable")]
+    Unavailable,
+}
+fn main() { println!("{} / {}", AppError::Invalid { value: 42 }, AppError::Unavailable); }
+"#, "invalid value 42 / unavailable\n"),
     ];
     let args = ["run", "--experimental-proc-macro", "thiserror-impl", "--build-script-compiler", "zustc", "--time"];
     for (index, (source, expected)) in cases.into_iter().enumerate() {

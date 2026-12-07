@@ -218,10 +218,9 @@ still queries rustc for its own capability probes. [Worker tests](../crates/zago
 The test runs each derive in isolation and compares the executable's output with Cargo. Combining these two derives
 in one module still fails in zago with either backend because the generated helper traits lose their separate scopes.
 
-`thiserror-impl` 2.0.21 builds its worker and expands a unit struct with a literal error message and an enum with a
-tuple variant that interpolates a positional field. With the toolchain server disabled, the fixtures print
-`unavailable` and `invalid value 42 / unavailable`, matching Cargo. A named field interpolated into the message
-still hits a double free inside the worker.
+`thiserror-impl` 2.0.21 builds its worker and expands a unit struct, an enum with a positional field in its
+error message, and an enum with a named field in its error message. With the toolchain server disabled,
+the unit struct prints `unavailable` and both enums print `invalid value 42 / unavailable`, matching Cargo.
 `serde_derive` 1.0.229 gets past `Box<dyn Iterator>::any()`, `String::as_ref` as a function value returning `&str`,
 and `Vec::from_iter`. It stops resolving the `quote!` repetition trait for `BTreeSet<Name>`.
 `yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. Its five survey configurations now
