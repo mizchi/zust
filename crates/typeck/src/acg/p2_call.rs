@@ -3806,6 +3806,31 @@ impl Cx<'_> {
                                 }
                             }
                         }
+                        // (`Index::index` of an array or a slice called as a method, `self.0.index(i)` of tokio's
+                        // mpsc `Values`: `&self.0[i]`, std's impl for `[T]` the array unsizes to)
+                        let mut elem = p.ty();
+                        while let Ty::Ref(_, i) = elem {
+                            elem = *i;
+                        }
+                        // (only an index by an integer or a range: not one of a type parameter,
+                        // `Index::index(self.0.as_slice(), index)` with `[T]: Index<I>`)
+                        let integer_or_range = |this: &Self, a: &Expr| {
+                            matches!(strip_paren(a), Expr::Range(..))
+                                || this.peek(a).is_some_and(|t| {
+                                    t.is_int() || matches!(t, Ty::Struct(s) if this.std_struct_name(s).starts_with("Range"))
+                                })
+                        };
+                        // (and only of a receiver that is a place without side effects: the index expression lowers the
+                        // receiver again, `mk().index(1)` would run `mk` twice)
+                        if matches!(method, "index" | "index_mut") && margs.len() == 1 && gargs.is_empty()
+                            && matches!(elem, Ty::Array(..) | Ty::Slice(_))
+                            && self.pure_place(recv)
+                            && integer_or_range(self, &margs[0])
+                        {
+                            let ix = Expr::Index(Box::new(recv.clone()), Box::new(margs[0].clone()), msp);
+                            let r: &Expr = self.keep_expr(Expr::Ref(method == "index_mut", Box::new(ix)));
+                            return self.expr(r, expected);
+                        }
                         let t = self.prog.tn(p.ty());
                         return err(SP, format!("no method `{}` on type `{t}`", method));
                     }
@@ -6399,6 +6424,43 @@ impl Cx<'_> {
     /// call (bk_call_temps_end of the result), not in the result
     fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
+        // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
+        // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
+        // until the call; the result holds what the receiver points to, not the loans of the reference it is)
+        if self.bk_on()
+            && matches!(recv_ty, Ty::Ref(..))
+            && self.bk.frames.len() == recv_mark.0
+            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+            && self.bk_ret_names_no_region(id)
+        {
+            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+            // (a `&self` receiver's loans are held through the arguments here; a `&mut self` one's are not: its
+            // two-phase borrow, reserved now and activated at the call (bk_late), keeps them live until then)
+            if matches!(recv_ty, Ty::Ref(false, _)) {
+                self.bk_call_temp_all(&srcs);
+            }
+            let mut keep: Vec<borrowck::Src> = vec![];
+            let mut seen: Vec<u32> = vec![];
+            for s in &srcs {
+                let l = match *s {
+                    borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
+                    borrowck::Src::Local(l) => l,
+                };
+                if seen.contains(&l) || !self.bk.locals.get(l as usize).is_some_and(|x| x.refs) {
+                    continue;
+                }
+                seen.push(l);
+                let held = match self.bk.locals[l as usize].ty {
+                    Ty::Ref(_, u) => self.bk_copy_out_of(l, *u),
+                    _ => l,
+                };
+                keep.push(borrowck::Src::Local(held));
+            }
+            if let Some(f) = self.bk.frames.last_mut() {
+                f.extend(keep);
+            }
+            return Some(apart_t0);
+        }
         let kind = if self.bk_on()
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
@@ -8331,6 +8393,35 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `parse(F) -> Result<F::Output, E>` can determine the type of a generic function item
+    /// when the expected result fixes the output of the trait's callable blanket impl.
+    fn projected_callable_hint(&self, sig: &FnSig, param: Ty, expected: Ty) -> Option<Ty> {
+        let Ty::Param(index) = param else { return None };
+        let (_, bounds) = sig.generics.get(index as usize)?;
+        fn collect(cx: &Cx<'_>, param: Ty, pattern: Ty, expected: Ty, bounds: &[String], inferred: &mut Option<Ty>) -> bool {
+            match (pattern, expected) {
+                (Ty::Assoc(assoc), output) if assoc.base == param && !cx.prog.has_param(output) => {
+                    if let Some(hint) = cx.prog.projected_callable(bounds, &assoc.name, output) {
+                        if inferred.is_some_and(|previous| previous != hint) {
+                            return false;
+                        }
+                        *inferred = Some(hint);
+                    }
+                    true
+                }
+                (Ty::Struct(a), Ty::Struct(b)) if cx.prog.base_of(a) == cx.prog.base_of(b) => {
+                    cx.prog.structs[a as usize].args.iter().zip(&cx.prog.structs[b as usize].args)
+                        .all(|(&a, &b)| collect(cx, param, a, b, bounds, inferred))
+                }
+                (Ty::Ref(m, a), Ty::Ref(n, b)) if m == n => collect(cx, param, *a, *b, bounds, inferred),
+                (Ty::Box(a), Ty::Box(b)) => collect(cx, param, *a, *b, bounds, inferred),
+                _ => true,
+            }
+        }
+        let mut inferred = None;
+        collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
+    }
+
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
@@ -8956,6 +9047,11 @@ impl Cx<'_> {
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
             let fbt = self.fn_bound_with_text(&sig0, pt);
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
+            if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
+                && let Some(item) = self.fn_item(strip_paren(a)) && self.prog.sigs[item as usize].is_generic()
+            {
+                exp = self.projected_callable_hint(&sig0, pt, result);
+            }
             // (an `unsafe fn`, or one an `extern` block declares, passed where a closure trait bounds the parameter
             // (`F: Fn(&isize) -> isize`, by value or behind `&` / `&mut`): it implements none of the closure traits
             // (E0277, unboxed-closures/unboxed-closures-unsafe-extern-fn.rs))

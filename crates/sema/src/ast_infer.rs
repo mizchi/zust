@@ -800,6 +800,13 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A match can unsize a boxed arm to another arm's trait object.
+    fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ar, br) = (self.find(a), self.find(b));
+        let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
+        Some(if self.box_object_target(ap, bp)? == ap { a } else { b })
+    }
+
     /// The variants in a match can select the destination of a concrete `From` conversion.
     fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
         while let Expr::Paren(inner) = scrutinee {
@@ -1722,7 +1729,22 @@ impl Inf<'_> {
             }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
-                let base = self.prog.tuple_base(elems.len());
+                // (with a `..`, `(_, fut, ..)` of tokio's `join!`: the tuple the value is, whose arity the pattern
+                // does not say; one not known yet is left to what the value's own type says later)
+                let base = if elems.iter().any(|p| matches!(p, Pat::Rest)) {
+                    let r = self.find(v);
+                    let sid = match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, ..)) => sid,
+                        Some(Shape::Known(Ty::Struct(sid))) => sid,
+                        _ => return,
+                    };
+                    if !self.prog.is_tuple(sid) {
+                        return;
+                    }
+                    self.prog.base_of(sid)
+                } else {
+                    self.prog.tuple_base(elems.len())
+                };
                 let fts: Vec<u32> = self.pat_fields(v, base, None).into_iter().map(|f| f.1).collect();
                 self.pat_elems(elems, &fts, mode);
             }
@@ -2758,7 +2780,7 @@ impl Inf<'_> {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
-                let r = self.var();
+                let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 for arm in arms {
@@ -2784,7 +2806,11 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    self.unify(r, next);
+                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                        r = result;
+                    } else {
+                        self.unify(r, next);
+                    }
                     self.scopes.pop();
                 }
                 // The match's common reference is independent of arm order.
@@ -4726,7 +4752,12 @@ impl Inf<'_> {
             Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
             // (a program's future whose arguments are still open (`Timeout<F::IntoFuture>` of a generic body, solved
             // later): its Output is no type known here, not the future itself)
-            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => self.var(),
+            // (one whose arguments are variables, `JoinHandle<?T>` of `spawn(..)`: the impl's Output over them,
+            // `Result<?T, JoinError>`, so that the value's type is the future's, not one a literal's default settles)
+            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => {
+                let name = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
+                self.assoc_var(v, &name).unwrap_or_else(|| self.var())
+            }
             _ => v,
         }
     }
