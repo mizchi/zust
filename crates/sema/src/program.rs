@@ -2379,15 +2379,20 @@ impl Program {
         if native_main {
             for (i, s) in sums[..user.min(sums.len())].iter().enumerate() {
                 if let Some((_, sig)) = s.fns.iter().find(|(n, sig)| {
-                    n == "main" && !sig.is_main && !sig.export && !sig.is_extern && sig.symbol.starts_with("_xmain")
-                        && (!sig.params.is_empty() || !sig.generics.is_empty() || sig.symbol.ends_with(".async"))
+                    if n != "main" || sig.is_main || sig.export || sig.is_extern || !sig.symbol.starts_with("_xmain") {
+                        return false;
+                    }
+                    let alias = matches!(&sig.ret, TySyn::Named(name) | TySyn::App(name, _)
+                        if sums.iter().any(|summary| summary.aliases.iter().any(|(alias, _, _)| alias == name)));
+                    let lifetime_params = sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
+                    !alias || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
                 }) {
                     let msg = if sig.symbol.ends_with(".async") {
                         "`main` function is not allowed to be `async` (E0752)"
-                    } else if sig.generics.is_empty() {
-                        "`main` must be `fn main()`"
-                    } else {
+                    } else if !sig.generics.is_empty() || sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                         "`main` cannot be generic"
+                    } else {
+                        "`main` must be `fn main()`"
                     };
                     return Err(format!("{}:1: {msg}", items.get(i).map_or(1, |it| it.line)));
                 }
@@ -3735,10 +3740,9 @@ impl Program {
                     _ => false,
                 };
                 // (a trait's declaration without a body: a placeholder, as for `-> impl Tr;`)
-                let opaque_return = nested || ss.ret == TySyn::Named(OPAQUE_RET.into());
                 let ret = if nested && !ss.has_body {
                     Ty::Unit
-                } else if opaque_return {
+                } else if nested || ss.ret == TySyn::Named(OPAQUE_RET.into()) {
                     p.opaque.push(p.names.len() as u32);
                     Ty::Unit
                 } else {
@@ -3752,7 +3756,7 @@ impl Program {
                 if resolved_entry {
                     let result = matches!(ret, Ty::Struct(sid) if p.structs[sid as usize].is_enum
                         && p.structs[sid as usize].base.is_some_and(|base| p.structs[base as usize].name == "Result"));
-                    if opaque_return || (ret != Ty::Unit && !result) {
+                    if ret != Ty::Unit && !result {
                         return Err(format!("{}:1: `main` must be `fn main()`", it.line));
                     }
                 }
