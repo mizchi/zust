@@ -223,8 +223,9 @@ Their output matches Cargo with the toolchain server disabled. The real-world `e
 that mode with the `thiserror-impl` worker and matches its expected output.
 `serde_derive` 1.0.229 gets past the `quote!` repetition over a mapped field iterator and a borrowed
 `TokenStream`, `flat_map` over borrowed sets, and a borrowed `match` result with an empty `vec![]` arm.
-The real-world `derive` benchmark still stops while building the worker. The compiler reports a type
-mismatch between `T0` and `&mut dyn Iterator` over borrowed fields.
+The boxed iterator over borrowed fields also reaches its predicate in `Iterator::any`. The real-world
+`derive` benchmark still stops while building the worker. The compiler reports E0515 for a temporary
+borrow of variant attributes passed to `struct_from_ast`.
 `yoke-derive` 0.8.4 expands `Yokeable` for a struct with a borrowed field. The fixture matches Cargo with
 the toolchain server disabled. The `icu_normalizer` 2.4.0 survey configuration also builds with the
 `yoke-derive` worker selected and the toolchain server enabled for other macros such as `displaydoc`.
