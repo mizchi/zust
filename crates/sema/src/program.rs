@@ -8037,6 +8037,11 @@ impl Program {
                     None => (n, true),
                 };
                 if self.has_param(bt) {
+                    if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
+                        && let Some(ty) = self.hash_map_iter_assoc(bt, n)
+                    {
+                        return Ok(ty);
+                    }
                     // (with its trait, when another trait has an associated type of the name too: `<T as
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
@@ -12783,6 +12788,11 @@ impl Program {
         if let Some((member, count)) = crate::ast_types::gat_name(name) {
             return self.assoc_of_gat(t, member, tr, count);
         }
+        if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
+            && let Some(ty) = self.hash_map_iter_assoc(t, name)
+        {
+            return Some(ty);
+        }
         let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
         if name == "Owned" && tr.is_some() {
             return qualified;
@@ -13180,6 +13190,40 @@ impl Program {
             return None;
         }
         self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
+    }
+
+    /// Resolve HashMap iterator projections before the prelude's collection methods are available.
+    fn hash_map_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+        let (sid, borrow) = match t {
+            Ty::Struct(sid) => (sid, None),
+            Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
+            _ => return None,
+        };
+        let base = self.base_of(sid);
+        if self.structs[base as usize].name != "HashMap"
+            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            return None;
+        }
+        let &[key, value, ..] = self.structs[sid as usize].args.as_slice() else { return None };
+        let (base, args) = match name {
+            "IntoIter" => {
+                let iter = match borrow {
+                    None => "HmIntoIter",
+                    Some(false) => "HmIter",
+                    Some(true) => "HmIterMut",
+                };
+                let &base = self.struct_index.get(iter)?;
+                (base, vec![key, value])
+            }
+            "Item" => {
+                let values = if let Some(mutable) = borrow { vec![Ty::Ref(false, intern(key)), Ty::Ref(mutable, intern(value))] }
+                    else { vec![key, value] };
+                (self.tuple_base(2), values)
+            }
+            _ => return None,
+        };
+        self.instantiate(base, args).ok().map(Ty::Struct)
     }
 
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
