@@ -5739,21 +5739,18 @@ pub fn rpitit_captured<'f>(text: &str, names: &[String], free: &'f [String]) -> 
 pub const MARKER_TRAITS: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
 
 /// Summary::marker_args of an item's text: a fn's signature (not its body, where no bound is written), any other item
-/// whole. One pass over its bytes: the names end in `y`, `d`, `c` or `n`
+/// whole. At each `<` (found by memchr) after a name's last letter: they end in `y`, `d`, `c` or `n`
 pub fn marker_args(text: &str, in_fn: bool) -> u8 {
+    let text = if in_fn { text.find('{').map_or(text, |k| &text[..k]) } else { text };
     let b = text.as_bytes();
     let mut m = 0;
-    for i in 1..b.len() {
-        match b[i] {
-            b'{' if in_fn => break,
-            b'<' if matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') => {
-                for (k, n) in MARKER_TRAITS.iter().enumerate() {
-                    if b[..i].ends_with(n.as_bytes()) {
-                        m |= 1 << k;
-                    }
+    for (i, _) in text.match_indices('<') {
+        if i > 0 && matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') {
+            for (k, n) in MARKER_TRAITS.iter().enumerate() {
+                if b[..i].ends_with(n.as_bytes()) {
+                    m |= 1 << k;
                 }
             }
-            _ => {}
         }
     }
     m
