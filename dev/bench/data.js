@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796624713736,
+  "lastUpdate": 1796624719241,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -270391,6 +270391,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.295,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "afb5a6bc451d697cb3e8a8f403479b47cfe46049",
+          "message": "Keep borrowed constant tables in static storage (#1240)\n\n* Keep borrowed constant slice data in static storage\n\n* Preserve inherited fields when evaluating struct updates\n\n* Require known constructors for borrowed constant promotion\n\n* Preserve typed locals in borrowed constant promotion\n\n* Promote typed pointer constructors and function arguments correctly\n\n* Keep floating-point values on the ordinary initializer path\n\n* Defer ambiguous integer locals to ordinary constant lowering\n\n* Resolve complete variant paths during constant promotion\n\n* Keep original allocations when lowering pointer casts\n\n* Defer noninteger scalar casts during constant promotion",
+          "timestamp": "2026-12-07T15:11:59+09:00",
+          "tree_id": "e73867a301309b94be38085df9f6298a2abb8435",
+          "url": "https://github.com/mizchi/zust/commit/afb5a6bc451d697cb3e8a8f403479b47cfe46049"
+        },
+        "date": 1796624718334,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 76.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.22,
             "unit": "%"
           }
         ]
