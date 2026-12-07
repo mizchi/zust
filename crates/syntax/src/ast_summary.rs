@@ -2956,12 +2956,7 @@ pub fn fn_bound_ret_from(s: &str) -> Vec<usize> {
             _ => {}
         }
     }
-    let Some(kind) = ["FnOnce", "FnMut", "Fn"].into_iter().find(|k| s.starts_with(k) && s[k.len()..].trim_start().starts_with('(')) else { return vec![] };
-    let _ = kind;
-    let Ok(f) = parse_file(&format!("type __B = dyn {s};")) else { return vec![] };
-    let Some(ItemKind::Type(_, _, _, Some(PTy::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return vec![] };
-    let Some(Bound::Trait(_, p)) = bs.first() else { return vec![] };
-    let Some((ps, Some(r))) = p.segs.last().and_then(|s| s.fn_args.clone()) else { return vec![] };
+    let Some((ps, Some(r))) = callable_bound_parts(s) else { return vec![] };
     let (mut rn, mut re) = (vec![], false);
     refs(&r, &mut rn, &mut re);
     rn.retain(|l| l != "'static");
@@ -2977,6 +2972,24 @@ pub fn fn_bound_ret_from(s: &str) -> Vec<usize> {
     (0..params.len())
         .filter(|&i| params[i].0.iter().any(|l| rn.contains(l)) || (re && with_refs == [i]))
         .collect()
+}
+
+fn callable_bound_parts(s: &str) -> Option<(Vec<PTy>, Option<Box<PTy>>)> {
+    if !["FnOnce", "FnMut", "Fn"].into_iter().any(|k| s.starts_with(k) && s[k.len()..].trim_start().starts_with('(')) {
+        return None;
+    }
+    let f = parse_file(&format!("type __B = dyn {s};")).ok()?;
+    let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };
+    let Bound::Trait(_, p) = bs.first()? else { return None };
+    p.segs.last()?.fn_args.clone()
+}
+
+/// Callback input borrows with a fresh outer lifetime on each call.
+pub fn fn_bound_elided_inputs(s: &str) -> Option<Vec<usize>> {
+    let (parameters, _) = callable_bound_parts(s)?;
+    Some(parameters.iter().enumerate().filter_map(|(index, p)| {
+        matches!(p, PTy::Ref(region, ..) if region.as_deref().is_none_or(|region| region == "'_")).then_some(index)
+    }).collect())
 }
 
 /// The associated type bindings (name, type) of a bound `Iterator<Item = T>`
