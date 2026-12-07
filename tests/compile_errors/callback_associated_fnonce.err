@@ -1,0 +1,1 @@
+8:34: cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)
