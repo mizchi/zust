@@ -5,6 +5,7 @@ const REFERENCE: &usize = &2;
 const CHARACTER: char = 'A';
 struct CharacterComparison([u8; (CHARACTER == 'A') as usize]);
 struct CharacterCastComparison([u8; ((('A' as char) == 'A') && ((66 as char) == 'B')) as usize]);
+struct CharacterBounds([u8; ((char::MAX == '\u{10ffff}') && (char::REPLACEMENT_CHARACTER == '\u{fffd}')) as usize]);
 const fn width<T: Copy>(_: T) -> usize {
     let bytes = core::mem::size_of::<T>();
     id::<usize>(bytes + *REFERENCE)
@@ -26,4 +27,5 @@ fn main() {
     let borrowed = Count::<{ pick::<usize>(1, { let value: &usize = &2; *value }) }>.get();
     println!("{} {}", CharacterComparison([23]).0[0], borrowed);
     println!("{}", CharacterCastComparison([29]).0[0]);
+    println!("{}", CharacterBounds([31]).0[0]);
 }

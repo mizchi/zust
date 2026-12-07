@@ -10937,6 +10937,7 @@ impl Program {
             }
             Expr::Path(None, p) if p.segs.len() == 2 => match (Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))), p.segs[1].name.as_str()) {
                 (Some(_), "BITS") => Some(It::U32),
+                (Some(Ty::Char), _) => Some(It::CHAR),
                 (Some(t), _) => It::of_ty(t),
                 _ => None,
             },
@@ -10962,6 +10963,7 @@ impl Program {
             v,
             match name {
                 "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
+                _ if t == Ty::Char => Some(It::CHAR),
                 _ if t.is_float() => Some(It::I32),
                 _ => It::of_ty(t),
             },
