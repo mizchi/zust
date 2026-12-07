@@ -804,28 +804,7 @@ impl Inf<'_> {
     fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
         let (ar, br) = (self.find(a), self.find(b));
         let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
-        let (ap, bp) = (self.find(ap), self.find(bp));
-        let (result, source, bound) = match (self.shape[ap as usize], self.shape[bp as usize]) {
-            (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => return None,
-            (Some(Shape::Known(Ty::Dyn(bound))), _) => (a, bp, bound),
-            (_, Some(Shape::Known(Ty::Dyn(bound)))) => (b, ap, bound),
-            _ => return None,
-        };
-        // Keep the concrete box's type. Only constrain its associated types through the object.
-        let bound = crate::types::dyn_autos(bound).0;
-        if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
-            let tr = tr.trim().rsplit("::").next().unwrap_or(tr);
-            for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
-                let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
-                if let Ok(want) = self.prog.resolve_g(&syn, &[])
-                    && let Some(found) = self.assoc_var(source, &name)
-                {
-                    let expected = self.known(want);
-                    self.unify(found, expected);
-                }
-            }
-        }
-        Some(result)
+        Some(if self.box_object_target(ap, bp)? == ap { a } else { b })
     }
 
     /// The variants in a match can select the destination of a concrete `From` conversion.

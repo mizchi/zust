@@ -377,13 +377,36 @@ impl Solver<'_> {
         self.int_lit[elem] || self.float_lit[elem] || self.resolve(generic_elem).is_some()
     }
 
-    // A numeric value in a Box keeps its type when the Box is coerced to a trait object.
-    fn box_literal_unsizes_to_dyn(&mut self, x: u32, y: u32) -> bool {
-        let x = self.find(x) as usize;
-        let y = self.find(y) as usize;
-        let is_literal = |v: usize| self.shape[v].is_none() && (self.int_lit[v] || self.float_lit[v]);
-        let is_dyn = |v: usize| matches!(self.shape[v], Some(Shape::Known(Ty::Dyn(_))));
-        is_literal(x) && is_dyn(y) || is_literal(y) && is_dyn(x)
+    /// The pointee to which a concrete Box can unsize. Keep both boxes' identities
+    /// and use the object's associated types to constrain the concrete pointee.
+    pub(crate) fn box_object_target(&mut self, x: u32, y: u32) -> Option<u32> {
+        let (xr, yr) = (self.find(x), self.find(y));
+        let (target, source, bound) = match (self.shape[xr as usize], self.shape[yr as usize]) {
+            (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => return None,
+            (Some(Shape::Known(Ty::Dyn(bound))), _) => (x, yr, bound),
+            (_, Some(Shape::Known(Ty::Dyn(bound)))) => (y, xr, bound),
+            _ => return None,
+        };
+        if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
+            self.unify(source, target);
+        }
+        let bound = crate::types::dyn_autos(bound).0;
+        if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
+            let tr = tr.trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            if self.prog.trait_ngen.get(tr) == Some(&1) && !self.known_in_full(source, 0) {
+                for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
+                    let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                    if let Ok(want) = self.prog.resolve_g(&syn, &[])
+                        && let Some(found) = self.assoc_var(source, &name)
+                    {
+                        let expected = self.known(want);
+                        self.unify(found, expected);
+                    }
+                }
+            }
+        }
+        Some(target)
     }
 
     pub fn unify(&mut self, a: u32, b: u32) {
@@ -580,7 +603,7 @@ impl Solver<'_> {
             // a field `*const T`, allocator-api2's `Vec::into_iter`, then `NonNull::new_unchecked(begin)`): their
             // pointees are one)
             (Some(Shape::Ptr(m1, x)), Some(Shape::Ptr(m2, y))) if m1 != m2 => self.unify(x, y),
-            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_literal_unsizes_to_dyn(x, y) => {}
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_object_target(x, y).is_some() => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
