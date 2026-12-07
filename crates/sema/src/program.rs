@@ -9533,6 +9533,16 @@ impl Program {
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
+                if env.is_some() && target == "char" {
+                    let (value, actual) = eval(x, depth, None)?;
+                    if actual == It::of_name("u8") {
+                        return Ok((value, Some(It::CHAR)));
+                    }
+                    return Err("only `u8` can be cast to `char` in a scalar constant".into());
+                }
+                if env.is_some() && it.is_none() {
+                    return Err("unsupported cast target in scalar constant".into());
+                }
                 if it.is_none() && crate::ast_consteval::PROMOTING_REFERENCE.get() {
                     return Err("noninteger scalar cast needs ordinary constant lowering".into());
                 }
