@@ -541,6 +541,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 let value = inline_enum_const_fn(prog, parameters, body, &args, bindings, depth + 1)?;
                 return write(prog, &value, ty, v, off, depth + 1);
             }
+            if matches!(ty, Ty::Struct(_))
+                && let Some(initializer) = const_tuple_constructor(prog, p, args, Some(ty), depth + 1)
+            {
+                return write(prog, &initializer?, ty, v, off, depth + 1);
+            }
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
                 && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
             if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
@@ -1260,7 +1265,7 @@ fn generic_const_function<'a>(prog: &'a Program, path: &Path, result: Ty) -> Opt
 
 /// Substitute a shared receiver and its const parameters into an inherent method.
 pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, depth: u32) -> Option<R<(Expr, Ty)>> {
-    if depth > 64 || prog.const_generic_fns.is_empty() {
+    if depth > 64 {
         return None;
     }
     let owner @ Ty::Struct(id) = prog.const_ty_of(receiver)? else { return None };
@@ -1371,13 +1376,16 @@ pub(crate) fn const_cast_byte_array(prog: &Program, expr: &Expr, len: u32, depth
 }
 
 /// A const constructor can derive its const parameters from the lengths of its array arguments.
-pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[Expr], depth: u32) -> Option<R<Expr>> {
-    if depth > 64 || prog.const_generic_fns.is_empty() {
+pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[Expr], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
+    if depth > 64 || prog.const_generic_fns.is_empty() || path.segs.last().is_some_and(|method| !method.args.is_empty()) {
         return None;
     }
     let id = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
     let signature = &prog.sigs[id as usize];
     let Ty::Struct(result) = signature.ret else { return None };
+    if expected.is_some_and(|ty| ty != signature.ret) {
+        return None;
+    }
     let definition = &prog.structs[result as usize];
     if definition.is_enum || definition.fields.is_empty() || signature.has_self || signature.params.len() != arguments.len()
         || definition.fields.iter().enumerate().any(|(n, (field, ty, _))| field.parse::<usize>() != Ok(n) || It::of_ty(*ty).is_none())
@@ -1388,8 +1396,26 @@ pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[
     let mut solved = vec![None; signature.generics.len()];
     let mut values = Vec::with_capacity(parameters.len());
     for ((parameter, &template), value) in parameters.iter().zip(&signature.params).zip(arguments) {
-        let Expr::Ref(false, array) = strip_parens(value) else { return None };
-        let array_ty @ Ty::Array(..) = prog.const_ty_of(array)? else { return None };
+        let Ty::Ref(false, Ty::Array(element, _)) = template else { return None };
+        let (array, array_ty) = match strip_parens(value) {
+            Expr::Ref(false, array) => {
+                let array_ty = prog.const_ty_of(array).or_else(|| {
+                    let count = match strip_parens(array) {
+                        Expr::Array(items) => u32::try_from(items.len()).ok()?,
+                        Expr::Repeat(_, length) => u32::try_from(prog.eval_const(length, depth + 1).ok()?).ok()?,
+                        _ => return None,
+                    };
+                    Some(Ty::Array(*element, count))
+                })?;
+                (array.as_ref(), array_ty)
+            }
+            literal @ Expr::Lit(text, _) if **element == Ty::U8 => {
+                let (true, bytes) = str_lit(text)? else { return None };
+                (literal, Ty::Array(*element, u32::try_from(bytes.len()).ok()?))
+            }
+            _ => return None,
+        };
+        let array_ty @ Ty::Array(..) = array_ty else { return None };
         if !prog.match_ty_exact(template, Ty::Ref(false, crate::types::intern(array_ty)), &mut solved) {
             return None;
         }

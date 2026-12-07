@@ -8214,7 +8214,7 @@ impl Program {
                 self.const_part(tail, depth + 1, pick)
             }),
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
-                && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, depth + 1) =>
+                && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, None, depth + 1) =>
             {
                 let value = result?;
                 self.const_part(&value, depth + 1, pick).map(|(part, _)| (part, true))
