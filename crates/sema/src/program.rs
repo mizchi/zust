@@ -8214,6 +8214,12 @@ impl Program {
                 self.const_part(tail, depth + 1, pick)
             }),
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
+                && let Some(result) = crate::ast_consteval::const_tuple_constructor(self, path, args, depth + 1) =>
+            {
+                let value = result?;
+                self.const_part(&value, depth + 1, pick).map(|(part, _)| (part, true))
+            }
+            Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
                 && let Some(name) = self.const_fn_name(path)
                 && matches!(self.const_ty_of(b), Some(Ty::Struct(_))) =>
             {
@@ -8314,6 +8320,22 @@ impl Program {
         {
             let byte = contents.get(index).ok_or_else(|| out_of_bounds(contents.len()))?;
             return Ok((Expr::Lit(format!("{byte}u8"), sp.start), false, Some(Ty::Slice(intern(Ty::U8)))));
+        }
+        if let Expr::MethodCall(receiver, method, types, args, _) = strip_parens(b)
+            && types.is_empty() && args.is_empty()
+            && let Some(result) = crate::ast_consteval::expand_const_view(self, receiver, method, depth + 1)
+        {
+            let (array, result) = result?;
+            if let Ty::Ref(false, array_ty @ Ty::Array(Ty::U8, len)) = result {
+                let byte = if let Some(contents) = crate::ast_consteval::const_cast_byte_array(self, &array, *len, depth + 1) {
+                    let contents = contents?;
+                    *contents.get(index).ok_or_else(|| out_of_bounds(contents.len()))?
+                } else {
+                    let (element, _, _) = self.const_index_part(&array, i, sp, depth + 1)?;
+                    self.eval_t(&element, depth + 1, Some(It::U8))?.0 as u8
+                };
+                return Ok((typed_lit(i128::from(byte), Some(It::U8), sp.start), false, Some(*array_ty)));
+            }
         }
         let ty = self.const_ty_of(b);
         if matches!(strip_parens(b), Expr::Field(..)) && let Some(Ty::Array(_, n)) = ty && index >= n as usize {
@@ -9319,6 +9341,31 @@ impl Program {
                 Err(placed_at("radix must lie in the range `[2, 36]` (E0080)".into(), path.pos))
             }
             // (`usize::max_value()`: the type's `MAX`, getrandom's `const FD_UNINIT: usize = usize::max_value();` (#265))
+            Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
+                && !path.global && let [owner, method] = path.segs.as_slice()
+                && owner.args.is_empty() && method.args.is_empty()
+                && matches!(method.name.as_str(), "from_ne_bytes" | "from_le_bytes" | "from_be_bytes")
+                && self.fn_by_p(&PPath::of(path), None).is_none()
+                && let Some(ty) = Ty::prim(&owner.name).filter(|ty| ty.is_int()).and_then(It::of_ty)
+                && let [array] = args.as_slice() && let Expr::Array(bytes) = strip_parens(array) =>
+            {
+                if bytes.len() != (ty.bits / 8) as usize {
+                    return Err("invalid byte array length for integer conversion".into());
+                }
+                let mut values = [0; 16];
+                for (slot, byte) in values.iter_mut().zip(bytes) {
+                    let (value, actual) = eval(byte, depth + 1, Some(It::U8))?;
+                    if actual != Some(It::U8) {
+                        return Err("integer conversion requires an array of bytes".into());
+                    }
+                    *slot = value as u8;
+                }
+                if method.name == "from_be_bytes" {
+                    values[..bytes.len()].reverse();
+                }
+                // The supported targets store integers in little-endian order.
+                Ok((ty.wrap(i128::from_le_bytes(values)), Some(ty)))
+            }
             Expr::Call(f, args) if crate::parse::int_bound_call(f, args).is_some() => {
                 let (t, k) = crate::parse::int_bound_call(f, args).unwrap();
                 self.prim_const_t(t, k)
@@ -9842,8 +9889,23 @@ impl Program {
                 let sum = (left as u128).saturating_add_signed(right).min(maximum);
                 Ok((sum as i128, Some(ty)))
             }
+            Expr::MethodCall(recv, method, types, args, _) if types.is_empty() && args.is_empty()
+                && let Some(result) = crate::ast_consteval::expand_const_view(self, recv, method, depth + 1) =>
+            {
+                let (value, ty) = result?;
+                self.eval_t(&value, depth + 1, It::of_ty(ty))
+            }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
+                if t == Some(It::U8) && args.is_empty() {
+                    let byte = v as u8;
+                    match m.as_str() {
+                        "is_ascii_alphabetic" => return boolean(byte.is_ascii_alphabetic()),
+                        "is_ascii_alphanumeric" => return boolean(byte.is_ascii_alphanumeric()),
+                        "is_ascii_digit" => return boolean(byte.is_ascii_digit()),
+                        _ => {}
+                    }
+                }
                 let bits = t.map_or(128, |it| it.bits);
                 let unsigned = t.is_some_and(|it| !it.signed);
                 let u = if bits < 128 { (v as u128) & ((1u128 << bits) - 1) } else { v as u128 };
@@ -10012,10 +10074,23 @@ impl Program {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_ty_of(x),
             Expr::Unary(op, x, _) if op == "*" => self.const_array_pointer_element(x),
             Expr::Struct(path, _, _) => {
+                if path.segs.last().is_some_and(|name| !name.args.is_empty()) {
+                    let written = crate::parse::Ty::Path(None, path.clone());
+                    let ty @ Ty::Struct(id) = self.resolve(&crate::ast_types::tysyn(&written, None).ok()?).ok()? else { return None };
+                    return (!self.structs[id as usize].is_enum).then_some(ty);
+                }
                 let sid = self.struct_by_p(&PPath::of(path), None)?;
                 (!self.structs[sid as usize].is_enum && self.structs[sid as usize].generics.is_empty()).then_some(Ty::Struct(sid))
             }
             Expr::Call(function, _) if let Expr::Path(None, path) = strip_parens(function) => {
+                if !self.const_generic_fns.is_empty()
+                    && let Some(id) = self.fn_by_p(&PPath::of(path), None)
+                    && self.const_generic_fns.contains_key(&self.names[id as usize])
+                    && let ty @ Ty::Struct(_) = self.sigs[id as usize].ret
+                    && !self.has_param(ty)
+                {
+                    return Some(ty);
+                }
                 let (_, ret) = self.const_fn_tys.get(self.const_fn_name(path)?)?;
                 self.struct_index.get(ret).copied().map(Ty::Struct).or_else(|| self.alias_adt(ret).map(Ty::Struct)).or_else(|| {
                     let signature = &self.sigs[self.fn_by_p(&PPath::of(path), None)? as usize];
