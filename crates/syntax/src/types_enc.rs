@@ -131,6 +131,7 @@ crate::enc_struct!(SigSyn {
     ret,
     symbol,
     is_extern,
+    extern_rust,
     variadic,
     is_main,
     impl_of,

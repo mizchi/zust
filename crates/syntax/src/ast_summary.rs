@@ -1121,6 +1121,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret: ret,
         symbol: symbol,
         is_extern: is_extern,
+        extern_rust: false,
         variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
@@ -3920,7 +3921,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Use(_) => {}
         ItemKind::Const(n, Some(t), Some(_)) => summarize_const(item, owner, &mut sm, n, t)?,
         ItemKind::Static(m, n, t, _) => summarize_static(item, &mut sm, m, n, t)?,
-        ItemKind::Extern(items) => summarize_extern(&mut sm, items)?,
+        ItemKind::Extern(items, rust_abi) => summarize_extern(&mut sm, items, *rust_abi)?,
         ItemKind::Enum(sn, g, vars) => summarize_enum(item, &mut sm, sn, g, vars)?,
         ItemKind::Struct(sn, g, fields) | ItemKind::Union(sn, g, fields) => summarize_struct(item, &mut sm, sn, g, fields)?,
         _ => return err("unsupported item"),
@@ -4835,7 +4836,7 @@ fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
 }
 
 /// [`summarize`] of an `extern` block's fns and statics
-fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
+fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
     // (E0428: two foreign items of one name in the value namespace, at the second's start, its `pub` included)
     let mut names: Vec<&str> = vec![];
     for fi in items {
@@ -4893,6 +4894,7 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
         }
         // (an error at the fn's line in the block)
         let mut sig = parse_sig(fs, true, false, None).map_err(|e| if e.starts_with(|c: char| c.is_ascii_digit()) { e } else { format!("{}:1: {e}", fi.line) })?;
+        sig.extern_rust = rust_abi;
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
         }
