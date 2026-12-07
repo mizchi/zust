@@ -3364,6 +3364,34 @@ impl Program {
             }
         }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
+        // Associated type projections can identify an impl's owner only once
+        // the associated definitions are available.
+        if !p.assocs.is_empty() && p.aliases.values().any(|(_, ty)| matches!(ty, TySyn::Assoc(..))) {
+            let projected_owners: FxMap<String, String> = sums.iter()
+                .filter_map(|summary| summary.impl_self.as_ref())
+                .filter_map(|name| {
+                    let (generics, _) = p.aliases.get(name)?;
+                    if !generics.is_empty() {
+                        return None;
+                    }
+                    let owner = match p.resolve_g(&TySyn::Named(name.clone()), &[]).ok()? {
+                        Ty::Never => "__never",
+                        Ty::Fn(_) => "__fnptr",
+                        Ty::Ptr(..) => "__ptr",
+                        _ => return None,
+                    };
+                    Some((name.clone(), owner.into()))
+                }).collect();
+            if !projected_owners.is_empty() {
+                for (index, summary) in sums_mut.iter_mut().enumerate() {
+                    if names_aliased(summary, &projected_owners) {
+                        saved.push((index, summary.clone()));
+                        rebase_aliased(summary, &projected_owners);
+                    }
+                }
+            }
+        }
+        let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
         let trait_self = TySyn::Named("Self".into());
