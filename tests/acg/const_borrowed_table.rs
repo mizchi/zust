@@ -1,0 +1,86 @@
+use std::ptr::NonNull;
+
+struct Table(NonNull<[u8]>);
+
+impl Table {
+    const fn from_bytes(bytes: &'static [u8]) -> Self {
+        let ptr = bytes as *const [u8] as *mut [u8];
+        Self(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    fn at(&self, index: usize) -> u8 {
+        unsafe { self.0.as_ref()[index] }
+    }
+}
+
+enum Data {
+    Table(Table),
+}
+
+struct Baked;
+impl Baked {
+    const BYTES: &'static Data = &Data::Table(Table::from_bytes(b"hello"));
+}
+
+trait Mark {
+    const DATA: &'static Data;
+}
+
+struct Marker;
+impl Mark for Marker {
+    const DATA: &'static Data = &Baked::BYTES;
+}
+
+#[inline(never)]
+fn get<M: Mark>() -> &'static Data {
+    M::DATA
+}
+
+#[inline(never)]
+fn churn(seed: u8) -> u8 {
+    let mut words = [0u8; 2048];
+    let mut i = 0;
+    while i < words.len() {
+        words[i] = seed.wrapping_add(i as u8);
+        i += 1;
+    }
+    words[1023]
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Pair([u8; 2]);
+
+trait Element {
+    type Repr;
+}
+
+impl Element for u8 {
+    type Repr = Pair;
+}
+
+struct Packed<T: Element>(NonNull<[T::Repr]>);
+
+impl<T: Element> Packed<T> {
+    const fn from_bytes(bytes: &'static [u8]) -> Self {
+        let slice = unsafe {
+            core::slice::from_raw_parts(
+                bytes.as_ptr() as *const T::Repr,
+                bytes.len() / core::mem::size_of::<T::Repr>(),
+            )
+        };
+        let pointer = slice as *const [_] as *mut [_];
+        Self(unsafe { NonNull::new_unchecked(pointer) })
+    }
+}
+
+const PACKED: &Packed<u8> = &Packed::from_bytes(b"cdef");
+
+fn main() {
+    let first = get::<Marker>();
+    let seed = churn(7);
+    let Data::Table(table) = first;
+    println!("{} {}", seed, table.at(1));
+    let pair = unsafe { PACKED.0.as_ref()[1] };
+    println!("{:?}", pair.0);
+}

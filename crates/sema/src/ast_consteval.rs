@@ -432,6 +432,82 @@ fn needs_drop_type(prog: &Program, e: &Expr) -> Option<Ty> {
     prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
 }
 
+/// A static slice made from a byte buffer can carry the buffer's address and the requested element count.
+fn const_slice_from_byte_parts(prog: &Program, e: &Expr, element: Ty, depth: u32) -> Option<R<(Vec<u8>, usize)>> {
+    let Expr::Call(function, args) = strip_parens(e) else { return None };
+    let Expr::Path(None, path) = strip_parens(function) else { return None };
+    let [root, module, method] = path.segs.as_slice() else { return None };
+    if !matches!(root.name.as_str(), "core" | "std") || module.name != "slice" || method.name != "from_raw_parts"
+        || path.segs.iter().any(|part| !part.args.is_empty())
+        || prog.fn_by_p(&crate::program::PPath::of(path), None).is_some_and(|id| {
+            prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+        })
+    {
+        return None;
+    }
+    let [pointer, length] = args.as_slice() else { return None };
+    let (pointer, cast) = match strip_parens(pointer) {
+        Expr::Cast(pointer, target) => (strip_parens(pointer), Some(target.as_ref())),
+        pointer => (pointer, None),
+    };
+    let Expr::MethodCall(source, method, types, arguments, _) = pointer else { return None };
+    if method != "as_ptr" || !types.is_empty() || !arguments.is_empty() {
+        return None;
+    }
+    let (kind, bytes) = const_string_bytes(prog, source, depth + 1)?;
+    if kind == ConstStringKind::Str {
+        return None;
+    }
+    let (width, alignment) = prog.size_align(element);
+    let plain_bytes = match element {
+        Ty::U8 | Ty::I8 | Ty::Array(Ty::U8, _) => true,
+        Ty::Struct(id) => {
+            let record = &prog.structs[id as usize];
+            !record.is_enum && matches!(record.fields.as_slice(), [(_, Ty::Array(Ty::U8, size), 0)] if *size == width)
+                && prog.implements(element, "Copy")
+        }
+        _ => false,
+    };
+    Some((|| {
+        if alignment != 1 || width == 0 || !plain_bytes {
+            return Err("unsupported element layout for a slice of constant bytes".into());
+        }
+        let len = match prog.eval_const(length, depth + 1) {
+            Ok(len) => usize::try_from(len).map_err(|_| "invalid constant slice length")?,
+            Err(original) => {
+                let Expr::Binary(divide, length, size, _) = strip_parens(length) else { return Err(original) };
+                let Expr::MethodCall(len_source, len, len_types, len_args, _) = strip_parens(length) else { return Err(original) };
+                let Expr::Call(size_of, size_args) = strip_parens(size) else { return Err(original) };
+                let Expr::Path(None, size_path) = strip_parens(size_of) else { return Err(original) };
+                let Some(crate::parse::Ty::Ptr(false, pointee)) = cast else { return Err(original) };
+                let Some(method) = size_path.segs.last() else { return Err(original) };
+                let [crate::parse::GArg::Ty(written)] = method.args.as_slice() else { return Err(original) };
+                let prefix = &size_path.segs[..size_path.segs.len() - 1];
+                let standard_size = match prefix {
+                    [] => !size_path.global,
+                    [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "mem",
+                    _ => false,
+                };
+                if divide != "/" || len != "len" || !len_types.is_empty() || !len_args.is_empty() || !size_args.is_empty()
+                    || !standard_size || method.name != "size_of"
+                    || prog.fn_by_p(&crate::program::PPath::of(size_path), None).is_some_and(|id| {
+                        prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+                    })
+                    || crate::ast_types::tysyn(pointee, None)? != crate::ast_types::tysyn(written, None)?
+                {
+                    return Err(original);
+                }
+                let (_, length) = const_string_bytes(prog, len_source, depth + 1).ok_or(original)?;
+                length.len() / width as usize
+            }
+        };
+        if len.checked_mul(width as usize).is_none_or(|size| size > bytes.len()) {
+            return Err("constant slice exceeds its backing byte buffer".into());
+        }
+        Ok((bytes, len))
+    })())
+}
+
 /// Read a byte array through a cast to equally sized, explicitly represented enum elements.
 fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> Option<R<Vec<u8>>> {
     use crate::parse::Ty as PTy;
@@ -669,6 +745,24 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
         }
         Ty::Ref(mutable, inner) => {
+            if !mutable && let Ty::Slice(element) = *inner
+                && let Some(parts) = const_slice_from_byte_parts(prog, e, *element, depth + 1)
+            {
+                let (bytes, len) = parts?;
+                v.relocs.push((off, DRef::Anon(DataVal { bytes, align: 1, relocs: vec![] })));
+                put_int(v, off + 8, 8, len as i128);
+                return Ok(());
+            }
+            // A borrow of a named reference can coerce back to that reference.
+            if !mutable && let Expr::Ref(false, value) = e
+                && let Expr::Path(None, path) = strip_parens(value)
+                && let Some(id) = ident(path).and_then(|name| prog.const_index.get(name).copied())
+                    .or_else(|| assoc_const(prog, path).map(|(id, _)| id))
+                && prog.consts[id as usize].stat.is_none()
+                && prog.consts[id as usize].ty == ty
+            {
+                return write(prog, value, ty, v, off, depth + 1);
+            }
             // A reference: make the pointee anonymous data. &[T] / &str are (pointer, length)
             let lit = match e {
                 Expr::Lit(t, _) => str_lit(t),
@@ -899,6 +993,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             let mut x = e;
             while let Expr::Cast(y, _) | Expr::Paren(y) = x {
                 x = y;
+            }
+            if matches!(*inner, Ty::Slice(_) | Ty::Str) && matches!(e, Expr::Cast(..)) {
+                // Same-pointee pointer casts retain both parts of a borrowed slice or string.
+                let mut cast = e;
+                while let Expr::Cast(source, written) = strip_parens(cast) {
+                    let target = crate::ast_types::tysyn(written, None).and_then(|ty| prog.resolve(&ty));
+                    if !matches!(target, Ok(Ty::Ptr(_, pointee)) if pointee == inner || prog.fits_holes(*pointee, *inner, 0)) {
+                        return Err(format!("constants of type `{}` are not supported", prog.tn(ty)));
+                    }
+                    cast = source;
+                }
+                if !matches!(x, Expr::Lit(..) | Expr::Ref(false, _) | Expr::Call(..)) {
+                    return Err(format!("constants of type `{}` are not supported", prog.tn(ty)));
+                }
+                return write(prog, x, Ty::Ref(false, inner), v, off, depth + 1);
             }
             let target = match x {
                 Expr::Ref(_, y) | Expr::RawRef(_, y) => Some(&**y),
