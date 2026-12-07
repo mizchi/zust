@@ -1199,6 +1199,8 @@ pub struct Program {
     /// associated types each binds (`-> impl for<'a> Trait<&'a (), Assoc = ()>`: ("Trait", ["Assoc"])). A projection of
     /// such a value through a trait it names but does not bind is opaque to other fns
     pub opaque_binds: HashMap<u32, Vec<(String, Vec<String>)>>,
+    /// Bounds a top-level `impl Trait` result can expose, for ruling out method dispatch candidates.
+    pub opaque_return_bounds: HashMap<u32, Vec<String>>,
     /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
     /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
@@ -2596,6 +2598,7 @@ impl Program {
             assoc_bounds: Default::default(),
             opaque_generic: Default::default(),
             opaque_binds: Default::default(),
+            opaque_return_bounds: Default::default(),
             fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),

@@ -4039,6 +4039,12 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
 
 fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
     let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    if let Ok(mut bounds) = crate::ast_summary::bound_names(bs) {
+        // Opaque return types can expose auto traits of their hidden type.
+        // Assume them here because this approximation is used only to rule out dispatch candidates.
+        bounds.extend(["Sized", "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"].map(String::from));
+        prog.opaque_return_bounds.entry(id).or_insert(bounds);
+    }
     prog.opaque_binds.entry(id).or_insert_with(|| {
         bs.iter().filter_map(|b| {
             let crate::parse::Bound::Trait(false, path) = b else { return None };
