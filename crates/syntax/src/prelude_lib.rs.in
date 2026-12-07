@@ -1836,6 +1836,17 @@ impl<T> Vec<T> {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, make: F) {
+        if n <= self.len {
+            self.truncate(n);
+            return;
+        }
+        self.reserve(n - self.len);
+        let mut make = make;
+        while self.len < n {
+            self.push(make());
+        }
+    }
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, f: F) {
         let mut f = f;
         __exr_merge_sort(self.ptr, self.len, |a: &T, b: &T| __exr_ord_i32::<()>(&f(a, b)) < 0);
