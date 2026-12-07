@@ -1365,12 +1365,25 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     }).collect())
 }
 
-/// Byte offset after the first statement matched by a macro's `stmt` fragment.
-pub(crate) fn macro_stmt_end(src: &str) -> Option<usize> {
-    let toks = tokenize_source(src, true).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
-    p.stmt_mode(true).ok()?;
-    (p.i > 0).then(|| p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
+/// Reuse the lexer output across statement captures in one macro argument list.
+pub(crate) struct MacroStatements {
+    toks: Vec<Tok>,
+    len: usize,
+}
+
+impl MacroStatements {
+    pub(crate) fn new(src: &str) -> Option<Self> {
+        Some(Self { toks: tokenize_source(src, true).ok()?, len: src.len() })
+    }
+
+    pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
+        let i = self.toks.partition_point(|tok| (tok.lo as usize) < start);
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let end = (p.stmt_mode(true).is_ok() && p.i > i)
+            .then(|| p.toks.get(p.i).map_or(self.len, |tok| tok.lo as usize));
+        self.toks = p.toks;
+        end
+    }
 }
 
 /// The source position of byte offset off in text (which starts at position base)
