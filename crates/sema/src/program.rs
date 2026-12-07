@@ -9267,7 +9267,16 @@ impl Program {
         })())
     }
 
-    /// Check a constructor's integer literal before the evaluator truncates it to the parameter's width.
+    fn check_const_literal_range(&self, magnitude: u128, kind: It, negative: bool, pos: crate::parse::Pos) -> R<()> {
+        let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
+            else if kind.bits == 128 { u128::MAX } else { (1u128 << kind.bits) - 1 };
+        if magnitude > limit && !self.allow_overflowing_literals {
+            return Err(placed_at(format!("literal out of range for `{}`", kind.name()), pos));
+        }
+        Ok(())
+    }
+
+    /// Check a scalar argument's literal before the evaluator truncates it to the parameter's width.
     fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
         let (literal, negative) = match strip_parens(expression) {
@@ -9283,11 +9292,7 @@ impl Program {
                 if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
-                let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
-                    else if kind.bits == 128 { u128::MAX } else { (1u128 << kind.bits) - 1 };
-                if magnitude > limit && !self.allow_overflowing_literals {
-                    return Err(placed_at(format!("literal out of range for `{}`", kind.name()), *pos));
-                }
+                self.check_const_literal_range(magnitude, kind, negative, *pos)?;
                 let value = magnitude as i128;
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
@@ -9467,7 +9472,7 @@ impl Program {
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
-            Expr::Lit(t, _) => {
+            Expr::Lit(t, pos) => {
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
                 let it = ["u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"]
@@ -9478,7 +9483,12 @@ impl Program {
                     .or_else(|| t.starts_with("b'").then(|| It::U8));
                 // (unsuffixed: the type the context wants, `const M: u8 = 255`)
                 Ok(match it.or(want) {
-                    Some(it) => (it.wrap(v), Some(it)),
+                    Some(it) => {
+                        if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit()) {
+                            self.check_const_literal_range(v as u128, it, false, *pos)?;
+                        }
+                        (it.wrap(v), Some(it))
+                    }
                     None => (v, None),
                 })
             }
@@ -9799,8 +9809,14 @@ impl Program {
             }
             // (`-` of a literal is the negative literal: `-128i8` is i8::MIN, and so is `-(128i8)`; `-i8::MIN` overflows)
             Expr::Unary(op, x, _) if op == "-" && matches!(strip_parens(x), Expr::Lit(..)) => {
-                let Expr::Lit(t, _) = strip_parens(x) else { unreachable!() };
+                let Expr::Lit(t, pos) = strip_parens(x) else { unreachable!() };
                 let raw = lit_int(t).ok_or("not an integer constant")?;
+                if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit())
+                    && let Some(it) = self.static_ty(x).or(want).filter(|it| it.signed)
+                {
+                    self.check_const_literal_range(raw as u128, it, true, *pos)?;
+                    return Ok((it.wrap(raw.wrapping_neg()), Some(it)));
+                }
                 let (_, it) = eval(x, depth, want)?;
                 match it {
                     Some(it) if it == It::BOOL => Err("unsupported negation of a boolean constant".into()),
