@@ -8,4 +8,11 @@ fn bits_to_ascii(mut bits: Vec<usize>) -> String {
     bytes.map(|byte| char::from((63 + byte.unwrap()) as u8)).collect()
 }
 
-fn main() { println!("{}", bits_to_ascii(vec![1, 0, 1, 1, 0, 1, 1])); }
+fn main() {
+    println!("{}", bits_to_ascii(vec![1, 0, 1, 1, 0, 1, 1]));
+    let mut parts = [Vec::new()];
+    let make = || parts.concat();
+    let flat = make();
+    parts[0].push(1u8);
+    println!("{:?}", flat);
+}

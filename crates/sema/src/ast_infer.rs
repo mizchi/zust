@@ -5930,8 +5930,11 @@ impl Inf<'_> {
                 }
             }
             "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
-                let element = self.resolve(el);
-                self.join_result(n, element).unwrap_or_else(|| self.var())
+                let root = self.find(el);
+                if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
+                    return el;
+                }
+                self.resolve(el).and_then(|element| self.join_result(n, Some(element))).unwrap_or_else(|| self.var())
             }
             "as_slice" | "as_mut_slice" => {
                 let sl = self.with(Shape::Slc(el));
