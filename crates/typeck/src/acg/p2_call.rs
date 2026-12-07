@@ -5309,7 +5309,15 @@ impl Cx<'_> {
                 self.prog.sigs[i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some(want.as_str()))
             })
         });
-        let id = named.or_else(|| self.prog.prim_self_method(Ty::Unit, method)).unwrap_or(pm);
+        let enclosing_trait = self.prog.sigs.get(self.root as usize)
+            .filter(|sig| sig.self_ty == Some(Ty::Unit))
+            .and_then(|sig| sig.impl_trait.as_deref())
+            .and_then(|tr| tr.split('<').next())
+            .map(str::trim);
+        let enclosing_method = enclosing_trait.and_then(|tr| {
+            self.trait_candidate_where(&format!("#tuple0::{method}"), tr, |id| self.prog.sigs[id as usize].has_self)
+        });
+        let id = named.or(enclosing_method).or_else(|| self.prog.prim_self_method(Ty::Unit, method)).unwrap_or(pm);
         let sig = &self.prog.sigs[id as usize];
         let tr = match sig.impl_trait.as_deref() {
             Some(it) => it.split('<').next().unwrap_or(it).trim().to_string(),
@@ -5320,9 +5328,11 @@ impl Cx<'_> {
             },
         };
         // (a `&()` receiver: as it is to a `&self`, `*recv` to a `self`)
-        // (a trait declared at the root, which no type of the program's shares a name with: one in a module or a body is
-        // in scope only where it is declared or imported, which is not tracked here)
-        if !self.prog.unit_traits.iter().any(|t| *t == tr) || self.prog.struct_index.contains_key(&tr) {
+        // A trait defining this impl is in scope in its own methods, including a trait defined in a module.
+        // Outside the impl, this lookup only knows root traits that do not share a name with a type.
+        if enclosing_trait != Some(tr.as_str())
+            && (!self.prog.unit_traits.iter().any(|t| *t == tr) || self.prog.struct_index.contains_key(&tr))
+        {
             return Ok(None);
         }
         // (E0107: more type arguments than the method and its impl have)
@@ -5450,7 +5460,7 @@ impl Cx<'_> {
         }
         // (`().m()` with `impl Tr for ()` (its `#tuple0::m`, or the trait's default): `<() as Tr>::m(recv)`, the receiver
         // borrowed as the method's self takes it)
-        if matches!(t, Ty::Unit | Ty::Ref(_, Ty::Unit)) && !self.prog.unit_traits.is_empty() {
+        if matches!(t, Ty::Unit | Ty::Ref(_, Ty::Unit)) {
             let written = self.ann_init == e as *const Expr as usize;
             if let Some(r) = self.unit_trait_method(recv, matches!(t, Ty::Ref(..)), method, (gargs, margs), *msp, expected, written)? {
                 return Ok(Some(r));
