@@ -9630,3 +9630,278 @@ fn part114_lifetime_and_generic_argument_syntax() {
     errors_at("struct S<T>(T);\nstruct Foo<'a> {\n    x: S<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(3, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "a struct without lifetimes");
     errors_at("use std::borrow::Cow;\ntrait One<T> { type A; }\ntrait Two<'a, T> { type A; type B; }\nstruct S<'a, T> { a: &'a T }\nstruct W<T, M: One<T, A = ()>>(T, M);\nstruct X<'a, T, M: Two<'a, T, A = (), B = u8>>(&'a T, M);\nstruct Y<'a> { x: S<'a, u8>, y: Cow<'a, str>, z: Box<dyn Fn(&'a u8) + 'a>, w: Vec<Box<S<'a, u8>>> }\nfn f<I: Iterator<Item = u8>>(i: I) -> impl Iterator<Item = u8> { i }\nfn h<'a>(x: &'a u8) -> Vec<S<'a, u8>> {\n    let v: Vec<S<'_, _>> = vec![S { a: x }];\n    v.into_iter().collect::<Vec<S<'a, u8>>>()\n}\nfn main() {}\n", &[], "arguments in order");
 }
+
+#[test]
+fn part115_dropping_an_async_block_uses_what_it_holds() {
+    // (an `async` block that holds a value whose type implements `Drop` (moved in, or by an `async move` block, also in
+    // a `Box`) uses it where the block is dropped at the end of its scope: moving what that value borrows before is
+    // E0505 (async-await/drop-live-upvar). Not what it holds by reference, nor a value without drop glue, nor once the
+    // block is dropped, given away, awaited, never bound (`let _ =`) or out of scope. Each as rustc 1.97)
+    let nd = "struct NeedsDrop<'a>(&'a Vec<i32>);\nimpl Drop for NeedsDrop<'_> { fn drop(&mut self) {} }\n";
+    errors_at(&format!("{nd}{}", r#"fn moved_in() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn async_move() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _c = async move { let _ = &x; };
+    drop(v);
+}
+fn boxed() {
+    let v = vec![1, 2, 3];
+    let x = Box::new(NeedsDrop(&v));
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn main() {}
+"#), &[(7, "cannot move out of `v` because it is borrowed"), (13, "cannot move out of `v` because it is borrowed"), (19, "cannot move out of `v` because it is borrowed")], "a block's drop");
+    errors_at(&format!("{nd}{}", r#"struct NoDrop<'a>(&'a Vec<i32>);
+fn consume<T>(_t: T) {}
+fn by_ref() {
+    let v = vec![1, 2, 3];
+    let _c = async { let _ = &v; };
+    drop(v);
+}
+fn no_drop() {
+    let v = vec![1, 2, 3];
+    let x = NoDrop(&v);
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn dropped_first() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    drop(c);
+    drop(v);
+}
+fn consumed() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    consume(c);
+    drop(v);
+}
+fn underscore() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _ = async { drop(x); };
+    drop(v);
+}
+fn in_block() {
+    let v = vec![1, 2, 3];
+    {
+        let x = NeedsDrop(&v);
+        let _c = async { drop(x); };
+    }
+    drop(v);
+}
+async fn awaited() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    c.await;
+    drop(v);
+}
+fn main() {}
+"#), &[], "no error");
+}
+
+#[test]
+fn part115_async_block_given_for_a_static_bound() {
+    // (an `async` block given for a type parameter bounded by 'static borrows what it uses by reference: a local the
+    // fn owns is E0373 at the block (async-await/issues/issue-78938-async-block): `&room_ref`, a `Copy` value, a
+    // method's `&self`. Not an `async move` block's, a bound without 'static, what a `&'static str` local points to,
+    // a static, nor a value the block uses by value (`for x in v`, `s + ".."`, a call's argument, `if let`, a field
+    // of a struct literal, `into_iter()`), also after a borrow of it. An `async move` block's reference to a local, to
+    // a parameter's or to `self`'s place: the region check (`'_` must outlive `'static`, E0597). Each as rustc 1.97)
+    let sp = "use std::future::Future;\nfn spawn<F: Future + Send + 'static>(_f: F) {}\n";
+    errors_at(&format!("{sp}{}", r#"use std::sync::Arc;
+fn game_loop(_v: Arc<Vec<usize>>) {}
+struct S { v: Vec<u8> }
+impl S { fn len(&self) -> usize { self.v.len() } }
+fn explicit_borrow() {
+    let room_ref = Arc::new(Vec::new());
+    spawn(async {
+        game_loop(Arc::clone(&room_ref))
+    });
+}
+fn copy_value() {
+    let n = 5;
+    spawn(async { n + 1 });
+}
+fn method_receiver() {
+    let s = S { v: vec![] };
+    spawn(async { s.len(); });
+}
+fn main() {}
+"#), &[(9, "async block may outlive the current function, but it borrows `room_ref`"), (15, "async block may outlive the current function, but it borrows `n`"), (19, "async block may outlive the current function, but it borrows `s`")], "a borrow of a local");
+    errors_at(&format!("{sp}{}", r#"fn need<F: Future>(_f: F) {}
+struct S { v: Vec<u8> }
+static G: i32 = 5;
+fn async_move() {
+    let n = 5;
+    spawn(async move { n + 1 });
+}
+fn not_static() {
+    let n = 5;
+    need(async { n + 1 });
+}
+fn static_str() {
+    let s: &'static str = "a";
+    spawn(async { s.len(); });
+}
+fn global() {
+    spawn(async { G + 1 });
+}
+fn by_value() {
+    let v = vec![1u8];
+    spawn(async { for _x in v {} });
+    let s = String::new();
+    spawn(async { let _t = s + "a"; });
+    let r = 0..3;
+    spawn(async { for _i in r {} });
+    let w = vec![1u8];
+    spawn(async { let _ = &w; drop(w); });
+    let o = Some(String::new());
+    spawn(async { if let Some(s) = o { drop(s); } });
+    let x = vec![1u8];
+    spawn(async { let _s = S { v: x }; });
+    let y = vec![1u8];
+    spawn(async { let _ = &y; let _b = Some(y); });
+    let z = vec![1u8];
+    spawn(async { z.into_iter().count(); });
+}
+fn main() {}
+"#), &[], "no error");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct Problem;
+impl Problem {
+    pub fn start(&self) {
+        require_static(async move { &self; });
+    }
+    pub fn ok_static(&'static self) {
+        require_static(async move { &self; });
+    }
+}
+pub fn local() {
+    let x = 5;
+    let r = &x;
+    require_static(async move { r; });
+}
+pub fn ok_owned() {
+    let s = String::new();
+    let t: &'static str = "a";
+    require_static(async move { drop(s); t.len(); });
+}
+pub fn param<'a>(p: &'a u8) {
+    require_static(async move { p; });
+}
+pub fn ok_generic<T: 'static>(t: T) {
+    require_static(async move { t; });
+}
+fn main() {}
+"#, &[(5, "lifetime may not live long enough"), (13, "`x` does not live long enough"), (22, "lifetime may not live long enough")], "an async move block's references");
+}
+
+#[test]
+fn part115_awaited_future_holds_what_its_arguments_borrow() {
+    // (awaiting the program's `async fn`'s future gives a value that borrows what the arguments its result's lifetimes
+    // name borrow: an elided result's (`-> &i32` of one reference, `Self` of `Foo<'a>`), a named one's: a block's
+    // local so borrowed dies before the value (E0597, async-await/feature-self-return-type). Not an argument whose
+    // lifetime the result does not name, a result without references nor a `&'static` one. Each as rustc 1.97)
+    errors_at(r#"pub struct Foo<'a> { pub bar: &'a i32 }
+impl<'a> Foo<'a> {
+    pub async fn new(_bar: &'a i32) -> Self { Foo { bar: &22 } }
+    pub async fn new2(_bar: &'a i32) -> Foo<'a> { Foo { bar: &22 } }
+    pub async fn get(&self) -> &i32 { self.bar }
+    pub async fn get2(&self, _x: &i32) -> &'a i32 { self.bar }
+}
+async fn first<'a, 'b>(x: &'a i32, _y: &'b i32) -> &'a i32 { x }
+async fn one(x: &i32) -> &i32 { x }
+async fn two(_x: &i32, _y: &i32) -> usize { 0 }
+async fn stat(_x: &i32) -> &'static i32 { &1 }
+pub async fn err_self() {
+    let x = {
+        let bar = 22;
+        Foo::new(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_named() {
+    let x = {
+        let bar = 22;
+        Foo::new2(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_one() {
+    let x = {
+        let bar = 22;
+        one(&bar).await
+    };
+    drop(x);
+}
+pub async fn ok_first() {
+    let v = 1;
+    let x = {
+        let bar = 22;
+        first(&v, &bar).await
+    };
+    drop(x);
+}
+pub async fn ok_two() {
+    let x = {
+        let bar = 22;
+        two(&bar, &bar).await
+    };
+    drop(x);
+}
+pub async fn ok_stat() {
+    let x = {
+        let bar = 22;
+        stat(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_first() {
+    let v = 1;
+    let x = {
+        let bar = 22;
+        first(&bar, &v).await
+    };
+    drop(x);
+}
+fn main() {}
+"#, &[(15, "`bar` does not live long enough"), (22, "`bar` does not live long enough"), (29, "`bar` does not live long enough"), (59, "`bar` does not live long enough")], "an awaited future's borrows");
+}
+
+#[test]
+fn part115_closure_result_is_an_async_fns_future_of_its_parameter() {
+    // (a closure given for `F: Fn(&u8) -> T` whose result is the program's `async fn`'s future of the closure's
+    // parameter: the future holds the parameter's region, which `T` cannot name ("lifetime may not live long enough",
+    // async-await/issue-74497-lifetime-in-opaque). Not a future of a copy of what it points to, a bound whose
+    // parameter's lifetime is named (`Fn(&'a u8)`), of another reference, nor an `impl Future` fn's (whose captures
+    // are the signature's). Each as rustc 1.97)
+    errors_at(r#"use std::future::Future;
+pub async fn foo<F, T>(_: F) where F: Fn(&u8) -> T, T: Future<Output = ()> {}
+pub async fn foo_a<'a, F, T>(_: F) where F: Fn(&'a u8) -> T, T: Future<Output = ()> {}
+pub fn foo_s<F, T>(_: F) where F: Fn(&u8) -> T {}
+pub async fn bar(_: &u8) {}
+pub async fn baz(_: u8) {}
+pub async fn qux(_: &'static u8) {}
+pub fn rpit(_: &u8) -> impl Future<Output = ()> { async {} }
+pub fn e1() { let _ = foo(|x| bar(x)); }
+pub fn ok1() { let _ = foo(|x| baz(*x)); }
+pub fn ok2() { let _ = foo_a(|x| bar(x)); }
+pub fn ok3() { let _ = foo(|_x| bar(&1)); }
+pub fn ok4() { let _ = foo(|x| rpit(x)); }
+pub fn e2() { foo_s(|x| bar(x)); }
+pub fn e3() { let _ = foo(|x| { bar(x) }); }
+pub fn ok5() { let y = 5u8; foo_s(|_x| { let _ = &y; }); }
+fn main() {}
+"#, &[(9, "lifetime may not live long enough"), (14, "lifetime may not live long enough"), (15, "lifetime may not live long enough")], "a closure's future");
+}

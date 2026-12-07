@@ -6755,6 +6755,24 @@ impl Cx<'_> {
         }
     }
 
+    /// An `async move` block c given for a type parameter the callee bounds by 'static (`require_static(async move {
+    /// &self; })`): its future holds what the block captures, so each region of those outlives 'static (rustc's E0521
+    /// or E0597, async-await/issues/issue-72312.rs). The future's type, `__AsyncFut<T>`, has none of them. (A block
+    /// without `move` borrows what it captures: Cx::check_static_async_block)
+    pub(crate) fn rg_static_async_block(&mut self, c: &Expr, sp: Sp) {
+        if !self.rg_on() {
+            return;
+        }
+        for n in crate::ast_closure::free_vars(c) {
+            let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n };
+            let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+            let Some((_, tr, _)) = self.rt_place(&p) else { continue };
+            for r in tr {
+                self.rg.edge(r, STATIC, sp);
+            }
+        }
+    }
+
     /// An array literal of type t: every element flows into the element's tree
     /// `[x; n]` with two or more copies of a value that is no constant: its type must be Copy, which the program's
     /// impl may be for 'static lifetimes only (`impl Copy for Foo<'static>`, Program::static_copy): `[mk_foo::<'a>();
