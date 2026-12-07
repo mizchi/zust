@@ -201,6 +201,15 @@ fn is_iterator_trait(h: usize) -> bool {
     })[h]
 }
 
+/// The prelude iterator methods with vtable entries. Keep these declarations
+/// when either side of a crate boundary can build or use an iterator object.
+pub const ITERATOR_VTABLE_METHODS: &[(&str, &[&str])] = &[
+    ("Iterator", &["next", "size_hint", "nth", "__flat_prep", "__flat_next"]),
+    ("DoubleEndedIterator", &["next_back"]),
+    ("ExactSizeIterator", &["len"]),
+    ("FusedIterator", &["__fused_mark"]),
+];
+
 /// Deprecated str trims are aliases of the directional string methods.
 pub fn str_method_name(name: &str) -> &str {
     match name {
@@ -1428,8 +1437,8 @@ fn box_fn_value(src: &str) -> bool {
     })
 }
 
-/// Whether the source has a type's `from` path, optionally with a turbofish or spaces around `::`.
-fn type_from_path(src: &str, owner: &str) -> bool {
+/// Whether the source has a type's associated function path, allowing turbofish and trivia.
+fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
@@ -1500,7 +1509,7 @@ fn type_from_path(src: &str, owner: &str) -> bool {
             let Some(j) = colons(ws(i + 1)) else { continue };
             i = ws(j);
         }
-        if b[i..].starts_with(b"from") && !b.get(i + 4).is_some_and(|&c| word(c)) {
+        if b[i..].starts_with(function.as_bytes()) && !b.get(i + function.len()).is_some_and(|&c| word(c)) {
             return true;
         }
     }
@@ -2369,7 +2378,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__exr_boxstr_into_boxed_bytes");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && type_from_path(sc.src, "Box") {
+    if sc.has("Box") && type_function_path(sc.src, "Box", "from") {
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
@@ -2392,6 +2401,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && box_fn_value(sc.src) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
+    }
+    if need.contains("Vec") && need.contains("from_iter") && type_function_path(sc.src, "Vec", "from_iter") {
+        need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`Path::to_owned` as a path: a Path's `to_path_buf`, Program::fn_by_p; also spaced as `array :: from_fn` above,
     // tokio's `[from, to].map(Path::to_owned)` being in a `cfg_fs! { .. }` expansion)
@@ -2877,6 +2889,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("chunks_exact_mut", "__exr_slice_chunks_exact_mut"),
         ("split_first_chunk", "__exr_slice_split_first_chunk"),
         ("first_chunk", "__exr_slice_first_chunk"),
+        ("last_chunk", "__exr_slice_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
         ("copy_from_slice", "__exr_slice_copy_from"),
         ("clone_from_slice", "__exr_slice_clone_from"),
@@ -3366,6 +3379,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("IntoIterator") {
         need.insert("into_iter");
     }
+    if sc.has("dyn") {
+        for &(tr, _) in ITERATOR_VTABLE_METHODS {
+            if sc.has(tr) {
+                need.extend([tr, "Iterator"]);
+            }
+        }
+        for &(tr, methods) in ITERATOR_VTABLE_METHODS {
+            if need.contains(tr) {
+                need.extend(methods.iter().copied());
+            }
+        }
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")
@@ -3484,6 +3509,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         op_impls.push("AsRef");
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
+    }
+    if need.contains("String") && need.contains("as_ref") && type_function_path(sc.src, "String", "as_ref") {
+        op_impls.push("AsRef");
+        need.extend(["__string_asref", "as_str"]);
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
@@ -3626,7 +3655,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
     // An alias to Option can call `Alias::from` even when `Option::from` does not appear verbatim.
-    let written_option_from = sc.has("Option") && sc.has("from") && (type_from_path(sc.src, "Option")
+    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(sc.src, "Option", "from")
         || user_items.iter().any(|item| {
             let mut idents = item.idents.iter().map(|&(a, b)| &user_src[a as usize..b as usize]);
             matches!(idents.find(|word| matches!(*word, "type" | "use" | "fn" | "struct" | "enum")), Some("type" | "use"))

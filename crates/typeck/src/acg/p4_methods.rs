@@ -107,7 +107,7 @@ impl Cx<'_> {
         Ok((Some(out), Ty::Struct(rs)))
     }
 
-    pub(crate) fn builtin_method(&mut self, mc: &Expr) -> R<Option<V>> {
+    pub(crate) fn builtin_method(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
@@ -155,6 +155,7 @@ impl Cx<'_> {
             "rchunks_exact_mut" => Some(("__exr_slice_rchunks_exact_mut", true)),
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
+            "last_chunk" => Some(("__exr_slice_last_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
@@ -490,7 +491,7 @@ impl Cx<'_> {
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
-                        | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
+                        | "__exr_slice_last_chunk" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
@@ -506,7 +507,9 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                let result = if tf.is_none()
+                let result = if f == "__exr_slice_last_chunk" {
+                    expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
+                } else if tf.is_none()
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
                 {
                     self.lets.get(&(mc as *const Expr as usize)).copied()

@@ -1648,11 +1648,13 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>) {
                     out.push(n);
                 }
             }
-            // (a label defined in the body, `'x: loop`: kept as "'x")
+            // (a label defined in the body, `'x: loop`: kept as "'x". `&'static ::std::...` is a type.)
             Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '\'' => {
                 if let (Some(Pt::Tok(TokenTree::Ident(n))), Some(Pt::Tok(TokenTree::Punct(c)))) = (body.get(i + 1), body.get(i + 2)) {
                     let n = format!("'{n}");
-                    if c.as_char() == ':' && !out.contains(&n) {
+                    let path = c.spacing() == Spacing::Joint
+                        && matches!(body.get(i + 3), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ':');
+                    if c.as_char() == ':' && !path && !out.contains(&n) {
                         out.push(n);
                     }
                 }
@@ -1678,7 +1680,7 @@ fn is_mod_body(body: &[Pt], k: usize) -> bool {
 /// literals written in the body, not a variable's: those are the caller's, and capture its names. None when no
 /// literal changes. Not the literals a macro of std's takes as text (`concat!`, `stringify!`), nor the values an
 /// assertion compares
-fn fmt_captures(mac: &str, args: &[Pt], lets: &[String]) -> Option<Vec<Pt>> {
+fn fmt_captures(mac: &str, args: &[Pt], lets: &[String], suffix: &str) -> Option<Vec<Pt>> {
     let skip = match mac {
         "concat" | "stringify" | "include_str" | "include_bytes" | "include" | "env" | "option_env" | "matches" | "vec" | "cfg" | "compile_error" => return None,
         "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
@@ -1695,7 +1697,7 @@ fn fmt_captures(mac: &str, args: &[Pt], lets: &[String]) -> Option<Vec<Pt>> {
                 if !text.contains('{') || !(text.starts_with('"') || text.starts_with("r\"") || text.starts_with("r#")) {
                     continue;
                 }
-                let Some(renamed) = rename_captures(&text, lets) else { continue };
+                let Some(renamed) = rename_captures(&text, lets, suffix) else { continue };
                 if let Ok(mut lit) = proc_macro2::Literal::from_str(&renamed) {
                     lit.set_span(l.span());
                     out.get_or_insert_with(|| args.to_vec())[j] = Pt::Tok(TokenTree::Literal(lit));
@@ -1709,7 +1711,7 @@ fn fmt_captures(mac: &str, args: &[Pt], lets: &[String]) -> Option<Vec<Pt>> {
 
 /// A format string's text with the names of `lets` it captures given the hygiene suffix: the argument's name before
 /// `:` or `}`, and a width's or a precision's before `$`. `{{` is a brace. None when it captures none
-fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
+fn rename_captures(text: &str, lets: &[String], suffix: &str) -> Option<String> {
     let b = text.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let own = |w: &str| !w.is_empty() && !w.as_bytes()[0].is_ascii_digit() && lets.iter().any(|l| l == w);
@@ -1738,7 +1740,7 @@ fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
         out.push('{');
         out.push_str(&text[i + 1..colon]);
         if own(name) && name.bytes().all(is_id) {
-            out.push_str("__mh");
+            out.push_str(suffix);
             changed = true;
         }
         // (the spec: a name before `$` is a width or a precision)
@@ -1748,7 +1750,7 @@ fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
                 let e = (k..end).find(|&e| !is_id(b[e])).unwrap_or(end);
                 out.push_str(&text[k..e]);
                 if b.get(e) == Some(&b'$') && own(&text[k..e]) {
-                    out.push_str("__mh");
+                    out.push_str(suffix);
                     changed = true;
                 }
                 k = e;
@@ -1764,10 +1766,43 @@ fn rename_captures(text: &str, lets: &[String]) -> Option<String> {
 }
 
 /// transcribe with hygiene for the body's own `let` names
+fn captured_hygiene_depth(token: &TokenTree, names: &[String]) -> usize {
+    match token {
+        TokenTree::Group(g) => g.stream().into_iter().map(|t| captured_hygiene_depth(&t, names)).max().unwrap_or(0),
+        TokenTree::Ident(ident) => {
+            let written = ident.to_string();
+            let mut name = written.as_str();
+            let mut depth = 0;
+            while let Some(base) = name.strip_suffix("__mh") {
+                name = base;
+                depth += 1;
+            }
+            if names.iter().any(|n| n.strip_prefix('\'').unwrap_or(n) == name) { depth } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
+    match binding {
+        Bind::One(tokens, ..) => tokens.iter().map(|t| captured_hygiene_depth(t, names)).max().unwrap_or(0),
+        Bind::Many(inner) => inner.iter().map(|b| binding_hygiene_depth(b, names)).max().unwrap_or(0),
+    }
+}
+
 fn transcribe_h(body: &[Pt], binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>) -> Result<(), String> {
     let mut lets = vec![];
     body_lets(body, &mut lets);
-    transcribe(body, &Binds::Root(binds), out, &lets, editions, true, false)
+    // Recursive macros can forward a local bound by an earlier expansion of the same rule.
+    let captured = if lets.is_empty() { 0 } else {
+        binds.values().map(|b| binding_hygiene_depth(b, &lets)).max().unwrap_or(0)
+    };
+    let longer;
+    let suffix = if captured == 0 { "__mh" } else {
+        longer = "__mh".repeat(captured + 1);
+        &longer
+    };
+    transcribe(body, &Binds::Root(binds), out, (&lets, suffix), editions, true, false)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -1786,7 +1821,8 @@ impl<'a> Binds<'a> {
     }
 }
 
-fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
+fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: (&[String], &str), mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
+    let (lets, suffix) = hygiene;
     let punct = |k: usize, c: char| matches!(body.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
     for (k, p) in body.iter().enumerate() {
         if let Some(editions) = editions.as_deref_mut() {
@@ -1805,7 +1841,8 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                     && lets.iter().any(|l| l.strip_prefix('\'') == Some(i.to_string().as_str())) =>
             {
                 out.push_str(&i.to_string());
-                out.push_str("__mh ");
+                out.push_str(suffix);
+                out.push(' ');
             }
             // (not a tt-muncher's marker, `closures!(@closure ..)` in a body with `let closure`: the marker is matched
             // against a rule's `@closure`, as rustc matches it by name. A binding's `@`, `whole @ x`, has a name
@@ -1841,7 +1878,8 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                         })) =>
             {
                 out.push_str(&i.to_string());
-                out.push_str("__mh ");
+                out.push_str(suffix);
+                out.push(' ');
             }
             Pt::Tok(t) => {
                 if let Some(editions) = editions.as_deref_mut() && matches!(t, TokenTree::Ident(i) if i == "macro_rules") {
@@ -1865,7 +1903,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                 // (a format string's captures of the body's own names, `n => return write!(f, "{n}")`: renamed as the
                 // names are)
                 let captured = match (k.checked_sub(2).map(|m| &body[m]), inner_lets.is_empty()) {
-                    (Some(Pt::Tok(TokenTree::Ident(m))), false) if punct(k - 1, '!') => fmt_captures(&m.to_string(), inner, inner_lets),
+                    (Some(Pt::Tok(TokenTree::Ident(m))), false) if punct(k - 1, '!') => fmt_captures(&m.to_string(), inner, inner_lets, suffix),
                     _ => None,
                 };
                 let inner: &[Pt] = captured.as_deref().unwrap_or(inner);
@@ -1891,22 +1929,22 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                         }
                     }
                     if parts.is_empty() {
-                        transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(inner, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
                     } else {
                         let mut last = 0;
                         for (j, n) in &parts {
                             fixed.clear();
                             fixed.extend_from_slice(&inner[last..*j]);
-                            transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
-                            out.push_str(&format!("{n}: {n}__mh "));
+                            transcribe(&fixed, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
+                            out.push_str(&format!("{n}: {n}{suffix} "));
                             last = j + 1;
                         }
                         fixed.clear();
                         fixed.extend_from_slice(&inner[last..]);
-                        transcribe(&fixed, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(&fixed, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
                     }
                 } else {
-                    transcribe(inner, binds, out, inner_lets, editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, (inner_lets, suffix), editions.as_deref_mut(), true, preserve_crate)?;
                 }
                 if let Some(editions) = editions.as_deref_mut() {
                     editions.template_token(out.len());
@@ -1974,7 +2012,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                         unbound(n, true);
                     }
                     out.push_str("$(");
-                    transcribe(inner, binds, out, lets, editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, hygiene, editions.as_deref_mut(), true, preserve_crate)?;
                     out.push_str(") ");
                     if let Some(s) = sep {
                         sep_text(s, out);
@@ -2006,7 +2044,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, lets: &[String], mut
                             }
                         }
                     }
-                    transcribe(inner, &Binds::Layer(layer, binds), out, lets, editions.as_deref_mut(), mark_metavariable, preserve_crate)?;
+                    transcribe(inner, &Binds::Layer(layer, binds), out, hygiene, editions.as_deref_mut(), mark_metavariable, preserve_crate)?;
                 }
             }
         }

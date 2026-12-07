@@ -4000,11 +4000,22 @@ impl Cx<'_> {
         if let Some(base) = rest {
             let effects = |x: &Expr| !matches!(strip_paren(x), Expr::Lit(..) | Expr::Path(..) | Expr::Closure(..) | Expr::Ref(..) | Expr::Unary(..));
             if sfields.iter().any(|(_, x)| effects(x)) && !matches!(strip_paren(base), Expr::Path(..)) {
+                let instance = expected.into_iter().chain(self.peek(base)).find_map(|t| match t {
+                    Ty::Struct(s) if self.prog.base_of(s) == self.prog.base_of(sid) && !self.prog.has_param(t) => Some(s),
+                    _ => None,
+                }).unwrap_or(sid);
                 let mut stmts = vec![];
                 let mut nfields = vec![];
+                let mut hints = vec![];
                 for (i, (f, x)) in sfields.iter().enumerate() {
                     if effects(x) {
                         let n = format!("__exr_sf{i}");
+                        // Keep the field's expected type when the initializer moves to a synthetic let.
+                        if let Some((_, ty, _)) = self.prog.structs[instance as usize].fields.iter().find(|(name, ..)| name == f)
+                            && !self.prog.has_param(*ty)
+                        {
+                            hints.push((stmts.len(), *ty));
+                        }
                         stmts.push(crate::parse::Stmt::Let(Pat::Ident(false, false, n.clone(), None), None, Some(x.clone()), None, Default::default()));
                         nfields.push((f.clone(), path_expr(&n)));
                     } else {
@@ -4013,6 +4024,11 @@ impl Cx<'_> {
                 }
                 stmts.push(crate::parse::Stmt::Expr(Expr::Struct(path.clone(), nfields, Some(base.clone())), false));
                 let ne: &Expr = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                if let Expr::Block(_, _, block) = ne {
+                    for (i, ty) in hints {
+                        self.lets.insert(crate::ast_infer::stmt_key(&block.stmts[i]), ty);
+                    }
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -4583,7 +4599,9 @@ impl Cx<'_> {
                             })),
                             _ => false,
                         };
-                        if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
+                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, i| {
+                            self.bk_short_shared_arg(call, i)
+                        }) {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);
@@ -4962,7 +4980,7 @@ impl Cx<'_> {
         let supers = plain_vtable_supers(self.prog, g);
         let slot = supers.iter().position(|&name| name == w)?;
         let table = self.b.ins().load(PTR, mf(), fat, 8);
-        let offset_slot = self.prog.dyn_methods(g).len() + 3 + slot;
+        let offset_slot = self.prog.dyn_vtable_methods(g).count() + 3 + slot;
         let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
         let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
         let upcast = self.b.ins().iadd(table, offset);
@@ -5162,6 +5180,9 @@ impl Cx<'_> {
                 return err(span, m);
             }
             for &d in &decls {
+                if !self.prog.dyn_method_has_slot(d) {
+                    continue;
+                }
                 let ds = &self.prog.sigs[d as usize];
                 // (a method dyn cannot call (`self` by value, no `self`, `where Self: Sized`, generics of its own) has
                 // no entry: it is an error only where it is called through dyn. `self: Box<Self>` takes the box)
@@ -5261,9 +5282,9 @@ impl Cx<'_> {
         if supers.is_empty() {
             return Ok(original);
         }
-        let root_methods = self.prog.dyn_methods(root);
+        let root_methods: Vec<_> = self.prog.dyn_vtable_methods(root).collect();
         let layout: Vec<_> = std::iter::once((root, root_methods.clone(), supers.clone()))
-            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_methods(tr), plain_vtable_supers(self.prog, tr))))
+            .chain(supers.iter().map(|&tr| (tr, self.prog.dyn_vtable_methods(tr).collect(), plain_vtable_supers(self.prog, tr))))
             .collect();
         let mut slots = std::collections::BTreeMap::new();
         let mut total = 0;
@@ -5625,9 +5646,25 @@ impl Cx<'_> {
             && named.as_deref().is_none_or(|trait_name| trait_name == "Iterator")
             && let Some(id) = self.prog.boxed_dyn_iterator_method(ty, name)
         {
-            let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             let args: Vec<&Expr> = margs.iter().collect();
             let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))) {
+                let receiver = Ty::Ref(true, intern(ty));
+                let first_temp = self.bk.call_temps.len();
+                if self.bk_on() {
+                    self.bk_mut_use(recv);
+                    let flows = self.bk_ret_from(id, 0);
+                    if let Some(borrow) = self.bk_recv_ev(recv, receiver, flows)
+                        && let Some(reservation) = self.reserve_method_receiver(&borrow)
+                    {
+                        self.bk.activate = Some((borrow, reservation));
+                    }
+                }
+                let result = self.call_fn(id, Some((fat, receiver)), &args, tf, expected, SP);
+                self.bk_call_temps_end(first_temp);
+                return result;
+            }
+            let tmp = self.consume_dyn_box(recv, fat, ty, recv_temp)?;
             return self.call_fn(id, Some((tmp, ty)), &args, tf, expected, SP);
         }
         let of_named = |d: u32| named.as_ref().is_none_or(|n| self.prog.names[d as usize].rsplit_once("::").is_some_and(|(t, _)| t == n));
@@ -5833,6 +5870,10 @@ impl Cx<'_> {
         }
         let args: Vec<&Expr> = margs.iter().collect();
         let decl = decls[idx];
+        if !self.prog.dyn_method_has_slot(decl) {
+            return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
+        }
+        let slot = decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count();
         // (the receiver is borrowed by `&self` / `&mut self`, and a result that borrows from self holds the loan:
         // `let y = x.f1(); x.f2(); y.use_ref();` with x a `&mut dyn Foo` is E0499)
         // (a `&mut self` receiver whose arguments name it (`x.set(x.get())`): two-phase, as a method of a struct's. A
@@ -5862,7 +5903,7 @@ impl Cx<'_> {
         }
         let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
         let r = self.indirect_call(
-            Indirect::Vtable { object: fat, index: idx, caller, pinned: pin.is_some() },
+            Indirect::Vtable { object: fat, index: slot, caller, pinned: pin.is_some() },
             &ps, ret, &args, SP,
         );
         if let Some((recv, flows, t0)) = two_phase {

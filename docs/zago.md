@@ -192,6 +192,66 @@ anything is built:
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
 
+### Experimental zustc-built derive worker
+
+The toolchain server is the default. On a Linux x86-64 host,
+`zago build --experimental-proc-macro <package> --time` opts one dependency into the experiment tracked in
+[#1268](https://github.com/mizchi/zust/issues/1268). The package can export multiple
+derives and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
+zustc workspace and starts the worker on the first expansion. Active host features, renamed dependencies, and
+build-script output come from the same resolver and runner as the normal build. `--build-script-compiler`
+chooses how to compile the scripts. A host library that is itself a proc-macro crate is currently unsupported.
+
+The worker accepts input token trees at call-site spans and returns an empty stream or generated source from
+`TokenStream::from_str`.
+Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. Other
+proc-macro packages use the toolchain server. The timings cover the host build, worker startup, transfer,
+macro execution and output conversion.
+
+The worker test builds a derive with `proc-macro2` 1.0.107, `syn` 3.0.10, and `quote` 1.0.47.
+The derive parses the input with `syn`, interpolates the parsed identifier with `quote!`, and returns the
+generated code through the worker. With the toolchain server disabled, the app prints the same value as the
+Cargo build. The test uses `--build-script-compiler zustc`, including for the `proc-macro2` build script, which
+still queries rustc for its own capability probes. [Worker tests](../crates/zago/tests/zago.rs)
+
+`displaydoc` 0.2.7 runs through the worker for a unit struct and a tuple struct that interpolates its field.
+The test runs each derive in isolation and compares the executable's output with Cargo. Combining these two derives
+in one module still fails in zago with either backend because the generated helper traits lose their separate scopes.
+
+`thiserror-impl` 2.0.21 builds its worker and expands a unit struct with a literal error message and an enum with a
+tuple variant that interpolates a positional field. With the toolchain server disabled, the fixtures print
+`unavailable` and `invalid value 42 / unavailable`, matching Cargo. A named field interpolated into the message
+still hits a double free inside the worker.
+`serde_derive` 1.0.229 gets past `Box<dyn Iterator>::any()`, `String::as_ref` as a function value returning `&str`,
+and `Vec::from_iter`. It stops resolving the `quote!` repetition trait for `BTreeSet<Name>`.
+`yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. Its five survey configurations now
+stop on a type mismatch between `T1` and `&syn::Variant` while building `synstructure`.
+
+In the first experiment on 2026-12-07, the dependency-free `Describe` test fixture produced these median `zago build --offline --time -j 1`
+wall times over five alternating runs per path in Colima's Linux x86-64 container on Apple Silicon (Rosetta).
+Each cold run used a new target directory with the shared store disabled.
+
+| Scenario | Toolchain server | zustc worker |
+| --- | ---: | ---: |
+| Empty target | 1,584 ms | 716 ms |
+| No changes | 218 ms | 35 ms |
+| Edit outside the derive input | 697 ms | 322 ms |
+| Edit to a derive input | 653 ms | 333 ms |
+
+The no-op run reuses the worker executable and runs zero expansions. Both edited runs expand the two derives again
+because the expansion cache works at crate granularity. These wall times include tool startup. In this environment
+`rustc --print sysroot` alone took 114 ms (median of five).
+
+The derive using `syn` and `quote` took the following wall times in the same environment, with the shared store
+disabled and a new target directory for each cold run (median of three alternating runs per path).
+The edited run changed only the caller of the generated method.
+
+| Scenario | Toolchain server | zustc worker |
+| --- | ---: | ---: |
+| Empty target | 8,796 ms | 5,839 ms |
+| No changes | 258 ms | 174 ms |
+| Edit outside the derive input | 697 ms | 446 ms |
+
 ## The store shared by projects
 
 With `ZUST_STORE=1` (or `ZUST_STORE=<dir>`), the crates of registry packages are shared between projects and target

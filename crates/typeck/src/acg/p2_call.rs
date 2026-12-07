@@ -187,6 +187,21 @@ impl Cx<'_> {
     }
 
     fn method_call_in(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // A function item bound without a type annotation is instantiated at use sites.
+        if !self.fn_aliases.is_empty()
+            && let Expr::MethodCall(recv, method, generics, args, span) = e
+            && let Expr::Path(None, path) = strip_paren(recv)
+            && let Some(name) = ident_of(path)
+            && let Some(&(_, target)) = self.fn_aliases.iter().rev().find(|alias| alias.0 == name)
+        {
+            let call = self.keep_expr(Expr::MethodCall(
+                Box::new(target.clone()), method.clone(), generics.clone(), args.clone(), *span,
+            ));
+            if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(call as *const Expr as usize, ty);
+            }
+            return self.method_call(call, expected);
+        }
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
@@ -1003,7 +1018,7 @@ impl Cx<'_> {
         result.map(Some)
     }
 
-    fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
+    pub(super) fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
         let borrowck::Ev::Acc(place, borrowck::Acc::Borrow(loan), pos) = ev else { return None };
         let original = &self.bk.loans[*loan as usize];
         let reservation = borrowck::Loan { place: original.place.clone(), mutable: false, sp: original.sp, at: original.at, quiet: original.quiet, capture: original.capture };
@@ -2894,7 +2909,7 @@ impl Cx<'_> {
             }
         }
         self.cast_expected = (method == "cast" && gargs.is_empty()).then_some(expected).flatten();
-        let r = self.builtin_method(e);
+        let r = self.builtin_method(e, expected);
         self.cast_expected = None;
         if let Some(r) = r? {
             self.rg_builtin(e, recv, r.1);
@@ -6813,7 +6828,7 @@ impl Cx<'_> {
         // parameters that are only named by the receiver's Fn bound.
         if sig.has_self
             && let Some(Ty::Param(index)) = sig.self_ty
-            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
+            && matches!(sig.params.first(), Some(Ty::Param(receiver) | Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
             && sig.comparable_method_regions()
             && sol.iter().any(Option::is_none)
         {
@@ -8713,7 +8728,7 @@ impl Cx<'_> {
                 && !self.bk_ret_from(id, i + skip)
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
                 && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0))
-                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol), 0);
+                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
             // A callback result that consists only of its output cannot carry
             // the context a standard future borrow uses while polling.
             let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
@@ -8786,7 +8801,15 @@ impl Cx<'_> {
                 }
             }
             if ref_result {
-                let srcs = self.bk_frame_end();
+                let independent = self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                    && sig0.generics.is_empty()
+                    && sig0.ret_from >> 63 != 0
+                    && !store_args.contains(&(i + skip))
+                    && !self.bk_ret_from(id, i + skip)
+                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0));
+                // A reference result used only as an argument keeps its loans live through the call.
+                // If the callee cannot return that borrow or one held in its referent, end them there.
+                let srcs = if independent { self.bk_frame_end_quiet() } else { self.bk_frame_end() };
                 self.bk_call_temp(&srcs, true);
             }
             // (also where a type parameter the call already knows is a `&mut` (`v.push(c.raw)` with v: `Vec<&mut T>`),

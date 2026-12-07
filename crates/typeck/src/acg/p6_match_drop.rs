@@ -471,6 +471,7 @@ impl Cx<'_> {
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
+            self.record_concrete_pattern(scrut);
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, pat, &mut group_tys)?;
             }
@@ -687,6 +688,18 @@ impl Cx<'_> {
         })
     }
 
+    fn record_concrete_pattern(&mut self, scrutinee: &Expr) {
+        // An explicit borrow is concrete only if its referent has a known type.
+        let mut source = strip_paren(scrutinee);
+        while let Expr::Ref(_, referent) = source {
+            source = strip_paren(referent);
+        }
+        if self.gen_ty(source, 0).is_some_and(|ty| !self.prog.has_param(ty)) {
+            self.gen_lets.extend(self.scopes.last().into_iter().flatten()
+                .map(|(_, loc, ty)| (*loc, *ty)));
+        }
+    }
+
     pub(crate) fn if_let(&mut self, i: &Expr, l: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(_, then_branch, else_branch) = i else {
             return err(SP, "internal: if_let on a non-if expression");
@@ -725,6 +738,7 @@ impl Cx<'_> {
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
+        self.record_concrete_pattern(lexpr);
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
             let r = self.release_outer(lexpr, sflag);
@@ -4206,10 +4220,10 @@ impl Cx<'_> {
         if crate::ast_summary::parse_fn_bound(tr).is_some() {
             1
         } else if self.prog.traits.contains_key(tr) {
-            self.prog.dyn_methods(tr).len()
+            self.prog.dyn_vtable_methods(tr).count()
         } else {
             let base = tr.split('<').next().unwrap_or(tr).trim();
-            self.prog.dyn_methods(base).len()
+            self.prog.dyn_vtable_methods(base).count()
         }
     }
 

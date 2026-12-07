@@ -3107,19 +3107,26 @@ impl Inf<'_> {
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
-            if !self.margs.contains_key(&k) {
-                if let Some((x, _, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+            if let Some((x, pat, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+                let ki = *self.margs.entry(k).or_insert_with(|| {
                     let ki = self.keep.len();
                     self.keep.push(vec![x]);
-                    self.margs.insert(k, ki);
-                }
-            }
-            if let Some(&ki) = self.margs.get(&k) {
+                    ki
+                });
                 let x: *const Expr = &self.keep[ki][0];
                 self.pos_record += 1;
                 // SAFETY: keep の要素は推論の終わりまで動かさない
-                self.expr(unsafe { &*x });
+                let value = self.expr(unsafe { &*x });
                 self.pos_record -= 1;
+                // The pattern can constrain the scrutinee, for example
+                // `Some([a, b])` sets the const length of `slice.last_chunk()`.
+                self.scopes.push(vec![]);
+                self.no_record += 1;
+                let position_records = std::mem::take(&mut self.pos_record);
+                self.pat(&pat, value, None);
+                self.pos_record = position_records;
+                self.no_record -= 1;
+                self.scopes.pop();
             }
             return self.known(Ty::Bool);
         }
@@ -4983,14 +4990,16 @@ impl Inf<'_> {
         }
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
-        let recv_root = self.find(r);
+        let (boxed, _) = self.auto_deref(r, None);
+        let recv_root = self.find(boxed);
         if matches!(self.shape[recv_root as usize], Some(Shape::Bx(_) | Shape::Known(Ty::Box(_))))
-            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(r)
+            && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
+            && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
         {
-            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            let avs = self.argument_vars(args, Some(id), Some(boxed), tf, None, expected);
             self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
-            let result = self.apply_recv(Some(id), avs, r);
+            let result = self.apply_recv(Some(id), avs, boxed);
             self.turbofish = None;
             return result;
         }
@@ -5131,6 +5140,12 @@ impl Inf<'_> {
             }
         }
         let mut callee = sid.and_then(|sid| self.prog.self_method_at(sid, n, wrap).or_else(|| self.prog.self_default_method(sid, n)));
+        if callee.is_none() && n == "last_chunk" && args.is_empty()
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            return self.seq_method(rv, elem, n, tf, args);
+        }
         // (a method of an impl for a reference to the struct, `impl Deserializer for &mut De`'s `d.m()`: Self is the
         // reference the receiver is, or the one the call takes of it (`De::__ref_m`, as the lowering calls it))
         if callee.is_none() && !(self.prog.ref_impls.is_empty() && self.prog.ref_impl_pats.is_empty()) {
@@ -5756,22 +5771,26 @@ impl Inf<'_> {
         for a in args {
             avs.push(self.expr(a));
         }
+        let written_chunk_length = || match tf {
+            [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
+            [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
+            _ => None,
+        }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
+            "last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let array = if tf.is_empty() {
                     let length = self.var();
                     self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
                 } else {
-                    let length = match tf {
-                        [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
-                        [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
-                        _ => None,
-                    }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
-                    let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                    let Some(Ty::Array(Ty::Unit, length)) = written_chunk_length() else { return self.var() };
                     self.with(Shape::Arr(el, length))
                 };
+                if n == "last_chunk" {
+                    let chunk = self.with(Shape::Ref(false, array));
+                    return self.option_of(chunk);
+                }
                 let mutable = n.ends_with("_mut");
                 let chunks = self.with(Shape::Slc(array));
                 let remainder = self.with(Shape::Slc(el));
