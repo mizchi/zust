@@ -1512,13 +1512,15 @@ impl Cx<'_> {
                 }
             }
         }
-        // A reference to an existing trait-object reference can reuse its fat pointer.
-        if let Some(want @ Ty::Ref(wm, Ty::Dyn(object))) = expected
+        // Shared references to Fn objects forward calls to the same object. Their own
+        // Send and Sync bounds can differ from the underlying object's bounds.
+        if let Some(want @ Ty::Ref(false, Ty::Dyn(object))) = expected
+            && crate::types::dyn_autos(object).0 == object.as_str()
+            && crate::ast_summary::parse_fn_bound(object).is_some_and(|(kind, _, _)| kind == "Fn")
             && matches!(t, Ty::Ref(_, Ty::Ref(..)))
         {
             let (data, source) = self.deref_refs(v, t, want);
-            if let (Some(data), Ty::Ref(gm, Ty::Dyn(current))) = (data, source)
-                && (gm || !wm)
+            if let (Some(data), Ty::Ref(_, Ty::Dyn(current))) = (data, source)
                 && let Some(fat) = self.dyn_upcast(data, current, object)
             {
                 return Ok((Some(fat), want));
