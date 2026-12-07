@@ -9566,7 +9566,7 @@ impl Program {
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
-                if env.is_some() && target == "char" {
+                if target == "char" {
                     let byte = It::of_name("u8");
                     let (value, actual) = eval(x, depth, byte)?;
                     if actual == byte || actual == Some(It::CHAR) {
