@@ -2846,8 +2846,8 @@ impl Session {
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
         // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
-        prog.aarch64 = self.opts.target.is_aarch64();
-        if prog.aarch64 {
+        prog.target = self.opts.target;
+        if prog.target.is_aarch64() {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
