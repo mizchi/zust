@@ -12662,12 +12662,13 @@ impl Program {
             }
             let mut sol = vec![None; a.ngen];
             if if ex { self.match_ty_exact(a.self_ty, t, &mut sol) } else { self.match_ty(a.self_ty, t, &mut sol) } {
-                // (a blanket impl for an Fn-bounded self, `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`, of
-                // a fn type: its other parameters from the fn's parameters and result)
-                if let (Some((bps, bret)), Ty::Fn(f)) = (&a.fn_bound, t) {
-                    if bps.len() == f.params.len() && bps.iter().zip(&f.params).all(|(&b, &x)| self.match_ty(b, x, &mut sol)) {
-                        self.match_ty(*bret, f.ret, &mut sol);
-                    }
+                // A callable blanket impl can infer parameters from a function or closure signature.
+                if let Some((bps, bret)) = &a.fn_bound
+                    && let Some((params, ret)) = self.callable_sig(t)
+                    && bps.len() == params.len()
+                    && bps.iter().zip(params).all(|(&bound, actual)| self.match_ty(bound, actual, &mut sol))
+                {
+                    self.match_ty(*bret, ret, &mut sol);
                 }
                 // (and an impl whose self type names an Fn-bounded parameter, `impl<T: FnOnce() -> R, R> Future for
                 // BlockingTask<T>`: R from the closure or fn that T is)
