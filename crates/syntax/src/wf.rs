@@ -36,7 +36,7 @@ const PLAIN: &[&str] = &[
 ];
 
 /// Types of std that require nothing of their arguments
-const PLAIN_ADTS: &[&str] = &[
+pub(crate) const PLAIN_ADTS: &[&str] = &[
     "Option", "Vec", "Box", "Result", "String", "Rc", "Arc", "Cell", "RefCell", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque",
     "PhantomData", "Mutex", "RwLock", "Weak", "BinaryHeap", "LinkedList",
 ];
@@ -479,7 +479,7 @@ pub fn bounds_have_refs(g: &Generics) -> bool {
 }
 
 /// The lifetimes and type names in t
-fn names(t: &PTy, out: &mut Vec<String>) {
+pub(crate) fn names(t: &PTy, out: &mut Vec<String>) {
     match t {
         PTy::Ref(l, _, i) => {
             if let Some(l) = l {

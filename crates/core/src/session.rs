@@ -2105,6 +2105,50 @@ impl Session {
                 }
             }
         }
+        // (a trait's generic associated type that its methods use with lifetimes their signatures relate, `fn
+        // cursor(&self) -> Self::Cursor<'_>`: rustc asks its declaration for the bounds, `where Self: 'a`
+        // (ast_summary::gat_missing_bounds). Only a trait with a member `type X<..>;` and a lifetime is read)
+        {
+            let mut tables: Option<(FxSet<&str>, FxMap<&str, (u32, bool)>)> = None;
+            let mut i = 0;
+            while i < user_src {
+                let h = i;
+                i += 1;
+                if items[h].kind != ItemKind::TraitHeader {
+                    continue;
+                }
+                while i < user_src && items[i].kind == ItemKind::TraitMember(h as u32) {
+                    i += 1;
+                }
+                // (a member `type X..;` has the bounds of its summary)
+                let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
+                let gat = |(m, sm): (&SrcItem, &Summary)| !sm.assoc_bounds.is_empty() && text(m).contains('<') && (text(m).contains('\'') || text(&items[h]).contains('\''));
+                if !items[h + 1..i].iter().zip(&sums[h + 1..i]).any(gat) {
+                    continue;
+                }
+                // (the program's aliases, and its structs and enums by name: how many, whether one has a lifetime (None:
+                // the program defines none of that name))
+                let (aliases, adts) = tables.get_or_insert_with(|| {
+                    let aliases = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.rsplit("::").next().unwrap_or(""))).collect();
+                    let mut adts: FxMap<&str, (u32, bool)> = FxMap::default();
+                    for sm in &sums[..user_src] {
+                        for n in sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())) {
+                            let e = adts.entry(n.rsplit("::").next().unwrap_or(n)).or_default();
+                            e.0 += 1;
+                            e.1 |= sm.adt_regions.is_some();
+                        }
+                    }
+                    (aliases, adts)
+                });
+                let is_alias = |n: &str| aliases.contains(n);
+                let plain_adt = |n: &str| adts.get(n).map(|&(c, lts)| c == 1 && !lts);
+                let members: Vec<&SrcItem> = items[h + 1..i].iter().collect();
+                if let Some((line, col, m)) = crate::ast_summary::gat_missing_bounds(&src, &items[h], &members, &is_alias, &plain_adt) {
+                    let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
+                    return Err(format!("{line}:{col}: {m}"));
+                }
+            }
+        }
         // (struct / enum / union definitions of the program: unused parameters, union fields ..)
         // (an unused parameter of one whose field is an associated type of a bound with a binder (`field: I::A` with
         // `I: for<'x> Foo<&'x isize>`): E0212 is reported first (hr_assoc_error); rustc's field has an error type

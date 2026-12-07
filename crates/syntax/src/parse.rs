@@ -1862,8 +1862,19 @@ impl Parser<'_> {
                 // (a generic associated type's binding / bound, `Item<'a> = &'a T` / `Gat<'b>: Tr`: the arguments are
                 // dropped)
                 let n = self.ident()?;
+                let from = self.i;
                 self.i += 1;
-                let _ = self.generic_args_with_bindings(false)?;
+                let own = self.generic_args_with_bindings(false)?;
+                // (E0637: an anonymous lifetime in them, `Cursor<'_> = ..`, `D<&u8> = ..`, which rustc forbids there; a
+                // fn pointer type's or `Fn(..)` sugar's binds its own. generic-associated-types/issue-70304.rs)
+                if !self.fragment && let Some(underscore) = own.iter().find_map(|a| gat_arg_anon(a, 0)) {
+                    let at = (from..self.i).find(|&k| match underscore {
+                        true => self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == "'_",
+                        false => self.toks[k].text.starts_with('&') && self.toks.get(k + 1).is_some_and(|t| t.kind != TokKind::Lifetime),
+                    });
+                    let m = if underscore { "`'_` cannot be used here (E0637)" } else { "`&` without an explicit lifetime name cannot be used here (E0637)" };
+                    self.defer(at.unwrap_or(from), m);
+                }
                 if self.eat_punct("=") {
                     v.push(GArg::Bind(n, self.ty()?));
                 } else {
@@ -5579,6 +5590,35 @@ pub(crate) fn double_binding<'a>(p: &'a Pat, seen: &mut crate::fxhash::FxSet<&'a
             }
             ps.first().and_then(|q| double_binding(q, seen))
         }
+        _ => None,
+    }
+}
+
+/// An anonymous lifetime in a generic associated type binding's own argument: Some(true) for `'_`, Some(false) for a
+/// `&` without one (not in a fn pointer type or `Fn(..)` sugar, which bind their own)
+fn gat_arg_anon(a: &GArg, depth: u32) -> Option<bool> {
+    fn ty(t: &Ty, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        let path = |p: &Path| p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| gat_arg_anon(a, depth + 1));
+        match t {
+            Ty::Ref(None, ..) => Some(false),
+            Ty::Ref(Some(l), ..) if l == "'_" => Some(true),
+            Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty(i, depth + 1),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| ty(t, depth + 1)),
+            Ty::Path(q, p) => q.as_deref().and_then(|q| ty(q, depth + 1)).or_else(|| path(p)),
+            Ty::Dyn(bs) | Ty::Impl(bs) => bs.iter().find_map(|b| match b {
+                Bound::Lifetime(l) if l == "'_" => Some(true),
+                Bound::Trait(_, p) => path(p),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    match a {
+        GArg::Lifetime(l) if l == "'_" => Some(true),
+        GArg::Ty(t) | GArg::Bind(_, t) => ty(t, depth),
         _ => None,
     }
 }

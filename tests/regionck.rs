@@ -9549,3 +9549,36 @@ fn part114_allowed_lifetime_lints_where_denied() {
     // (nor a type parameter's bound a field: `T: 'a` of `struct S<'a, T: 'a>` is no "structure field `T`")
     errors_at("#![deny(warnings)]\nstruct S<'a, T: 'a>(&'a T);\nfn a<'a, 'b>(_: &'a &'b &'a ()) {}\nfn g(s: S<u8>) -> u8 { *s.0 }\nfn main() { a(&&&()); g(S(&0)); }\n", &[], "warnings");
 }
+
+#[test]
+fn part114_gat_required_bounds() {
+    // (a generic associated type that the trait's methods use with lifetimes their signatures relate: rustc asks its
+    // declaration for the bounds (`where Self: 'a` for `fn f(&self) -> Self::G<'_>`; an `async fn`'s future and another
+    // associated type's bounds use it too), generic-associated-types/issue-70304.rs; `'_` or a `&` without a lifetime in
+    // a generic associated type binding's arguments (E0637); and a struct whose field names it with a projection of a
+    // parameter a lifetime bounds (implied-bounds/overflow.rs). Each as rustc 1.97)
+    errors_at("trait A1 { type G<'a>; fn f(&self) -> Self::G<'_>; }\nfn main() {}\n", &[(1, "missing required bound on `G`")], "a receiver's lifetime");
+    errors_at("trait E2 {\n    type G<'a>;\n    async fn foo(&self) -> Self::G<'_>;\n}\nfn main() {}\n", &[(2, "missing required bound on `G`")], "an async fn");
+    errors_at("trait D5 {\n    type H<'a>: Into<Self::G<'a>>;\n    type G<'a> where Self: 'a;\n    fn g<'a>(&'a self) -> Self::H<'a>;\n}\nfn main() {}\n", &[(2, "missing required bound on `H`")], "through another associated type");
+    errors_at("trait C2<'t> { type G<T>; fn m(&'t self) -> Self::G<u8>; }\nfn main() {}\n", &[(1, "missing required bounds on `G`")], "the trait's lifetime");
+    errors_at("trait D9 {\n    type G<'a, T>;\n    fn f<'a, T>(&self, x: &'a [T]) -> Self::G<'a, T>;\n}\nfn main() {}\n", &[(2, "missing required bound on `G`")], "a parameter's type");
+    errors_at("trait Doc { type C<'a>; }\nfn f1<T: Doc<C<'_> = u8>>() {}\nfn main() {}\n", &[(2, "`'_` cannot be used here (E0637)")], "an anonymous lifetime in a binding's arguments");
+    errors_at("trait Doc { type D<'a, T>; }\nfn f1<T: Doc<D<'static, &u8> = u8>>() {}\nfn main() {}\n", &[(2, "`&` without an explicit lifetime name cannot be used here (E0637)")], "a reference without a lifetime there");
+    errors_at("trait Tailed<'a>: 'a { type Tail: Tailed<'a>; }\nstruct List<'a, T: Tailed<'a>> {\n    next: Box<List<'a, T::Tail>>,\n    node: &'a T,\n}\nfn main() {}\n", &[(2, "overflow computing implied lifetime bounds for `List`")], "a recursive projection");
+    errors_at(r#"trait A3 { type G<'a> where Self: 'a; fn f(&self) -> Self::G<'_>; }
+trait A4 { type G<'a>; fn f<'a>(&self, x: &'a u8) -> Self::G<'a>; }
+trait A8 { type G<'a>; fn a<'a>(&'a self) -> Self::G<'a>; fn b(&self, x: fn(Self::G<'_>)); }
+trait A11 { type G<'a>; fn a<'a>(&'a self) -> Self::G<'a>; type H: Iterator<Item = Self::G<'static>>; }
+trait C3 { type G<'a>; fn f<'a, 'b>(&'a self, x: Self::G<'b>) -> impl Into<Self::G<'a>>; }
+trait C6: Clone + 'static { type G<'a>; fn f(&self) -> Self::G<'_>; }
+trait D4 { type G<'a>; type H<'a>: Into<Self::G<'a>>; fn f<'a>(&'a self) -> Self::G<'a>; }
+trait D13 { type G<'a> where Self: 'static; fn f<'a>(&'a self) -> Self::G<'a>; }
+trait Doc { type C<'a>; type D<'a, T>; }
+fn f3<T: Doc<D<'static, fn(&u8)> = u8>>() {}
+fn f4<'x, T: Doc<C<'x> = &'x u8>>() {}
+trait Tr { type X: Tr; }
+struct S<'a, T: Tr> { x: &'a T, next: Option<Box<S<'a, T>>> }
+struct P<'a, T: Tr> { x: for<'x> fn(&'x T), next: Option<Box<P<'a, T::X>>>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, &[], "no error");
+}
