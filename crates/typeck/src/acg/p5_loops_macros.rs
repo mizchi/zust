@@ -3171,6 +3171,10 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        self.fn_value_with_owner(e, id, expected, None)
+    }
+
+    fn fn_value_with_owner(&mut self, e: &Expr, id: u32, expected: Option<Ty>, owner: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
         let id = match self.fn_value_bound.take() {
@@ -3193,7 +3197,7 @@ impl Cx<'_> {
         let mut sol = self.turbofish_sol(&sig0, tf)?;
         // (a trait's default fn through a type: `S::f`)
         if sig0.trait_of.is_some() && sol.first() == Some(&None) {
-            if let Some(t) = self.path_self_ty(p).filter(|&t| !self.prog.has_param(t)) {
+            if let Some(t) = owner.or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -3242,6 +3246,50 @@ impl Cx<'_> {
         let v = self.b.ins().func_addr(PTR, f);
         let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params: sig.params.clone(), ret: sig.ret }));
         Ok((Some(v), t))
+    }
+
+    /// A qualified projection's associated type can supply the trait of a function item.
+    #[cold]
+    fn projected_fn_value(&self, qualifier: &crate::parse::Ty, path: &Path) -> Option<(u32, Ty)> {
+        use crate::parse::Ty as PTy;
+        let (PTy::Path(Some(base), projection), [method]) = (qualifier, path.segs.as_slice()) else { return None };
+        let [trait_segment, assoc] = projection.segs.as_slice() else { return None };
+        let signature = self.prog.sigs.get(self.root as usize)?;
+        if signature.generics.is_empty() {
+            return None;
+        }
+        let symbolic = TyEnv {
+            self_ty: signature.self_ty,
+            self_sid: None,
+            params: signature.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
+        };
+        let written = crate::ast_types::tysyn(qualifier, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+        let declared = self.prog.resolve_env_edition(&written, &symbolic, self.edition()).ok()?;
+        if !self.prog.has_param(declared) {
+            return None;
+        }
+        let bounds = self.prog.assoc_bounds_of(&trait_segment.name, &assoc.name)?;
+        let mut declarations = bounds.iter().filter_map(|bound| {
+            self.method_in_bounds(std::slice::from_ref(bound), &method.name)
+        });
+        let id = declarations.next()?;
+        if declarations.any(|other| other != id) {
+            return None;
+        }
+        let declaration_trait = self.prog.sigs[id as usize].trait_of.as_ref()?;
+        if self.prog.trait_ngen.get(declaration_trait).is_some_and(|&count| count > 1) {
+            return None;
+        }
+        let ty = self.parse_ty(qualifier).ok().or_else(|| {
+            if !trait_segment.args.is_empty() || !assoc.args.is_empty() {
+                return None;
+            }
+            let Ty::Struct(sid) = self.parse_ty(base).ok()? else { return None };
+            let projection = self.prog.assoc_placeholder(sid, &assoc.name)?;
+            let (_, bound, _) = self.prog.assoc_placeholder_of(projection)?;
+            (bound.split('<').next()?.trim() == trait_segment.name).then_some(Ty::Struct(projection))
+        })?;
+        Some((id, ty))
     }
 
     /// `std::u32::MAX`: the primitive type's own path (out of path_value, which every path expression goes through)
@@ -3680,7 +3728,10 @@ impl Cx<'_> {
             }
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
-        if q.is_some() {
+        if let Some(q) = q {
+            if let Some((id, owner)) = self.projected_fn_value(q, p) {
+                return self.fn_value_with_owner(e, id, _expected, Some(owner));
+            }
             if let Some((id, sg)) = self.callee(e) {
                 if sg.has_body || sg.is_extern {
                     return self.fn_value(e, id, _expected);
