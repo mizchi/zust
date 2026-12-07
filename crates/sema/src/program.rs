@@ -9339,7 +9339,22 @@ impl Program {
 
     /// Determine the type of an operand that may be skipped without evaluating its value.
     fn const_operand_ty(&self, expr: &crate::parse::Expr, env: &TyEnv, target: Option<Ty>) -> Option<Ty> {
-        if let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name())) {
+        let expr = strip_parens(expr);
+        if let crate::parse::Expr::Block(None, _, block) = expr
+            && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+        {
+            return self.const_operand_ty(tail, env, target);
+        }
+        if let crate::parse::Expr::Ref(mutable, referent) = expr {
+            let expected = match target {
+                Some(Ty::Ref(_, inner)) => Some(*inner),
+                _ => None,
+            };
+            return self.const_operand_ty(referent, env, expected).map(|ty| Ty::Ref(*mutable, intern(ty)));
+        }
+        if matches!(expr, crate::parse::Expr::Lit(..))
+            && let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name()))
+        {
             return Some(ty);
         }
         let block = crate::parse::Block {
