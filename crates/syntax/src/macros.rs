@@ -2683,6 +2683,22 @@ fn split_items(body: &str, editions: &[(usize, OriginMark)]) -> Option<(String, 
     any.then_some((items, rest, item_editions, rest_editions))
 }
 
+/// Group an expansion for the parser without adding a scope to a block it
+/// already contains. In particular, forwarded blocks keep their own tail scope.
+fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let bytes = trimmed.as_bytes();
+        let tokens = crate::lexer::tokenize(bytes);
+        if brackets(bytes, &tokens).0.first().is_some_and(|&close| close == tokens.len() - 1) {
+            editions.iter_mut().for_each(|(at, _)| *at += 1);
+            return format!("({body})");
+        }
+    }
+    editions.iter_mut().for_each(|(at, _)| *at += 3);
+    format!("({{ {body} }})")
+}
+
 /// A statement-position call's expansion: its items, then a block of the rest. When the call is a statement by itself
 /// (`alone`: `;`, the block's end or nothing after it, or braces, `m! { .. }`, not followed by `.` / `?`), the items
 /// alone when they are all of it, and a lone macro call as it is (a statement there too, expanded next round):
@@ -2708,10 +2724,7 @@ fn stmt_expansion(body: String, alone: bool, more: bool, editions: &mut OriginMa
         }
         // (nothing, too: `({ })` before an item would need a `;`)
         None if alone && calls_only(&body) => body,
-        None => {
-            editions.iter_mut().for_each(|(at, _)| *at += 3);
-            format!("({{ {body} }}){semi}")
-        }
+        None => format!("{}{semi}", wrap_expanded_expression(&body, editions)),
     }
 }
 
@@ -4314,8 +4327,7 @@ fn expand_joined(
             } else if stmt_pos {
                 stmt_expansion(body, alone, more, &mut definition_editions)
             } else {
-                definition_editions.iter_mut().for_each(|(at, _)| *at += 3);
-                format!("({{ {body} }})")
+                wrap_expanded_expression(&body, &mut definition_editions)
             };
             // (`crate::m!(..)` / `self::m!(..)`: 前のパスも消す)
             let mut a = toks[i].1;
@@ -5045,7 +5057,7 @@ fn find_calls(
                                 } else if stmt_pos {
                                     stmt_expansion(body, alone, more, &mut Vec::new())
                                 } else {
-                                    format!("({{ {body} }})")
+                                    wrap_expanded_expression(&body, &mut Vec::new())
                                 };
                                 let mut a = name.span().byte_range().start;
                                 // (`crate::m!(..)` / `self::m!(..)`: 前のパスも消す)

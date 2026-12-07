@@ -1790,6 +1790,10 @@ impl EHash {
     }
     fn block(&mut self, b: &Block, memo: &mut crate::fxhash::FxMap<usize, u64>) {
         self.n(0xb0 + b.stmts.len() as u64);
+        if let Some(edition) = b.spos.edition() {
+            self.n(0xaffd);
+            self.n(edition as u64);
+        }
         if let Some(index) = b.spos.assignment_index() {
             self.n(0xaffe);
             self.n(index as u64);

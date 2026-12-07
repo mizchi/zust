@@ -915,13 +915,22 @@ pub struct Spos(Option<Box<BlockSource>>);
 
 #[derive(Clone, Debug)]
 enum BlockSource {
-    Positions(Vec<(u32, Pos)>),
+    Positions { entries: Vec<(u32, Pos)>, edition: Option<u16> },
     Assignment(usize),
 }
 
 impl Spos {
     pub fn of(v: Vec<(u32, Pos)>) -> Spos {
-        Spos((!v.is_empty()).then(|| Box::new(BlockSource::Positions(v))))
+        Spos::with_edition(v, None)
+    }
+    pub fn with_edition(entries: Vec<(u32, Pos)>, edition: Option<u16>) -> Spos {
+        Spos((!entries.is_empty() || edition.is_some()).then(|| Box::new(BlockSource::Positions { entries, edition })))
+    }
+    pub fn edition(&self) -> Option<u16> {
+        match self.0.as_deref() {
+            Some(BlockSource::Positions { edition, .. }) => *edition,
+            _ => None,
+        }
     }
     pub fn assignment(index: usize) -> Spos {
         Spos(Some(Box::new(BlockSource::Assignment(index))))
@@ -937,7 +946,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
-            Some(BlockSource::Positions(entries)) => entries,
+            Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
         }
     }
@@ -950,7 +959,8 @@ impl Spos {
         if let Some(BlockSource::Assignment(i)) = self.0.as_deref() {
             return i.checked_add_signed(by).filter(|_| *i >= from).map_or_else(Spos::default, Spos::assignment);
         }
-        Spos::of(self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect())
+        let entries = self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect();
+        Spos::with_edition(entries, self.edition())
     }
 }
 
@@ -3811,6 +3821,7 @@ impl Parser<'_> {
     // ------------------------------------------------ Statements, blocks
 
     pub fn block(&mut self) -> R<Block> {
+        let open = self.i;
         self.expect_open("{")?;
         self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
@@ -3882,7 +3893,13 @@ impl Parser<'_> {
             stmts.push(st);
         }
         self.expect_close("}")?;
-        Ok(Block { stmts, spos: Spos::of(spos) })
+        let edition = self.macro_spans.and_then(|(spans, offset)| {
+            let open = spans.at(offset + self.toks[open].lo as usize);
+            let close = spans.at(offset + self.toks[self.i - 1].lo as usize);
+            let context = open.joined(close);
+            (context.expansion != 0 || open.metavariable.is_some() || close.metavariable.is_some()).then_some(context.edition)
+        });
+        Ok(Block { stmts, spos: Spos::with_edition(spos, edition) })
     }
 
     fn specialization_modifier(&self, at: usize) -> bool {
