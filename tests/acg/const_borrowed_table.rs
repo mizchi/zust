@@ -116,6 +116,15 @@ const fn from_bits(bits: u8) -> Bits {
 
 const FROM_BITS: &Bits = &from_bits(255);
 
+struct Inferred { widened: u16, byte: u8 }
+
+const fn infer_bits() -> Inferred {
+    let bits = 255;
+    Inferred { widened: (!bits) as u16, byte: bits }
+}
+
+const INFERRED: &Inferred = &infer_bits();
+
 struct Fraction { value: f64 }
 
 const PRECISION: &Fraction = &Fraction { value: (16_777_217.0f64 as f32) as f64 };
@@ -131,5 +140,6 @@ fn main() {
     println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
     println!("{} {}", DURATION.as_secs(), DURATION.subsec_nanos());
     println!("{} {}", BITS.widened, FROM_BITS.widened);
+    println!("{} {}", INFERRED.widened, INFERRED.byte);
     println!("{}", PRECISION.value as u64);
 }

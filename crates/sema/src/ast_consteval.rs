@@ -642,6 +642,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             Err(error) if array => error,
                             result => return result,
                         },
+                        Err(error) if PROMOTING_REFERENCE.get() => return Err(error),
                         Err(error) => error,
                     };
                     if let Ty::Struct(sid) = ty
@@ -1472,11 +1473,16 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
         match st {
             Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
                 let mut x = subst(prog, init, &env)?;
-                if PROMOTING_REFERENCE.get() && let Some(annotation) = annotation {
-                    let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
-                    let kind = It::of_ty(ty).ok_or("unsupported local type in a promoted constant")?;
-                    let (bits, _) = prog.eval_t(&x, 0, Some(kind))?;
-                    x = crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(&x));
+                if PROMOTING_REFERENCE.get() {
+                    if let Some(annotation) = annotation {
+                        let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
+                        let kind = It::of_ty(ty).ok_or("unsupported local type in a promoted constant")?;
+                        let (bits, _) = prog.eval_t(&x, 0, Some(kind))?;
+                        x = crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(&x));
+                    } else if matches!(prog.eval_t(&x, 0, None), Ok((_, None))) {
+                        // An integer's width can be supplied by a later use of the binding.
+                        return Err("unsupported inferred integer local in a promoted constant".into());
+                    }
                 }
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
