@@ -4836,19 +4836,22 @@ impl Cx<'_> {
         let Ty::Ref(mutable, Ty::Struct(owner)) = ty else { return None };
         let id = self.prog.self_method_at(*owner, method, Some(mutable))?;
         let sig = &self.prog.sigs[id as usize];
-        let [Ty::Ref(..), Ty::Param(predicate)] = sig.params.as_slice() else { return None };
-        if sig.impl_trait.is_some()
+        let [Ty::Ref(..), Ty::Param(0)] = sig.params.as_slice() else { return None };
+        // The method returns the receiver's concrete type. A placeholder lifetime
+        // inside `FnMut(&Item<'_>)` belongs to the input of the predicate.
+        if sig.ret != Ty::Struct(*owner)
+            || sig.impl_trait.is_some()
             || self.prog.overloads.contains_key(&self.prog.names[id as usize])
             || sig.ret_from & crate::types::OPAQUE_FROM != 0
             || self.bk_ret_from(id, 1)
-            || self.prog.ret_names_param(id, *predicate)
+            || self.prog.fn_preds.get(&id).is_some_and(|predicates| !predicates.is_empty())
         {
             return None;
         }
-        let (_, bounds) = sig.generics.get(*predicate as usize)?;
-        let predicate = bounds.iter().filter_map(|bound| crate::ast_summary::parse_fn_bound(bound))
-            .any(|(_, _, result)| matches!(result, crate::types::TySyn::Prim(Ty::Bool)));
-        predicate.then(|| ident_of(captured)).flatten()
+        let [(_, bounds)] = sig.generics.as_slice() else { return None };
+        let [bound] = bounds.as_slice() else { return None };
+        let (_, _, crate::types::TySyn::Prim(Ty::Bool)) = crate::ast_summary::parse_fn_bound(bound)? else { return None };
+        ident_of(captured)
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
