@@ -8336,14 +8336,14 @@ impl Program {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
             Expr::If(condition, yes, no) => {
                 if self.eval_t(condition, depth + 1, Some(It::BOOL))?.0 != 0 {
-                    self.eval_block_with(yes, &mut vec![], depth + 1, None, false, |tail| {
+                    self.eval_block_with(yes, &mut vec![], depth + 1, None, false, None, |tail| {
                         self.const_part(tail, depth + 1, pick)
                     })
                 } else {
                     self.const_part(no.as_deref().ok_or("missing else in constant projection")?, depth + 1, pick)
                 }
             }
-            Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, |tail| {
+            Expr::Block(None, _, block) => self.eval_block_with(block, &mut vec![], depth + 1, None, false, None, |tail| {
                 self.const_part(tail, depth + 1, pick)
             }),
             Expr::Call(function, args) if let Expr::Path(None, path) = strip_parens(function)
@@ -8369,7 +8369,7 @@ impl Program {
                     env.push((parameter.clone(), ty.map_or(value, |t| t.wrap(value)), ty, None));
                 }
                 let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-                let record = self.eval_block_with(&block, &mut env, depth + 1, None, true, |tail| {
+                let record = self.eval_block_with(&block, &mut env, depth + 1, None, true, None, |tail| {
                     self.const_record_value(tail, depth + 1)
                 }).map_err(|error| placed_at(unplaced(error), path.pos))?;
                 self.const_part(&record, depth + 1, pick).map(|(part, _)| (part, true))
@@ -8613,7 +8613,7 @@ impl Program {
                 env.push((name.clone(), value, Some(it), None));
             }
             let Expr::Block(_, _, b) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None, true).map_err(|e| placed_at(unplaced(e), sp.at))?;
+            let (v, _) = self.eval_block_env(&b, &mut env, depth + 1, None, true, None).map_err(|e| placed_at(unplaced(e), sp.at))?;
             match v {
                 0 | 1 => Ok(v ^ i128::from(negate)),
                 _ => Err("unsupported result in a constant method".into()),
@@ -8623,13 +8623,13 @@ impl Program {
 
     /// A block of `let x = ..;` statements and a tail expression, with the locals in env (typed: a `let` keeps its
     /// value's type, the tail is evaluated as `want`)
-    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool) -> R<(i128, Option<It>)> {
-        self.eval_block_with(b, env, depth, want, function_body, |tail| self.eval_t(tail, depth, want))
+    fn eval_block_env(&self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, want: Option<It>, function_body: bool, types: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        self.eval_block_with(b, env, depth, want, function_body, types, |tail| self.eval_t_in(tail, depth, want, types))
     }
 
     fn eval_block_with<T>(
         &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, want: Option<It>, function_body: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        depth: u32, want: Option<It>, function_body: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         // (the untyped locals this block registers are dropped when it is done)
         let start = LAZY.with(|l| l.borrow().0);
@@ -8638,7 +8638,7 @@ impl Program {
             steps.set(Some(0));
             true
         });
-        let r = self.eval_block_in(b, env, depth, function_body, false, finish);
+        let r = self.eval_block_in(b, env, depth, function_body, false, types, finish);
         // (a local whose untyped value failed and that no use evaluated: an error if the block does not refer to it
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
@@ -8649,7 +8649,7 @@ impl Program {
         for (x, er, referenced) in pending {
             // (a skipped use's type is not known here: the block's, or any integer type it succeeds at
             // (`let _y: u8 = if false { x } else { 0u8 };` in an i64 block))
-            let at = |w: Option<It>| self.eval_t(&x, depth, w).is_ok();
+            let at = |w: Option<It>| self.eval_t_in(&x, depth, w, types).is_ok();
             let ints = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
             let fails = !referenced || !(want.is_some_and(|w| at(Some(w))) || ints.iter().any(|n| at(It::of_name(n))));
             if fails && unused.is_none() {
@@ -8697,7 +8697,7 @@ impl Program {
 
     fn eval_block_in<T>(
         &self, b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
-        depth: u32, function_body: bool, statement_block: bool, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
+        depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
     ) -> R<T> {
         use crate::parse::{Expr, Pat, Stmt};
         if depth > 64 {
@@ -8747,11 +8747,18 @@ impl Program {
                         env.push((name.clone(), 0, None, Some(value)));
                         continue;
                     }
-                    let lt = ty.as_ref().and_then(|t| It::of_name(&self.cast_prim(t))).or_else(|| self.static_ty(&x));
+                    let lt = ty.as_ref().and_then(|t| {
+                        if let Some(types) = types && let Ok(syntax) = crate::ast_types::tysyn(t, None)
+                            && let Ok(ty) = self.resolve_env(&syntax, types)
+                        {
+                            return if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+                        }
+                        It::of_name(&self.cast_prim(t))
+                    }).or_else(|| self.static_ty(&x));
                     // (with no type yet, its failing untyped value is not an error: `let x = 1 / ((!0 >> 7) + 1);` is
                     // 0 as a u8, whose use evaluates it again at that type)
                     let mut failed = None;
-                    let (v, t) = match self.eval_t(&x, depth, lt) {
+                    let (v, t) = match self.eval_t_in(&x, depth, lt, types) {
                         Err(e) if lt.is_none() => {
                             failed = Some(e);
                             (0, None)
@@ -8783,7 +8790,7 @@ impl Program {
                     let ty = self.field(sid, field).and_then(|(ty, _)| It::of_ty(ty)).ok_or("unsupported constant field assignment")?;
                     let expression = Expr::Binary(op.clone(), Box::new(fields[i].1.clone()), Box::new(subst_consts(value, env)), *span);
                     self.note_refs(&expression);
-                    let (value, _) = self.eval_t(&expression, depth + 1, Some(ty))?;
+                    let (value, _) = self.eval_t_in(&expression, depth + 1, Some(ty), types)?;
                     let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
@@ -8805,7 +8812,7 @@ impl Program {
                     };
                     self.note_refs(&x);
                     let mut failed = None;
-                    let (v, t) = match self.eval_t(&x, depth, st) {
+                    let (v, t) = match self.eval_t_in(&x, depth, st, types) {
                         Err(e) if st.is_none() => {
                             failed = Some(e);
                             (0, None)
@@ -8817,7 +8824,7 @@ impl Program {
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                 }
                 Stmt::Expr(Expr::While(None, condition, body), _) => {
-                    while self.const_statement_condition(condition, env, depth + 1)? {
+                    while self.const_statement_condition(condition, env, depth + 1, types)? {
                         CONST_LOOP_STEPS.with(|steps| {
                             let count = steps.get().unwrap_or(0);
                             if count >= 65_536 {
@@ -8826,27 +8833,27 @@ impl Program {
                             steps.set(Some(count + 1));
                             Ok(())
                         })?;
-                        self.eval_const_statement_block(body, env, depth + 1)?;
+                        self.eval_const_statement_block(body, env, depth + 1, types)?;
                     }
                 }
                 Stmt::Expr(Expr::If(condition, yes, no), _) if statement_block => {
-                    if self.const_statement_condition(condition, env, depth + 1)? {
-                        self.eval_const_statement_block(yes, env, depth + 1)?;
+                    if self.const_statement_condition(condition, env, depth + 1, types)? {
+                        self.eval_const_statement_block(yes, env, depth + 1, types)?;
                     } else if let Some(no) = no {
                         let Expr::Block(None, _, no) = &**no else { return Err("unsupported statement in a const fn".into()) };
-                        self.eval_const_statement_block(no, env, depth + 1)?;
+                        self.eval_const_statement_block(no, env, depth + 1, types)?;
                     }
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
-                        self.eval_t(&subst_consts(condition, env), depth + 1, None)
+                        self.eval_t_in(&subst_consts(condition, env), depth + 1, None, types)
                     }) {
                         result?;
                         continue;
                     }
                     let x = subst_consts(x, env);
                     self.note_refs(&x);
-                    self.eval_t(&x, depth + 1, None)?;
+                    self.eval_t_in(&x, depth + 1, None, types)?;
                 }
                 _ => return Err("unsupported statement in a const fn".into()),
             }
@@ -8854,17 +8861,17 @@ impl Program {
         if statement_block { finish(&Expr::Tuple(vec![])) } else { Err("a const fn without a value".into()) }
     }
 
-    fn eval_const_statement_block(&self, block: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32) -> R<()> {
+    fn eval_const_statement_block(&self, block: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>, depth: u32, types: Option<&TyEnv>) -> R<()> {
         let locals = env.len();
-        let result = self.eval_block_in(block, env, depth, false, true, |_| Ok(()));
+        let result = self.eval_block_in(block, env, depth, false, true, types, |_| Ok(()));
         env.truncate(locals);
         result
     }
 
-    fn const_statement_condition(&self, condition: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32) -> R<bool> {
+    fn const_statement_condition(&self, condition: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option<crate::parse::Expr>)], depth: u32, types: Option<&TyEnv>) -> R<bool> {
         let condition = subst_consts(condition, env);
         self.note_refs(&condition);
-        let (value, ty) = self.eval_t(&condition, depth, Some(It::BOOL))?;
+        let (value, ty) = self.eval_t_in(&condition, depth, Some(It::BOOL), types)?;
         if ty != Some(It::BOOL) {
             return Err("constant condition must be boolean".into());
         }
@@ -9254,14 +9261,14 @@ impl Program {
         Some((|| {
             let Expr::Block(_, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
             let mut environment = vec![(parameter.clone(), 0, None, Some(variant))];
-            let (value, _) = self.eval_block_env(&block, &mut environment, depth + 1, Some(kind), true)
+            let (value, _) = self.eval_block_env(&block, &mut environment, depth + 1, Some(kind), true, None)
                 .map_err(|error| placed_at(unplaced(error), at))?;
             Ok((kind.wrap(value), Some(kind)))
         })())
     }
 
     /// Check a constructor's integer literal before the evaluator truncates it to the parameter's width.
-    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str) -> R<i128> {
+    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str, types: Option<&TyEnv>) -> R<i128> {
         use crate::parse::Expr;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
@@ -9273,7 +9280,7 @@ impl Program {
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
                 let written = self.static_ty(literal).unwrap_or(kind);
-                if written.name() != kind.name() || negative && !kind.signed {
+                if kind == It::BOOL || written.name() != kind.name() || negative && !kind.signed {
                     return Err(placed_at(mismatch.into(), *pos));
                 }
                 let limit = if kind.signed { (1u128 << (kind.bits - 1)) - 1 + u128::from(negative) }
@@ -9285,8 +9292,8 @@ impl Program {
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t(expression, depth, Some(kind))?;
-        if actual.is_some_and(|actual| actual.name() != kind.name()) {
+        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)?;
+        if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
         }
         Ok(value)
@@ -9347,11 +9354,11 @@ impl Program {
             }
             let mut env = vec![];
             for ((name, value), kind) in parameters.iter().zip(values).zip(kinds) {
-                let value = self.typed_const_argument(value, kind, depth + 1, "mismatched argument type in constant constructor")?;
+                let value = self.typed_const_argument(value, kind, depth + 1, "mismatched argument type in constant constructor", None)?;
                 env.push((name.clone(), value, Some(kind), None));
             }
             let Expr::Block(_, _, ctor) = crate::parse::parse_expr(ctor_body)? else { return Err("unsupported const fn".into()) };
-            let tuple = self.eval_block_with(&ctor, &mut env, depth + 1, None, true, |tail| {
+            let tuple = self.eval_block_with(&ctor, &mut env, depth + 1, None, true, None, |tail| {
                 let Expr::Call(ctor, values) = strip_parens(tail) else { return Err("unsupported constant tuple constructor".into()) };
                 if !matches!(strip_parens(ctor), Expr::Path(None, p)
                     if !p.global && matches!(p.segs.as_slice(), [segment] if segment.name == owner.name && segment.args.is_empty()))
@@ -9372,7 +9379,7 @@ impl Program {
             })?;
             let Expr::Block(_, _, body) = crate::parse::parse_expr(method_body)? else { return Err("unsupported const fn".into()) };
             let mut env = vec![("self".to_string(), 0, None, Some(tuple))];
-            let (value, actual) = self.eval_block_env(&body, &mut env, depth + 1, Some(result), true)
+            let (value, actual) = self.eval_block_env(&body, &mut env, depth + 1, Some(result), true, None)
                 .map_err(|error| placed_at(unplaced(error), at))?;
             if actual.is_some_and(|actual| actual.name() != result.name()) {
                 return Err("mismatched return type in constant method".into());
@@ -9417,16 +9424,23 @@ impl Program {
             solved[index as usize] = Ty::prim(expected.name());
         }
         let types = solved.into_iter().collect::<Option<Vec<_>>>()?;
+        if types.iter().any(|ty| ty.is_unsized()) {
+            return None;
+        }
         let output = scalar(self.subst(result, &types))?;
         let inputs = templates.iter().map(|&ty| scalar(self.subst(ty, &types))).collect::<Option<Vec<_>>>()?;
         Some((|| {
             let mut values = Vec::with_capacity(args.len());
             for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
-                let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call")?;
+                let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call", env)?;
                 values.push((name.clone(), value, Some(input), None));
             }
             let Expr::Block(_, _, body) = crate::parse::parse_expr(&function.body)? else { return Err("unsupported const fn".into()) };
-            let (value, actual) = self.eval_block_env(&body, &mut values, depth + 1, Some(output), true)
+            let environment = TyEnv {
+                self_sid: None, self_ty: None,
+                params: function.generics.iter().cloned().zip(types.iter().copied()).collect(),
+            };
+            let (value, actual) = self.eval_block_env(&body, &mut values, depth + 1, Some(output), true, Some(&environment))
                 .map_err(|error| placed_at(unplaced(error), path.pos))?;
             if actual.is_some_and(|actual| actual.name() != output.name()) {
                 return Err(placed_at("mismatched return type in constant call".into(), path.pos));
@@ -9486,7 +9500,7 @@ impl Program {
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) => match b.stmts.as_slice() {
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
-                _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false),
+                _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
             Expr::Ref(false, x) => eval(x, depth, want),
             Expr::If(c, t, Some(els)) => {
@@ -9595,6 +9609,14 @@ impl Program {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 let seg = p.segs.last().unwrap();
                 let crate::parse::GArg::Ty(t) = &seg.args[0] else { return Err("size_of needs a type".into()) };
+                if let Some(env) = env
+                    && let Ok(syntax) = crate::ast_types::tysyn(t, None)
+                    && let Ok(resolved) = self.resolve_env(&syntax, env)
+                    && let Some((size, align)) = self.known_size_align(resolved, 0)
+                {
+                    let value = if seg.name == "align_of" { align.max(1) } else { size };
+                    return Ok((value as i128, It::of_name("usize")));
+                }
                 // (a pointer to a slice, a str or a trait object is two words; its alignment is one word's)
                 // (and to a struct with an unsized tail (`*const Tail<[u8]>`), by its resolved type)
                 let fat = |i: &crate::parse::Ty| {
@@ -9718,7 +9740,7 @@ impl Program {
                 let rt = int_of(&rt);
                 // (its places are in the body's text, not the source's: an E0080 there is at the call, as rustc's
                 // `evaluation of `X` failed inside this call`)
-                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true).map_err(|e| placed_at(unplaced(e), p.pos))?;
+                let (v, t) = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None).map_err(|e| placed_at(unplaced(e), p.pos))?;
                 match rt.or(t).or(want) {
                     Some(it) => Ok((it.wrap(v), Some(it))),
                     None => un(v),
