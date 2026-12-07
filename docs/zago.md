@@ -223,9 +223,9 @@ error message, and an enum with a named field in its error message. With the too
 the unit struct prints `unavailable` and both enums print `invalid value 42 / unavailable`, matching Cargo.
 `serde_derive` 1.0.229 gets past the loop over a borrowed `BTreeSet<Name>`. The next host-build error occurs
 in a `quote!` repetition that uses both a mapped field iterator and a borrowed `TokenStream`.
-`yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. In the `icu_normalizer`
-survey configuration, the worker build now reaches a mismatch between `syn::WherePredicate` and
-`&syn::WherePredicate` in code from `synstructure`.
+`yoke-derive` 0.8.4 expands `Yokeable` for a struct with a borrowed field. The fixture matches Cargo with
+the toolchain server disabled. The `icu_normalizer` 2.4.0 survey configuration also builds with the
+`yoke-derive` worker selected and the toolchain server enabled for other macros such as `displaydoc`.
 
 In the first experiment on 2026-12-07, the dependency-free `Describe` test fixture produced these median `zago build --offline --time -j 1`
 wall times over five alternating runs per path in Colima's Linux x86-64 container on Apple Silicon (Rosetta).

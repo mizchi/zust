@@ -222,9 +222,10 @@ enum、名前でフィールドを差し込む enum を展開できる。ツー�
 ユニット構造体は `unavailable`、2 つの enum はどちらも `invalid value 42 / unavailable` を出力し、Cargo と一致する。
 `serde_derive` 1.0.229 は、借用した `BTreeSet<Name>` を走査する `for` ループを通過した。
 次はフィールドを変換するイテレータと借用した `TokenStream` を同じ `quote!` の反復に渡す箇所で止まる。
-`yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する `collect()` を通過した。
-調査対象の `icu_normalizer` 構成では、worker をビルドするときに `synstructure` 由来のコードで
-`syn::WherePredicate` と `&syn::WherePredicate` の型不一致が出る。
+`yoke-derive` 0.8.4 は、借用フィールドを持つ構造体の `Yokeable` を展開できる。
+ツールチェーンのサーバーを無効にしても、実行結果は Cargo と一致する。
+`icu_normalizer` 2.4.0 の調査構成も、`yoke-derive` を worker で実行し、
+`displaydoc` など他の crate にはツールチェーンのサーバーを使う設定でビルドできる。
 
 2026-12-07 の最初の実験では、依存のない `Describe` のテストを Apple Silicon 上の Colima の
 Linux x86-64 コンテナ（Rosetta）で実行した。`zago build --offline --time -j 1` の実時間を、

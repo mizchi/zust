@@ -2419,7 +2419,20 @@ impl Inf<'_> {
                     Some(Shape::Known(Ty::Struct(sid))) => self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String",
                     _ => false,
                 };
-                if bytes { self.known(Ty::U8) } else { self.var() }
+                let source = self.find(a);
+                let deque = self.prog.struct_index.get("VecDeque").copied();
+                match self.shape[source as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) if Some(self.prog.base_of(sid)) == deque => {
+                        let item = self.prog.structs[sid as usize].args.first().copied();
+                        match item {
+                            Some(item) => self.known(item),
+                            None => self.var(),
+                        }
+                    }
+                    Some(Shape::Adt(base, start, 1)) if Some(base) == deque => self.adt_args[start as usize],
+                    _ if bytes => self.known(Ty::U8),
+                    _ => self.var(),
+                }
             }
         };
         self.adt(vb, vec![el])
@@ -3132,6 +3145,13 @@ impl Inf<'_> {
                 self.pos_record -= 1;
                 // The pattern can constrain the scrutinee, for example
                 // `Some([a, b])` sets the const length of `slice.last_chunk()`.
+                let (referent, borrow) = self.auto_deref(value, None);
+                let referent = self.find(referent);
+                if borrow.is_some() && self.shape[referent as usize].is_none() {
+                    // A borrowed scrutinee may need more dereferences once its
+                    // referent is known, as with `Iterator::filter` on references.
+                    return self.known(Ty::Bool);
+                }
                 self.scopes.push(vec![]);
                 self.no_record += 1;
                 let position_records = std::mem::take(&mut self.pos_record);
