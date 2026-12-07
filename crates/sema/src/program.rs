@@ -1197,12 +1197,19 @@ pub struct Program {
     pub aliases: FxMap<String, (Vec<String>, TySyn)>,
     /// The defaults of an alias's type parameters, by place (`type Result<T, E = Error>`: [None, Some(Error)])
     pub alias_defaults: FxMap<String, Vec<Option<TySyn>>>,
+    /// The declared const parameter types of an alias, by parameter index.
+    alias_const_param_tys: FxMap<String, Vec<(usize, String)>>,
     /// Likewise `S::<PartialOrd<R>>::partial_cmp`, looked up when the types of `a < b` differ
     pub pord: Vec<u32>,
     /// The number of the item that writes each struct / enum definition (the low ids)
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+fn declared_const_param(bounds: &[String]) -> Option<&str> {
+    bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'))
+        .or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))
 }
 
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
@@ -2494,6 +2501,7 @@ impl Program {
             const_param_tys: FxMap::default(),
             struct_defaults: FxMap::default(),
             alias_defaults: FxMap::default(),
+            alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
@@ -2637,6 +2645,16 @@ impl Program {
                 // std's (resolve_with))
                 if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
+                    if !sm.adt_bounds.is_empty() {
+                        let declarations: Vec<_> = sm.adt_bounds.iter().filter_map(|(param, bounds)| {
+                            let index = g.iter().position(|name| name == param)?;
+                            let declared = declared_const_param(bounds)?;
+                            Some((index, declared.to_string()))
+                        }).collect();
+                        if !declarations.is_empty() {
+                            p.alias_const_param_tys.insert(n.clone(), declarations);
+                        }
+                    }
                     if mixed_editions {
                         p.alias_editions.insert(n.clone(), p.edition_of_item(si, edition));
                     }
@@ -3999,8 +4017,7 @@ impl Program {
             let name = summary.trait_decl.as_deref()?;
             let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
                 .filter_map(|(index, (_, bounds))| {
-                    let declared = bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
-                    let ty = declared.or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))?;
+                    let ty = declared_const_param(bounds)?;
                     Some((index, ty))
                 }).collect();
             (!parameters.is_empty()).then_some((name, parameters))
@@ -6420,7 +6437,7 @@ impl Program {
                 let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
                     summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
-                        bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'))
+                        declared_const_param(bounds)
                     })
                 });
                 if let Some(declared) = declared {
@@ -7983,6 +8000,9 @@ impl Program {
             TySyn::App(n, args) if self.aliases.get(n).is_some_and(|a| a.0.len() == args.len() || self.alias_fills(n, args.len())) => {
                 let (g, t) = self.aliases[n].clone();
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                if let Some(declarations) = self.alias_const_param_tys.get(n) {
+                    self.check_named_const_arguments(args, declarations, names)?;
+                }
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
                     // A default can name the same alias with more arguments supplied. Only another expansion
@@ -8021,11 +8041,7 @@ impl Program {
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
                 if let Some(declarations) = self.const_param_tys.get(&id) {
-                    for (index, declared) in declarations {
-                        if let Some(argument) = args.get(*index) {
-                            self.check_named_const_argument(argument, declared, &|name| names(name).is_some())?;
-                        }
-                    }
+                    self.check_named_const_arguments(args, declarations, names)?;
                 }
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
@@ -8200,6 +8216,17 @@ impl Program {
             return Err(format!("constant `{name}` is negative"));
         }
         Ok(v as u64)
+    }
+
+    fn check_named_const_arguments(
+        &self, args: &[TySyn], declarations: &[(usize, String)], names: &dyn Fn(&str) -> Option<Ty>,
+    ) -> R<()> {
+        for (index, declared) in declarations {
+            if let Some(argument) = args.get(*index) {
+                self.check_named_const_argument(argument, declared, &|name| names(name).is_some())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {

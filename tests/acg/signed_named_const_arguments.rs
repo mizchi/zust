@@ -27,7 +27,9 @@ impl<const N: i128> SignedDefault<N> {
     }
 }
 
-fn read_default(value: SignedDefault) -> i128 {
+type SignedAlias<const N: i128 = { BELOW }> = SignedDefault<N>;
+
+fn read_default(value: SignedAlias) -> i128 {
     value.value()
 }
 
