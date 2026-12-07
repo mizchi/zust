@@ -242,6 +242,10 @@ pub enum VOp {
     Promote,
     /// a * b + c rounded once (floats; x86's FMA). Not in wasm (only the relaxed form)
     Fma,
+    /// x86 F16C conversion from packed f16 bits to the f32 lanes of this shape.
+    X86HalfToFloat,
+    /// x86 F16C conversion from this shape's f32 lanes to a 128-bit vector of f16 bits.
+    X86FloatToHalf(u8),
     /// the low / high half of a vector of shape s: a vector of half the width (x86's `_mm256_extractf128_ps`)
     Half(bool),
     /// (low, high): two vectors of half the width of shape s, as one
@@ -274,6 +278,7 @@ impl VOp {
             VOp::Bitmask => Type::I32,
             VOp::Extract(_) => s.lane.ty(),
             VOp::Half(_) => Type::Vec(s.bits.half().unwrap_or(s.bits)),
+            VOp::X86FloatToHalf(_) => Type::Vec(VBits::B128),
             _ => s.ty(),
         }
     }
@@ -300,6 +305,8 @@ impl VOp {
             | VOp::FcvtToIntSat(..)
             | VOp::Demote
             | VOp::Promote
+            | VOp::X86HalfToFloat
+            | VOp::X86FloatToHalf(_)
             | VOp::Half(_)
             | VOp::RelaxedTrunc(..) => 1,
             VOp::Bitselect | VOp::Fma | VOp::RelaxedMadd | VOp::RelaxedNmadd | VOp::RelaxedLaneselect | VOp::RelaxedDotAdd => 3,

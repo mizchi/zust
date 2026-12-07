@@ -398,6 +398,8 @@ pub struct GenericConst {
     pub value_ty: Option<Ty>,
     /// The callable bound on the impl's self parameter, resolved over these parameters.
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
+    /// The implemented trait and its type arguments, over the impl's parameters.
+    pub trait_args: Option<(String, Vec<Ty>)>,
     /// The initializer itself names an impl parameter or `Self`.
     pub init_uses_params: bool,
 }
@@ -1077,6 +1079,7 @@ pub struct Program {
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
     trait_params: FxMap<String, Vec<String>>,
+    trait_type_defaults: FxMap<String, (u16, Vec<Option<TySyn>>)>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
     pub impl_targs: FxMap<String, Vec<(Ty, Vec<Ty>, usize)>>,
@@ -1135,6 +1138,8 @@ pub struct Program {
     pub const_generics: FxMap<u32, GenericConst>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
+    /// Source coordinates for calls to a custom panic handler in the current crate.
+    pub panic_source: Option<PanicSource>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -1208,6 +1213,13 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+#[derive(Clone)]
+pub struct PanicSource {
+    pub map: crate::srcmap::SrcMap,
+    pub own_lines: u32,
+    pub cache_key: u64,
 }
 
 fn declared_const_param(bounds: &[String]) -> Option<&str> {
@@ -2368,17 +2380,26 @@ impl Program {
     fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
+        let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
         //  when it would be, so not under `--test`. First, as it was when the summary reported it)
-        if need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
+        if native_main {
             for (i, s) in sums[..user.min(sums.len())].iter().enumerate() {
-                if let Some((_, sig)) = s.fns.iter().find(|(n, sig)| n == "main" && !sig.is_main && !sig.export && !sig.is_extern && sig.symbol.starts_with("_xmain")) {
+                if let Some((_, sig)) = s.fns.iter().find(|(n, sig)| {
+                    if n != "main" || sig.is_main || sig.export || sig.is_extern || !sig.symbol.starts_with("_xmain") {
+                        return false;
+                    }
+                    let alias = matches!(&sig.ret, TySyn::Named(name) | TySyn::App(name, _)
+                        if sums.iter().any(|summary| summary.aliases.iter().any(|(alias, _, _)| alias == name)));
+                    let lifetime_params = sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
+                    !alias || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
+                }) {
                     let msg = if sig.symbol.ends_with(".async") {
                         "`main` function is not allowed to be `async` (E0752)"
-                    } else if sig.generics.is_empty() {
-                        "`main` must be `fn main()`"
-                    } else {
+                    } else if !sig.generics.is_empty() || sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                         "`main` cannot be generic"
+                    } else {
+                        "`main` must be `fn main()`"
                     };
                     return Err(format!("{}:1: {msg}", items.get(i).map_or(1, |it| it.line)));
                 }
@@ -2431,6 +2452,7 @@ impl Program {
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             trait_params: FxMap::default(),
+            trait_type_defaults: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
             impl_targs_lts: HashSet::default(),
@@ -2510,6 +2532,7 @@ impl Program {
             traits: FxMap::default(),
             impls: HashSet::default(),
             panic_handler: None,
+            panic_source: None,
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),
@@ -3363,7 +3386,13 @@ impl Program {
                         {
                             let params = gn.iter().map(|g| g.to_string()).collect();
                             let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, init_uses_params });
+                            let trait_args = if hs.impl_trait.is_some() {
+                                let (name, arguments) = impl_trait_of(&p, items, sums, ii, &gn);
+                                arguments.map(|args| (name, args))
+                            } else {
+                                None
+                            };
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params });
                         }
                     }
                 }
@@ -3734,6 +3763,17 @@ impl Program {
                     p.resolve_g(&ss.ret, &gnames)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
+                // A written alias is resolved only here. Give it the same entry
+                // point ABI as its return type would have when written directly.
+                let resolved_entry = native_main && ii < user && name == "main"
+                    && !ss.is_main && ss.symbol == "_xmain" && !ss.export && !ss.is_extern;
+                if resolved_entry {
+                    let result = matches!(ret, Ty::Struct(sid) if p.structs[sid as usize].is_enum
+                        && p.structs[sid as usize].base.is_some_and(|base| p.structs[base as usize].name == "Result"));
+                    if ret != Ty::Unit && !result {
+                        return Err(format!("{}:1: `main` must be `fn main()`", it.line));
+                    }
+                }
                 if ss.is_extern && (ret == Ty::Vec(512) || params.contains(&Ty::Vec(512))) {
                     return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", it.line));
                 }
@@ -3811,7 +3851,7 @@ impl Program {
                 if ss.track_caller {
                     // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
                     // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
-                    if need_main && ii < user && name == "main" && ss.is_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
+                    if native_main && ii < user && name == "main" && (ss.is_main || resolved_entry) {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
@@ -3819,11 +3859,11 @@ impl Program {
                 p.sigs.push(FnSig {
                     params,
                     ret,
-                    symbol: format!("{}{sym_suffix}", ss.symbol),
+                    symbol: format!("{}{sym_suffix}", if resolved_entry { "main" } else { ss.symbol.as_str() }),
                     is_extern: ss.is_extern,
                     extern_rust: ss.extern_rust,
                     variadic: ss.variadic,
-                    is_main: ss.is_main,
+                    is_main: ss.is_main || resolved_entry,
                     impl_of,
                     has_self: ss.has_self,
                     generics: ss.generics.clone(),
@@ -3958,6 +3998,9 @@ impl Program {
                 }
                 let params: Vec<_> = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
                 p.trait_ngen.insert(tr.clone(), 1 + params.len());
+                if !sm.adt_defaults.is_empty() {
+                    p.trait_type_defaults.insert(tr.clone(), (p.edition, sm.adt_defaults.clone()));
+                }
                 if !params.is_empty() {
                     p.trait_params.insert(tr.clone(), params);
                 }
@@ -6559,11 +6602,26 @@ impl Program {
     #[cold]
     #[inline(never)]
     fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
+        self.fill_defaults_with_self(params, defaults, vals, edition, None)
+    }
+
+    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>) -> R<()> {
         for d in &defaults[vals.len()..] {
             let d = d.as_ref().ok_or("generic parameter without a default")?;
             let earlier = &params[..vals.len()];
-            let v = self.resolve_with_edition(d, &|name| earlier.iter().position(|p| p == name).map(|i| vals[i]), edition)?;
+            let v = self.resolve_with_edition(d, &|name| {
+                if name == "Self" { self_ty } else { earlier.iter().position(|p| p == name).map(|i| vals[i]) }
+            }, edition)?;
             vals.push(v);
+        }
+        Ok(())
+    }
+
+    pub fn fill_trait_type_defaults(&self, trait_name: &str, self_ty: Ty, args: &mut Vec<Ty>) -> R<()> {
+        if let Some((edition, defaults)) = self.trait_type_defaults.get(trait_name)
+            && args.len() < defaults.len()
+        {
+            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty))?;
         }
         Ok(())
     }
@@ -6581,11 +6639,18 @@ impl Program {
             if summary.adt_defaults.is_empty() {
                 continue;
             }
-            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            let trait_parameters = summary.trait_decl.as_ref().map(|_| {
+                summary.trait_generics.iter().filter(|(name, _)| !name.starts_with('#'))
+                    .map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            });
+            let parameters = trait_parameters.as_ref().unwrap_or_else(|| {
+                summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics)
+            });
+            let bounds = if trait_parameters.is_some() { &summary.trait_generics } else { &summary.adt_bounds };
             for (index, default) in summary.adt_defaults.iter().enumerate() {
                 let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
-                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                    bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
                         declared_const_param(bounds)
                     })
                 });
@@ -7137,10 +7202,11 @@ impl Program {
         }
         let id = self.trait_fn_for("Iterator", method, ty)?;
         let sig = &self.sigs[id as usize];
-        // A consuming adapter takes the sized box itself, rather than its unsized target.
+        // These adapters run the default body with the sized box as `Self`.
         (sig.trait_of.as_deref() == Some("Iterator")
             && sig.has_self
-            && sig.params.first() == Some(&Ty::Param(0))
+            && (sig.params.first() == Some(&Ty::Param(0))
+                || matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Param(0)))) && !self.dyn_method_has_slot(id))
             && self.item_of.get(id as usize).copied().flatten().is_some_and(|item| item >= self.prelude_from))
             .then_some(id)
     }
@@ -7542,7 +7608,7 @@ impl Program {
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
-                    | "concat" | "join" | "first_chunk" | "split_first_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
+                    | "concat" | "join" | "first_chunk" | "last_chunk" | "split_first_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
@@ -16926,7 +16992,7 @@ impl Program {
         None
     }
 
-    /// The methods a `dyn tr` vtable holds, in order: the trait's own, then those of its supertraits (each declaration once)
+    /// The declarations visible through a trait object, including methods that require a sized receiver.
     pub fn dyn_methods(&self, tr: &str) -> Vec<u32> {
         let tr = crate::types::dyn_autos(tr).0;
         let mut out: Vec<u32> = self.traits.get(tr).cloned().unwrap_or_default();
@@ -16937,7 +17003,7 @@ impl Program {
                 continue;
             }
             seen.push(s.clone());
-            for &d in self.traits.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &d in self.traits.get(&s).into_iter().flatten() {
                 if !out.contains(&d) {
                     out.push(d);
                 }
@@ -16945,6 +17011,25 @@ impl Program {
             todo.extend(self.trait_supers.get(&s).cloned().unwrap_or_default());
         }
         out
+    }
+
+    /// Optional prelude adapters cannot shift the slots in a vtable shared by two crates.
+    pub fn dyn_method_has_slot(&self, decl: u32) -> bool {
+        let i = decl as usize;
+        if self.item_of[i].is_some_and(|item| item < self.prelude_from) {
+            return true;
+        }
+        let name = &self.names[i];
+        let name = name.strip_prefix("__p_").unwrap_or(name);
+        crate::prelude::ITERATOR_VTABLE_METHODS.iter().find_map(|&(trait_name, methods)| {
+            let member = name.strip_prefix(trait_name)?.strip_prefix("::")?;
+            // The owner is the prelude trait itself, not a nested item.
+            (!member.contains("::")).then(|| methods.contains(&member))
+        }).unwrap_or(true)
+    }
+
+    pub fn dyn_vtable_methods(&self, tr: &str) -> impl Iterator<Item = u32> + '_ {
+        self.dyn_methods(tr).into_iter().filter(move |&decl| self.dyn_method_has_slot(decl))
     }
 
     /// Whether `ty::from(x)` of a number type is std's `From::from` though the program has a `from` for ty: none of the

@@ -507,14 +507,14 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
 /// `const N: usize = DEFAULT` as `[(); DEFAULT]`), by place; empty when none has one
-fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
+fn adt_defaults(g: &Generics, names: &[String], self_ty: Option<&TySyn>) -> R<Vec<Option<TySyn>>> {
     if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, _, Some(_)) | GParam::Const(_, _, Some(_)))) {
         return Ok(vec![]);
     }
     let mut v = vec![None; names.len()];
     for p in &g.params {
         let (n, d) = match p {
-            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, None)?),
+            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, self_ty)?),
             // (one zustc cannot read stays without a default: a use that leaves it out is an error, as before)
             GParam::Const(n, _, Some(d)) => match crate::ast_types::const_arg_syn(d) {
                 Ok(t) => (n, t),
@@ -4712,7 +4712,7 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     }
     // (the defaults of its parameters, `type Result<T, E = Error>`, in adt_defaults, which an alias's summary does not
     // use otherwise: a use may leave them out, `Result<()>`)
-    sm.adt_defaults = adt_defaults(g, &names)?;
+    sm.adt_defaults = adt_defaults(g, &names, None)?;
     sm.aliases.push((n.clone(), names, tysyn(t, None)?));
     let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
     if !own.is_empty() {
@@ -4861,6 +4861,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
+    let trait_parameters: Vec<_> = sm.trait_generics.iter().map(|(name, _)| name.clone()).collect();
+    sm.adt_defaults = adt_defaults(g, &trait_parameters, Some(&TySyn::Named("Self".into())))?;
     hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
@@ -5246,9 +5248,28 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     Ok(())
 }
 
+/// Whether text holds name as a word of its own (not part of a longer identifier)
+fn names_word(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(word) && !text[i + name.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Store a const fn's body and parameter types for the evaluator.
 fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
-    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") {
+    // (a fn generic over types whose body names none of them is one value for every argument: parking_lot's `const fn
+    // const_mutex<T>(val: T) -> Mutex<T> { Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT, val) }`, of tokio's
+    // `static ORPHAN_QUEUE`, #743)
+    let type_params: Option<Vec<&str>> = fs.generics.params.iter().map(|g| match g {
+        GParam::Lifetime(_) => Some(""),
+        GParam::Ty(n, _, None) => Some(n.as_str()),
+        _ => None,
+    }).collect();
+    // (and each is in the signature, so a call determines it: not `const fn foo<T>() -> isize`, whose `foo()` is E0282)
+    let in_signature = |n: &str| fs.params.iter().any(|(_, t)| crate::regions::mentions_ty(t, n)) || fs.ret.as_ref().is_some_and(|t| crate::regions::mentions_ty(t, n));
+    let body_free_of_params = type_params.as_ref().is_some_and(|ns| ns.iter().filter(|n| !n.is_empty()).all(|n| !names_word(&item.init_text, n) && in_signature(n)));
+    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
@@ -5275,7 +5296,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     if receiver {
         ps.insert(0, "self".to_string());
     }
-    let pts = fs.params.iter().map(|(_, t)| tn(t)).collect();
+    let pts = fs.params.iter().map(|(_, t)| tn(t)).map(|t| if type_params.as_ref().is_some_and(|ns| ns.contains(&t.as_str())) { String::new() } else { t }).collect();
     sm.const_fn_tys.push((name.to_string(), pts, fs.ret.as_ref().map_or(String::new(), tn)));
     sm.const_fns.push((name.to_string(), ps, item.init_text.clone()));
 }
@@ -5528,7 +5549,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         }
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
@@ -5677,7 +5698,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         sm.reprs.push((sn.clone(), r));
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {

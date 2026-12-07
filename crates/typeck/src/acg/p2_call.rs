@@ -193,6 +193,21 @@ impl Cx<'_> {
     }
 
     fn method_call_in(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // A function item bound without a type annotation is instantiated at use sites.
+        if !self.fn_aliases.is_empty()
+            && let Expr::MethodCall(recv, method, generics, args, span) = e
+            && let Expr::Path(None, path) = strip_paren(recv)
+            && let Some(name) = ident_of(path)
+            && let Some(&(_, target)) = self.fn_aliases.iter().rev().find(|alias| alias.0 == name)
+        {
+            let call = self.keep_expr(Expr::MethodCall(
+                Box::new(target.clone()), method.clone(), generics.clone(), args.clone(), *span,
+            ));
+            if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(call as *const Expr as usize, ty);
+            }
+            return self.method_call(call, expected);
+        }
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
@@ -1009,7 +1024,7 @@ impl Cx<'_> {
         result.map(Some)
     }
 
-    fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
+    pub(super) fn reserve_method_receiver(&mut self, ev: &borrowck::Ev) -> Option<u32> {
         let borrowck::Ev::Acc(place, borrowck::Acc::Borrow(loan), pos) = ev else { return None };
         let original = &self.bk.loans[*loan as usize];
         let reservation = borrowck::Loan { place: original.place.clone(), mutable: false, sp: original.sp, at: original.at, quiet: original.quiet, capture: original.capture };
@@ -1434,10 +1449,14 @@ impl Cx<'_> {
         let indexed = loop {
             match root {
                 Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
-                // (and a struct's own Index / IndexMut, `items[K].update()` of `impl IndexMut<K> for Items`)
+                // Struct indexing can need a mutable borrow or a fat reference for an unsized output.
                 Expr::Index(base, key, _)
                     if !matches!(&**key, Expr::Range(..))
-                        && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_none() && self.prog.method(sid, "index_mut").is_some()) =>
+                        && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid))
+                            if self.vec_fields(sid).is_none()
+                                && (self.prog.method(sid, "index_mut").is_some()
+                                    || matches!(self.peek(recv), Some(Ty::Slice(_) | Ty::Str))
+                                        && self.prog.method(sid, "index").is_some())) =>
                 {
                     break true
                 }
@@ -2192,7 +2211,9 @@ impl Cx<'_> {
                 // `c.borrow().get(9).unwrap()`, stores its own location in between)
                 self.caller_locs.push((method.to_string(), at, false));
             }
-        } else if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none() {
+        } else if !self.prog.track_caller.is_empty()
+            && (self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+        {
             // (a method that may be a user `#[track_caller]` one: where it is called, stored right before the call)
             let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(msp.at) };
             self.caller_locs.push((method.to_string(), at, true));
@@ -2900,7 +2921,7 @@ impl Cx<'_> {
             }
         }
         self.cast_expected = (method == "cast" && gargs.is_empty()).then_some(expected).flatten();
-        let r = self.builtin_method(e);
+        let r = self.builtin_method(e, expected);
         self.cast_expected = None;
         if let Some(r) = r? {
             self.rg_builtin(e, recv, r.1);
@@ -3701,6 +3722,26 @@ impl Cx<'_> {
                 }
                 self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c, sid))
             });
+            // (an override in a trait impl for another instance is not this receiver's: the trait's default, when this
+            // instance's impl of the trait does not override it (`impl Schedule for Arc<current_thread::Handle>` without
+            // `yield_now`, beside multi_thread's `impl Schedule for Arc<Handle>` with one: tokio's `Harness::poll`, #743))
+            let own = match own {
+                Some(id) if self.trait_impl_of_other_instance(id, sid) => {
+                    // (the default of the override's trait, which this instance implements (the solver's answer, with
+                    // the impl's bounds): not of an impl whose bounds fail, `Stream::size_hint` of `impl<P: DerefMut>
+                    // Stream for Pin<P>` on a `Pin<&dyn Body>`, which goes on to what the pin derefs to)
+                    let tr = self.prog.sigs[id as usize].impl_trait.clone();
+                    self.prog.impl_default_method(sid, &name).filter(|&d| {
+                        let dt = self.prog.sigs[d as usize].trait_of.as_deref();
+                        fits_pin(d, sid) && dt.is_some() && dt == tr.as_deref()
+                            && dt.is_some_and(|t| {
+                                let t = t.split('<').next().unwrap_or(t).trim();
+                                self.prog.tdb.user.contains(t) && self.prog.tdb.select(self.prog, Ty::Struct(sid), t, None).is_some()
+                            })
+                    }).or(Some(id))
+                }
+                own => own,
+            };
             let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid))).filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
@@ -6861,7 +6902,7 @@ impl Cx<'_> {
         // parameters that are only named by the receiver's Fn bound.
         if sig.has_self
             && let Some(Ty::Param(index)) = sig.self_ty
-            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
+            && matches!(sig.params.first(), Some(Ty::Param(receiver) | Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
             && sig.comparable_method_regions()
             && sol.iter().any(Option::is_none)
         {
@@ -8715,6 +8756,7 @@ impl Cx<'_> {
                 let actual = strip_paren(a);
                 match if ref_self { tail_only(actual) } else { actual } {
                     Expr::Ref(_, place) => Some(&**place),
+                    Expr::RawRef(_, place) if matches!(pt, Ty::Ptr(..)) => Some(&**place),
                     _ => None,
                 }
             } else {
@@ -8761,7 +8803,7 @@ impl Cx<'_> {
                 && !self.bk_ret_from(id, i + skip)
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
                 && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0))
-                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol), 0);
+                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
             // A callback result that consists only of its output cannot carry
             // the context a standard future borrow uses while polling.
             let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
@@ -8834,7 +8876,15 @@ impl Cx<'_> {
                 }
             }
             if ref_result {
-                let srcs = self.bk_frame_end();
+                let independent = self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                    && sig0.generics.is_empty()
+                    && sig0.ret_from >> 63 != 0
+                    && !store_args.contains(&(i + skip))
+                    && !self.bk_ret_from(id, i + skip)
+                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0));
+                // A reference result used only as an argument keeps its loans live through the call.
+                // If the callee cannot return that borrow or one held in its referent, end them there.
+                let srcs = if independent { self.bk_frame_end_quiet() } else { self.bk_frame_end() };
                 self.bk_call_temp(&srcs, true);
             }
             // (also where a type parameter the call already knows is a `&mut` (`v.push(c.raw)` with v: `Vec<&mut T>`),
@@ -9558,7 +9608,8 @@ impl Cx<'_> {
         // were evaluated, may have been overwritten by a call among them)
         // (a user `#[track_caller]` fn: where it is called from, or where the `#[track_caller]` fn making the call was;
         // and the formatted panic of a `#[track_caller]` fn (assert_eq!), which reads it)
-        let tc = self.prog.track_caller.contains(&id) && self.prog.panic_handler.is_none();
+        let custom_tc = self.custom_panic_caller_helper().is_some();
+        let tc = self.prog.track_caller.contains(&id) && (self.prog.panic_handler.is_none() || custom_tc);
         let at = match self.caller_locs.last() {
             Some((m, at, tc_only)) if (tc || !tc_only)
                 && self.prog.names.get(id as usize).is_some_and(|n| {
@@ -9573,7 +9624,15 @@ impl Cx<'_> {
             let (l, c) = cx.loc(at);
             ((l as i64) << 16) | c as i64
         };
-        if tc {
+        let mut previous = None;
+        if tc && custom_tc {
+            let pos = match at {
+                Some(super::CallAt::Pos(pos)) => pos,
+                _ => span,
+            };
+            let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+            previous = self.swap_custom_panic_caller(location);
+        } else if tc {
             let loc = match at {
                 Some(super::CallAt::Loc(l)) => l,
                 Some(super::CallAt::Pos(p)) => loc_of(self, p),
@@ -9604,6 +9663,9 @@ impl Cx<'_> {
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), result));
@@ -10076,8 +10138,8 @@ impl Cx<'_> {
             if !self.prog.has_assoc_bounds(head) {
                 continue;
             }
-            let Some(key) = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()) else { continue };
-            let Some(d) = self.prog.traits[key].iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str())) else { continue };
+            let Some((_, methods)) = self.trait_for_assoc_bound(head) else { continue };
+            let Some(d) = methods.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str())) else { continue };
             let ds = &self.prog.sigs[d as usize];
             if ds.generics.first().is_none_or(|g| g.0 != "Self") {
                 continue;
@@ -10096,6 +10158,18 @@ impl Cx<'_> {
             }
         }
         None
+    }
+
+    fn trait_for_assoc_bound(&self, head: &str) -> Option<(&String, &[u32])> {
+        let traits = &self.prog.traits;
+        let (name, methods) = traits.get_key_value(head).or_else(|| {
+            let short = head.rsplit_once("::").map_or(head, |(_, name)| name);
+            traits.iter().find(|(candidate, _)| {
+                candidate.as_str() == short
+                    || candidate.strip_suffix(short).is_some_and(|prefix| prefix.ends_with("__"))
+            })
+        })?;
+        Some((name, methods))
     }
 
     /// Whether e names a parameter of the fn (its binding in the fn's outermost scope, not one a `let` shadows it by).
@@ -10620,11 +10694,11 @@ impl Cx<'_> {
         let mut found: Option<(u32, String)> = None;
         for pb in pbounds {
             let head = pb.split('<').next().unwrap_or(pb).trim();
-            let Some(key) = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()) else { continue };
+            let Some((key, _)) = self.trait_for_assoc_bound(head) else { continue };
             let Some(abs) = self.prog.assoc_bounds.get(&(key.clone(), a.name.clone())) else { continue };
             for ab in abs {
                 let ah = ab.split('<').next().unwrap_or(ab).trim();
-                let Some(tr) = self.prog.traits.keys().find(|k| *k == ah || k.rsplit("__").next() == ah.rsplit("::").next()) else { continue };
+                let Some((tr, _)) = self.trait_for_assoc_bound(ah) else { continue };
                 if let Some(id) = self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)) {
                     if found.as_ref().is_some_and(|(_, f)| f != tr) {
                         return None;

@@ -2841,6 +2841,30 @@ impl Session {
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
+            let mut map = crate::srcmap::SrcMap {
+                files: self.ctx.map.files.clone(),
+                segs: self.ctx.map.segs.clone(),
+                colfix: self.ctx.map.colfix.clone(),
+                ..Default::default()
+            };
+            if self.ctx.standalone_path {
+                for (file, input) in map.files.iter_mut().zip(&self.ctx.map.inputs) {
+                    *file = input.to_string_lossy().into_owned();
+                }
+            }
+            let own_lines = if self.ctx.own_lines == 0 {
+                src0.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1
+            } else {
+                self.ctx.own_lines
+            };
+            let mut hash = KeyHasher::new();
+            hash.add(&map.files);
+            hash.add(&map.segs);
+            hash.add(&map.colfix);
+            hash.add(&own_lines);
+            prog.panic_source = Some(crate::program::PanicSource { map, own_lines, cache_key: hash.finish() as u64 });
+        }
         prog.note_num_trait_methods();
         prog.note_clone_gen(&src, &items[..user]);
         if !prog.variant_shadowed.is_empty() {
@@ -11872,7 +11896,7 @@ fn parse_fn_with_spans(src: &str, it: &SrcItem, spans: Option<&crate::macro_span
         lets.append(&mut block.stmts);
         block.stmts = lets;
     }
-    Ok(Some(ItemFn { attrs: item.attrs, sig, block }))
+    Ok(Some(ItemFn { attrs: item.attrs, sig, block, declaration: acg::Sp { line: item.line, col: item.col } }))
 }
 
 /// クロージャ式を関数にする (`fn call(__env: (), p0: (), ..) { 本体 }`: 型はシグネチャから決まる)。
@@ -11915,7 +11939,7 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
         ret: None,
         quals: vec![],
     };
-    ItemFn { attrs: vec![], sig, block: Block { stmts, spos } }
+    ItemFn { attrs: vec![], sig, block: Block { stmts, spos }, declaration: acg::SP }
 }
 
 /// The text of an item after its attributes and comments, and the number of lines skipped to get there
@@ -12343,6 +12367,11 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            if let Some(source) = &a.prog.panic_source {
+                h.add(&source.cache_key);
+                h.add(&a.items[ii].line);
+                h.add(&a.item_cols.get(ii));
+            }
             if ii < pf && a.prog.deny_future_prelude_collision {
                 h.add(&a.prog.future_collision_lints);
                 h.add(&a.prog.future_imports);

@@ -51,6 +51,51 @@ fn opaque_tag() -> impl Tag { () }
 fn boolean_tag() -> bool { false }
 fn tag_of<T: Tag>(_: T) -> u16 { T::KEY }
 
+trait Measure<Source> {
+    const WIDTH: usize;
+}
+
+impl<Source> Measure<Source> for () {
+    const WIDTH: usize = core::mem::size_of::<Source>();
+}
+
+struct Wrap<T>(T);
+
+// A struct default also enables checking the trait's const expression.
+struct Marker<T = ()>(T);
+trait SignedDefault<const N: i32 = { 0 - 1 }> {}
+
+impl<T> Measure<(T, u8)> for Wrap<T> {
+    const WIDTH: usize = core::mem::size_of::<T>();
+}
+
+trait DefaultMeasure<TKey, TValue = TKey> {
+    const DEFAULT_WIDTH: usize;
+}
+
+impl<T> DefaultMeasure<T, T> for Wrap<T> {
+    const DEFAULT_WIDTH: usize = core::mem::size_of::<T>();
+}
+
+impl<T> DefaultMeasure<u8, T> for () {
+    const DEFAULT_WIDTH: usize = core::mem::size_of::<T>();
+}
+
+struct End;
+struct Step<T>(T);
+
+trait Depth<Source> {
+    const VALUE: usize;
+}
+
+impl Depth<End> for () {
+    const VALUE: usize = 0;
+}
+
+impl<T> Depth<Step<T>> for () where (): Depth<T> {
+    const VALUE: usize = <() as Depth<T>>::VALUE + 1;
+}
+
 fn main() {
     assert!(promoted().is_none());
     assert_eq!(tag_of(opaque_tag), 12);
@@ -59,4 +104,8 @@ fn main() {
     let inferred: Vec<(u8, u32)> = Vec::EMPTY;
     let map = Map::<u16, u64>::new();
     println!("{} {} {}", direct.len(), inferred.len(), map.values.len());
+    println!("{} {}", <() as Measure<u16>>::WIDTH, <() as Measure<[u8; 5]>>::WIDTH);
+    println!("{} {}", <Wrap<u16> as Measure<_>>::WIDTH, <Wrap<u32> as Measure<(_, u8)>>::WIDTH);
+    println!("{} {}", <Wrap<u16> as DefaultMeasure<u16>>::DEFAULT_WIDTH, <() as DefaultMeasure<u8>>::DEFAULT_WIDTH);
+    println!("{}", <() as Depth<Step<Step<End>>>>::VALUE);
 }

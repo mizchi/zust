@@ -1,6 +1,56 @@
 
 pub struct PanicInfo {
-    _private: u8,
+    _location: *const u8,
+}
+
+impl PanicInfo {
+    pub fn location(&self) -> Option<&Location<'static>> {
+        if self._location.is_null() { None } else { Some(unsafe { &*(self._location as *const Location<'static>) }) }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "pthread_once"]
+    fn __exr_panic_pthread_once(once: *mut i32, init: fn()) -> i32;
+}
+
+static mut __EXR_PANIC_CALLER_ONCE: i32 = 0;
+static mut __EXR_PANIC_CALLER_KEY: u32 = u32::MAX;
+
+extern "C" fn __exr_init_panic_caller() {
+    let mut key = 0u32;
+    if unsafe { __exr_pthread_key_create(&mut key as *mut u32, 0usize as *const u8) } == 0 {
+        unsafe { __EXR_PANIC_CALLER_KEY = key; }
+    }
+}
+
+// Consumed on entry to the tracked function so an indirect call within that function cannot reuse it.
+fn __exr_swap_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        if __exr_panic_pthread_once(&raw mut __EXR_PANIC_CALLER_ONCE, __exr_init_panic_caller) != 0 {
+            return 0usize as *mut u8;
+        }
+        let key = __EXR_PANIC_CALLER_KEY;
+        if key == u32::MAX {
+            return 0usize as *mut u8;
+        }
+        let old = __exr_pthread_getspecific(key);
+        if __exr_pthread_setspecific(key, location) != 0 {
+            __exr_abort();
+        }
+        old
+    }
+}
+
+// The wasm backend uses unshared linear memory.
+static mut __EXR_WASM_PANIC_CALLER: *mut u8 = 0usize as *mut u8;
+
+fn __exr_swap_wasm_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        let old = __EXR_WASM_PANIC_CALLER;
+        __EXR_WASM_PANIC_CALLER = location;
+        old
+    }
 }
 
 unsafe extern "C" {
@@ -212,13 +262,11 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
-pub unsafe fn __core_read_volatile<T: Copy>(p: *const T) -> T {
-    unsafe { *p }
+pub unsafe fn __core_read_volatile<T>(p: *const T) -> T {
+    unsafe { p.read_volatile() }
 }
-pub unsafe fn __core_write_volatile<T: Copy>(p: *mut T, v: T) {
-    unsafe {
-        *p = v;
-    }
+pub unsafe fn __core_write_volatile<T>(p: *mut T, v: T) {
+    unsafe { p.write_volatile(v) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1378,6 +1426,11 @@ impl<T> Vec<T> {
         self.len += other.len;
         other.len = 0;
     }
+    pub fn from_iter<I: IntoIterator<Item = T>>(source: I) -> Self {
+        let mut values = Vec::new();
+        values.extend(source.into_iter());
+        values
+    }
     // `v.extend(it)`。イテレータでない引数 (Vec / 配列 / 参照) は codegen が into_iter / iter にする
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
         let mut it = it;
@@ -2206,6 +2259,14 @@ fn __exr_slice_first_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
         return None;
     }
     unsafe { Some(&*(s.as_ptr() as *const [T; N])) }
+}
+
+fn __exr_slice_last_chunk<const N: usize, T>(s: &[T]) -> Option<&[T; N]> {
+    let len = s.len();
+    if len < N {
+        return None;
+    }
+    unsafe { Some(&*(s.as_ptr().add(len - N) as *const [T; N])) }
 }
 
 fn __exr_slice_as_chunks<const N: usize, T>(s: &[T]) -> (&[[T; N]], &[T]) {
@@ -8803,14 +8864,15 @@ pub fn __exr_fs_read_to_string<P>(path: P) -> Result<String, IoError> {
     }
 }
 
-pub fn __exr_fs_write<P, C>(path: P, contents: C) -> Result<(), IoError> {
+// (std's `C: AsRef<[u8]>`: a type of the program's too, tokio's `OwnedBuf` of `tokio::fs::write`, #743)
+pub fn __exr_fs_write<P, C: AsRef<[u8]>>(path: P, contents: C) -> Result<(), IoError> {
     let c = __exr_checked_fs_path(path.__as_bytes())?;
     // O_WRONLY | O_CREAT | O_TRUNC, 0o666
     let fd = unsafe { __exr_open(c.as_ptr(), 0x241, 0o666) };
     if fd < 0 {
         return Err(IoError::last_os_error());
     }
-    let b = contents.__as_bytes();
+    let b: &[u8] = contents.as_ref();
     let mut off = 0;
     while off < b.len() {
         let n = unsafe { __exr_write(fd, b.as_ptr().add(off), b.len() - off) };
@@ -18517,6 +18579,11 @@ pub trait IntoIterator {
 // `s.as_ref()`, `b.borrow()` and `collect()` their meaning for the std types itself)
 pub trait AsRef {
     fn as_ref(&self) -> &Self;
+}
+impl AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 pub trait AsMut {
     fn as_mut(&mut self) -> &mut Self;

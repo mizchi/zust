@@ -301,6 +301,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "broadcast" if matches!(x.suffix, "ss" | "sd") => Some((vec![R(lt)], Ty::Vec(x.bits))),
         // (casts: between lane types of one width, or to the low half / from a half)
         op if op.starts_with("cast") || op.starts_with("zext") => vs(1),
+        "cvtph" if x.suffix == "ps" => vs(1),
         "cvtepi32" | "cvtps" | "cvttps" | "cvtpd" | "cvtepi8" | "cvtepu8" | "cvtepi16" | "cvtepu16" | "cvtepu32" => vs(1),
         _ => None,
     }
@@ -318,6 +319,7 @@ pub fn x86_arg_width(x: X86, k: usize) -> u16 {
         op if op.starts_with("broadcast") && op != "broadcast" => 128,
         "cvtepi32" if x.suffix == "pd" && x.bits == 256 => half,
         "cvtps" if x.suffix == "pd" && x.bits == 256 => half,
+        "cvtph" if x.suffix == "ps" => 128,
         "cvtepi8" | "cvtepu8" | "cvtepi16" | "cvtepu16" | "cvtepu32" if x.bits == 256 => half,
         "cvtepi32" if x.suffix.starts_with("epi") && x.bits == 256 => half,
         _ => x.bits,
@@ -330,6 +332,7 @@ pub fn x86_ret_width(x: X86) -> u16 {
         op if op.starts_with("cast") || op.starts_with("zext") => x86_width(x.suffix).unwrap_or(x.bits),
         "extractf128" | "extracti128" | "extracti32x4" => 128,
         "cvtpd" if x.suffix == "ps" && x.bits == 256 => 128,
+        "cvtps" if x.suffix == "ph" => 128,
         _ => x.bits,
     }
 }

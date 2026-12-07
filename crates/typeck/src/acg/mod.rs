@@ -463,6 +463,7 @@ pub struct ItemFn {
     pub attrs: Vec<String>,
     pub sig: crate::parse::FnSig,
     pub block: crate::parse::Block,
+    pub declaration: Sp,
 }
 
 /// panic の trap の最初のコード (1〜4 はほかの trap)。関数ごとに 245 か所まで場所を覚える
@@ -614,6 +615,7 @@ impl<'p> Cx<'p> {
             caller_loc: false,
             caller_locs: vec![],
             caller_in: None,
+            custom_panic_caller: None,
             self_sid: None,
             sret: None,
             fresh: Default::default(),
@@ -1650,6 +1652,8 @@ pub struct Cx<'p> {
     /// called), stored back before
     /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
     pub caller_in: Option<(Value, Value)>,
+    /// The incoming panic location in a tracked function in a program with a custom panic handler.
+    custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
@@ -3609,6 +3613,9 @@ impl Cx<'_> {
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
                 self.caller_in = Some((v, t));
             }
+        } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {
+            let empty = self.b.ins().iconst(PTR, 0);
+            self.custom_panic_caller = self.swap_custom_panic_caller(empty).map(|location| (location, f.declaration));
         }
         if let Some(Stmt::Expr(e, false)) = f.block.stmts.last() {
             self.mark_ret_call(e);
@@ -3899,8 +3906,12 @@ impl Cx<'_> {
     }
 
     pub fn block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+        self.lower_block(blk, expected, false)
+    }
+
+    fn lower_block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         let saved = self.stmt_i;
-        let r = self.block_stmts(blk, expected);
+        let r = self.block_stmts(blk, expected, propagate_divergence);
         match r {
             // (back to the statement that holds the block)
             Ok(v) => {
@@ -3928,7 +3939,7 @@ impl Cx<'_> {
         }
     }
 
-    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         fn breaks_value(e: &Expr, depth: u32) -> bool {
             if depth > 64 || matches!(e, Expr::Closure(..)) {
                 return false;
@@ -3966,7 +3977,7 @@ impl Cx<'_> {
                 }
             }
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
-            return self.block_stmts(nb, expected);
+            return self.block_stmts(nb, expected, propagate_divergence);
         }
         self.scopes.push(vec![]);
         // (before edition 2024, the tail's temporaries outlive the block's locals: dropped after them, at the block's end.
@@ -4853,7 +4864,7 @@ impl Cx<'_> {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;
-        if diverged && result.1 == Ty::Unit {
+        if diverged && (propagate_divergence || result.1 == Ty::Unit) {
             result = (None, Ty::Never);
         }
         Ok(result)

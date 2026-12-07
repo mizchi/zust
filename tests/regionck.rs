@@ -4499,6 +4499,33 @@ fn main() {}
 }
 
 #[test]
+fn collected_closure_keeps_borrows_that_escape() {
+    errors_at(r#"fn inspect<'a>(item: &'a u32, limit: &u32) -> &'a u32 {
+    assert!(item > limit);
+    item
+}
+fn retained<'a>(nodes: &'a [u32]) -> impl Iterator<Item = &'a u32> + 'a {
+    let limit = 4;
+    nodes.iter().map(|item| inspect(item, &limit))
+}
+fn borrowed<'a>(nodes: &'a [u32]) -> Vec<&'a u32> {
+    let limit = 4;
+    nodes.iter().map(|_| keep(&limit)).collect()
+}
+fn keep(value: &u32) -> &u32 { value }
+fn main() {}
+"#, &[(7, "closure may outlive the current function"), (11, "closure may outlive the current function")], "a returned adapter and a collected borrowed item");
+    errors_at(r#"struct Reader;
+impl Reader { fn clone_from<'a>(&self, source: &'a u32) -> &'a u32 { source } }
+fn borrowed<'a>(nodes: &'a [u32]) -> Vec<&'a u32> {
+    let limit = 4;
+    nodes.iter().map(|_| Reader.clone_from(&limit)).collect()
+}
+fn main() {}
+"#, &[(5, "closure may outlive the current function")], "an inherent method named clone_from can return its borrow");
+}
+
+#[test]
 fn part29_drop_temporaries() {
     // (a temporary whose type implements `Drop` lives to the end of its statement, also where it is a field access's
     // base or a method's receiver (`D(&*v).0.len()`, `D(&*v).iter()`), and a loop's header's to the end of the loop

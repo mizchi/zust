@@ -420,6 +420,7 @@ impl Cx<'_> {
         // earlier arm found its variant on that arm's path only); after it, what every arm that goes on knows)
         let kv0 = self.known_var.clone();
         let mut kv_out: Option<Vec<(StackSlot, u32, usize)>> = None;
+        let concrete_pattern = pats.iter().any(|pat| pat_binds_any(pat)) && self.is_concrete_pattern_input(scrut);
         for (ai, (arm, &pat)) in arms.iter().zip(&pats).enumerate() {
             self.known_var.clone_from(&kv0);
             let next = self.b.create_block();
@@ -471,6 +472,9 @@ impl Cx<'_> {
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
+            if concrete_pattern {
+                self.record_concrete_pattern();
+            }
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, pat, &mut group_tys)?;
             }
@@ -687,6 +691,20 @@ impl Cx<'_> {
         })
     }
 
+    fn is_concrete_pattern_input(&self, scrutinee: &Expr) -> bool {
+        // An explicit borrow is concrete only if its referent has a known type.
+        let mut source = strip_paren(scrutinee);
+        while let Expr::Ref(_, referent) = source {
+            source = strip_paren(referent);
+        }
+        self.gen_ty(source, 0).is_some_and(|ty| !self.prog.has_param(ty))
+    }
+
+    fn record_concrete_pattern(&mut self) {
+        self.gen_lets.extend(self.scopes.last().into_iter().flatten()
+            .map(|(_, loc, ty)| (*loc, *ty)));
+    }
+
     pub(crate) fn if_let(&mut self, i: &Expr, l: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(_, then_branch, else_branch) = i else {
             return err(SP, "internal: if_let on a non-if expression");
@@ -717,6 +735,7 @@ impl Cx<'_> {
         let mut param: Option<Value> = None;
         let kv0 = self.known_var.clone();
         self.pat_test(lpat, place, else_blk)?;
+        let concrete_pattern = pat_binds_any(lpat) && self.is_concrete_pattern_input(lexpr);
         self.scopes.push(vec![]);
         let ob = self.owned_binds;
         let pm = self.bk.pat_moves;
@@ -725,6 +744,9 @@ impl Cx<'_> {
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
+        if concrete_pattern {
+            self.record_concrete_pattern();
+        }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
             let r = self.release_outer(lexpr, sflag);
@@ -4206,10 +4228,10 @@ impl Cx<'_> {
         if crate::ast_summary::parse_fn_bound(tr).is_some() {
             1
         } else if self.prog.traits.contains_key(tr) {
-            self.prog.dyn_methods(tr).len()
+            self.prog.dyn_vtable_methods(tr).count()
         } else {
             let base = tr.split('<').next().unwrap_or(tr).trim();
-            self.prog.dyn_methods(base).len()
+            self.prog.dyn_vtable_methods(base).count()
         }
     }
 

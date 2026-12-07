@@ -76,6 +76,29 @@ fn panic_locations_like_rustc() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+#[test]
+fn custom_handler_location_matches_rustc() {
+    let dir = private_dir("panic_handler_loc");
+    let src = "tests/panic_loc/custom_handler.rs";
+    let native = dir.join("native");
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "-C", "panic=abort", "-C", "link-arg=-lc", "-C", "link-arg=-Wl,--defsym=rust_eh_personality=0", src, "-o"])
+        .arg(&native)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let binary = dir.join("zust");
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    session.build_path(std::path::Path::new(src), src, &binary).unwrap();
+    for args in [&[][..], &["tracked"][..], &["tracked", "erased"][..]] {
+        let expected = std::process::Command::new(&native).args(args).output().unwrap();
+        assert!(!expected.stdout.is_empty());
+        let actual = std::process::Command::new(&binary).args(args).output().unwrap();
+        assert_eq!(actual.status.code(), Some(42));
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
+}
+
 /// The message of a panic: the line after `panicked at <location>:`
 fn message(stderr: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(stderr);

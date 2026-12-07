@@ -223,6 +223,24 @@ pub(crate) fn assoc_const<'a>(prog: &'a Program, p: &Path) -> Option<(u32, &'a s
     (c.stat.is_none() && !prog.const_group.contains_key(&ci) && !init_uses_params).then_some((ci, key.as_str()))
 }
 
+/// `<Type as Trait>::NAME` of a named type (`<RawMutex as lock_api::RawMutex>::INIT`): the trait impl's const, under
+/// its qualified name where an inherent const took the plain one, else under `Type::NAME`, as eval_const_int reads it.
+/// Its index and name
+pub(crate) fn qualified_assoc_const<'a>(prog: &'a Program, q: &crate::parse::Ty, p: &Path) -> Option<(u32, &'a str)> {
+    let crate::parse::Ty::Path(None, tp) = q else { return None };
+    let [ty] = &tp.segs[..] else { return None };
+    let [.., tr, name] = &p.segs[..] else { return None };
+    if tp.global || ty.name == "Self" || !ty.args.is_empty() || ty.fn_args.is_some() || !name.args.is_empty() || name.fn_args.is_some() {
+        return None;
+    }
+    let qualified = format!("{} as {}::{}", ty.name, tr.name, name.name);
+    let plain = format!("{}::{}", ty.name, name.name);
+    let (key, &ci) = prog.const_index.get_key_value(qualified.as_str())
+        .or_else(|| prog.const_index.get_key_value(plain.as_str()).filter(|(_, ci)| !prog.const_group.contains_key(ci)))?;
+    let init_uses_params = prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params);
+    (prog.consts[ci as usize].stat.is_none() && !init_uses_params).then_some((ci, key.as_str()))
+}
+
 /// A literal's text as bytes, each CR LF a LF: rustc reads a source file with its line ends normalized, so a string that
 /// spans a line of a CRLF file holds a `\n` (`include_str!` reads the file as it is)
 fn crlf_to_lf(body: &str) -> Vec<u8> {
@@ -709,10 +727,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         }
     }
     // Other consts / statics are followed by name (an associated const of a named type too, hashbrown's `Tag::EMPTY`)
-    if let Expr::Path(None, p) = e {
-        let declared = ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
-            .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
-            .or_else(|| assoc_const(prog, p));
+    // (and `<Type as Trait>::NAME`: parking_lot's `const_mutex`, `Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT,
+    // val)`, of tokio's `static ORPHAN_QUEUE`, #743)
+    if let Expr::Path(q, p) = e {
+        let declared = match q {
+            Some(q) => qualified_assoc_const(prog, q, p),
+            None => ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
+                .or_else(|| prog.std_const(p).map(|ci| (ci, prog.consts[ci as usize].name.as_str())))
+                .or_else(|| assoc_const(prog, p)),
+        };
         if let Some((ci, id)) = declared {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
