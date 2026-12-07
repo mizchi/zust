@@ -8026,8 +8026,7 @@ impl Program {
     /// prelude's `Map<I, F, B>`, B what F returns, and std's `FlatMap<I, U, F>` its `FlatMap<I, F, U, B>`. A
     /// `Flatten<I>` over references to sequences is the FlattenRef `flatten()` makes of one. str's `Split<'a, P>` /
     /// `MatchIndices<'a, P>` are the prelude's iterator for that pattern (a char, a &str, a function), io's `Bytes<R>`
-    /// its IoBytes (its `Bytes` is str's). None when the arguments do not give it (an F that is a type parameter: what
-    /// it returns is in a bound)
+    /// its IoBytes (its `Bytes` is str's). Map's callable output can also be resolved when F is specialized.
     fn std_adapter_args(&self, id: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
         let proj = |base: Ty, name: &str| Ty::Assoc(intern_assoc(AssocTy { base, name: name.to_string() }));
         // (an iterator's Item: its impl's, else the projection, which an instance normalizes: the impls of generic
@@ -8054,7 +8053,11 @@ impl Program {
         };
         let named = |n: &str| self.struct_index.get(n).copied().filter(|&s| self.struct_item.get(s as usize).is_some_and(|&i| i >= self.std_items_from));
         Some(match (self.structs[id as usize].name.as_str(), args) {
-            ("Map", &[i, f]) => (id, vec![i, f, ret(f)?]),
+            ("Map", &[i, f]) => {
+                let output = self.callable_sig(f).map(|(_, result)| result)
+                    .or_else(|| self.has_param(f).then(|| proj(f, "__FnOutput")))?;
+                (id, vec![i, f, output])
+            }
             ("FilterMap", &[i, f]) => (id, vec![i, f, opt(ret(f)?)?]),
             ("Scan", &[i, st, f]) => (id, vec![i, st, f, opt(ret(f)?)?]),
             ("MapWhile", &[i, p]) => (id, vec![i, p, opt(ret(p)?)?]),
@@ -12483,6 +12486,9 @@ impl Program {
     }
 
     fn assoc_of_qualified(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
+        if name == "__FnOutput" && tr.is_none() {
+            return self.callable_sig(t).map(|(_, result)| result);
+        }
         if let Some((member, count)) = crate::ast_types::gat_name(name) {
             return self.assoc_of_gat(t, member, tr, count);
         }
