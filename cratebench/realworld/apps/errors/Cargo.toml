@@ -1,0 +1,12 @@
+[package]
+name = "realworld-errors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (not a member of zust's workspace)
+[workspace]
+
+[dependencies]
+thiserror = "=2.0.21"
+anyhow = "=1.0.105"
