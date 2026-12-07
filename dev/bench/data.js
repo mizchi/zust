@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796639756146,
+  "lastUpdate": 1796639761745,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -334773,6 +334773,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/70b51e8da963e62136b842d4dbf4e02d7f3a851a"
         },
         "date": 1796639119129,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fdaff6294093cd7b46916241e3ad9c5bf9ad76b8",
+          "message": "Lower x86 register conditional moves in inline assembly (#1306)\n\n* Lower x86 register conditional moves in inline assembly\n\n* Record the AArch64 output of the x86 assembly fixture",
+          "timestamp": "2026-12-07T19:18:06+09:00",
+          "tree_id": "bf6a4325fa4e23e58ea7d945987ed551273a9086",
+          "url": "https://github.com/mizchi/zust/commit/fdaff6294093cd7b46916241e3ad9c5bf9ad76b8"
+        },
+        "date": 1796639760810,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
