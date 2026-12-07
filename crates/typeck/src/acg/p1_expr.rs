@@ -6713,7 +6713,23 @@ impl Cx<'_> {
                     }
                 };
                 if holds && !static_ret {
-                    let from: Vec<usize> = f.params.iter().enumerate().filter(|(_, p)| self.bk_ty(**p).1).map(|(i, _)| i).collect();
+                    // A generic callable keeps its bound's lifetime relationships
+                    // when monomorphized to a function pointer.
+                    let declared = (|| {
+                        let Expr::Path(None, path) = strip_paren(func) else { return None };
+                        let name = ident_of(path)?;
+                        if !self.bk.params.contains(&self.bk_local_of(name)?) {
+                            return None;
+                        }
+                        let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
+                        let sig = &self.prog.sigs[self.root as usize];
+                        let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
+                        let bound = bounds.iter().find(|b| crate::ast_summary::parse_fn_bound(b)
+                            .is_some_and(|(_, parameters, _)| parameters.len() == args.len()))?;
+                        Some(crate::ast_summary::fn_bound_ret_from(bound))
+                    })();
+                    let from = declared.unwrap_or_else(|| f.params.iter().enumerate()
+                        .filter(|(_, p)| self.bk_ty(**p).1).map(|(i, _)| i).collect());
                     self.bk_frame_end_call_from(&args, &from);
                     // (and the reborrows of those arguments' places of a `&mut`, without the region check)
                     for (i, ln) in std::mem::take(&mut self.bk.fnptr_reborrows) {
