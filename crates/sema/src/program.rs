@@ -1279,10 +1279,12 @@ fn has_ambiguous_bound_projection(ty: &TySyn, ambiguous: &FxSet<String>) -> bool
 }
 
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
-fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>) {
+fn qualify_bound_projections(
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>, self_ty: Option<&TySyn>,
+) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, ambiguous);
+            qualify_bound_projections(p, base, generics, ambiguous, self_ty);
             if let TySyn::Named(param) = &**base
                 && param != "Self" && ambiguous.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
@@ -1293,6 +1295,12 @@ fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, V
                 });
                 if let Some((tr, args)) = owners.next() && owners.next().is_none() {
                     if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let args = if let Some(self_ty) = self_ty {
+                            let name = ["Self".to_string()];
+                            args.iter().map(|argument| subst_names_syn(argument, &name, std::slice::from_ref(self_ty), 0)).collect()
+                        } else {
+                            args
+                        };
                         let parts = std::iter::once((**base).clone()).chain(args).collect();
                         **base = TySyn::Tuple(parts);
                         *name = format!("{}{tr}#{name}", crate::ast_types::TARGS_PREFIX);
@@ -1303,11 +1311,11 @@ fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, V
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, ambiguous);
+            qualify_bound_projections(p, inner, generics, ambiguous, self_ty);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, ambiguous);
+                qualify_bound_projections(p, ty, generics, ambiguous, self_ty);
             }
         }
         _ => {}
@@ -3646,7 +3654,7 @@ impl Program {
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections);
+                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections, ss.self_ty.as_ref());
                         }
                     }
                     ss_own = c;
