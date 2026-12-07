@@ -9533,3 +9533,100 @@ fn main() {}
     let diagnostics = check_ed(escaping, 2018);
     assert!(diagnostics.iter().any(|(_, error)| error.contains("E0373") || error.contains("lifetime may not live long enough")), "{diagnostics:?}");
 }
+
+#[test]
+fn part114_lifetime_errors_in_generics_and_bounds() {
+    // (E0658: a where clause's binder declares only lifetimes, also an impl's associated type's
+    // (associated-type-where-non-lifetime-type))
+    let tr = "trait Foo { type Bar<'a> where Self: Sized; }\n";
+    errors_at(&format!("{tr}impl Foo for () {{ type Bar<'a> = () where for<T> T:; }}\nfn main() {{}}\n"), &[(2, "only lifetime parameters can be used in this context")], "a type parameter in a binder");
+    errors_at(&format!("{tr}impl Foo for () {{ type Bar<'a> = () where for<'b> &'b (): Sized; }}\nfn f<T>() where for<'a, 'b> &'a &'b T: Sized {{}}\nfn main() {{ f::<u8>(); }}\n"), &[], "lifetimes in binders");
+    // (E0107: a std marker trait takes no arguments; lifetimes are reported first (typeck-builtin-bound-type-parameters,
+    // maybe-bound-generics-deny); `Sized<>` and a name of the program's are fine)
+    errors_at("fn foo1<T: Copy<U>, U>(x: T) {}\nfn main() {}\n", &[(1, "trait takes 0 generic arguments but 1 generic argument was supplied")], "Copy<U>");
+    errors_at("fn main() {}\nstruct S<'a, T: Copy<'a, T>>(&'a T);\n", &[(2, "trait takes 0 lifetime arguments but 1 lifetime argument was supplied")], "Copy<'a, T>");
+    errors_at("fn h<T>() where T: ?Sized + Unpin<u8, u16> {}\nfn main() {}\n", &[(1, "trait takes 0 generic arguments but 2 generic arguments were supplied")], "Unpin<u8, u16>");
+    errors_at("mod m { pub trait Tr<T> {} impl Tr<u8> for u8 {} }\nuse m::Tr as Unpin;\nfn f<T: Unpin<u8> + Sized<>>(_: T) {}\nfn main() { f(0u8); }\n", &[], "a trait renamed Unpin");
+    // (E0207: an impl's lifetime nothing constrains, named by the result of a method that implements one of the trait's
+    // with a result `impl Trait`, or captured by an `async fn` there (unconstrained-lt); not by the result of a method
+    // whose declaration has none, nor in a body)
+    errors_at("trait Foo { fn test() -> impl Sized; }\nimpl<'a, T> Foo for T {\n    fn test() -> Option<&'a ()> { None }\n}\nfn main() {}\n", &[(2, "the lifetime parameter `'a` is not constrained by the impl trait, self type, or predicates")], "RPITIT");
+    errors_at("trait Foo { async fn test(&self); }\nstruct S;\nimpl<'a> Foo for S { async fn test(&self) {} }\nfn main() {}\n", &[(3, "the lifetime parameter `'a` is not constrained")], "async fn");
+    errors_at("trait Foo { fn test(&self) -> impl Sized; fn other(&self) -> u8; }\nimpl<'a, T> Foo for T {\n    fn test(&self) -> u8 { 0 }\n    fn other(&self) -> u8 { let _x: Option<&'a ()> = None; 0 }\n}\nfn main() {}\n", &[], "only in another method");
+    // (E0261: a method call's lifetime arguments are the function's (method-call-lifetime-args-unresolved))
+    errors_at("fn main() {\n    0.clone::<'a>();\n}\n", &[(2, "use of undeclared lifetime name `'a`")], "turbofish");
+    errors_at("struct S<'a>(&'a u8);\nimpl<'a> S<'a> {\n    fn m<'b>(&self) {}\n    fn f() { let x = 0u8; S(&x).m::<'a>(); S(&x).m::<'static>(); }\n}\nfn k<'c>(s: &S<'c>) { s.m::<'c>(); }\nfn main() { S::f(); k(&S(&0)); }\n", &[], "declared lifetimes");
+}
+
+#[test]
+fn part114_allowed_lifetime_lints_where_denied() {
+    // (elided_lifetimes_in_paths, redundant_lifetimes and explicit_outlives_requirements are allowed by default, not
+    // by `deny(warnings)`; denied for the crate, a group (`rust_2018_idioms`) or a module (lifetimes/elided-lint-in-mod.rs):
+    // a path with hidden lifetimes at its name, a lifetime that bounds make equal to another or 'static
+    // (regions/transitively-redundant-lifetimes.rs), and a bound its fields infer (rust-2018/edition-lint-infer-outlives.rs),
+    // each as rustc 1.97)
+    errors_at("struct Foo<'a>(&'a u8);\n#[deny(elided_lifetimes_in_paths)]\nmod w {\n    pub struct Bar<'a>(pub &'a u8);\n    pub fn f(_: Bar) {}\n}\nfn g(_: Foo) {}\nfn main() {}\n", &[(5, "hidden lifetime parameters in types are deprecated")], "a module's");
+    errors_at("#![deny(elided_lifetimes_in_paths)]\nstruct Foo<'a>(&'a u8);\nfn g<T: Fn(Foo<'_>)>(_: T) {}\nfn h(_: &dyn Fn(Foo)) {}\nfn main() {}\n", &[(4, "hidden lifetime parameters in types are deprecated")], "in a bound's arguments");
+    errors_at("#![deny(rust_2018_idioms)]\nstruct Foo<'a>(&'a u8);\nfn g(_: Foo<'_>, _: &dyn Fn(Foo<'_>)) {}\n#[allow(elided_lifetimes_in_paths)]\nmod w {\n    pub fn f(_: super::Foo) {}\n}\nfn main() {}\n", &[], "written or allowed");
+    errors_at("#![deny(redundant_lifetimes)]\nfn a<'a, 'b>(_: &'a &'b &'a ()) {}\nfn main() {}\n", &[(2, "unnecessary lifetime parameter `'b`")], "equal by implied bounds");
+    errors_at("#![deny(redundant_lifetimes)]\nfn s<'a>(_: &'a u8) where 'a: 'static {}\nfn main() {}\n", &[(2, "unnecessary lifetime parameter `'a`")], "equal to 'static");
+    errors_at("#![deny(redundant_lifetimes)]\nfn a1<'a, 'b>(_: &'a &'b ()) {}\nfn a2<'a>(_: &'a u8) where 'static: 'a {}\nstruct P<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> P<'a, 'b> { fn m(&self) {} }\ntrait Tr<'a> { fn t<'b>(&self, _: &'a &'b ()); }\nfn main() {}\n", &[], "one way");
+    errors_at("#![deny(explicit_outlives_requirements)]\nstruct S<'a, T: 'a>(&'a T);\nfn main() {}\n", &[(2, "outlives requirements can be inferred")], "inline");
+    errors_at("#![deny(rust_2018_idioms)]\nstruct S<'a, T>(&'a T) where T: 'a;\nfn main() {}\n", &[(2, "outlives requirements can be inferred")], "a where clause");
+    errors_at("#![deny(explicit_outlives_requirements)]\nstruct C2<'a, T: 'static>(&'a T);\nstruct C3<'a, T: 'a>(std::marker::PhantomData<&'a ()>, T);\nstruct C4<'a, 'b: 'a>(&'a (), &'b ());\n#[allow(explicit_outlives_requirements)]\nstruct C5<'a, T: 'a>(&'a T);\nfn main() {}\n", &[], "not inferred");
+    // (nor a type parameter's bound a field: `T: 'a` of `struct S<'a, T: 'a>` is no "structure field `T`")
+    errors_at("#![deny(warnings)]\nstruct S<'a, T: 'a>(&'a T);\nfn a<'a, 'b>(_: &'a &'b &'a ()) {}\nfn g(s: S<u8>) -> u8 { *s.0 }\nfn main() { a(&&&()); g(S(&0)); }\n", &[], "warnings");
+}
+
+#[test]
+fn part114_gat_required_bounds() {
+    // (a generic associated type that the trait's methods use with lifetimes their signatures relate: rustc asks its
+    // declaration for the bounds (`where Self: 'a` for `fn f(&self) -> Self::G<'_>`; an `async fn`'s future and another
+    // associated type's bounds use it too), generic-associated-types/issue-70304.rs; `'_` or a `&` without a lifetime in
+    // a generic associated type binding's arguments (E0637); and a struct whose field names it with a projection of a
+    // parameter a lifetime bounds (implied-bounds/overflow.rs). Each as rustc 1.97)
+    errors_at("trait A1 { type G<'a>; fn f(&self) -> Self::G<'_>; }\nfn main() {}\n", &[(1, "missing required bound on `G`")], "a receiver's lifetime");
+    errors_at("trait E2 {\n    type G<'a>;\n    async fn foo(&self) -> Self::G<'_>;\n}\nfn main() {}\n", &[(2, "missing required bound on `G`")], "an async fn");
+    errors_at("trait D5 {\n    type H<'a>: Into<Self::G<'a>>;\n    type G<'a> where Self: 'a;\n    fn g<'a>(&'a self) -> Self::H<'a>;\n}\nfn main() {}\n", &[(2, "missing required bound on `H`")], "through another associated type");
+    errors_at("trait C2<'t> { type G<T>; fn m(&'t self) -> Self::G<u8>; }\nfn main() {}\n", &[(1, "missing required bounds on `G`")], "the trait's lifetime");
+    errors_at("trait D9 {\n    type G<'a, T>;\n    fn f<'a, T>(&self, x: &'a [T]) -> Self::G<'a, T>;\n}\nfn main() {}\n", &[(2, "missing required bound on `G`")], "a parameter's type");
+    errors_at("trait Doc { type C<'a>; }\nfn f1<T: Doc<C<'_> = u8>>() {}\nfn main() {}\n", &[(2, "`'_` cannot be used here (E0637)")], "an anonymous lifetime in a binding's arguments");
+    errors_at("trait Doc { type D<'a, T>; }\nfn f1<T: Doc<D<'static, &u8> = u8>>() {}\nfn main() {}\n", &[(2, "`&` without an explicit lifetime name cannot be used here (E0637)")], "a reference without a lifetime there");
+    errors_at("trait Tailed<'a>: 'a { type Tail: Tailed<'a>; }\nstruct List<'a, T: Tailed<'a>> {\n    next: Box<List<'a, T::Tail>>,\n    node: &'a T,\n}\nfn main() {}\n", &[(2, "overflow computing implied lifetime bounds for `List`")], "a recursive projection");
+    errors_at(r#"trait A3 { type G<'a> where Self: 'a; fn f(&self) -> Self::G<'_>; }
+trait A4 { type G<'a>; fn f<'a>(&self, x: &'a u8) -> Self::G<'a>; }
+trait A8 { type G<'a>; fn a<'a>(&'a self) -> Self::G<'a>; fn b(&self, x: fn(Self::G<'_>)); }
+trait A11 { type G<'a>; fn a<'a>(&'a self) -> Self::G<'a>; type H: Iterator<Item = Self::G<'static>>; }
+trait C3 { type G<'a>; fn f<'a, 'b>(&'a self, x: Self::G<'b>) -> impl Into<Self::G<'a>>; }
+trait C6: Clone + 'static { type G<'a>; fn f(&self) -> Self::G<'_>; }
+trait D4 { type G<'a>; type H<'a>: Into<Self::G<'a>>; fn f<'a>(&'a self) -> Self::G<'a>; }
+trait D13 { type G<'a> where Self: 'static; fn f<'a>(&'a self) -> Self::G<'a>; }
+trait Doc { type C<'a>; type D<'a, T>; }
+fn f3<T: Doc<D<'static, fn(&u8)> = u8>>() {}
+fn f4<'x, T: Doc<C<'x> = &'x u8>>() {}
+trait Tr { type X: Tr; }
+struct S<'a, T: Tr> { x: &'a T, next: Option<Box<S<'a, T>>> }
+struct P<'a, T: Tr> { x: for<'x> fn(&'x T), next: Option<Box<P<'a, T::X>>>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, &[], "no error");
+}
+
+#[test]
+fn part114_lifetime_and_generic_argument_syntax() {
+    // (rustc's parser rejects a lifetime named by a keyword wherever it reads one: in cfg'd-out code and in a macro's
+    // `$i:item` it drops (parser/cfg-keyword-lifetime), not in a `tt` / `lifetime` fragment, a macro call's or an
+    // attribute's tokens, nor `'r#ref` / `'static` / `'_` / a weak keyword's. Arguments after a constraint
+    // (suggestions/suggest-move-types), a lifetime argument after a type one (parser/issues/issue-14303-fncall) and
+    // lifetime arguments to a struct that has none (box/box-lifetime-argument-not-allowed). Each as rustc 1.97)
+    errors_at("#[cfg(false)]\nfn hello() -> &'ref () {}\nfn main() {}\n", &[(2, "lifetimes cannot use keyword names")], "cfg'd out");
+    errors_at("macro_rules! m { ($i:item) => {} }\nm! {\n    fn hello() -> &'self () {}\n}\nfn main() {}\n", &[(3, "lifetimes cannot use keyword names")], "an item fragment");
+    errors_at("fn f<'ref>(x: &'ref u8) {}\nfn main() {}\n", &[(1, "lifetimes cannot use keyword names")], "a parameter");
+    errors_at("macro_rules! m { ($e:expr) => {} }\nfn main() {\n    m!(loop { break 'ref; });\n}\n", &[(3, "labels cannot use keyword names")], "a label in an expr fragment");
+    errors_at("#[cfg(false)] fn a() -> &'r#ref () {}\n#[cfg(false)] fn b() -> &'static () {}\n#[cfg(false)] fn c() -> &'_ () {}\n#[cfg(false)] fn d() -> &'union () {}\n#[cfg(false)] fn e() -> &'default () {}\n#[cfg(false)] fn f() { m!('ref); }\nmacro_rules! tt { ($($t:tt)*) => {} }\ntt!('ref);\nmacro_rules! lt { ($l:lifetime) => {} }\nlt!('ref);\nmacro_rules! it { ($i:item) => {} }\nit!(fn g() { m!('ref); });\nit!(#[foo('ref)] fn h() {});\nfn main() {}\n", &[], "no keyword lifetime read");
+    errors_at("trait One<T> { type A; }\nstruct A<T, M: One<A = (), T>>(M, T);\nfn main() {}\n", &[(2, "generic arguments must come before the first constraint")], "an argument after a constraint");
+    errors_at("struct S<'a, T> { a: &'a T }\nfn foo<'a>(start: &'a usize) {\n    let _x = vec![S { a: start }].into_iter().collect::<Vec<S<_, 'a>>>();\n}\nfn main() {}\n", &[(3, "placeholder provided when a lifetime was expected")], "a placeholder before the lifetime");
+    errors_at("struct S<'a, T> { a: &'a T }\nfn main() {\n    let _x: Option<S<u8, 'static>> = None;\n}\n", &[(3, "type provided when a lifetime was expected")], "a type before the lifetime");
+    errors_at("struct Foo<'a> {\n    x: Box<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(2, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "Box");
+    errors_at("struct S<T>(T);\nstruct Foo<'a> {\n    x: S<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(3, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "a struct without lifetimes");
+    errors_at("use std::borrow::Cow;\ntrait One<T> { type A; }\ntrait Two<'a, T> { type A; type B; }\nstruct S<'a, T> { a: &'a T }\nstruct W<T, M: One<T, A = ()>>(T, M);\nstruct X<'a, T, M: Two<'a, T, A = (), B = u8>>(&'a T, M);\nstruct Y<'a> { x: S<'a, u8>, y: Cow<'a, str>, z: Box<dyn Fn(&'a u8) + 'a>, w: Vec<Box<S<'a, u8>>> }\nfn f<I: Iterator<Item = u8>>(i: I) -> impl Iterator<Item = u8> { i }\nfn h<'a>(x: &'a u8) -> Vec<S<'a, u8>> {\n    let v: Vec<S<'_, _>> = vec![S { a: x }];\n    v.into_iter().collect::<Vec<S<'a, u8>>>()\n}\nfn main() {}\n", &[], "arguments in order");
+}

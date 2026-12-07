@@ -3653,6 +3653,23 @@ impl Cx<'_> {
         }
     }
 
+    /// The same of a method call's lifetime arguments (`0.clone::<'a>()`: method-call-lifetime-args-unresolved)
+    #[cold]
+    pub(crate) fn turbofish_lifetimes(&self, args: &[GArg], sp: Sp) -> super::R<()> {
+        if !self.user_code || self.inline_depth > 0 || self.prog.closures.contains_key(&self.rg.base) {
+            return Ok(());
+        }
+        let declared = self.prog.sigs.get(self.rg.base as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[]);
+        let undeclared = args.iter().find_map(|a| match a {
+            GArg::Lifetime(l) if !matches!(l.as_str(), "'static" | "'_") && !l.starts_with("'r#") && !declared.iter().any(|d| d == l) => Some(l),
+            _ => None,
+        });
+        match undeclared {
+            Some(l) => Err(self.at(sp, format!("use of undeclared lifetime name `{l}` (E0261)"))),
+            None => Ok(()),
+        }
+    }
+
     /// A call through `dyn Fn(..)` whose bound writes lifetimes (s: the bound's text): the arguments flow into its
     /// parameters' types, with the regions written there (those it elides are its own)
     pub(crate) fn rg_dyn_fn_args(&mut self, s: &str, args: &[&Expr]) {

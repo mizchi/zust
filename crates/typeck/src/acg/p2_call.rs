@@ -134,6 +134,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // (E0261: a method call's lifetime arguments are the function's)
+        if let Expr::MethodCall(_, _, targs, ..) = e
+            && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
+        {
+            self.turbofish_lifetimes(targs, super::borrowck::pos(e))?;
+        }
         // (peek_m: the method call the next call with a receiver is of, where nothing expects its result)
         // (a method call the lowering wrote in place of another has no type of the inference's: the one it stands for stays)
         let pm = self.peek_m;

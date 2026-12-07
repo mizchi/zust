@@ -26,6 +26,7 @@ pub type R<T> = Result<T, String>;
 mod build;
 mod dead;
 mod dyncompat;
+mod lifetimes;
 mod parens;
 #[cfg(feature = "build")]
 pub use build::*;
@@ -1662,6 +1663,13 @@ impl Session {
         if late_err.is_none() {
             late_err = dyn_err;
         }
+        // (E0207 of an impl's lifetime parameter that an implementing method's result captures where the trait's
+        // declaration has an `impl Trait`: only for an impl with a lifetime nothing constrains)
+        if sums[..user].iter().any(|s| s.impl_trait.is_some() && s.hdr_regions.as_deref().is_some_and(|r| !r.free.is_empty())) {
+            if let Some(e) = first_rpitit_unconstrained(&src, src0, &items[..user], &sums[..user]) {
+                return Err(e);
+            }
+        }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
         if self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
@@ -1766,6 +1774,25 @@ impl Session {
                 if let Some(r) = sm.adt_regions.as_deref().filter(|r| !r.lts.is_empty()) {
                     for n in sm.structs.iter().map(|s| s.0.as_str()).chain(sm.enums.iter().map(|e| e.0.as_str())) {
                         adts.insert(n, r.lts.len());
+                    }
+                }
+            }
+            // (and E0107 of a struct that declares no lifetime, given some, `Box<'a, isize>`
+            // (box/box-lifetime-argument-not-allowed): only a struct, enum or alias that writes `Name<'` of a name not
+            // in adts, not an impl's whole text)
+            let mut zero: Option<FxMap<&str, usize>> = None;
+            for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                if sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty() {
+                    continue;
+                }
+                let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("<'")) else { continue };
+                if lifetime_args_of(text).any(|n| !adts.contains_key(n)) {
+                    let zero = zero.get_or_insert_with(|| zero_lifetime_structs(&items[..user_src], &sums[..user_src], &src));
+                    if lifetime_args_of(text).any(|n| zero.contains_key(n)) {
+                        let outer: Vec<String> = sm.assocs.iter().flat_map(|a| a.generics.iter().cloned()).collect();
+                        if let Some(e) = crate::ast_summary::hidden_lifetimes(&src, it, zero, &outer) {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -2094,6 +2121,50 @@ impl Session {
                             return Err(format!("{line}:{col}: {m}"));
                         }
                     }
+                }
+            }
+        }
+        // (a trait's generic associated type that its methods use with lifetimes their signatures relate, `fn
+        // cursor(&self) -> Self::Cursor<'_>`: rustc asks its declaration for the bounds, `where Self: 'a`
+        // (ast_summary::gat_missing_bounds). Only a trait with a member `type X<..>;` and a lifetime is read)
+        {
+            let mut tables: Option<(FxSet<&str>, FxMap<&str, (u32, bool)>)> = None;
+            let mut i = 0;
+            while i < user_src {
+                let h = i;
+                i += 1;
+                if items[h].kind != ItemKind::TraitHeader {
+                    continue;
+                }
+                while i < user_src && items[i].kind == ItemKind::TraitMember(h as u32) {
+                    i += 1;
+                }
+                // (a member `type X..;` has the bounds of its summary)
+                let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
+                let gat = |(m, sm): (&SrcItem, &Summary)| !sm.assoc_bounds.is_empty() && text(m).contains('<') && (text(m).contains('\'') || text(&items[h]).contains('\''));
+                if !items[h + 1..i].iter().zip(&sums[h + 1..i]).any(gat) {
+                    continue;
+                }
+                // (the program's aliases, and its structs and enums by name: how many, whether one has a lifetime (None:
+                // the program defines none of that name))
+                let (aliases, adts) = tables.get_or_insert_with(|| {
+                    let aliases = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.rsplit("::").next().unwrap_or(""))).collect();
+                    let mut adts: FxMap<&str, (u32, bool)> = FxMap::default();
+                    for sm in &sums[..user_src] {
+                        for n in sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())) {
+                            let e = adts.entry(n.rsplit("::").next().unwrap_or(n)).or_default();
+                            e.0 += 1;
+                            e.1 |= sm.adt_regions.is_some();
+                        }
+                    }
+                    (aliases, adts)
+                });
+                let is_alias = |n: &str| aliases.contains(n);
+                let plain_adt = |n: &str| adts.get(n).map(|&(c, lts)| c == 1 && !lts);
+                let members: Vec<&SrcItem> = items[h + 1..i].iter().collect();
+                if let Some((line, col, m)) = crate::ast_summary::gat_missing_bounds(&src, &items[h], &members, &is_alias, &plain_adt) {
+                    let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
+                    return Err(format!("{line}:{col}: {m}"));
                 }
             }
         }
@@ -2535,7 +2606,8 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if has_attrs && attr_denies(own_src0) {
+        let attrs_deny = has_attrs && attr_denies(own_src0);
+        if attrs_deny {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
@@ -2625,6 +2697,16 @@ impl Session {
         }
         if deny_unused_lifetimes.0 || deny_unused_lifetimes.1 {
             if let Some(e) = first_unused_lifetime(&src, &items[..user_src], deny_unused_lifetimes) {
+                return Err(e);
+            }
+        }
+        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements: allowed by default, looked
+        // at only where an attribute denies or forbids something and the source names one of them or their group)
+        if attrs_deny && lifetimes::named(src0) {
+            let ol = self.ctx.own_lines as usize;
+            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
+            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol) {
                 return Err(e);
             }
         }
@@ -3781,6 +3863,10 @@ impl Session {
                 return Err(e);
             }
         }
+        // (and a std marker trait's, which takes none: `T: Copy<U>`)
+        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user], &sums[..user]) {
+            return Err(e);
+        }
         // (a derive whose field has not the trait: `#[derive(Hash)] struct S { x: Error }`)
         if !prog.derived.is_empty() {
             if let Some(e) = derive_field_error(&prog, &src, &items[..user]) {
@@ -4439,6 +4525,53 @@ fn deferred_after_parse(e: String, src: &str, later: &[SrcItem]) -> String {
         }
     }
     e
+}
+
+/// The names text writes generic arguments starting with a lifetime to, `Name<'`
+fn lifetime_args_of(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("<'").filter_map(|(at, _)| {
+        let head = text[..at].trim_end();
+        let n = head.bytes().rev().take_while(|&c| c.is_ascii_alphanumeric() || c == b'_').count();
+        (n > 0).then(|| &head[head.len() - n..])
+    })
+}
+
+/// The structs that declare no lifetime, for E0107 of one given some: the program's of a name no other type of it
+/// has, and std's `Box` where the program has none, and no `use` (`bumpalo::boxed::Box<'a, T>`) names it
+#[cold]
+#[inline(never)]
+fn zero_lifetime_structs<'s>(items: &[SrcItem], sums: &'s [Summary], src: &str) -> FxMap<&'s str, usize> {
+    // (name: its definitions, of a struct without lifetimes)
+    let mut defs: FxMap<&str, (u32, bool)> = Default::default();
+    for sm in sums {
+        let plain = sm.adt_regions.as_deref().is_none_or(|r| r.lts.is_empty());
+        for n in sm.structs.iter().map(|s| s.0.as_str()) {
+            let d = defs.entry(n).or_insert((0, true));
+            d.0 += 1;
+            d.1 &= plain;
+        }
+        for n in sm.enums.iter().map(|e| e.0.as_str()).chain(sm.aliases.iter().map(|a| a.0.as_str())).chain(sm.trait_decl.as_deref()) {
+            let d = defs.entry(n).or_insert((0, false));
+            d.0 += 1;
+            d.1 = false;
+        }
+    }
+    let uses: Vec<&str> = items.iter().filter_map(|it| src.get(it.start..it.end)).filter(|t| t.contains("use ")).collect();
+    // (a glob import may bring in another type of the name)
+    if uses.iter().any(|t| t.contains('*')) {
+        return Default::default();
+    }
+    let std_box = !defs.contains_key("Box");
+    let mut zero: FxMap<&str, usize> = defs.into_iter().filter(|&(_, (k, plain))| k == 1 && plain).map(|(n, _)| (n, 0)).collect();
+    if std_box {
+        zero.insert("Box", 0);
+    }
+    // (a struct named as one of std's is `__u_Cow`, where a `use` may bring in std's: `use std::borrow::Cow;`)
+    zero.retain(|n, _| {
+        let bare = n.strip_prefix("__u_").unwrap_or(n);
+        !uses.iter().any(|t| t.contains(bare))
+    });
+    zero
 }
 
 /// E0746 at the fn's return type (rustc's span), not its first line: `fn f() ->\n    dyn Tr`
@@ -5198,6 +5331,123 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
             let what = format!("trait takes {takes} {} but {given} {} {} supplied", plural(declared.max(required)), plural(given), if given == 1 { "was" } else { "were" });
             let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, t[nk].1);
             return Some(format!("{line}:{col}: {what} (E0107)"));
+        }
+    }
+    None
+}
+
+/// E0107 at a bound of a std marker trait, which takes no arguments, written with some: `T: Copy<U>`, `trait Trait:
+/// Copy<dyn Send>`, `T: ?Sized<i32>`, lifetimes first (`T: Copy<'a, U>`: "takes 0 lifetime arguments";
+/// typeck-builtin-bound-type-parameters). Only where the source writes one right before a `<`, and not when the
+/// program declares or imports a name of it
+fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+    const MARKERS: [(&str, &str); 5] = [("Copy", "Copy<"), ("Send", "Send<"), ("Sync", "Sync<"), ("Sized", "Sized<"), ("Unpin", "Unpin<")];
+    let own = &src[..items.last().map_or(0, |it| it.end)];
+    // (a name of the program's: `trait Send<T>`, `struct Copy`, `as Unpin`, `use m::Sync;`, `use m::{Sync, ..}`)
+    let declared = |n: &str| {
+        own.match_indices(n).any(|(i, _)| {
+            let after = own[i + n.len()..].trim_start();
+            if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') || own[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let before = own[..i].trim_end();
+            ["trait", "struct", "enum", "union", "type", "as"].iter().any(|w| before.ends_with(w))
+                || (before.ends_with(['{', ',']) || before.ends_with("::")) && after.starts_with([';', ',', '}'])
+        })
+    };
+    // (the markers the items write right before a `<`, from their summaries: Summary::marker_args)
+    let written = sums.iter().fold(0u8, |m, sm| m | sm.marker_args);
+    if written == 0 {
+        return None;
+    }
+    let names: Vec<&str> = MARKERS.iter().enumerate().filter(|&(k, (n, _))| written & (1 << k) != 0 && !declared(n)).map(|(_, (n, _))| *n).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let plural = |n: usize, what: &str| format!("{n} {what} argument{}", if n == 1 { "" } else { "s" });
+    for (it, sm) in items.iter().zip(sums).filter(|(_, sm)| sm.marker_args != 0) {
+        // (a fn's signature, the rest of any other item)
+        let text = &src[it.start..it.end];
+        let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
+        let text = if in_fn { text.find('{').map_or(text, |k| &text[..k]) } else { text };
+        // (not a macro's definition, whose fragments may never be expanded)
+        if !MARKERS.iter().any(|(n, p)| names.contains(n) && text.contains(p)) || text.contains("macro_rules") {
+            continue;
+        }
+        let b = text.as_bytes();
+        let t = crate::lexer::tokenize(b);
+        let w = |k: usize| if k < t.len() && t[k].0 == 0 { &text[t[k].1..t[k].2] } else { "" };
+        let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && b[t[k].1] == c;
+        // (the depth of `(`, `[` and `{` groups: a `:` in one is a field's, a parameter's or a binding's type, a bare
+        // trait object type (E0782 in 2021), not a bound)
+        let mut depth = 0i32;
+        for nk in 0..t.len() {
+            if t[nk].0 == 1 {
+                match b[t[nk].1] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if nk == 0 || !names.contains(&w(nk)) || !sym(nk + 1, b'<') {
+                continue;
+            }
+            // (a bound: after `:` (not a path's `::`), `+`, `?`, `impl` or `dyn`)
+            let colon = sym(nk - 1, b':') && !(nk >= 2 && sym(nk - 2, b':')) && depth == 0;
+            if !(colon || sym(nk - 1, b'+') || sym(nk - 1, b'?') || matches!(w(nk - 1), "impl" | "dyn")) {
+                continue;
+            }
+            let Some((parts, _)) = angle_parts(&t, b, nk + 1) else { continue };
+            let lifetimes = parts.iter().filter(|p| lifetime_arg(b, t[p.0])).count();
+            // (`Send<Item = u8>` is E0220)
+            let types = parts.iter().filter(|p| !lifetime_arg(b, t[p.0]) && !(t[p.0].0 == 0 && p.1 > p.0 && (sym(p.0 + 1, b'=') && !sym(p.0 + 2, b'=') || sym(p.0 + 1, b':') && !sym(p.0 + 2, b':')))).count();
+            let what = if lifetimes > 0 {
+                format!("trait takes 0 lifetime arguments but {} {} supplied", plural(lifetimes, "lifetime"), if lifetimes == 1 { "was" } else { "were" })
+            } else if types > 0 {
+                format!("trait takes 0 generic arguments but {} {} supplied", plural(types, "generic"), if types == 1 { "was" } else { "were" })
+            } else {
+                continue;
+            };
+            let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, t[nk].1);
+            return Some(format!("{line}:{col}: {what} (E0107)"));
+        }
+    }
+    None
+}
+
+/// E0207 of an impl's lifetime parameter that neither its trait, its self type nor a binding in its bounds constrains
+/// (RImplSyn::free), captured by the result of a method that implements one of the trait's whose result has an
+/// `impl Trait` (or that is an `async fn`): that result is the value of a hidden associated type of the trait, as
+/// `type Out = &'a ();` would be (`fn test() -> &'a ()` for `fn test() -> impl Sized;`: unconstrained-lt). Lifetimes
+/// only the methods' other types name are fine. At the lifetime in the impl's header
+#[cold]
+fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+    for (h, it) in items.iter().enumerate() {
+        let Some(free) = sums[h].hdr_regions.as_deref().map(|r| &r.free).filter(|f| !f.is_empty() && matches!(it.kind, ItemKind::ImplHeader)) else { continue };
+        let Some(tr) = sums[h].impl_trait.as_deref() else { continue };
+        let Some(th) = (0..items.len()).find(|&k| matches!(items[k].kind, ItemKind::TraitHeader) && sums[k].trait_decl.as_deref() == Some(tr)) else { continue };
+        let names: Vec<String> = items
+            .iter()
+            .filter(|m| matches!(m.kind, ItemKind::TraitMember(x) if x as usize == th))
+            .map(|m| &src[m.start..m.end])
+            .filter(|text| text.contains("impl") || text.contains("async"))
+            .filter_map(crate::ast_summary::rpitit_method)
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        for m in items.iter().filter(|m| matches!(m.kind, ItemKind::ImplMember(x) if x as usize == h)) {
+            let text = &src[m.start..m.end];
+            if !names.iter().any(|n| text.contains(n.as_str())) {
+                continue;
+            }
+            if let Some(l) = crate::ast_summary::rpitit_captured(text, &names, free) {
+                let head = &src[it.start..it.end];
+                let off = head.find(l).unwrap_or(0);
+                let (line, col) = item_pos(src, orig, &crate::prep::hoist_marks(src), it, off);
+                return Some(format!("{line}:{col}: the lifetime parameter `{l}` is not constrained by the impl trait, self type, or predicates (E0207)"));
+            }
         }
     }
     None
@@ -10995,19 +11245,22 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
         // (a struct's fields: `X: usize` is "structure field `X`")
         if (kw == "struct" || kw == "enum") && deny[0] {
             // (an enum's struct-like variants: their fields one level deeper)
+            // (not a type parameter's bound in its generics: `struct S<T: Copy>`)
             let field_depth = if kw == "enum" { 2 } else { 1 };
-            let mut depth = 0;
+            let (mut depth, mut angle) = (0, 0);
             for j in nk + 1..t.len() {
                 if t[j].0 == 1 {
                     match text.as_bytes()[t[j].1] {
-                        b'{' | b'(' | b'<' | b'[' => depth += 1,
-                        b'}' | b')' | b'>' | b']' => depth -= 1,
+                        b'{' | b'(' | b'[' => depth += 1,
+                        b'}' | b')' | b']' => depth -= 1,
+                        b'<' => angle += 1,
+                        b'>' if text.as_bytes()[t[j].1 - 1] != b'-' => angle -= 1,
                         _ => {}
                     }
                     continue;
                 }
                 let f = tw(j);
-                if depth == field_depth && j + 1 < t.len() && t[j + 1].0 == 1 && text.as_bytes()[t[j + 1].1] == b':' && f != "pub" && !snake(f) && !f.starts_with('_') {
+                if depth == field_depth && angle == 0 && j + 1 < t.len() && t[j + 1].0 == 1 && text.as_bytes()[t[j + 1].1] == b':' && f != "pub" && !snake(f) && !f.starts_with('_') {
                     let line = it.line + text[..t[j].1].matches('\n').count();
                     return Some((line, format!("structure field `{f}` should have a snake case name")));
                 }
