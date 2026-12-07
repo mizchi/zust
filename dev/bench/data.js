@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796662941304,
+  "lastUpdate": 1796662947946,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -213568,6 +213568,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 252.984,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d",
+          "message": "Keep a pinned future's poll result apart from the pin's loan (issue 1365) (#1386)\n\nA future pinned in a local and polled in place (`let mut future =\nPin::new_unchecked(&mut fut); future.as_mut().poll(&mut cx)`) gave a\nresult that held the pin's loan of `fut`, so `block_on` returning a\n`&'static str` reported E0515. The same held through tokio's\nCurrentThread::block_on shapes:\n\n- a named pin local as the receiver of `poll`: the result holds what\n  the future holds, not the pin's loan;\n- closures that only poll a captured pin (`poll_fn(|cx|\n  future.as_mut().poll(cx))`, nested ones too) or only pass a captured\n  `Context` to polls: a result that cannot hold the closure holds what\n  the future holds, not the closure's loans (`if let` scrutinees too);\n- a callable parameter `F: FnOnce(Box<Core>, &Ctx) -> (Box<Core>, R)`:\n  its result cannot hold the elided `&Ctx` argument, called directly\n  or from a closure (tokio's CoreGuard::enter).\n\nA `Context` is kept apart only while every `poll` of the program is\nstd's `Future::poll` or one whose result names no lifetime of the\ncontext (an inherent `fn poll<'a>(.., cx: &mut Context<'a>) ->\nPoll<&'a Waker>` keeps it).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb",
+          "timestamp": "2026-12-07T16:49:59Z",
+          "tree_id": "d74b8a6468e614ad9e2f66a35608522f03e26701",
+          "url": "https://github.com/mizchi/zust/commit/fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d"
+        },
+        "date": 1796662946864,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.604,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.316,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.698,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.333,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.649,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.566,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.982,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 392.874,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 247.934,
             "unit": "MiB"
           }
         ]
