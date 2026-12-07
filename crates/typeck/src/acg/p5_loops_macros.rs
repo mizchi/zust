@@ -4008,6 +4008,30 @@ impl Cx<'_> {
         matching.next().is_none().then_some(one)
     }
 
+    /// Different traits can index the same associated constant under separate qualified keys.
+    #[cold]
+    fn const_from_bounds(&self, owner: &str, name: &str, bounds: &[String]) -> Option<u32> {
+        let mut pending: Vec<&str> = bounds.iter().map(String::as_str).collect();
+        let mut seen = Vec::new();
+        let mut found = None;
+        while let Some(bound) = pending.pop() {
+            let tr = bound.split('<').next().unwrap_or(bound).trim();
+            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            if seen.contains(&tr) {
+                continue;
+            }
+            seen.push(tr);
+            if let Some(&ci) = self.prog.const_index.get(&format!("{owner} as {tr}::{name}")) {
+                if found.is_some_and(|previous| previous != ci) {
+                    return None;
+                }
+                found = Some(ci);
+            }
+            pending.extend(self.prog.trait_supers.get(tr).into_iter().flatten().map(String::as_str));
+        }
+        found
+    }
+
     pub(crate) fn const_of_inner(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         // (`<&S>::C` / `<W<u8>>::C` / `<S as Tr>::C` as a place (`&<&S>::C`), of an impl for a reference (der's `impl
@@ -4039,9 +4063,10 @@ impl Cx<'_> {
         // Associated constants `S::N` / `Self::N` / `T::N` (T a type parameter) / a trait's default `Tr::N`
         if qself.is_none() && p.segs.len() == 2 {
             let (a, n) = (p.segs[0].name.clone(), p.segs[1].name.clone());
+            let parameter = self.env.params.iter().any(|(name, _)| *name == a);
             let ty = if a == "Self" {
                 self.env.self_ty.or(self.self_sid.map(Ty::Struct))
-            } else if self.env.params.iter().any(|(g, _)| *g == a) || self.prog.aliases.contains_key(&a) {
+            } else if parameter || self.prog.aliases.contains_key(&a) {
                 // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
                 let ty = crate::parse::Ty::Path(None, path_of(&a));
                 self.parse_ty(&ty).ok()
@@ -4054,15 +4079,15 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
-            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..))) {
-                let bounds = self.env.params.iter().any(|(name, _)| name == &a).then(|| {
-                    self.prog.sigs.get(self.root as usize)
-                        .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
-                        .map_or(&[][..], |(_, bounds)| bounds.as_slice())
-                });
-                if let Some(ci) = self.collection_const(t, &n, None, bounds) {
-                    return Some(ci);
-                }
+            let bounds = parameter.then(|| {
+                self.prog.sigs.get(self.root as usize)
+                    .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
+                    .map_or(&[][..], |(_, bounds)| bounds.as_slice())
+            });
+            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
+                && let Some(ci) = self.collection_const(t, &n, None, bounds)
+            {
+                return Some(ci);
             }
             let base = match ty {
                 // (a vector type written by name keeps that name: `__m128i::BYTES` is not a program's `v128::BYTES`;
@@ -4071,6 +4096,12 @@ impl Cx<'_> {
                 Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
+            if let Some(bounds) = bounds
+                && self.prog.const_by_last.get(&n).is_some_and(|items| items.len() > 1)
+                && let Some(ci) = self.const_from_bounds(&base, &n, bounds)
+            {
+                return Some(ci);
+            }
             if let Some(&ci) = self.prog.const_index.get(&format!("{base}::{n}")) {
                 return Some(ci);
             }
