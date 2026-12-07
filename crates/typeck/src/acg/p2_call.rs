@@ -5295,7 +5295,7 @@ impl Cx<'_> {
     /// プリミティブ型への trait 実装のメソッド (`impl Tr for u32` の `x.m()`)
     #[cold]
     #[inline(never)]
-    fn unit_trait_method(&mut self, recv: &Expr, by_ref: bool, method: &str, (gargs, margs): (&[GArg], &[Expr]), msp: crate::parse::Span, expected: Option<Ty>, written: bool) -> R<Option<V>> {
+    fn unit_trait_method(&mut self, recv: &Expr, recv_ty: Ty, method: &str, (gargs, margs): (&[GArg], &[Expr]), msp: crate::parse::Span, expected: Option<Ty>, written: bool) -> R<Option<V>> {
         // (only an impl for `()` itself, or a default of a trait implemented for it: a blanket impl's method is left to
         // the method call, which checks the impl's bounds)
         let Some(pm) = self.prog.prim_method(Ty::Unit, method).filter(|&pm| self.prog.blanket_method(method).as_ref() != Some(&pm)) else { return Ok(None) };
@@ -5314,27 +5314,42 @@ impl Cx<'_> {
             .and_then(|sig| sig.impl_trait.as_deref())
             .and_then(|tr| tr.split('<').next())
             .map(str::trim);
-        let enclosing_method = enclosing_trait.and_then(|tr| {
-            self.trait_candidate_where(&format!("#tuple0::{method}"), tr, |id| self.prog.sigs[id as usize].has_self)
-        });
-        let id = named.or(enclosing_method).or_else(|| self.prog.prim_self_method(Ty::Unit, method)).unwrap_or(pm);
-        let sig = &self.prog.sigs[id as usize];
-        let tr = match sig.impl_trait.as_deref() {
-            Some(it) => it.split('<').next().unwrap_or(it).trim().to_string(),
+        let trait_name = |id: u32| match self.prog.sigs[id as usize].impl_trait.as_deref() {
+            Some(it) => Some(it.split('<').next().unwrap_or(it).trim()),
             // (a trait's default method: the trait is its name's path)
             None => match self.prog.names[id as usize].rsplit_once("::") {
-                Some((tr, _)) if self.prog.traits.contains_key(tr) => tr.to_string(),
-                _ => return Ok(None),
+                Some((tr, _)) if self.prog.traits.contains_key(tr) => Some(tr),
+                _ => None,
             },
         };
-        // (a `&()` receiver: as it is to a `&self`, `*recv` to a `self`)
         // A trait defining this impl is in scope in its own methods, including a trait defined in a module.
         // Outside the impl, this lookup only knows root traits that do not share a name with a type.
-        if enclosing_trait != Some(tr.as_str())
-            && (!self.prog.unit_traits.iter().any(|t| *t == tr) || self.prog.struct_index.contains_key(&tr))
-        {
-            return Ok(None);
-        }
+        let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
+            || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)));
+        let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
+        let scoped = enclosing_trait.and_then(|_| {
+            let key = format!("#tuple0::{method}");
+            let rank = |id: u32| {
+                let sig = &self.prog.sigs[id as usize];
+                if !sig.has_self || !visible(id) { return None; }
+                let &param = sig.params.first()?;
+                // Probe the receiver as written, then the unit value, shared borrow, and mutable borrow.
+                match param {
+                    p if p == recv_ty => Some(0),
+                    Ty::Unit => Some(1),
+                    Ty::Ref(false, Ty::Unit) => Some(2),
+                    Ty::Ref(true, Ty::Unit) if !matches!(recv_ty, Ty::Ref(false, _)) => Some(3),
+                    _ => None,
+                }
+            };
+            std::iter::once(ordinary).chain(self.prog.index.get(&key).copied())
+                .chain(self.prog.overloads.get(&key).into_iter().flatten().copied())
+                .filter_map(|id| rank(id).map(|rank| (rank, id)))
+                .min_by_key(|&(rank, _)| rank).map(|(_, id)| id)
+        });
+        let id = named.or(scoped).unwrap_or(ordinary);
+        let Some(tr) = trait_name(id).filter(|_| visible(id)) else { return Ok(None) };
+        let sig = &self.prog.sigs[id as usize];
         // (E0107: more type arguments than the method and its impl have)
         if gargs.len() > sig.generics.len() {
             let n = sig.generics.len();
@@ -5345,7 +5360,7 @@ impl Cx<'_> {
         if let Some(w) = expected.filter(|_| written && sig.ret_from & crate::types::OPAQUE_FROM != 0) {
             return err(expr_start(recv), format!("mismatched types: expected `{}`, found opaque type (E0308)", self.prog.tn(w)));
         }
-        let a0 = match (sig.params.first(), by_ref) {
+        let a0 = match (sig.params.first(), matches!(recv_ty, Ty::Ref(..))) {
             (Some(Ty::Ref(..)), true) => recv.clone(),
             (Some(Ty::Ref(m, _)), false) => Expr::Ref(*m, Box::new(recv.clone())),
             (_, true) => Expr::Unary("*".into(), Box::new(recv.clone()), Default::default()),
@@ -5462,7 +5477,7 @@ impl Cx<'_> {
         // borrowed as the method's self takes it)
         if matches!(t, Ty::Unit | Ty::Ref(_, Ty::Unit)) {
             let written = self.ann_init == e as *const Expr as usize;
-            if let Some(r) = self.unit_trait_method(recv, matches!(t, Ty::Ref(..)), method, (gargs, margs), *msp, expected, written)? {
+            if let Some(r) = self.unit_trait_method(recv, t, method, (gargs, margs), *msp, expected, written)? {
                 return Ok(Some(r));
             }
         }
