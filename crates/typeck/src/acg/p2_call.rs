@@ -10049,8 +10049,8 @@ impl Cx<'_> {
             if !self.prog.has_assoc_bounds(head) {
                 continue;
             }
-            let Some(key) = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()) else { continue };
-            let Some(d) = self.prog.traits[key].iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str())) else { continue };
+            let Some((_, methods)) = self.trait_for_assoc_bound(head) else { continue };
+            let Some(d) = methods.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m.as_str())) else { continue };
             let ds = &self.prog.sigs[d as usize];
             if ds.generics.first().is_none_or(|g| g.0 != "Self") {
                 continue;
@@ -10069,6 +10069,18 @@ impl Cx<'_> {
             }
         }
         None
+    }
+
+    fn trait_for_assoc_bound(&self, head: &str) -> Option<(&String, &[u32])> {
+        let traits = &self.prog.traits;
+        let (name, methods) = traits.get_key_value(head).or_else(|| {
+            let short = head.rsplit_once("::").map_or(head, |(_, name)| name);
+            traits.iter().find(|(candidate, _)| {
+                candidate.as_str() == short
+                    || candidate.strip_suffix(short).is_some_and(|prefix| prefix.ends_with("__"))
+            })
+        })?;
+        Some((name, methods))
     }
 
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
@@ -10579,11 +10591,11 @@ impl Cx<'_> {
         let mut found: Option<(u32, String)> = None;
         for pb in pbounds {
             let head = pb.split('<').next().unwrap_or(pb).trim();
-            let Some(key) = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()) else { continue };
+            let Some((key, _)) = self.trait_for_assoc_bound(head) else { continue };
             let Some(abs) = self.prog.assoc_bounds.get(&(key.clone(), a.name.clone())) else { continue };
             for ab in abs {
                 let ah = ab.split('<').next().unwrap_or(ab).trim();
-                let Some(tr) = self.prog.traits.keys().find(|k| *k == ah || k.rsplit("__").next() == ah.rsplit("::").next()) else { continue };
+                let Some((tr, _)) = self.trait_for_assoc_bound(ah) else { continue };
                 if let Some(id) = self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)) {
                     if found.as_ref().is_some_and(|(_, f)| f != tr) {
                         return None;
