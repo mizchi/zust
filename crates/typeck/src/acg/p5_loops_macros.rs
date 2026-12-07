@@ -3544,6 +3544,7 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Str) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![m(x, "as_bytes")]),
             t if named(t, "String") => m(x, "into_bytes"),
             t if named(t, "Vec") => x,
+            t if named(t, "VecDeque") => Expr::Call(Box::new(path_expr("__exr_deque_into_vec")), vec![x]),
             // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
             t if named(t, "Cow") => m(x, "into_owned"),
             _ => return Ok(None),
