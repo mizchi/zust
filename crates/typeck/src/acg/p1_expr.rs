@@ -5006,16 +5006,6 @@ impl Cx<'_> {
         Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
     }
 
-    pub(crate) fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
-        let Ty::Struct(id) = ty else { return None };
-        let base = self.prog.base_of(id);
-        if !self.prog.is_prelude_ty(Ty::Struct(base)) || self.prog.structs[base as usize].name != "Pin" {
-            return None;
-        }
-        let [Ty::Ref(mutable, target)] = self.prog.structs[id as usize].args.as_slice() else { return None };
-        Some((*mutable, **target))
-    }
-
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -5179,7 +5169,7 @@ impl Cx<'_> {
                     Some(Ty::Ref(m, _)) if ds.has_self => [Ty::Ref(*m, intern(t))],
                     Some(Ty::Box(_)) if ds.has_self => [Ty::Box(intern(t))],
                     Some(&pin @ Ty::Struct(id)) if ds.has_self
-                        && let Some((mutable, Ty::Param(0))) = self.pinned_reference(pin) =>
+                        && let Some((mutable, Ty::Param(0))) = self.prog.pinned_reference(pin) =>
                     {
                         let receiver = self.prog.instantiate(self.prog.base_of(id), vec![Ty::Ref(mutable, intern(t))])
                             .or_else(|error| err(span, error))?;
@@ -5772,13 +5762,13 @@ impl Cx<'_> {
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
-        let pin = ds.params.first().and_then(|&ty| self.pinned_reference(ty))
+        let pin = ds.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
         if !ds.has_self || (pin.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_)))) || ds.generics.len() > 1 + targs.len() {
             return err(SP, format!("`{}` cannot be called through `dyn` (it needs `&self`)", self.prog.names[decls[idx] as usize]));
         }
         if let Some((mutable, _)) = pin {
-            if !recv_ty.and_then(|ty| self.pinned_reference(ty))
+            if !recv_ty.and_then(|ty| self.prog.pinned_reference(ty))
                 .is_some_and(|(held, target)| held == mutable && target == Ty::Dyn(crate::types::intern_str(tr_full)))
             {
                 return err(span.at, format!("`{name}` requires a pinned trait object"));
@@ -7244,7 +7234,7 @@ impl Cx<'_> {
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
-                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.pinned_reference(ty))
+                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.prog.pinned_reference(ty))
                     .is_some_and(|(_, target)| target == Ty::Param(0))
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
