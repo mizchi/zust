@@ -9618,7 +9618,7 @@ impl Cx<'_> {
     /// (c_classes_a64)
     fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
         let (size, _) = self.prog.size_align(t);
-        if self.prog.aarch64 {
+        if self.prog.target.is_aarch64() {
             return self.c_classes_a64(t, size);
         }
         if size > 16 {
@@ -9665,7 +9665,7 @@ impl Cx<'_> {
 
     /// Where the k-th register of a struct's c_classes is in it: its eightbyte, or an AAPCS64 HFA's k-th float
     fn c_class_off(&self, k: usize, ct: Type) -> i32 {
-        if self.prog.aarch64 && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
+        if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
     /// A call of a foreign fn with structs by value: a struct of at most 16 bytes is passed as its eightbytes and
@@ -9679,7 +9679,7 @@ impl Cx<'_> {
                 match self.c_classes(sig.ret) {
                     Some(c) => Some(c),
                     // (AAPCS64 passes the result's address in x8, not as the first argument)
-                    None if self.prog.aarch64 => {
+                    None if self.prog.target.is_aarch64() => {
                         return err(span, "returning a struct of more than 16 bytes from an extern fn is not supported on aarch64");
                     }
                     None => {
@@ -9691,10 +9691,10 @@ impl Cx<'_> {
             None => None,
         };
         // (the registers' bytes: 16, or 32 for AAPCS64's HFA of four doubles)
-        let pair = Ty::Array(intern(Ty::U64), if self.prog.aarch64 { 4 } else { 2 });
+        let pair = Ty::Array(intern(Ty::U64), if self.prog.target.is_aarch64() { 4 } else { 2 });
         // (the argument registers taken so far, general and FP: a struct goes whole in registers or whole on the
         // stack, which the struct's scalars, each a Cranelift argument, would not do)
-        let (gprs, fprs) = if self.prog.aarch64 { (8, 8) } else { (6, 8) };
+        let (gprs, fprs) = if self.prog.target.is_aarch64() { (8, 8) } else { (6, 8) };
         let (mut ngrn, mut nsrn) = (args.len(), 0);
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
@@ -9705,7 +9705,7 @@ impl Cx<'_> {
                 match clif_ty(pt) {
                     Some(t) if t.is_float() => nsrn += 1,
                     // (AAPCS64 starts an i128 at an even register)
-                    Some(types::I128) => ngrn = if self.prog.aarch64 { ngrn.next_multiple_of(2) } else { ngrn } + 2,
+                    Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,
                     _ => ngrn += 1,
                 }
                 args.push(v);
