@@ -3356,14 +3356,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__StrError", "__exr_box", "__exr_str_error", "__err_mark", "String", "format", "Display", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
-    if user_items.iter().filter(|it| it.kind == ItemKind::Normal).any(|it| {
-        crate::lexer::prelude_item_name(user_src, &it.idents, true, None) == Some("main") && {
-            let item = &user_src.as_bytes()[it.start..it.end];
-            crate::lexer::tokenize(item).windows(6).any(|tokens| {
-                tokens.iter().map(|&(_, a, b)| &item[a..b]).eq([b"fn".as_slice(), b"main", b"(", b")", b"-", b">"])
-            })
-        }
-    }) {
+    if uses_std
+        && (need.contains("Result") || need.contains("__p_Result"))
+        && user_items.iter().filter(|it| it.kind == ItemKind::Normal).any(|it| {
+            crate::lexer::prelude_item_name(user_src, &it.idents, true, None) == Some("main") && {
+                let item = &user_src.as_bytes()[it.start..it.end];
+                crate::lexer::tokenize(item).windows(6).any(|tokens| {
+                    tokens.iter().map(|&(_, a, b)| &item[a..b]).eq([b"fn".as_slice(), b"main", b"(", b")", b"-", b">"])
+                })
+            }
+        })
+    {
         need.extend(["__exr_main_err", "process_exit", "eprintln", "__exr_eprint", "Debug"]);
         need.extend(FMT_NAMES.iter().copied());
     }
