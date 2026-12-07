@@ -4947,7 +4947,9 @@ impl Cx<'_> {
     /// The first assignment to, `&mut` of, or `&mut self` method call of what the capture n itself holds (not through a
     /// reference it holds: `t.0.0 = x` with `t.0: &mut S` mutates no part of t): where, whether an assignment
     fn owned_mutation(&self, e: &Expr, n: &str) -> Option<(Sp, bool)> {
-        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && !matches!(t, Some(Ty::Ref(..))));
+        // (not a place reached through a reference the capture holds, `*r = 1` of r: `&mut i32`; the capture itself
+        // is one, `&mut r` / `r = ..`, E0596 / E0594 as for any binding not declared `mut`)
+        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && (p.proj.is_empty() || !matches!(t, Some(Ty::Ref(..)))));
         match e {
             Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
                 let mut b: &Expr = l;

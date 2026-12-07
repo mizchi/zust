@@ -1,0 +1,1 @@
+6:28: cannot borrow `r` as mutable, as it is not declared as mutable (E0596)
