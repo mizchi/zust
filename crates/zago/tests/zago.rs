@@ -271,6 +271,69 @@ pub fn describe(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
+    let sc = Scratch::new("proc-macro-worker-kinds");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nworker = { path = \"macro\" }\n[workspace]\n"),
+        ("src/main.rs", r#"
+#[worker::add(5)]
+fn base() -> u32 { 7 }
+
+#[worker::keep]
+fn kept() -> u32 { 1 }
+
+#[derive(worker::Value)]
+struct Example;
+
+fn main() {
+    println!("{} {} {} {} {}", answer(), worker::twice!(3), kept(), Example::value(), worker::constant!());
+}
+"#),
+        ("macro/Cargo.toml", "[package]\nname = \"worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn twice(input: TokenStream) -> TokenStream {
+    format!("({0}) + ({0})", input).parse().unwrap()
+}
+
+#[proc_macro]
+pub fn constant(input: TokenStream) -> TokenStream {
+    assert!(input.into_iter().next().is_none());
+    "4".parse().unwrap()
+}
+
+#[proc_macro_attribute]
+pub fn add(attr: TokenStream, item: TokenStream) -> TokenStream {
+    format!("{item} fn answer() -> u32 {{ base() + {attr} }}").parse().unwrap()
+}
+
+#[proc_macro_attribute]
+pub fn keep(_: TokenStream, item: TokenStream) -> TokenStream { item }
+
+#[proc_macro_derive(Value)]
+pub fn derive_value(_: TokenStream) -> TokenStream {
+    "impl Example { fn value() -> u32 { 3 } }".parse().unwrap()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "12 6 1 3 4\n");
+
+    let args = ["run", "--experimental-proc-macro", "worker", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker worker built by zustc"), "{err}");
+    for name in ["add", "keep", "twice", "constant", "Value"] {
+        assert!(err.contains(&format!("expanded {name}:")), "{err}");
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_builds_host_dependencies() {
     let sc = Scratch::new("proc-macro-host-graph");
     sc.write(&[

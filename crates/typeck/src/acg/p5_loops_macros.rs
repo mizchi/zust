@@ -1772,7 +1772,7 @@ impl Cx<'_> {
             self.b.ins().brif(more, body, &[], done, &[]);
             self.b.switch_to_block(body);
             if let Some(xv) = xv {
-                self.call_named("Vec::push", vec![xt], &[(v, Ty::Ref(true, intern(vt))), (xv, xt)], span)?;
+                self.call_prelude_inherent("Vec::push", vec![xt], &[(v, Ty::Ref(true, intern(vt))), (xv, xt)], span)?;
             }
             let next = self.b.ins().iadd_imm_s(iv, 1);
             self.b.def_var(i, next);
@@ -1847,7 +1847,7 @@ impl Cx<'_> {
                 None if !e.is_agg() && clif_ty(e).is_none() => self.b.ins().iconst(types::I8, 0),
                 None => continue,
             };
-            self.call_named("Vec::push", vec![e], &[(v, Ty::Ref(true, intern(vt))), (x, e)], span)?;
+            self.call_prelude_inherent("Vec::push", vec![e], &[(v, Ty::Ref(true, intern(vt))), (x, e)], span)?;
         }
         Ok((Some(v), vt))
     }

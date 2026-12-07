@@ -192,18 +192,18 @@ anything is built:
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
 
-### Experimental zustc-built derive worker
+### Experimental zustc-built proc-macro worker
 
 The toolchain server is the default. On a Linux x86-64 host,
 `zago build --experimental-proc-macro <package> --time` opts one dependency into the experiment tracked in
-[#1268](https://github.com/mizchi/zust/issues/1268). The package can export multiple
-derives and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
+[#1268](https://github.com/mizchi/zust/issues/1268). The package can export derives, attribute macros, and
+function-like macros, and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
 zustc workspace and starts the worker on the first expansion. Active host features, renamed dependencies, and
 build-script output come from the same resolver and runner as the normal build. `--build-script-compiler`
 chooses how to compile the scripts. A host library that is itself a proc-macro crate is currently unsupported.
 
-The worker accepts input token trees at call-site spans and returns an empty stream or generated source from
-`TokenStream::from_str`.
+The worker accepts input token trees at call-site spans. An attribute macro receives its arguments and item
+as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
 Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. Other
 proc-macro packages use the toolchain server. The timings cover the host build, worker startup, transfer,
 macro execution and output conversion.

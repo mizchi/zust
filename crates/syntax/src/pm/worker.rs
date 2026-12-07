@@ -1,4 +1,4 @@
-//! Transport for the experimental zustc-built derive worker. The corresponding worker source is in zago.
+//! Transport for the experimental zustc-built proc-macro worker. The corresponding worker source is in zago.
 
 use super::{Kind, Lib};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub enum Artifact {
     Dylib(PathBuf),
-    Worker { path: PathBuf, derives: Vec<String> },
+    Worker { path: PathBuf, macros: Vec<(String, Kind)> },
 }
 
 impl Artifact {
@@ -38,10 +38,9 @@ impl Workers {
     pub fn load(&mut self, name: &str, artifact: &Artifact, time: bool) -> Result<Lib, String> {
         match artifact {
             Artifact::Dylib(path) => super::load(name, path),
-            Artifact::Worker { path, derives } => {
+            Artifact::Worker { path, macros } => {
                 let worker = self.0.entry(path.clone()).or_insert_with(|| Arc::new(Mutex::new(Worker { path: path.clone(), process: None, time })));
-                let macros = derives.iter().map(|derive| (derive.clone(), Kind::Derive)).collect();
-                Ok(Lib { name: name.into(), backend: Backend::Worker(worker.clone()), macros, via: vec![], named: true })
+                Ok(Lib { name: name.into(), backend: Backend::Worker(worker.clone()), macros: macros.clone(), via: vec![], named: true })
             }
         }
     }
@@ -97,11 +96,15 @@ impl Process {
 }
 
 impl Worker {
-    pub(super) fn expand(&mut self, name: &str, body: &str, env: &[(String, String)]) -> Result<String, String> {
+    pub(super) fn expand(&mut self, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
         let start = Instant::now();
-        let tokens: TokenStream = body.parse().map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"))?;
-        let mut request = format!("ZPM2\t{name}\t");
-        encode_tokens(tokens, &mut request);
+        let parse = |source: &str| source.parse::<TokenStream>().map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"));
+        let mut request = format!("ZPM2\t{}\t", kind.worker_export(name));
+        encode_tokens(parse(body)?, &mut request);
+        if let Some(attr) = attr {
+            request.push('\t');
+            encode_tokens(parse(attr)?, &mut request);
+        }
         request.push('\n');
         let encoded = start.elapsed();
         if self.process.as_ref().is_none_or(|p| p.env != env) {
@@ -135,7 +138,7 @@ impl Worker {
     }
 }
 
-/// A derive may return a single `compile_error!` as its entire expansion. Report it at the invocation.
+/// Report a single `compile_error!` expansion at the invocation.
 fn standalone_compile_error(tokens: TokenStream) -> Option<String> {
     let mut outer = tokens.into_iter();
     match (outer.next(), outer.next()) {
