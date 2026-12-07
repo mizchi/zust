@@ -3254,6 +3254,73 @@ impl Cx<'_> {
                 }
             }
         };
+        // A method of Box<T> taking its pin uses the original Pin<&mut Box<T>>.
+        // Dereferencing through the box would expose T without a pin.
+        let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
+        if let Place::Mem(address, offset, receiver @ Ty::Struct(pin)) = p
+            && let Some((mutable, boxed @ Ty::Box(_))) = self.pinned_reference(receiver)
+            // A by-value inherent method is at the same receiver candidate and takes precedence.
+            && (forced.is_some() || self.prog.self_method_of(pin, method).is_none_or(|id| {
+                let inherent = &self.prog.sigs[id as usize];
+                inherent.impl_trait.is_some() || !matches!(inherent.params.first(), Some(Ty::Struct(_))) || !self.self_fits(id, receiver)
+            }))
+        {
+            let key = format!("Box::{method}");
+            let first = self.prog.index.get(&key).copied();
+            let visible = self.traits_in_scope();
+            let owner_trait = self.prog.sigs[self.root as usize].impl_trait.as_deref().map(|name| name.split('<').next().unwrap_or(name));
+            let candidates = first.into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied().filter(|&id| Some(id) != first))
+                .filter(|&id| {
+                    let signature = &self.prog.sigs[id as usize];
+                    let implemented = signature.impl_trait.as_deref().map(|name| name.split('<').next().unwrap_or(name));
+                    let in_scope = forced.map_or_else(
+                        || implemented.is_none_or(|tr| owner_trait == Some(tr) || visible.is_none_or(|traits| traits.iter().any(|name| name == tr))),
+                        |name| implemented == Some(name.as_str()),
+                    );
+                    signature.has_self && self.self_fits(id, boxed) && self.prog.impl_bounds_hold(id, boxed)
+                        && in_scope
+                        && signature.params.first().and_then(|&ty| self.pinned_reference(ty))
+                            .is_some_and(|(by_mut, target)| by_mut == mutable && matches!(target, Ty::Box(_)))
+                }).collect::<Vec<_>>();
+            let selected = match candidates.as_slice() {
+                [id] => Some(*id),
+                _ => {
+                    let mut proven = candidates.into_iter().filter(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        let mut solution = vec![None; signature.generics.len()];
+                        if !signature.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, boxed, &mut solution)) {
+                            return false;
+                        }
+                        let Some(types) = solution.into_iter().collect::<Option<Vec<_>>>() else { return false };
+                        let names: Vec<_> = signature.generics.iter().map(|(name, _)| name.as_str()).collect();
+                        signature.generics.iter().zip(&types).all(|((_, bounds), &ty)| {
+                            bounds.iter().all(|bound| self.prog.tdb.holds_in(self.prog, ty, bound, &names, &types) == crate::traits::Ans::Yes)
+                        })
+                    });
+                    let first = proven.next();
+                    first.filter(|_| proven.next().is_none())
+                }
+            };
+            if let Some(id) = selected {
+                self.check_unsafe_call(id, msp.start)?;
+                // An argument may immediately reinitialize the place that supplied this pin.
+                let source = self.addr_plus(address, offset);
+                let value = self.temp(receiver);
+                self.copy(value, source, receiver);
+                if recv_is_place && mutable {
+                    self.drop_move_check(recv)?;
+                    self.mark_moved(recv);
+                    self.bk_acc(recv, borrowck::Acc::Move);
+                }
+                let args = margs.iter().collect::<Vec<_>>();
+                let apart = self.recv_apart_begin(id, receiver, recv_mark, false);
+                let result = self.call_fn(id, Some((value, receiver)), &args, tf, expected, SP);
+                if let Some(temporaries) = apart {
+                    self.bk_call_temps_end(temporaries);
+                }
+                return result;
+            }
+        }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
             && let Some((mutable, Ty::Dyn(object))) = self.pinned_reference(receiver)
             && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())

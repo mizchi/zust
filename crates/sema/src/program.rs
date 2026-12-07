@@ -5868,6 +5868,35 @@ impl Program {
                     let [arg] = args.as_slice() else { return None };
                     self.resolve(arg).ok()
                 });
+            if let Some(boxed @ Ty::Box(Ty::Dyn(object))) = xt {
+                let (principal, send, sync) = crate::types::dyn_autos(object);
+                if principal == "Error" && send == sync {
+                    fn owns_error_data(p: &Program, ty: Ty, depth: u32) -> bool {
+                        if depth > 32 { return false; }
+                        match ty {
+                            Ty::Ref(..) | Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_) => false,
+                            Ty::Box(inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => owns_error_data(p, *inner, depth + 1),
+                            Ty::Struct(id) => adt_region_count(p, p.base_of(id)) == 0
+                                && p.structs[id as usize].args.iter().all(|&arg| owns_error_data(p, arg, depth + 1)),
+                            _ => true,
+                        }
+                    }
+                    let supported = |value| {
+                        !self.maybe_unsized(value) && self.implements(value, "Error")
+                            && (!send || (self.implements(value, "Send") && self.implements(value, "Sync")))
+                            && owns_error_data(self, value, 0)
+                    };
+                    if t == boxed || match t {
+                        Ty::Ref(false, Ty::Str) => true,
+                        Ty::Struct(sid) if self.structs[sid as usize].name == "String"
+                            && self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from) => true,
+                        Ty::Box(inner) => supported(*inner),
+                        value => supported(value),
+                    } {
+                        return true;
+                    }
+                }
+            }
             if let Some(xt @ Ty::Struct(_)) = xt {
                 // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
                 // not `W<u8>`'s without `u8: Marker`)

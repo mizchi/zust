@@ -1398,6 +1398,16 @@ impl Solver<'_> {
             Some(Shape::Adt(b, _, _)) => b,
             _ => return self.var(),
         };
+        // Dereferencing a Pin borrows the target of its pointer. The prelude's
+        // helper exposes the pointer itself so lowering can preserve its metadata.
+        if self.prog.is_prelude_pin(sid) {
+            if let [pointer] = self.adt_view(v, self.prog.base_of(sid)).as_slice() {
+                let root = self.find(*pointer);
+                if let Some(Shape::Ref(_, target) | Shape::Bx(target)) = self.shape[root as usize] {
+                    return target;
+                }
+            }
+        }
         // (a type with a Deref impl, `*b` of a `Ref<T>`: its target, as field_at takes it (`let p; p = &*b;`))
         let d = self.prog.method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
