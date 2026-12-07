@@ -7304,3 +7304,27 @@ fn fnonce_parameter_rebound_only_by_an_earlier_top_level_let() {
     let errors = check(src);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// `LocalKey::try_with`'s Err is std's `AccessError`, which `?` converts with the caller's `From<AccessError>` (tokio's
+/// `self.inner.try_with(..)??` in `task_local`'s `LocalKey::scope_inner`, #743). The prelude's gave `()`: "mismatched
+/// types: expected `ScopeInnerErr`, found `()`"
+#[test]
+fn local_key_try_with_fails_with_an_access_error() {
+    let source = r#"
+use std::cell::RefCell;
+use std::thread::{AccessError, LocalKey};
+enum ScopeInnerErr { BorrowError, AccessError }
+impl From<std::cell::BorrowMutError> for ScopeInnerErr { fn from(_: std::cell::BorrowMutError) -> Self { Self::BorrowError } }
+impl From<AccessError> for ScopeInnerErr { fn from(_: AccessError) -> Self { Self::AccessError } }
+struct Key<T: 'static> { inner: &'static LocalKey<RefCell<Option<T>>> }
+impl<T: 'static> Key<T> {
+    fn scope_inner(&'static self, slot: &mut Option<T>) -> Result<(), ScopeInnerErr> {
+        self.inner.try_with(|inner| inner.try_borrow_mut().map(|mut r| std::mem::swap(slot, &mut *r)))??;
+        Ok(())
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

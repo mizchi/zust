@@ -4408,7 +4408,10 @@ impl Cx<'_> {
             }
             seen.push(at);
             match at {
-                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none() => match deref_target(s) {
+                // (nor past a Vec's or a String's builtin `drain`, `__drain` once lowered: not to the slice a Vec derefs
+                // to, `g.drain(..)` of a guard of the program's (tokio's parking_lot wrapper's, #743))
+                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none()
+                    && !(m == "drain" && self.prog.method(s, "__drain").is_some()) => match deref_target(s) {
                     Some(n) => at = n,
                     None => break,
                 },

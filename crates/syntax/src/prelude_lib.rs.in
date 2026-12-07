@@ -19243,7 +19243,9 @@ impl<T: 'static> LocalKey<T> {
     pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
         f((self.__get)())
     }
-    pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, ()> {
+    /// (std's Err, `AccessError`, not `()`: tokio's `self.inner.try_with(..)??` in `LocalKey::scope_inner` converts it
+    /// with `From<AccessError>`, #743)
+    pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, AccessError> {
         Ok(f((self.__get)()))
     }
 }
