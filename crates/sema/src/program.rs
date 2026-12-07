@@ -17308,6 +17308,22 @@ impl Program {
             }
         }
         let q = self.strip_mods_p(p)?;
+        // (one a module re-exports, `support::poll_fn` of `mod support { pub use std::future::poll_fn; }` (tokio's
+        // `join!` / `select!`): the std fn, as for a bare name)
+        if n > 1 && q.segs.len() == 1 && !q.global {
+            if let Some((_, m, orig)) = self.std_fn_imports.iter().find(|(f, _, _)| *f == q.segs[0].name) {
+                if !self.index.contains_key(&q.segs[0].name) {
+                    let mut r = q.clone();
+                    r.segs[0].name = orig.clone();
+                    r.segs.insert(0, r.segs[0].clone());
+                    r.segs[0].name = m.clone();
+                    r.segs[0].args = false;
+                    if let Some(id) = self.fn_by_p_inner(&r, self_sid) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
         self.fn_by_p_inner(&q, self_sid)
     }
 
