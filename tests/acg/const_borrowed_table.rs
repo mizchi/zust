@@ -116,6 +116,10 @@ const fn from_bits(bits: u8) -> Bits {
 
 const FROM_BITS: &Bits = &from_bits(255);
 
+struct Fraction { value: f64 }
+
+const PRECISION: &Fraction = &Fraction { value: (16_777_217.0f64 as f32) as f64 };
+
 fn main() {
     let first = get::<Marker>();
     let octets = octets();
@@ -127,4 +131,5 @@ fn main() {
     println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
     println!("{} {}", DURATION.as_secs(), DURATION.subsec_nanos());
     println!("{} {}", BITS.widened, FROM_BITS.widened);
+    println!("{}", PRECISION.value as u64);
 }

@@ -1022,6 +1022,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             v.relocs.push((off, target));
             Ok(())
         }
+        Ty::F32 | Ty::F64 if PROMOTING_REFERENCE.get() => {
+            // Leave typed floating-point evaluation to the ordinary initializer path.
+            Err("unsupported floating-point value in a promoted reference".into())
+        }
         Ty::F64 => {
             let x = eval_float(prog, e, depth)?;
             v.bytes[off as usize..off as usize + 8].copy_from_slice(&x.to_le_bytes());
