@@ -155,16 +155,34 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
         if arg.starts_with('|') {
             return false;
         }
-        for quote in ['\'', '"'] {
-            if let Some((lit, after)) = arg.strip_prefix(quote).and_then(|s| s.split_once(quote)) {
-                let after = after.trim_start();
-                if !lit.contains('\\') && after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')') {
-                    return false;
+        if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
+            let mut end = 1;
+            while let Some(&byte) = arg.as_bytes().get(end) {
+                if byte == quote {
+                    let after = arg[end + 1..].trim_start();
+                    return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
                 }
+                end += if byte == b'\\' { 2 } else { 1 };
             }
         }
         true
     })
+}
+
+#[cfg(test)]
+#[test]
+fn escaped_pattern_literals_skip_character_collection_helpers() {
+    let literals = r#"fn f(s: &str) { s.starts_with('\n'); s.ends_with("a\"b"); }"#;
+    let items = crate::lexer::split(literals).unwrap();
+    let selected = select(literals, &items);
+    assert!(!selected.contains("fn __exr_str_starts_with_chars"));
+    assert!(!selected.contains("fn __exr_str_ends_with_chars"));
+
+    let collection = r#"fn f(s: &str) { s.starts_with(['\'']); s.ends_with(&['\n']); }"#;
+    let items = crate::lexer::split(collection).unwrap();
+    let selected = select(collection, &items);
+    assert!(selected.contains("fn __exr_str_starts_with_chars"));
+    assert!(selected.contains("fn __exr_str_ends_with_chars"));
 }
 
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
