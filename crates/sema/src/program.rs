@@ -388,6 +388,16 @@ pub struct ConstDef {
     pub stat: Option<bool>,
 }
 
+/// An early signature and body used to evaluate a generic scalar const call.
+#[derive(Clone)]
+struct ScalarConstFn {
+    parameters: Vec<String>,
+    argument_types: Vec<TySyn>,
+    result: TySyn,
+    generics: Vec<String>,
+    body: String,
+}
+
 /// The types in a generic associated constant's declaration, over the impl's parameters.
 #[derive(Clone, Debug)]
 pub struct GenericConst {
@@ -986,6 +996,7 @@ pub struct Program {
     pub const_fns: HashMap<String, (Vec<String>, String)>,
     /// Functions whose const parameters can be inferred from the result before evaluation.
     pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
+    const_scalar_fns: FxMap<String, ScalarConstFn>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
@@ -2487,6 +2498,7 @@ impl Program {
             repr_c: Default::default(),
             const_fns: Default::default(),
             const_generic_fns: Default::default(),
+            const_scalar_fns: Default::default(),
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
@@ -2577,6 +2589,15 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-scalar") {
+                    if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name) {
+                        p.const_scalar_fns.insert(name.to_string(), ScalarConstFn {
+                            parameters: ps.clone(), argument_types: sig.params.clone(), result: sig.ret.clone(),
+                            generics: sig.generics.iter().map(|(name, _)| name.clone()).collect(), body: b.clone(),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(name) = n.strip_suffix("#const-generic") {
                     let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
                     p.const_generic_fns.insert(name.to_string(), (ps.clone(), body));
@@ -9240,13 +9261,12 @@ impl Program {
     }
 
     /// Check a constructor's integer literal before the evaluator truncates it to the parameter's width.
-    fn const_constructor_arg(&self, expression: &crate::parse::Expr, kind: It, depth: u32) -> R<i128> {
+    fn typed_const_argument(&self, expression: &crate::parse::Expr, kind: It, depth: u32, mismatch: &str) -> R<i128> {
         use crate::parse::Expr;
         let (literal, negative) = match strip_parens(expression) {
             Expr::Unary(op, operand, _) if op == "-" => (strip_parens(operand), true),
             other => (other, false),
         };
-        let mismatch = "mismatched argument type in constant constructor";
         if let Expr::Lit(text, pos) = literal {
             if text.starts_with('\'') {
                 return Err(placed_at(mismatch.into(), *pos));
@@ -9327,7 +9347,7 @@ impl Program {
             }
             let mut env = vec![];
             for ((name, value), kind) in parameters.iter().zip(values).zip(kinds) {
-                let value = self.const_constructor_arg(value, kind, depth + 1)?;
+                let value = self.typed_const_argument(value, kind, depth + 1, "mismatched argument type in constant constructor")?;
                 env.push((name.clone(), value, Some(kind), None));
             }
             let Expr::Block(_, _, ctor) = crate::parse::parse_expr(ctor_body)? else { return Err("unsupported const fn".into()) };
@@ -9358,6 +9378,60 @@ impl Program {
                 return Err("mismatched return type in constant method".into());
             }
             Ok((result.wrap(value), Some(result)))
+        })())
+    }
+
+    fn generic_scalar_const_call(
+        &self, path: &crate::parse::Path, args: &[crate::parse::Expr], depth: u32, expected: Option<It>, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        use crate::parse::{Expr, GArg};
+        let [segment] = path.segs.as_slice() else { return None };
+        let function = self.const_scalar_fns.get(&segment.name)?;
+        if path.global || segment.args.len() > function.generics.len() || args.len() != function.parameters.len() || depth > 48 {
+            return None;
+        }
+        let names: Vec<_> = function.generics.iter().map(String::as_str).collect();
+        let result = self.resolve_g(&function.result, &names).ok()?;
+        let templates = function.argument_types.iter().map(|ty| self.resolve_g(ty, &names).ok()).collect::<Option<Vec<_>>>()?;
+        let scalar = |ty| if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+        if !templates.iter().chain([&result]).all(|ty| matches!(ty, Ty::Param(index) if (*index as usize) < names.len()) || scalar(*ty).is_some()) {
+            return None;
+        }
+        let mut solved = vec![None; names.len()];
+        for (slot, argument) in solved.iter_mut().zip(&segment.args) {
+            let GArg::Ty(ty) = argument else { return None };
+            let ty = crate::ast_types::tysyn(ty, None).ok()?;
+            if ty != TySyn::Infer {
+                let ty = if let Some(env) = env { self.resolve_env(&ty, env) } else { self.resolve(&ty) }.ok()?;
+                *slot = Some(ty);
+            }
+        }
+        for (&template, argument) in templates.iter().zip(args) {
+            if let Ty::Param(index) = template && solved[index as usize].is_none()
+                && let Some(kind) = self.static_ty(argument).or_else(|| self.eval_t_in(argument, depth + 1, None, env).ok()?.1)
+            {
+                solved[index as usize] = Ty::prim(kind.name());
+            }
+        }
+        if let Ty::Param(index) = result && solved[index as usize].is_none() && let Some(expected) = expected {
+            solved[index as usize] = Ty::prim(expected.name());
+        }
+        let types = solved.into_iter().collect::<Option<Vec<_>>>()?;
+        let output = scalar(self.subst(result, &types))?;
+        let inputs = templates.iter().map(|&ty| scalar(self.subst(ty, &types))).collect::<Option<Vec<_>>>()?;
+        Some((|| {
+            let mut values = Vec::with_capacity(args.len());
+            for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
+                let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call")?;
+                values.push((name.clone(), value, Some(input), None));
+            }
+            let Expr::Block(_, _, body) = crate::parse::parse_expr(&function.body)? else { return Err("unsupported const fn".into()) };
+            let (value, actual) = self.eval_block_env(&body, &mut values, depth + 1, Some(output), true)
+                .map_err(|error| placed_at(unplaced(error), path.pos))?;
+            if actual.is_some_and(|actual| actual.name() != output.name()) {
+                return Err(placed_at("mismatched return type in constant call".into(), path.pos));
+            }
+            Ok((output.wrap(value), Some(output)))
         })())
     }
 
@@ -9596,6 +9670,9 @@ impl Program {
                 }
                 Ok((to.wrap(value), Some(to)))
             }
+            Expr::Call(f, args) if let Expr::Path(None, path) = strip_parens(f)
+                && let Some(result) = self.generic_scalar_const_call(path, args, depth, want, env)
+            => result,
             // A scalar const function's body with its parameters bound.
             Expr::Call(f, args) if let Expr::Path(None, p) = strip_parens(f)
                 && let Some(name) = self.const_fn_name(p)

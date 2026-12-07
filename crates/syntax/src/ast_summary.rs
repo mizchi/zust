@@ -4697,6 +4697,16 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
+    if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
+        && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy")) && sig.preds.is_empty()
+        && let Some(parameters) = fs.params.iter().map(|(pattern, _)| match pattern {
+            Pat::Ident(false, _, name, None) => Some(name.clone()),
+            Pat::Wild => Some("_".to_string()),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()
+    {
+        sm.const_fns.push((format!("{name}#const-scalar"), parameters, item.init_text.clone()));
+    }
     check_exported_generics(item, &sig)?;
     let result_ret = matches!(&sig.ret, TySyn::App(n, _) if n == "Result");
     let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret));
