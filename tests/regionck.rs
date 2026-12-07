@@ -1622,6 +1622,22 @@ fn move_closure_assigns_immutable_capture() {
     assert_eq!(check("struct S(String);\nstruct T<'a>(&'a mut S);\nfn main() {\n    let mut s = S(String::new());\n    let t = T(&mut s);\n    let mut c = move || {\n        t.0.0 = String::from(\"new\");\n    };\n    c();\n    let y = 1;\n    let g = move || y + 1;\n    g();\n    let mut z = 0;\n    let mut h = move || z += 1;\n    h();\n}\n"), vec![]);
 }
 
+#[test]
+fn indexed_writes_through_captured_mutable_slices() {
+    errors_at(r#"async fn write(buf: &mut [u8]) {
+    buf[0] = 1;
+}
+fn move_write(buf: &mut [u8]) {
+    (move || { buf[0] += 1; })();
+}
+fn move_write_owned() {
+    let buf = [0u8];
+    (move || { buf[0] = 2; })();
+}
+fn main() {}
+"#, &[(9, "E0594")], "indexed assignments in closures and async functions");
+}
+
 /// A type parameter bounded by `Fn` / `FnMut` / `FnOnce` in a generic fn nothing calls: its calls are checked against
 /// the bound (`FnMut` borrows it mutably: E0596 when not `mut`; `FnOnce` takes it: E0382 when called twice; `Fn`
 /// reads it: E0502 under a `&mut` of it)
