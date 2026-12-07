@@ -9092,6 +9092,15 @@ impl Program {
         crate::parse::parse_expr(text)
     }
 
+    fn const_reference_type(&self, name: &str) -> Option<Ty> {
+        let &id = self.const_index.get(name)?;
+        if let Ty::Ref(_, inner) = self.consts[id as usize].ty {
+            return Some(*inner);
+        }
+        let TySyn::Ref(_, inner) = self.early_syn.get(&id)? else { return None };
+        Some(self.early_prim_ty(inner).unwrap_or(Ty::Param(HOLE)))
+    }
+
     /// A constant's value and its integer type, wrapped to the type it is declared with (`const X: i8 = -1`)
     fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
         if depth > 64 {
@@ -9827,8 +9836,20 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
-                if op == "*" && env.is_some() && let Expr::Ref(false, inner) = strip_parens(x) {
-                    return eval(inner, depth + 1, want);
+                if op == "*" && env.is_some() {
+                    match strip_parens(x) {
+                        Expr::Ref(false, inner) => return eval(inner, depth + 1, want),
+                        Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()
+                            && let Some(ty) = self.const_reference_type(&p.segs[0].name) =>
+                        {
+                            let kind = if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+                            if let Some(kind) = kind {
+                                let (value, _) = self.const_int_t(&p.segs[0].name, depth + 1)?;
+                                return Ok((kind.wrap(value), Some(kind)));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if op == "*" && let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
                     let (part, other, element) = pointee?;
@@ -10023,9 +10044,7 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let name = &p.segs[0].name;
-                if env.is_some() && self.const_index.get(name).is_some_and(|&id| matches!(self.consts[id as usize].ty, Ty::Ref(..))
-                    || matches!(self.early_syn.get(&id), Some(TySyn::Ref(..))))
-                {
+                if env.is_some() && self.const_reference_type(name).is_some() {
                     return Err("reference is not a scalar constant".into());
                 }
                 self.const_int_t(name, depth)

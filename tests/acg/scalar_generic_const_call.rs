@@ -1,9 +1,10 @@
 const fn id<T>(value: T) -> T { value }
 const fn pick<T: Copy>(first: T, _: T) -> T { first }
 const fn identity_bool<T>(value: T) -> T { let copy = value; copy }
+const REFERENCE: &usize = &2;
 const fn width<T: Copy>(_: T) -> usize {
     let bytes = core::mem::size_of::<T>();
-    id::<usize>(bytes)
+    id::<usize>(bytes + *REFERENCE)
 }
 struct Signed<const N: i16>;
 impl<const N: i16> Signed<N> { fn get(self) -> i16 { N } }
