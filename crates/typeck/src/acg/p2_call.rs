@@ -2129,7 +2129,7 @@ impl Cx<'_> {
         if method == "borrow" && margs.is_empty() {
             if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false) {
                 let ne = self.keep_expr(ne);
-                return self.expr(ne, expected);
+                return self.lower_borrow(ne, e, expected);
             }
         }
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
@@ -4716,6 +4716,23 @@ impl Cx<'_> {
         })
     }
 
+    pub(crate) fn lower_borrow(&mut self, lowered: &Expr, call: &Expr, expected: Option<Ty>) -> R<V> {
+        let result = self.expr(lowered, expected)?;
+        let key = call as *const Expr as usize;
+        if self.rg_on() {
+            if let Some(tree) = self.rt_expr(lowered) {
+                self.rg.calls.insert(key, tree);
+            }
+        }
+        if let Expr::Ref(_, place) = lowered {
+            let position = &**place as *const Expr as usize;
+            if let Some(&loan) = self.bk.deref_loan.get(&position).or_else(|| self.bk.loan_of.get(&position)) {
+                self.bk.loan_of.insert(key, loan);
+            }
+        }
+        Ok(result)
+    }
+
     /// `recv.borrow()` by std's Borrow impls, and the `&Q` it is: `T: Borrow<T>` and `&T: Borrow<T>` (recv itself, as
     /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), and arrays and vectors borrowed as slices. Q is what the expected
     /// type `&Q` says, or the bound `K: Borrow<Q>` of the function on the type parameter the receiver is declared with
@@ -4791,7 +4808,10 @@ impl Cx<'_> {
         // (the bound of the type parameter the receiver is declared with, `key: &K` with `K: Borrow<Q>`: not another
         // parameter's that has the same type in this instance)
         let inst = |pn: &str| self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
-        let bound = borrow_bound.as_deref().and_then(|x| inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok()));
+        let resolve_target = |text: &str| {
+            inst(text).or_else(|| self.resolve_body_ty(&crate::ast_summary::ty_of_text(text, None)?).ok())
+        };
+        let bound = borrow_bound.as_deref().and_then(resolve_target);
         let wanted = match expected {
             Some(Ty::Ref(false, q)) => Some(*q),
             _ => None,
@@ -4823,7 +4843,7 @@ impl Cx<'_> {
                         return None;
                     }
                     let x = rest.strip_suffix('>')?;
-                    inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok())
+                    resolve_target(x)
                 })
             })
         });
@@ -4908,6 +4928,17 @@ impl Cx<'_> {
         let slice = |recv| (Expr::Ref(false, Box::new(Expr::Index(Box::new(recv), Box::new(Expr::Range(None, None, false)), Default::default()))), qr);
         if matches!((base, q), (Ty::Array(element, _), Ty::Slice(target)) if element == target) {
             return Some(slice(r));
+        }
+        let owning_pointer_target = match base {
+            Ty::Box(target) => Some(*target),
+            Ty::Struct(sid) if matches!(self.std_struct_name(sid), "Rc" | "Arc") => {
+                self.prog.structs[sid as usize].args.first().copied()
+            }
+            _ => None,
+        };
+        if owning_pointer_target == Some(q) {
+            let deref = Expr::Unary("*".into(), Box::new(x), Default::default());
+            return Some((Expr::Ref(false, Box::new(deref)), qr));
         }
         let Ty::Struct(sid) = base else { return None };
         let b = self.prog.base_of(sid);
