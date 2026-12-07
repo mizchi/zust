@@ -185,21 +185,33 @@ pub(crate) struct WorkerEntry {
     pub kind: Kind,
 }
 
+fn worker_kind(tk: &Toks<'_>, k: usize) -> Option<Kind> {
+    if (tk.text(k), tk.text(k + 1)) != ("#", "[") {
+        return None;
+    }
+    match tk.text(k + 2) {
+        "proc_macro_derive" if tk.text(k + 3) == "(" => Some(Kind::Derive),
+        "proc_macro_attribute" => Some(Kind::Attr),
+        "proc_macro" => Some(Kind::Bang),
+        _ => None,
+    }
+}
+
 /// Lower proc-macro declarations to ordinary functions and retain their exports for dispatch.
-pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<WorkerEntry>), String> {
-    let tk = Toks::new(src);
+pub(crate) fn worker_input(src: &str, cfg: &zust_core::cfg::CfgSet) -> Result<(String, Vec<WorkerEntry>), String> {
+    let original = Toks::new(src);
+    let has_template = (0..original.t.len()).any(|k| {
+        original.text(k) == "macro_rules" && original.text(k + 1) == "!"
+            && matches!(original.text(k + 3), "{" | "[" | "(")
+            && (k + 4..original.close_of(k + 3)).any(|i| worker_kind(&original, i).is_some())
+    });
+    // Only emitted declarations are exports. Other workers retain their normal expansion order.
+    let expanded = if has_template { zust_core::macros::expand_cfg(src, Some(cfg))? } else { None };
+    let tk = expanded.as_deref().map_or(original, Toks::new);
     let mut removes = vec![];
     let mut entries: Vec<WorkerEntry> = vec![];
     for k in 0..tk.t.len() {
-        if (tk.text(k), tk.text(k + 1)) != ("#", "[") {
-            continue;
-        }
-        let kind = match tk.text(k + 2) {
-            "proc_macro_derive" if tk.text(k + 3) == "(" => Kind::Derive,
-            "proc_macro_attribute" => Kind::Attr,
-            "proc_macro" => Kind::Bang,
-            _ => continue,
-        };
+        let Some(kind) = worker_kind(&tk, k) else { continue };
         let end = tk.close_of(k + 1);
         let mut f = end + 1;
         while tk.text(f) == "#" && tk.text(f + 1) == "[" {
@@ -226,7 +238,7 @@ pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<WorkerEntry>), Stri
     if entries.is_empty() {
         return Err("the experimental worker requires at least one proc-macro export".into());
     }
-    let mut lowered = src.to_string();
+    let mut lowered = expanded.unwrap_or_else(|| src.to_string());
     for range in removes.into_iter().rev() {
         lowered.replace_range(range, "");
     }

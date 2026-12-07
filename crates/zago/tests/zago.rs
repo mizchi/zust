@@ -344,8 +344,14 @@ pub fn add(attr: TokenStream, item: TokenStream) -> TokenStream {
     format!("{item} fn answer() -> u32 {{ base() + {attr} }}").parse().unwrap()
 }
 
-#[proc_macro_attribute]
-pub fn keep(_: TokenStream, item: TokenStream) -> TokenStream { item }
+macro_rules! passthrough_attribute {
+    ($name:ident) => {
+        #[proc_macro_attribute]
+        pub fn $name(_: TokenStream, item: TokenStream) -> TokenStream { item }
+    };
+}
+
+passthrough_attribute!(keep);
 
 #[proc_macro_derive(Value)]
 pub fn derive_value(_: TokenStream) -> TokenStream {
