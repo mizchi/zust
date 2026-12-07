@@ -23,6 +23,7 @@ fn main() {
     let inferred_char = Count::<{ id::<usize>((66 as char) as usize) }>.get();
     let same_char = Count::<{ id::<usize>(('D' as char) as usize) }>.get();
     println!("{} {} {} {} {} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound, selected, logical, inferred_char, same_char);
-    println!("{}", CharacterComparison([23]).0[0]);
+    let borrowed = Count::<{ pick::<usize>(1, { let value: &usize = &2; *value }) }>.get();
+    println!("{} {}", CharacterComparison([23]).0[0], borrowed);
     println!("{}", CharacterCastComparison([29]).0[0]);
 }

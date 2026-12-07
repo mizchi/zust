@@ -8738,6 +8738,32 @@ impl Program {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
                     self.note_refs(&x);
+                    if let Some(types) = types
+                        && let Expr::Ref(false, referent) = strip_parens(init)
+                        && let Expr::Lit(..) = strip_parens(referent)
+                    {
+                        let expected = if let Some(ty) = ty {
+                            let syntax = crate::ast_types::tysyn(ty, None)?;
+                            let Ty::Ref(false, pointee) = self.resolve_env(&syntax, types)? else {
+                                return Err("mismatched type of constant reference binding".into());
+                            };
+                            Some(match *pointee {
+                                Ty::Bool => It::BOOL,
+                                Ty::Char => It::CHAR,
+                                ty => It::of_ty(ty).ok_or("unsupported type of constant reference binding")?,
+                            })
+                        } else {
+                            None
+                        };
+                        let want = expected.filter(|&kind| kind != It::BOOL && kind != It::CHAR);
+                        let (value, actual) = self.eval_t_in(referent, depth + 1, want, Some(types))?;
+                        if expected.is_some_and(|kind| actual.is_none_or(|actual| kind.name() != actual.name())) {
+                            return Err("mismatched type of constant reference binding".into());
+                        }
+                        let referent = typed_lit(value, actual, crate::parse::expr_pos(referent));
+                        env.push((name.clone(), 0, None, Some(Expr::Ref(false, Box::new(referent)))));
+                        continue;
+                    }
                     // A record read from a constant array can be kept as a value for later field projection.
                     let value = match strip_parens(&x) {
                         crate::parse::Expr::Block(None, _, block) => match block.stmts.as_slice() {
