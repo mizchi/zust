@@ -7354,3 +7354,25 @@ fn main() {}
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&unbounded);
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0310")), "{diagnostics:?}");
 }
+
+/// A callee's `impl Trait` result bound changed from `+ 'static` to `+ '_` (and back): the check record of its caller
+/// is not reused across the edit, as the call's result regions depend on it (Program::opaque_static, part 116)
+#[test]
+fn check_memo_sees_a_changed_impl_trait_result_bound() {
+    let a = "fn class(k: &u8) -> impl Iterator<Item = u8> + 'static {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn st(k: &u8) -> impl Iterator<Item = u8> + 'static { class(k) }\nfn main() { for x in st(&0) { println!(\"{x}\"); } }\n";
+    let b = a.replacen("+ 'static {\n    let s", "+ '_ {\n    let s", 1);
+    assert_ne!(a, b);
+    let f = |d: &[zustc::Diagnostic]| d.iter().map(|x| (x.line, x.col, x.msg.clone())).collect::<Vec<_>>();
+    for keep in [false, true] {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        if keep {
+            s.keep_for_edits();
+        }
+        for src in [a, b.as_str(), a, b.as_str()] {
+            let d1 = s.check(src);
+            let d2 = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+            assert_eq!(f(&d1), f(&d2), "keep {keep}\n{src}");
+        }
+        assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("lifetime may not live long enough")), "keep {keep}");
+    }
+}

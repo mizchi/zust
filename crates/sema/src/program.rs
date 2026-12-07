@@ -1201,6 +1201,12 @@ pub struct Program {
     pub opaque_binds: HashMap<u32, Vec<(String, Vec<String>)>>,
     /// Bounds a top-level `impl Trait` result can expose, for ruling out method dispatch candidates.
     pub opaque_return_bounds: HashMap<u32, Vec<String>>,
+    /// fns of the program whose top-level `impl Trait` result captures no lifetime of the caller's: true where its
+    /// bounds write `+ 'static`, false where they name no lifetime (regions::captures_no_lifetime), which before
+    /// edition 2024 is so for a fn that is not generic and not a trait's method or its impl's. A call's result holds
+    /// only 'static regions then, whatever its hidden type (rg_call: `ascii_class(kind).map(..)` of regex-syntax,
+    /// whose hidden type `Copied<slice::Iter<'static, _>>` is not the argument's)
+    pub opaque_static: HashMap<u32, bool>,
     /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
     /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
@@ -2718,6 +2724,7 @@ impl Program {
             opaque_generic: Default::default(),
             opaque_binds: Default::default(),
             opaque_return_bounds: Default::default(),
+            opaque_static: Default::default(),
             fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
@@ -15205,6 +15212,11 @@ impl Program {
         }
         if let Some(r) = &s.regions {
             h.add(&**r);
+        }
+        // (an `impl Trait` result that captures no lifetime of the caller's: a call's result regions are 'static,
+        // rg_call)
+        if let Some(st) = self.opaque_static.get(&id) {
+            h.add(&("opaque_static", st));
         }
     }
 
