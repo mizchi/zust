@@ -8860,6 +8860,14 @@ impl<'a, 'b, T> BorrowTarget for Wrong<'a, 'b, T> {
     type Target = Inner<'a, dyn Behavior<T> + 'a, T>;
     fn borrow_target(&self) -> &Self::Target { &self.1 }
 }
+trait Identity {
+    type Item;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item;
+}
+impl<'a, T> Identity for Outer<'a, T> {
+    type Item = Inner<'a, dyn Behavior<T> + 'a, T>;
+    fn identity<'s>(value: &'s Self::Item) -> &'s Self::Item { value }
+}
 fn main() {}
 "#, &[(20, "'b` must outlive `'a")], "borrowed associated types and their object lifetimes");
 }

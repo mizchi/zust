@@ -3810,7 +3810,7 @@ impl Program {
                 // (`Self::X` of the impl's own X: see own_assocs)
                 // (a generic associated type, `type Output<O> = O`: its own parameters after the mark, which the
                 // signature's `Self::Output<X>` gives)
-                let mut borrowed_assoc_regions = None;
+                let mut borrowed_assoc_regions = vec![];
                 let mut own: Vec<(String, Vec<String>, TySyn)> = match (it.kind, &ss.self_ty) {
                     (crate::lexer::ItemKind::ImplMember(h), Some(self_ty)) => own_assocs
                         .get(&(h as usize))
@@ -3821,10 +3821,14 @@ impl Program {
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
-                                if k == g.len() && matches!(&ss.ret, TySyn::Ref(_, inner)
-                                    if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
-                                {
-                                    borrowed_assoc_regions = *regions;
+                                if k == g.len() && let Some(codes) = regions {
+                                    for (i, ty) in ss.params.iter().chain([&ss.ret]).enumerate() {
+                                        if matches!(ty, TySyn::Ref(_, inner)
+                                            if matches!(&**inner, TySyn::Assoc(base, name) if &**base == self_ty && name == n))
+                                        {
+                                            borrowed_assoc_regions.push((i, *codes));
+                                        }
+                                    }
                                 }
                                 let mut value = v.clone();
                                 if let TySyn::Array(_, length) = &mut value
@@ -4054,12 +4058,13 @@ impl Program {
                         let mut r = r;
                         // Keep the reference's own region and use the associated
                         // definition's written regions for its referent.
-                        if let Some(codes) = borrowed_assoc_regions
-                            && let Some(slots) = r.slots.last_mut()
-                            && matches!(slots.as_slice(), [_, crate::types::R_ELIDED_ADT])
-                        {
-                            slots.truncate(1);
-                            slots.extend_from_slice(codes);
+                        for (i, codes) in borrowed_assoc_regions {
+                            if let Some(slots) = r.slots.get_mut(i)
+                                && matches!(slots.as_slice(), [_, crate::types::R_ELIDED_ADT])
+                            {
+                                slots.truncate(1);
+                                slots.extend_from_slice(codes);
+                            }
                         }
                         // (a result that is a projection: the slots of its part that is the result's type, the value
                         // its impl gives (`<&'b &'a () as ToArg<&'b str>>::Arg` with `type Arg = T;`: `&'b str`'s))
