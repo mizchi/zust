@@ -57,6 +57,13 @@ impl<'p> Cx<'p> {
         if !self.prog.opt || self.inline_depth >= 2 || self.inlined >= MAX_PER_FN || sig.ret == Ty::Never {
             return Ok(None);
         }
+        // A closure's inferred regions belong to its caller. Leave calls that pass
+        // such closures to the callee's own region check.
+        if !self.hr_lost.is_empty() && sig.params.iter().any(|&ty| {
+            matches!(ty, Ty::Struct(id) if self.hr_lost.iter().any(|(closure, _)| *closure == self.prog.base_of(id)))
+        }) {
+            return Ok(None);
+        }
         // The callee's region state resolves the trait lifetimes in its result.
         if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
             regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
