@@ -17102,11 +17102,12 @@ impl<T> Future for __AsyncFut<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let me = unsafe { self.get_unchecked_mut() };
         // (whether the poll is an `.await`'s of this future, which it marked: then its body, not begun, runs where
-        // the `.await` stands, on the stack of the body that awaits)
+        // the `.await` stands, on the stack of the body that awaits. By the address and the type: a future that holds
+        // this one first (`Timeout { value, .. }`) has its address, and polls more than this one while it waits)
         let at = me as *mut __AsyncFut<T> as *mut u8;
         unsafe {
             let tc = __exr_coro_tls();
-            let inline = (*tc).inline == at && !(*tc).coro.is_null();
+            let inline = (*tc).inline == at && (*tc).inline_ty == TypeId::of::<__AsyncFut<T>>() && !(*tc).coro.is_null();
             (*tc).inline = if inline { 1usize as *mut u8 } else { 0usize as *mut u8 };
         }
         (me.f)(cx)
@@ -17155,11 +17156,12 @@ struct __Coro {
     prev: *mut __Coro,
 }
 // What a thread keeps for the async bodies: the body running on it (null: none), whether the next poll of an
-// `__AsyncFut` is an `.await`'s of it (the future's address, then 1 for yes), and the freed stacks kept for the next
-// bodies, unmapped when the thread ends
+// `__AsyncFut` is an `.await`'s of it (the awaited future's address and type, then 1 for yes), and the freed stacks
+// kept for the next bodies, unmapped when the thread ends
 struct __CoroTls {
     coro: *mut __Coro,
     inline: *mut u8,
+    inline_ty: TypeId,
     stacks: Vec<*mut u8>,
 }
 impl Drop for __CoroTls {
@@ -17182,7 +17184,7 @@ fn __exr_coro_tls() -> *mut __CoroTls {
             __exr_tls_destroyed();
         }
         if (*slot).is_none() {
-            *slot = Some(__CoroTls { coro: 0usize as *mut __Coro, inline: 0usize as *mut u8, stacks: Vec::new() });
+            *slot = Some(__CoroTls { coro: 0usize as *mut __Coro, inline: 0usize as *mut u8, inline_ty: TypeId { t: 0 }, stacks: Vec::new() });
             __exr_tls_made::<__CoroTls>(&__EXR_CORO_KEY);
         }
         match &mut *slot {
@@ -17372,7 +17374,9 @@ pub fn __exr_await_mut<F: Future + ?Sized>(f: &mut F) -> F::Output {
         let cx: &mut Context<'_> = if co.is_null() { &mut noop } else { unsafe { &mut *((*co).cx as *mut Context<'_>) } };
         // (an async fn's future, not begun, runs its body here: see `__AsyncFut`'s poll)
         unsafe {
-            (*__exr_coro_tls()).inline = f as *mut F as *mut u8;
+            let tc = __exr_coro_tls();
+            (*tc).inline = f as *mut F as *mut u8;
+            (*tc).inline_ty = TypeId::of::<F>();
         }
         let r = F::poll(unsafe { Pin::new_unchecked(&mut *f) }, cx);
         unsafe {
