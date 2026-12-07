@@ -703,6 +703,7 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             promote_fns: vec![],
+            promote_consts: vec![],
             try_into_hint: None,
             bound_call: 0,
             distinguish_bound_receivers: false,
@@ -1820,6 +1821,8 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// The instances of the generic fns the value being promoted names (promoted_fn_instances)
     pub promote_fns: Vec<(usize, u32)>,
+    /// The values of the generic associated constants it names, in this instance (promoted_const_values)
+    pub promote_consts: Vec<(usize, i128)>,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
     /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
