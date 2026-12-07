@@ -6215,6 +6215,16 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(crate) fn resolve_const_turbofish_arg(&self, expression: &Expr, declared: Option<&str>) -> R<Ty> {
+        let argument = crate::ast_types::const_arg_syn(expression).or_else(|error| err(SP, error))?;
+        if let Some(declared) = declared {
+            self.prog.check_named_const_argument(&argument, declared, &|name| {
+                self.env.params.iter().any(|(parameter, _)| parameter == name)
+            }).or_else(|error| err(SP, error))?;
+        }
+        self.resolve_body_ty(&argument).or_else(|error| err(SP, error))
+    }
+
     /// The lifetime arguments a call's path writes for the fn's own lifetimes (`lt::<'a>()`), as rustc counts them.
     /// When the fn has a late-bound lifetime, a path that writes another number than its early-bound ones is E0794;
     /// one that writes as many, and a method call's (`S.late::<'static>(&0)`), is the late_bound_lifetime_arguments
@@ -6294,16 +6304,12 @@ impl Cx<'_> {
                     GArg::Ty(t) => self.parse_ty(t)?,
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
-                        let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
-                        if let Some((_, bounds)) = sig.generics.get(first + i) {
-                            let declared = bounds.iter()
+                        let declared = sig.generics.get(first + i).map(|(_, bounds)| {
+                            bounds.iter()
                                 .find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))
-                                .unwrap_or("usize");
-                            self.prog.check_named_const_argument(&ts, declared, &|name| {
-                                self.env.params.iter().any(|(parameter, _)| parameter == name)
-                            }).or_else(|er| err(SP, er))?;
-                        }
-                        self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
+                                .unwrap_or("usize")
+                        });
+                        self.resolve_const_turbofish_arg(e, declared)?
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
