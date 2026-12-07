@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796658933144,
+  "lastUpdate": 1796658940219,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -212428,6 +212428,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 230.297,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8112109b0dab41ea2b62df66ea50249efce1c9e3",
+          "message": "Run yoke derives with the self-hosted proc-macro worker (#1382)\n\n* Support borrowed iterator filters and VecDeque conversion for yoke derives\n\n* Exercise a self-hosted Yokeable derive against Cargo",
+          "timestamp": "2026-12-08T00:41:34+09:00",
+          "tree_id": "2c93e1f9f3c436a8a37f48893a023d063133171f",
+          "url": "https://github.com/mizchi/zust/commit/8112109b0dab41ea2b62df66ea50249efce1c9e3"
+        },
+        "date": 1796658939281,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.681,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.422,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.657,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 37.32,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.402,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.857,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 410.959,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 248.551,
             "unit": "MiB"
           }
         ]
