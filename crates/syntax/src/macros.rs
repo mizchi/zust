@@ -2713,7 +2713,6 @@ fn collect_defs(
     text: &mut String, macros: &mut MacroRules, mut first: Option<&mut HashMap<String, usize>>,
     crate_module: Option<&str>, may_have_std_aliases: bool, origin_at: &dyn Fn(usize) -> (u16, bool, Option<usize>),
     mut generated_exports: Option<&mut String>,
-    mut retained: Option<(&mut Vec<(usize, usize, String)>, usize)>,
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -2789,9 +2788,6 @@ fn collect_defs(
             let mut en = toks[ge].2;
             if sym(ge + 1, b';') {
                 en = toks[ge + 1].2;
-            }
-            if let Some((definitions, epoch)) = &mut retained {
-                definitions.push((*epoch, st, text[st..en].to_owned()));
             }
             cut.push((st, en));
             i = ge + 1;
@@ -3649,6 +3645,9 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
     }
     let bytes = src.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
+    let macro_use_at = tokens.iter().find_map(|&(_, start, end)| {
+        (&bytes[start..end] == b"macro_use").then_some(start)
+    });
     let (close, depth) = brackets(bytes, &tokens);
     let token = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, b)| &bytes[a..b]);
     let mut definitions = Vec::new();
@@ -3667,7 +3666,7 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
             });
             let callees = (i + 4..end).filter(|&j| token(j + 1) == b"!" && close[j + 2] != usize::MAX)
                 .map(token).collect::<Vec<_>>();
-            definitions.push((token(i + 2), tokens[i].1, tokens[end].2, names_module, callees));
+            definitions.push((token(i + 2), tokens[i].1, names_module, callees));
             i = end + 1;
         } else if tokens[i].0 == 0 && token(i + 1) == b"!" && close[i + 2] != usize::MAX
             && (i == 0 || matches!(token(i - 1), b";" | b"}" | b"]"))
@@ -3680,13 +3679,13 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
             i += 1;
         }
     }
-    let mut names: Vec<_> = definitions.iter().filter_map(|(name, _, _, emits, _)| emits.then_some(*name)).collect();
+    let mut names: Vec<_> = definitions.iter().filter_map(|(name, _, emits, _)| emits.then_some(*name)).collect();
     if names.is_empty() {
         return None;
     }
     loop {
         let previous = names.len();
-        for &(name, _, _, _, ref called) in &definitions {
+        for &(name, _, _, ref called) in &definitions {
             if !names.contains(&name) && called.iter().any(|callee| names.contains(callee)) {
                 names.push(name);
             }
@@ -3707,7 +3706,9 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
     };
     let mut output = None::<String>;
     for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
-        if !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start) {
+        if macro_use_at.is_some_and(|at| at < start)
+            || !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start)
+        {
             continue;
         }
         // Replay the preceding items so invocations that define or shadow macros
@@ -3717,24 +3718,17 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         const MARKER: &str = "const __zust_file_module_marker: () = ();";
         isolated.push_str(MARKER);
         isolated.push('\n');
-        let column = src[..start].rsplit('\n').next().unwrap_or("").chars().count();
-        isolated.push_str(&" ".repeat(column));
         isolated.push_str(&src[start..end]);
         let joined = join_macro_rules_bang(&isolated);
         let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
         let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
-        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, true, None, None, true);
+        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
         EXPORTED.with(|current| *current.borrow_mut() = exports);
         BAD_DEF.with(|bad| bad.set(bad_definition));
         let Ok((Some(expanded), _)) = expanded else { continue };
-        let Some((_, replacement)) = expanded.split_once(MARKER) else { continue };
+        let Some((_, replacement)) = expanded.rsplit_once(MARKER) else { continue };
         let replacement = replacement.trim_start().trim_end();
-        // Leave alternate arms for normal expansion if they produced no file declaration.
-        let generated = replacement.as_bytes();
-        if !crate::lexer::tokenize(generated).windows(3).any(|parts| {
-            &generated[parts[0].1..parts[0].2] == b"mod" && parts[1].0 == 0
-                && &generated[parts[2].1..parts[2].2] == b";"
-        }) {
+        if !file_module_items(replacement) {
             continue;
         }
         let invocation = &src[start..end];
@@ -3756,6 +3750,29 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         output.get_or_insert_with(|| src.to_owned()).replace_range(start..end, &replacement);
     }
     output
+}
+
+/// The discovery result can be loaded before normal expansion when it only
+/// introduces modules and imports. Other generated items still need their
+/// ordinary macro bindings and origins.
+fn file_module_items(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |&(_, start, end): &(u8, usize, usize)| &bytes[start..end];
+    let mut found = false;
+    for item in tokens.split_inclusive(|token| text(token) == b";") {
+        let item = if item.first().is_some_and(|token| text(token) == b"pub") { &item[1..] } else { item };
+        let Some((kind, rest)) = item.split_first() else { return false };
+        if rest.last().is_none_or(|token| text(token) != b";") {
+            return false;
+        }
+        match text(kind) {
+            b"mod" if rest.len() == 2 && rest[0].0 == 0 => found = true,
+            b"use" if rest.len() > 1 && !rest.iter().any(|token| text(token) == b"!") => {}
+            _ => return false,
+        }
+    }
+    found
 }
 
 /// Workspace libraries are expanded inside their generated outer module.
@@ -3800,9 +3817,9 @@ fn expand_with_alias_hint(
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
-        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, false)
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None)
             .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
-        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, false),
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None),
     };
     expanded.map_err(|error| macro_expansion_error(src, error))
 }
@@ -3858,7 +3875,8 @@ fn concat_argument_expansion(body: &str) -> bool {
 
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>, retain_generated_defs: bool,
+    resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
+    module_discovery_marker: Option<&str>,
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
@@ -3931,7 +3949,7 @@ fn expand_joined(
         }
     }
     let mut may_have_std_aliases = may_use_std_macro_alias(&text);
-    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None, None)?;
+    collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None)?;
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
@@ -3974,15 +3992,19 @@ fn expand_joined(
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
-    let mut retained_defs = Vec::new();
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
+            if module_discovery_marker
+                .and_then(|marker| text.rsplit_once(marker))
+                .is_some_and(|(_, emitted)| emitted.contains("macro_rules"))
+            {
+                return Ok((None, may_have_std_aliases));
+            }
             origins.rename_forwarded(&mut text, src, crate_module);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                retain_generated_defs.then_some((&mut retained_defs, origins.edits.len())))?);
+                &|at| definition_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
@@ -3993,8 +4015,7 @@ fn expand_joined(
         if pm_done && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, crate_module);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                retain_generated_defs.then_some((&mut retained_defs, origins.edits.len())))?);
+                &|at| definition_at(&origins, at), generated_exports.as_deref_mut())?);
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -4428,7 +4449,6 @@ fn expand_joined(
             if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
                 *out = spans;
             }
-            restore_macro_definitions(&mut text, &origins.edits, retained_defs);
             return Ok((Some(text), may_have_std_aliases));
         }
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
@@ -4471,7 +4491,7 @@ fn expand_joined(
             for _ in preserved..nl {
                 r.push('\n');
             }
-            if origins.spans.is_some() || retain_generated_defs || again && round < depth_limit {
+            if origins.spans.is_some() || again && round < depth_limit {
                 if let Some(spans) = origins.spans.as_mut() {
                     let default = context.map_or_else(|| spans.at(a), TokenOrigin::from);
                     let marks = editions.iter().filter_map(|&(at, mark)| match mark {
@@ -4517,29 +4537,10 @@ fn expand_joined(
             if let (Some(out), Some(spans)) = (out_spans, origins.spans.take()) {
                 *out = spans;
             }
-            restore_macro_definitions(&mut text, &origins.edits, retained_defs);
             return Ok((Some(text), may_have_std_aliases));
         }
     }
     Err(too_deep(src, deep, depth_limit))
-}
-
-/// Put the definitions from the isolated expansion back in their original
-/// positions so that ordinary expansion can see their lexical scopes.
-fn restore_macro_definitions(text: &mut String, edits: &[(usize, usize, usize)], definitions: Vec<(usize, usize, String)>) {
-    'definition: for (epoch, mut start, source) in definitions {
-        for &(at, old, new) in &edits[epoch..] {
-            if start >= at + old {
-                start = start - old + new;
-            } else if start + source.len() > at {
-                continue 'definition;
-            }
-        }
-        let range = start..start + source.len();
-        if text.get(range.clone()).is_some_and(|blank| blank.bytes().all(|byte| byte.is_ascii_whitespace())) {
-            text.replace_range(range, &source);
-        }
-    }
 }
 
 /// Built-in macros that use the location of their invocation.
@@ -4942,7 +4943,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         if round > 0 && text.contains("macro_rules") {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
-            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None)?);
+            exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None)?);
         }
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut reps: Vec<(usize, usize, String)> = vec![];

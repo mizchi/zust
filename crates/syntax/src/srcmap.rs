@@ -1267,7 +1267,7 @@ fn main() {}
     }
 
     #[test]
-    fn file_module_macros_keep_generated_definitions_and_columns() {
+    fn mixed_macro_output_is_left_for_ordinary_expansion() {
         let main = r#"
 macro_rules! load {
     ($name:ident) => {
@@ -1282,19 +1282,7 @@ macro_rules! load {
     load!(supplied);
 fn main() { println!("{} {}", value!(), COLUMN); }
 "#;
-        let dir = tmp_crate("module_macro_origins", &[
-            ("main.rs", "mod child;\n"),
-            ("child.rs", main),
-            ("child/supplied.rs", "pub const VALUE: u8 = 42;\n"),
-        ]);
-        let cfg = crate::cfg::CfgSet { crate_name: Some("probe".to_owned()), ..Default::default() };
-        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
-        let expanded = crate::macros::expand_with(&src, Some(&cfg), &[]).unwrap().unwrap();
-        let norm = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(norm.contains("supplied :: VALUE"), "{norm}");
-        assert!(norm.contains("COLUMN : u32 = 5u32"), "{norm}");
-        assert!(norm.contains(r#""probe::child""#), "{norm}");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::macros::expand_file_module_calls(main, &Default::default()).is_none());
     }
 
     #[test]
@@ -1315,20 +1303,30 @@ fn main() { println!("{} {}", value!(), COLUMN); }
     #[test]
     fn file_module_macro_sees_preceding_generated_macros() {
         let main = r#"
-macro_rules! setup { () => { macro_rules! value { () => { 2 }; } }; }
-macro_rules! load { ($name:ident) => { mod $name; const VALUE: u32 = value!(); }; }
+macro_rules! setup { () => { macro_rules! expose { ($module:ident) => { pub use $module::VALUE; }; } }; }
+macro_rules! load { ($name:ident) => { mod $name; expose!($name); }; }
 setup!();
 load!(supplied);
 "#;
         let dir = tmp_crate("file_module_macro_scope", &[
             ("main.rs", main),
-            ("supplied.rs", "pub const OTHER: u8 = 42;\n"),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
         ]);
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         let norm = src.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(norm.contains("const VALUE : u32 = ({ 2 })"), "{norm}");
-        assert!(norm.contains("pub const OTHER: u8 = 42"), "{norm}");
+        assert!(norm.contains("pub use supplied :: VALUE"), "{norm}");
+        assert!(norm.contains("pub const VALUE: u8 = 42"), "{norm}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_module_discovery_defers_to_macro_use_imports() {
+        let main = r#"
+#[macro_use] mod helpers;
+macro_rules! load { ($name:ident) => { mod $name; export!($name); }; }
+load!(supplied);
+"#;
+        assert!(crate::macros::expand_file_module_calls(main, &Default::default()).is_none());
     }
 
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place
