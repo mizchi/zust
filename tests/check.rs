@@ -7328,3 +7328,29 @@ fn main() {}
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+/// A generic function that bounds its parameter by 'static (`S: 'static`) knows that in its closures too: a method of
+/// `impl<S: 'static> Task<S>` called on a capture there asks it of the capture's `S` (tokio's
+/// `LocalOwnedTasks::remove`, `self.with_inner(|inner| inner.list.remove(task.header_ptr()))`, #743). The closure's
+/// regions from outside lost what the function knew outlives 'static: "lifetime may not live long enough (`'_` must
+/// outlive `'static`)". Without the function's bound it is E0310, as rustc says
+#[test]
+fn a_closure_knows_its_function_bounds_a_parameter_by_static() {
+    let source = r#"
+use std::marker::PhantomData;
+struct Task<S> { h: u32, _p: PhantomData<S> }
+impl<S: 'static> Task<S> {
+    fn id(&self) -> u32 { self.h }
+}
+fn with<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(1) }
+fn remove<S: 'static>(task: &Task<S>) -> u32 {
+    with(|x| x + task.id())
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let unbounded = source.replace("fn remove<S: 'static>", "fn remove<S>");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&unbounded);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0310")), "{diagnostics:?}");
+}
