@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796601745081,
+  "lastUpdate": 1796601751287,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -316223,6 +316223,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/65b34004455e8122e88c28a5555e6005b036962f"
         },
         "date": 1796600468748,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2167,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0c34fe0474f811343ce4554fcc9b3ddf2cecd8a3",
+          "message": "Support consuming adapters on boxed iterator objects (#1216)",
+          "timestamp": "2026-12-07T08:51:29+09:00",
+          "tree_id": "ab243752b33898d911b2401c05f8ca84c81f4f59",
+          "url": "https://github.com/mizchi/zust/commit/0c34fe0474f811343ce4554fcc9b3ddf2cecd8a3"
+        },
+        "date": 1796601750365,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
