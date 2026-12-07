@@ -12278,6 +12278,15 @@ impl Program {
         // (a projection is taken apart before it is resolved: resolve_g would look `<u8 as Q>::A`, whose base is
         // concrete, up by the name A alone, whatever trait gives it)
         if let crate::types::TySyn::Assoc(bsyn, name) = syn {
+            if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+                let TySyn::Tuple(parts) = bsyn.as_ref() else { return None };
+                let (base, trait_arguments) = parts.split_first()?;
+                let (trait_name, member) = qualified.split_once('#')?;
+                let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                let base = self.pred_subject(base, "", sig, names, args)?;
+                let trait_arguments = trait_arguments.iter().map(|arg| self.pred_subject(arg, "", sig, names, args)).collect::<Option<Vec<_>>>()?;
+                return self.assoc_of_targs(base, trait_name, &trait_arguments, member);
+            }
             // (a qualified path's trait is marked in the name, `#tr:Tr:A` of `<X as Tr>::A` (tysyn): the name without
             // it, and that trait when the caller has none)
             let (name, mtr) = crate::ast_types::split_trait_assoc(name);
@@ -12287,7 +12296,11 @@ impl Program {
             let qtr = if qtr.is_empty() { mtr.unwrap_or("") } else { qtr };
             // (`<i32 as Local>::Output` is marked as not std's: normalize asks the impls of the trait it names anyway)
             let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
-            let bt = self.resolve_g(bsyn, names).ok()?;
+            let bt = if matches!(bsyn.as_ref(), TySyn::Assoc(_, name) if name.starts_with(crate::ast_types::TARGS_PREFIX)) {
+                self.pred_subject(bsyn, "", sig, names, args)?
+            } else {
+                self.resolve_g(bsyn, names).ok()?
+            };
             let a = crate::types::AssocTy { base: bt, name: name.to_string() };
             return self.projection_subject(&a, qtr, sig, args);
         }

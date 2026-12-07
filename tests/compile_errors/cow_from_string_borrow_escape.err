@@ -1,0 +1,1 @@
+2:44: cannot return a reference to a local variable: `text` is dropped when the function returns (E0515)

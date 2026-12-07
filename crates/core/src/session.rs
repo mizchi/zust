@@ -3494,6 +3494,22 @@ impl Session {
                 let Ok(t) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, n, bs))).collect();
                 let t = prog.subst(t, &rigid);
+                // Keep projection bounds such as `P: Producer<Item: Send>` available when
+                // checking the fields of the implementing type for an auto supertrait.
+                let auto_predicates: Vec<_> = if supers.iter().any(|sup| matches!(sup.as_str(), "Send" | "Sync")) {
+                    crate::ast_summary::hdr_preds_of(sm).into_iter().filter_map(|(subject, owner, bounds)| {
+                        let subject = prog.subst(prog.resolve_g(&subject, &gn).ok()?, &rigid);
+                        if !owner.is_empty() && let Ty::Struct(sid) = subject
+                            && let Some((_, declared, _)) = prog.assoc_placeholder_of(sid)
+                            && declared.split('<').next().map(str::trim) != Some(owner.as_str())
+                        {
+                            return None;
+                        }
+                        Some((subject, bounds))
+                    }).collect()
+                } else {
+                    vec![]
+                };
                 // (a supertrait the impl's own where clause assumes (`impl<T> Child for W<T> where W<T>: Parent`): given)
                 let assumed: Vec<String> = {
                     let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
@@ -3562,7 +3578,12 @@ impl Session {
                     if where_other.contains(&ii) {
                         continue;
                     }
-                    if prog.tdb.holds_rigid(&prog, t, sup) == crate::traits::Ans::No {
+                    let holds = if matches!(sup.as_str(), "Send" | "Sync") && !auto_predicates.is_empty() {
+                        prog.tdb.holds_auto_with(&prog, t, sup, &auto_predicates)
+                    } else {
+                        prog.tdb.holds_rigid(&prog, t, sup)
+                    };
+                    if holds == crate::traits::Ans::No {
                         let n = crate::traits::display_ty(&prog, t);
                         return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, sup)));
                     }

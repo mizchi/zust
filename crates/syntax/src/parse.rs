@@ -4113,7 +4113,7 @@ impl Parser<'_> {
 
     fn where_clause(&mut self, g: &mut Generics) -> R<()> {
         let r = self.where_clause_inner(g);
-        desugar_assoc_type_bounds(g, false);
+        desugar_assoc_type_bounds(g, false, false);
         r
     }
 
@@ -4433,7 +4433,7 @@ impl Parser<'_> {
             }
         }
         self.where_clause_inner(&mut g)?;
-        desugar_assoc_type_bounds(&mut g, true);
+        desugar_assoc_type_bounds(&mut g, true, false);
         // (an `async fn`'s result is a future of what it returns (`__AsyncFut<T>`, its body kept until polled: see
         //  async_body))
         let ret = if quals.iter().any(|q| q == "async") { Some(async_fut_ty(ret.unwrap_or(Ty::Tuple(vec![])), self.pos())) } else { ret };
@@ -4746,7 +4746,7 @@ impl Parser<'_> {
                     (None, first)
                 };
                 self.where_clause_inner(&mut g)?;
-                desugar_assoc_type_bounds(&mut g, true);
+                desugar_assoc_type_bounds(&mut g, true, true);
                 let items = self.items_in_braces()?;
                 Ok(ItemKind::Impl(g, tr, self_ty, items))
             }
@@ -5020,7 +5020,7 @@ pub fn int_bound_call(f: &Expr, args: &[Expr]) -> Option<(crate::types::Ty, &'st
 /// bound without them (`A: Iterator`) and a predicate of each on its projection (`<A as Iterator>::Item: Copy`), as
 /// rustc desugars them, so that the projection is known to meet them in the item (also nested, `E: Three<A:
 /// Iterator<Item: Copy>>`). Not in a trait object's or an `impl Trait`'s bounds
-fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
+fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool, qualify: bool) {
     // `Item = impl Copy` has the same constraint as `Item: Copy` in an
     // inline generic bound on a function or an impl.
     fn has_atb(s: &Seg, inline_opaque: bool) -> bool {
@@ -5033,7 +5033,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
         return;
     }
     // (the predicates a bound's associated type bounds make, the bound left without them)
-    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32, inline_opaque: bool) {
+    fn split(subject: &Ty, bs: &mut [Bound], out: &mut Vec<(Ty, Vec<Bound>)>, depth: u32, inline_opaque: bool, qualify: bool) {
         // (the names that more than one of the bounds bounds)
         let mut seen: Vec<&str> = vec![];
         let mut shared: Vec<String> = vec![];
@@ -5077,7 +5077,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
             let names: Vec<String> = moved.iter().map(|m| m.0.clone()).collect();
             last.text = text_without_bounds(&last.text, &names, inline_opaque);
             for (n, mut ibs) in moved {
-                let qualified = shared.contains(&n);
+                let qualified = qualify || shared.contains(&n);
                 let assoc = Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n };
                 // (`A::Item` of a type parameter, as a where clause would write it; else, or when another of its bounds
                 // bounds an associated type of that name too (`T: A<Item: Copy> + B<Item: Clone>`), `<T as Tr>::Item`)
@@ -5092,7 +5092,7 @@ fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
                     }
                 };
                 if depth < 4 {
-                    split(&q, &mut ibs, out, depth + 1, inline_opaque);
+                    split(&q, &mut ibs, out, depth + 1, inline_opaque, qualify);
                 }
                 out.push((q, ibs));
             }
@@ -5102,11 +5102,11 @@ fn desugar_assoc_type_bounds(g: &mut Generics, inline_opaque: bool) {
     for gp in g.params.iter_mut() {
         if let GParam::Ty(n, bs, _) = gp {
             let subject = Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: Vec::new(), fn_args: None, text: n.clone() }], pos: Default::default() });
-            split(&subject, bs, &mut extra, 0, inline_opaque);
+            split(&subject, bs, &mut extra, 0, inline_opaque, qualify);
         }
     }
     for (t, bs) in g.preds.iter_mut() {
-        split(t, bs, &mut extra, 0, false);
+        split(t, bs, &mut extra, 0, false, qualify);
     }
     g.preds.extend(extra);
 }

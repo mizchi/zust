@@ -9090,6 +9090,12 @@ impl From<&str> for __CowStr {
     }
 }
 
+impl From<&String> for __CowStr {
+    fn from(s: &String) -> __CowStr {
+        __CowStr::Borrowed(s.as_str())
+    }
+}
+
 impl From<String> for __CowStr {
     fn from(s: String) -> __CowStr {
         __CowStr::Owned(s)
