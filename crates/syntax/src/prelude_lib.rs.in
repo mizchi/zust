@@ -18500,6 +18500,9 @@ impl Debug for __FmtError {
 fn __exr_box<E>(e: E) -> Box<E> {
     Box::new(e)
 }
+fn __exr_box_from_error<E: Error + 'static>(error: E) -> Box<dyn Error> {
+    Box::<dyn Error>::from(error)
+}
 fn __exr_str_error<S: Display>(s: S) -> Box<__StrError> {
     Box::new(__StrError(format!("{}", s)))
 }

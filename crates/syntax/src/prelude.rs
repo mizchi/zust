@@ -2382,6 +2382,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && type_function_path(sc.src, "Box", "from") {
+        need.extend(["__exr_box_new", "__core_identity"]);
+        if sc.has("Error") {
+            need.insert("__exr_box_from_error");
+        }
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
