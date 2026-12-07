@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796665320163,
+  "lastUpdate": 1796665326238,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -347387,6 +347387,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d"
         },
         "date": 1796662959016,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6032,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a3f0929bc19b4330418b2c6dfe2c3ccdeaea7f5",
+          "message": "Fix compiler diagnostics found by the proc-macro worker survey (#1390)\n\n* Keep vec macro pushes on the prelude Vec method\n\n* Convert bytes to char through Into\n\n* Preserve include macro expression terminators\n\n* Record driver output for the two compiler regressions",
+          "timestamp": "2026-12-08T02:32:00+09:00",
+          "tree_id": "b0418c33b325d88d4ee5a660babec0e9429d3993",
+          "url": "https://github.com/mizchi/zust/commit/2a3f0929bc19b4330418b2c6dfe2c3ccdeaea7f5"
+        },
+        "date": 1796665325576,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
