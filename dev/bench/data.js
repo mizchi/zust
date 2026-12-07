@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796632775363,
+  "lastUpdate": 1796632781437,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -331063,6 +331063,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b96f241fed4d4ba27d81bc4210ea1a8da45f905d"
         },
         "date": 1796632032864,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5994,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8",
+          "message": "Prepared interfaces for workspace dependency crates (ZUSTC_RMETA) (#1264)\n\nUnder ZUSTC_RMETA=1, a workspace build prepares each stale crate's\ndependency crates once, in their own canonical view (their transitive\ndependencies' stubs, unpruned, with their own cfg and crate names), and\nkeeps the chunk outputs keyed by (chunk hash, enclosing context hash) in\n<out>/<crate>.rmeta. A dependent then preprocesses only its own chunks,\nin a text where the dependency chunks are skeletons, and splices the\nstored outputs in. ZUSTC_RMETA_VERIFY=1 compares every such result with\nthe full preprocessing.\n\nMaking a dependency's prepared text independent of its dependents:\n- qualify_glob_variants: the \"variant shared with another enum\" check\n  looks only at enums in the same top-level crate module\n- stub pruning is off for dependencies that have a prepared interface\n- skeleton: `const`/`static` after `'` (a lifetime) is no initializer\n- column shifts are compared per line (their cross-line order differs,\n  which SrcMap::fix_col does not read)\n\nCrates with macro spans (mixed editions, span lints) are skipped.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T08:25:34Z",
+          "tree_id": "8ce3b65d592f0ee2cbe1b41bc943e8e026f98676",
+          "url": "https://github.com/mizchi/zust/commit/f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8"
+        },
+        "date": 1796632780452,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
