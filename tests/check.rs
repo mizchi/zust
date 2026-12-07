@@ -2,6 +2,23 @@
 use zustc::{Options, Session};
 
 #[test]
+fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
+    let source = r#"
+trait Layer<S> where Self: 'static {}
+fn need_static<T: 'static>() {}
+fn use_layer<S, L: Layer<S>>() {
+    need_static::<Option<L>>();
+}
+fn main() {}
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("where Self: 'static", ""));
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.msg.contains("E0310")), "{diagnostics:?}");
+}
+
+#[test]
 fn nonzero_char_in_a_c_signature_is_not_ffi_safe() {
     let source = r#"
 #![deny(improper_ctypes)]

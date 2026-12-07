@@ -2509,8 +2509,8 @@ impl Cx<'_> {
             let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
             return match (name.as_str(), t) {
                 ("into_raw", Ty::Box(i)) => Ok(Some((Some(v), Ty::Ptr(true, i)))),
-                ("from_raw", Ty::Ptr(_, i)) => Ok(Some((Some(v), Ty::Box(i)))),
-                _ => err(SP, format!("`Box::{name}` needs a {}", if name == "into_raw" { "Box" } else { "raw pointer" })),
+                ("from_raw", Ty::Ptr(true, i) | Ty::Ref(true, i)) => Ok(Some((Some(v), Ty::Box(i)))),
+                _ => err(SP, format!("`Box::{name}` needs a {}", if name == "into_raw" { "Box" } else { "mutable raw pointer" })),
             };
         }
         // `Box::from(x)` of a value (an array, a number ..): `Box::new(x)` (`Box::from([!0; 256])`). Of a `&str` / `&[T]` /

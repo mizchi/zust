@@ -4180,9 +4180,12 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         }
     }
-    // (`trait Wedding<'t>: 't`: what Self must outlive)
+    let self_bounds = supers.iter().chain(g.preds.iter().filter(|(t, _)| {
+        matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")
+    }).flat_map(|(_, bs)| bs));
+    // The trait header and its where clause can both bound Self's lifetime.
     let mut self_outlives = vec![];
-    for b in supers {
+    for b in self_bounds.clone() {
         if let Bound::Lifetime(l) = b {
             if l == "'static" {
                 self_outlives.push("static".to_string());
@@ -4195,7 +4198,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
-    for b in supers.iter().chain(g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")).flat_map(|(_, bs)| bs)) {
+    for b in self_bounds {
         if let Bound::Trait(false, p) = b {
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {

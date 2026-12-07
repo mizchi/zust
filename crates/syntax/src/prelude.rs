@@ -592,7 +592,7 @@ fn owner(h: usize) -> Option<&'static str> {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -2739,6 +2739,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("collect") && sc.has("Box")
         && (box_of_slice_or_str(sc.src)
+            || sc.has("Box::into_raw")
             || user_items.iter().any(|item| {
                 if item.kind != ItemKind::Normal {
                     return false;
@@ -3145,6 +3146,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("stderr(") || sc.has("Stderr") {
         need.extend(["Stderr", "StderrLock", "__core_stderr", "IoError", "Result", "write_str", "flush", "as_str"]);
     }
+    if need.contains("sink") || need.contains("Sink") {
+        need.extend(["Sink", "Write", "IoError", "write", "flush"]);
+    }
     if sc.has("IsTerminal") {
         need.extend(["IsTerminal", "is_terminal"]);
     }
@@ -3346,8 +3350,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if lock_default {
         need.extend(["__lock_default", "default"]);
     }
+    let refcell_default = sc.has("RefCell") && ["Default", "default", "get_or_default"].iter().any(|name| need.contains(name));
+    if refcell_default {
+        need.extend(["__refcell_default", "Default", "default"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || refcell_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)

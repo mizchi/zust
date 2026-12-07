@@ -7634,6 +7634,37 @@ impl<W: Write + ?Sized> Write for &mut W {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Sink {
+    _private: (),
+}
+
+pub const fn __core_sink() -> Sink {
+    Sink { _private: () }
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut written = 0;
+        let mut index = 0;
+        while index < bufs.len() {
+            written += bufs[index].buf.len();
+            index += 1;
+        }
+        Ok(written)
+    }
+}
+
+impl Debug for Sink {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("Sink")
+    }
+}
+
 impl Write for Vec<u8> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.__extend_copy(buf);
@@ -17052,6 +17083,12 @@ impl<T> UnsafeCell<T> {
 pub struct RefCell<T> {
     flag: isize,
     val: T,
+}
+
+impl<T: Default> Default for RefCell<T> {
+    fn default() -> Self {
+        RefCell::new(T::default())
+    }
 }
 
 pub struct BorrowError {

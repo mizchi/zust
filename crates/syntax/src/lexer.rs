@@ -1185,6 +1185,15 @@ mod tests {
     }
 
     #[test]
+    fn a_standard_macro_import_does_not_shadow_an_external_module() {
+        let src = "mod thread_local { pub struct ThreadLocal; }
+                   mod user { use thread_local::ThreadLocal; use std::thread_local;
+                              pub fn read(_: ThreadLocal) {} }";
+        let out = flatten_modules_in(src, &["thread_local".into(), "user".into()]).unwrap();
+        assert!(out.contains("pub fn user__read(_: thread_local__ThreadLocal)"), "{out}");
+    }
+
+    #[test]
     fn an_exported_macro_does_not_import_a_same_named_private_module() {
         for visibility in ["", "pub(crate) "] {
             let src = format!(
@@ -8763,6 +8772,13 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || matches!(alias.as_slice(), b"*" | b"_") {
+                continue;
+            }
+            // The standard macro can share its name with the external `thread_local` crate.
+            // Its import has no effect on paths in the type namespace.
+            if matches!(path.as_slice(), [root, name] if root == b"std" && name == b"thread_local")
+                && !declared_in.iter().any(|&(name, _)| name == b"std")
+            {
                 continue;
             }
             // Leave repeated crate names to module resolution. The last name in `pub use quote::quote`
