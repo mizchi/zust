@@ -9324,6 +9324,19 @@ impl Program {
         Ok(value)
     }
 
+    /// Determine the type of an operand that may be skipped without evaluating its value.
+    fn const_operand_ty(&self, expr: &crate::parse::Expr, env: &TyEnv, target: Option<Ty>) -> Option<Ty> {
+        if let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name())) {
+            return Some(ty);
+        }
+        let block = crate::parse::Block {
+            stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)],
+            spos: Default::default(),
+        };
+        let ((_, ty, _), _, _) = crate::ast_infer::infer_const(self, env, &block, target);
+        ty
+    }
+
     /// Evaluate a scalar const method on a tuple struct returned by a const constructor.
     fn const_constructed_tuple_method(
         &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
@@ -9548,22 +9561,10 @@ impl Program {
                 let x = tail(t).ok_or("unsupported expression in constant")?;
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
                 if let Some(env) = env {
-                    // Infer each arm independently. Evaluating the untaken arm could report an
-                    // overflow or division by zero that Rust never evaluates.
-                    let branch_type = |expr: &Expr| {
-                        // Keep written types before the inference hint is applied.
-                        if let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name())) {
-                            return Some(ty);
-                        }
-                        let block = crate::parse::Block {
-                            stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)],
-                            spos: Default::default(),
-                        };
-                        let target = want.and_then(|kind| Ty::prim(kind.name()));
-                        let ((_, ty, _), _, _) = crate::ast_infer::infer_const(self, env, &block, target);
-                        ty
-                    };
-                    if let (Some(yes), Some(no)) = (branch_type(&x), branch_type(els)) && yes != no {
+                    let target = want.and_then(|kind| Ty::prim(kind.name()));
+                    if let (Some(yes), Some(no)) = (self.const_operand_ty(&x, env, target), self.const_operand_ty(els, env, target))
+                        && yes != no
+                    {
                         return Err(placed_at("incompatible branches in constant argument".into(), crate::parse::expr_pos(els)));
                     }
                 }
@@ -9941,6 +9942,9 @@ impl Program {
                         return Err("expected a boolean constant".into());
                     }
                     if (op == "&&") == (lv == 0) {
+                        if let Some(env) = env && self.const_operand_ty(r, env, Some(Ty::Bool)) != Some(Ty::Bool) {
+                            return Err("expected a boolean constant".into());
+                        }
                         return boolean(op == "||");
                     }
                     let (rv, rt) = eval(r, depth, None)?;
@@ -9989,7 +9993,7 @@ impl Program {
                 // (two operands of different integer types: `i8::MAX + 1u8` is rustc's E0308, not an overflow)
                 if !shift {
                     if let (Some(a), Some(b)) = (lt, rt) {
-                        if a != b {
+                        if a != b || (env.is_some() && a.name() != b.name()) {
                             return Err(format!("mismatched types: expected `{}`, found `{}`", a.name(), b.name()));
                         }
                     }
