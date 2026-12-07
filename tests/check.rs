@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn nonzero_char_in_a_c_signature_is_not_ffi_safe() {
+    let source = r#"
+#![deny(improper_ctypes)]
+use std::num;
+unsafe extern "C" {
+    fn take(value: Result<num::NonZero<char>, ()>);
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type `char`, which is not FFI-safe")), "{diagnostics:?}");
+}
+
+#[test]
 fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
     let source = include_str!("acg/spaced_bound_method_calls.rs");
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);

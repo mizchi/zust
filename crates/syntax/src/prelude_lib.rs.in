@@ -18684,13 +18684,13 @@ impl<T: __WrapSat + Copy> MulAssign<T> for Saturating<T> {
     fn mul_assign(&mut self, o: T) { self.0 = self.0.__s_mul(o); }
 }
 
-trait __NonZeroInt: Copy {}
+trait __ZeroablePrimitive: Copy {}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NonZero<T: __NonZeroInt>(T);
+pub struct NonZero<T: __ZeroablePrimitive>(T);
 
-impl<T: __NonZeroInt> NonZero<T> {
+impl<T: __ZeroablePrimitive> NonZero<T> {
     pub const unsafe fn new_unchecked(n: T) -> NonZero<T> {
         NonZero(n)
     }
@@ -18700,14 +18700,20 @@ impl<T: __NonZeroInt> NonZero<T> {
     }
 }
 
-impl<T: __NonZeroInt + Display> Display for NonZero<T> {
+impl NonZero<char> {
+    pub const fn new(value: char) -> Option<Self> {
+        if value == '\0' { None } else { Some(NonZero(value)) }
+    }
+}
+
+impl<T: __ZeroablePrimitive + Display> Display for NonZero<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_display(&self.0, f);
         Ok(())
     }
 }
 
-impl<T: __NonZeroInt + Debug> Debug for NonZero<T> {
+impl<T: __ZeroablePrimitive + Debug> Debug for NonZero<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(&self.0, f);
         Ok(())

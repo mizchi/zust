@@ -2587,9 +2587,9 @@ impl Session {
                 }
             }
         }
-        // (improper_ctypes: a C string type of std's, `CStr` / `CString`, in an `extern "C"` block's or fn's signature)
+        // (improper_ctypes in an `extern "C"` block's or fn's signature)
         if deny_ctypes.0 || deny_ctypes.1 {
-            if let Some(e) = first_cstr_in_extern(&src, &items[..user_src], deny_ctypes) {
+            if let Some(e) = first_unsupported_ffi_type(&src, &items[..user_src], deny_ctypes) {
                 return Err(e);
             }
         }
@@ -10073,9 +10073,6 @@ fn std_path_ns(path: &[&[u8]]) -> u8 {
 /// root in edition 2015 (`injected`; a later edition's is hygienic). Only read when the program has a `mod` or an
 /// `extern crate`, or in edition 2015 something that may define `std` / `core`. `src` is the configured text, `externs` the `extern crate` items
 /// the configuring blanked (cfg::strip_noting)
-/// improper_ctypes: the first `CStr` / `CString` in the parameters or result of a fn of an `extern "C" { .. }` block,
-/// or of an `extern "C" fn` (improper_ctypes_definitions), as `line:col: msg`. Behind a pointer too: neither has a C
-/// layout
 /// text names `lint` in an `allow(..)` (`#[allow(a, improper_ctypes)]`, `#![allow(..)]`): that lint, not one it is
 /// a prefix of
 fn allows_lint(text: &str, lint: &str) -> bool {
@@ -10086,22 +10083,34 @@ fn allows_lint(text: &str, lint: &str) -> bool {
     })
 }
 
-fn first_cstr_in_extern(src: &str, items: &[SrcItem], (blocks, defs): (bool, bool)) -> Option<String> {
+/// Report an unsupported FFI type in an extern signature when the corresponding lint is denied.
+fn first_unsupported_ffi_type(src: &str, items: &[SrcItem], (blocks, defs): (bool, bool)) -> Option<String> {
+    let mut bare_nonzero = None;
     for it in items {
         let text = src.get(it.start..it.end).unwrap_or("");
-        if !text.contains("extern") || !(text.contains("CStr")) {
+        if !text.contains("extern") || !(text.contains("CStr") || text.contains("NonZero")) {
             continue;
         }
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let tk = |k: usize| &text[toks[k].1..toks[k].2];
         let sym = |k: usize, c: &str| k < toks.len() && toks[k].0 == 1 && tk(k) == c;
-        // (a fn's signature from `fn` to its `;` or body: the first C string type in it)
-        let sig_cstr = |k: usize| -> Option<&str> {
+        let mut signature_type = |k: usize| -> Option<&str> {
             let mut j = k;
             while j < toks.len() && !sym(j, ";") && !sym(j, "{") {
                 if toks[j].0 == 0 && matches!(tk(j), "CStr" | "CString") {
                     return Some(tk(j));
+                }
+                if crate::prelude::unrenamed(tk(j)) == "NonZero" && sym(j + 1, "<") && sym(j + 3, ">") && tk(j + 2) == "char" {
+                    let qualified = j >= 3 && sym(j - 1, ":") && sym(j - 2, ":");
+                    let std_type = if qualified {
+                        tk(j - 3) == "num"
+                    } else {
+                        *bare_nonzero.get_or_insert_with(|| !crate::prelude::shadowed_defs(src, items).contains(&"NonZero"))
+                    };
+                    if std_type {
+                        return Some("char");
+                    }
                 }
                 j += 1;
             }
@@ -10134,7 +10143,7 @@ fn first_cstr_in_extern(src: &str, items: &[SrcItem], (blocks, defs): (bool, boo
                         } else if sym(j, "}") {
                             d -= 1;
                         } else if d == 1 && toks[j].0 == 0 && tk(j) == "fn" && !attrs_allow(j, "improper_ctypes") {
-                            if let Some(t) = sig_cstr(j) {
+                            if let Some(t) = signature_type(j) {
                                 return Some(format!("{}:1: `extern` block uses type `{t}`, which is not FFI-safe", line_of(j)));
                             }
                         }
@@ -10144,7 +10153,7 @@ fn first_cstr_in_extern(src: &str, items: &[SrcItem], (blocks, defs): (bool, boo
                     continue;
                 }
                 if defs && toks[k + 2].0 == 0 && tk(k + 2) == "fn" && !attrs_allow(k, "improper_ctypes_definitions") {
-                    if let Some(t) = sig_cstr(k + 2) {
+                    if let Some(t) = signature_type(k + 2) {
                         return Some(format!("{}:1: `extern` fn uses type `{t}`, which is not FFI-safe", line_of(k)));
                     }
                 }
