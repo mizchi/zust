@@ -17,31 +17,31 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 07:53 UTC on `83e9168`: 224 of 273 crates build (85.4% of their downloads); 888 errors in 53 packages.
+Survey of 2026-12-07 08:16 UTC on `2e4b386`: 225 of 273 crates build (85.8% of their downloads); 879 errors in 51 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.4% | 0 |
-| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.2% | 0 |
-| 3 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.8% | 0 |
-| 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
-| 5 | macro `…` is not supported | none yet | 0.8% | 0 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.1% | 0 |
+| 3 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 |
+| 4 | macro `…` is not supported | none yet | 0.8% | 0 |
+| 5 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
 | 6 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.7% | 0 |
 | 7 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
-| 8 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.6% | 0 |
-| 9 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
-| 10 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
-| 11 | type annotations needed for `…` | none yet | 0.3% | 0 |
-| 12 | const arguments must be a literal or a name | none yet | 0.3% | 1 |
+| 8 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.4% | 0 |
+| 9 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
+| 10 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.4% | 0 |
+| 11 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.4% | 0 |
+| 12 | unsupported expression in constant | none yet | 0.3% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
 | T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.4% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.2% | 1 | mismatched types (to sort by cause) |
-| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.8% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
-| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
+| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.1% | 1 | mismatched types (to sort by cause) |
+| T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.9% | 1 | value paths zustc cannot resolve |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.7% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 5 | prelude: type `___ZcField_0` |
@@ -58,7 +58,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: macro `…` is not supported (0.8%); closure may outlive the current function, but it borrows `…`… (0.6%); cannot infer the return type of this closure; annotate it (`… (0.4%); lifetime may not live long enough (`…` must outlive `…`) (0.4%); type annotations needed for `…` (0.3%).
+No issue yet, the next to file: macro `…` is not supported (0.8%); cannot infer the return type of this closure; annotate it (`… (0.4%); lifetime may not live long enough (`…` must outlive `…`) (0.4%); closure may outlive the current function, but it borrows `…`… (0.4%); cannot use `…` because it was mutably borrowed (at N:N) (0.4%).
 
 <!-- /crate-priorities -->
 
