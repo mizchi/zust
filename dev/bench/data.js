@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796657777203,
+  "lastUpdate": 1796657784630,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -211972,6 +211972,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 247.703,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "32f97bd8289f20827a51ebfed27b60780c898c2b",
+          "message": "Real-world benchmark apps: derive, errors, async, service (#1355)\n\n* Real-world benchmark apps (serde, thiserror/anyhow, tokio/futures, a service) and bench/realworld.py\n\nFour application-shaped programs over popular crates in cratebench/realworld/apps/ (derive, errors, async,\nservice; Cargo.lock pins every crate) and bench/realworld.py, which times their cold, no-op and edit builds\nunder zago, counts instructions by process (cachegrind: zago, proc-macro server, rustc, build scripts, linker),\nshows the stages of an edit build, and times the same scenarios with cargo for comparison.\n\nReport: docs/reports/2026-12-07-02-realworld-bench.md (and the Japanese version). Edits cost 7-18x cargo's\nonce tokio, regex and chrono are in the graph, almost all of it zustc's work over the dependencies' text; the\nproc-macro server is under 1%. The apps work around the bugs found (mizchi/zust#1337-#1350, #743, #250).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* realworld.py: count instructions in builds under valgrind only\n\nzustc keys its caches by the compiler's identity (the stat of /proc/self/exe), which under valgrind is valgrind's.\nThe edit builds were counted right after native ones, so each count was mostly every dependency's functions\ncompiled again (and the build scripts run again): 3-4x the edit's own work. Times are taken first, all native;\nthen the counts, in builds under valgrind only, after one that is not counted; edit-type on top of edit-app.\n\nThe report's tables and findings are redone with the corrected counts (service's edit-app: 47.6 G, not 143 G;\nedit-type is 25-30% over edit-app where the type has proc-macro derives; build scripts do not run again on an edit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T15:22:55Z",
+          "tree_id": "036eb8a93e3f16359754034c314d664356d26356",
+          "url": "https://github.com/mizchi/zust/commit/32f97bd8289f20827a51ebfed27b60780c898c2b"
+        },
+        "date": 1796657783452,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.805,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.427,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.45,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 30.143,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 15.696,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.877,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.626,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 405.22,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 227.516,
             "unit": "MiB"
           }
         ]
