@@ -572,7 +572,20 @@ impl Cx<'_> {
 
         let is_shift = matches!(op, "<<" | ">>");
         let hint = if is_cmp(op) {
-            self.peek(left).or_else(|| self.peek(right))
+            // A comparison of Options has the same element type on both sides.
+            // Use a typed place to constrain an unwritten Some type argument.
+            if let Some(Ty::Struct(left_id)) = left_ty
+                && self.std_struct_name(left_id) == "Option"
+                && let Expr::Call(callee, _) = strip_paren(left)
+                && matches!(strip_paren(callee), Expr::Path(None, path) if is_ident(path, "Some"))
+                && is_place_expr(right)
+                && let Some(right @ Ty::Struct(right_id)) = self.peek_syn(right)
+                && self.prog.base_of(left_id) == self.prog.base_of(right_id)
+            {
+                Some(right)
+            } else {
+                left_ty.or_else(|| self.peek(right))
+            }
         } else if is_shift {
             self.peek(left).or(expected)
         } else {
