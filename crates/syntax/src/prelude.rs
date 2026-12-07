@@ -3350,12 +3350,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if lock_default {
         need.extend(["__lock_default", "default"]);
     }
-    let refcell_default = sc.has("RefCell") && ["Default", "default", "get_or_default"].iter().any(|name| need.contains(name));
+    let refcell_default = need.contains("RefCell") && ["Default", "default", "get_or_default"].iter().any(|name| need.contains(name)) && sc.has("RefCell");
     if refcell_default {
         need.extend(["__refcell_default", "Default", "default"]);
     }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
-        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || refcell_default;
+        || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
     // (a program's `impl Sum for T` / `impl Product for T`: the trait's fn, whose name counts only in a method call's
     // position (ITER_NAMES), so its own `fn sum` does not bring it)
@@ -3760,8 +3760,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
                 }
-                // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
-                if !cmp_impl && is_cmp_trait(h as usize) && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop")) {
+                // A prelude impl can request its specific trait declaration.
+                if !cmp_impl && is_cmp_trait(h as usize)
+                    && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    && !(name.as_deref() == Some("default") && refcell_default)
+                {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))

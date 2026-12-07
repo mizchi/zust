@@ -112,22 +112,26 @@ impl Known {
                     let n = p.segs[0].name.clone();
                     self.bounds(&n, bs);
                 }
+                PTy::Ref(..) => self.reference_bounds(t, bs),
                 // (a where clause on another type must itself be well formed: check_bounds)
                 _ => {}
             }
         }
-        self.add_reference_outlives(g);
     }
 
     /// An explicit `&'a T: 'b` bound also constrains the reference's contents.
     pub(crate) fn add_reference_outlives(&mut self, g: &Generics) {
         for (ty, bounds) in &g.preds {
             if matches!(ty, PTy::Ref(..)) {
-                for bound in bounds {
-                    if let Bound::Lifetime(region) = bound {
-                        self.imply_outlives(ty, region);
-                    }
-                }
+                self.reference_bounds(ty, bounds);
+            }
+        }
+    }
+
+    fn reference_bounds(&mut self, ty: &PTy, bounds: &[Bound]) {
+        for bound in bounds {
+            if let Bound::Lifetime(region) = bound {
+                self.imply_outlives(ty, region);
             }
         }
     }
