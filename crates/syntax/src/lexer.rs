@@ -5103,17 +5103,15 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 return true;
             }
-            let b = s[..toks[k].1].trim_ascii_end();
-            if let Some(p) = b.strip_suffix(b"::") {
-                let p = p.trim_ascii_end();
-                let st = p.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |i| i + 1);
+            if k >= 3 && is_sym(k - 1, b":") && is_sym(k - 2, b":") && toks[k - 2].2 == toks[k - 1].1 {
                 return matches!(
-                    &p[st..],
+                    tok(k - 3),
                     b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
                         | b"f64" | b"bool" | b"char" | b"str" | b"crate"
                 );
             }
-            b.ends_with(b".") && !b.ends_with(b"..")
+            k >= 1 && is_sym(k - 1, b".")
+                && !(k >= 2 && is_sym(k - 2, b".") && toks[k - 2].2 == toks[k - 1].1)
         };
         // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
         // method the `.len()` calls keep their name for)
