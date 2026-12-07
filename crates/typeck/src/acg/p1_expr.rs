@@ -7840,7 +7840,7 @@ impl Cx<'_> {
                     if p.segs[0].name == "Borrow" && p.segs[1].name == "borrow" && cargs.len() == 1 && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")) {
                         if let Some((ne, _)) = self.borrow_rewrite(r, expected, true) {
                             let ne = self.keep_expr(ne);
-                            return self.expr(ne, expected);
+                            return self.lower_borrow(ne, c, expected);
                         }
                     }
                 }
