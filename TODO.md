@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 04:21 UTC on `b1223b2`: 215 of 273 crates build (81.9% of their downloads); 1065 errors in 59 packages.
+Survey of 2026-12-07 05:11 UTC on `e8e515f`: 215 of 273 crates build (81.9% of their downloads); 1055 errors in 59 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -47,8 +47,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 4 | prelude: type `___ZcField_0` |
-| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.2% | 1 | x86_64 intrinsics zustc lacks |
+| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#252](https://github.com/mizchi/zust/issues/252) | 0.1% | 1 | macro expansion too deep at a crate's first line |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |

@@ -4066,11 +4066,18 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             TySyn::Array(..) => true,
             _ => false,
         };
-        if !sig.has_self && const_generic_result && !sig.generics.is_empty()
+        let const_generic_tuple_constructor = simple_owner && !sig.has_self && sig.ret == ow.self_ty
+            && sig.params.iter().any(|ty| matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
+        let returns_array = matches!(&sig.ret, TySyn::Array(..))
+            || matches!(&sig.ret, TySyn::Ref(false, result) if matches!(&**result, TySyn::Array(..)));
+        let array_view = returns_array && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
+        let const_generic_method = bool_method || array_view
+            || value_method && sig.params.len() == 1 && sig.ret == ow.self_ty;
+        if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
-            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
-        } else if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized || string_view {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
