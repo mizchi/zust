@@ -1993,6 +1993,18 @@ fn __exr_slice_split_at_mut_checked<T>(s: &mut [T], mid: usize) -> Option<(&mut 
     }
 }
 
+fn __exr_slice_as_ptr_range<T>(slice: &[T]) -> Range<*const T> {
+    let start = slice.as_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
+}
+
+fn __exr_slice_as_mut_ptr_range<T>(slice: &mut [T]) -> Range<*mut T> {
+    let start = slice.as_mut_ptr();
+    let end = unsafe { start.add(slice.len()) };
+    Range { start, end }
+}
+
 // `s.split_first()` / `s.split_last()`: the end element and the rest, None when s is empty
 fn __exr_slice_split_first<T>(s: &[T]) -> Option<(&T, &[T])> {
     if s.len() == 0 {
