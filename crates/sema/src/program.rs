@@ -10303,7 +10303,12 @@ impl Program {
                 let u32t = Some(It::U32);
                 // (an argument is its parameter's type: `pow`'s exponent a u32, `min` / `max`'s the receiver's)
                 let aw = if matches!(m.as_str(), "pow" | "rotate_left" | "rotate_right") { u32t } else { t };
-                let a: Vec<i128> = args.iter().map(|x| Ok(eval(x, depth, aw)?.0)).collect::<R<Vec<i128>>>()?;
+                let a: Vec<i128> = args.iter().map(|argument| match (env, aw) {
+                    (Some(env), Some(kind)) => self.typed_const_argument(
+                        argument, kind, depth + 1, "mismatched argument type in constant method call", Some(env),
+                    ),
+                    _ => eval(argument, depth, aw).map(|(value, _)| value),
+                }).collect::<R<Vec<_>>>()?;
                 Ok(match (m.as_str(), a.as_slice()) {
                     ("is_multiple_of", [rhs]) if unsigned && t != Some(It::BOOL) => {
                         let rhs = *rhs as u128;
