@@ -592,7 +592,7 @@ fn owner(h: usize) -> Option<&'static str> {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -2739,6 +2739,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("collect") && sc.has("Box")
         && (box_of_slice_or_str(sc.src)
+            || sc.has("Box::into_raw")
             || user_items.iter().any(|item| {
                 if item.kind != ItemKind::Normal {
                     return false;
@@ -3145,6 +3146,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("stderr(") || sc.has("Stderr") {
         need.extend(["Stderr", "StderrLock", "__core_stderr", "IoError", "Result", "write_str", "flush", "as_str"]);
     }
+    if need.contains("sink") || need.contains("Sink") {
+        need.extend(["Sink", "Write", "IoError", "write", "flush"]);
+    }
     if sc.has("IsTerminal") {
         need.extend(["IsTerminal", "is_terminal"]);
     }
@@ -3345,6 +3349,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         && (need.contains("Default") || need.contains("default"));
     if lock_default {
         need.extend(["__lock_default", "default"]);
+    }
+    let refcell_default = need.contains("RefCell") && ["Default", "default", "get_or_default"].iter().any(|name| need.contains(name)) && sc.has("RefCell");
+    if refcell_default {
+        need.extend(["__refcell_default", "Default", "default"]);
     }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
@@ -3752,8 +3760,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
                 }
-                // Comparison trait declarations are only needed by explicit impls, including the prelude's Clone for ManuallyDrop.
-                if !cmp_impl && is_cmp_trait(h as usize) && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop")) {
+                // A prelude impl can request its specific trait declaration.
+                if !cmp_impl && is_cmp_trait(h as usize)
+                    && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    && !(name.as_deref() == Some("default") && refcell_default)
+                {
                     continue;
                 }
                 if op_trait_name(h as usize).is_some_and(|n| !op_impls.contains(&n))

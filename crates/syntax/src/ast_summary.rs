@@ -4180,23 +4180,23 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             }
         }
     }
-    // (`trait Wedding<'t>: 't`: what Self must outlive)
+    let self_bounds = supers.iter().chain(g.preds.iter().filter(|(t, _)| {
+        matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")
+    }).flat_map(|(_, bs)| bs));
     let mut self_outlives = vec![];
-    for b in supers {
+    let mut sup = vec![];
+    // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
+    // is the same)
+    let mut msup = vec![];
+    for b in self_bounds {
+        // The trait header and its where clause can both bound Self's lifetime.
         if let Bound::Lifetime(l) = b {
             if l == "'static" {
                 self_outlives.push("static".to_string());
             } else if let Some(i) = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).position(|x| x == l) {
                 self_outlives.push(i.to_string());
             }
-        }
-    }
-    let mut sup = vec![];
-    // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
-    // is the same)
-    let mut msup = vec![];
-    for b in supers.iter().chain(g.preds.iter().filter(|(t, _)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")).flat_map(|(_, bs)| bs)) {
-        if let Bound::Trait(false, p) = b {
+        } else if let Bound::Trait(false, p) = b {
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
                 msup.push(p.segs.last().unwrap().name.clone());
@@ -4482,6 +4482,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
             // the owner's own)
             let mut k = crate::wf::Known::default();
             k.tparams = g.params.iter().filter_map(|p| if let GParam::Ty(n, _, _) = p { Some(n.clone()) } else { None }).collect();
+            k.add_reference_outlives(g);
             k.implied(self_ty, 0);
             if let Some((_, tp)) = tr {
                 for s in &tp.segs {
