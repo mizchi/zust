@@ -6672,10 +6672,10 @@ fn rename_module_collisions_pass(
         e.2 |= d.1 != usize::MAX;
     }
     // (a name two scopes define, or one a module defines that a `use` brings in from std too, or that the prelude has:
-    // a module's own `type Result<T> = ..` is its and its importers', not the other modules' `Result<T, E>`)
+    // a module's own `type Result<T> = ..` or `struct From` is visible to its importers without shadowing the prelude in sibling modules)
     let colliding = |n: &[u8]| -> bool {
         scopes_of.get(n).is_some_and(|&(_, multi, inner)| {
-            multi || inner && (std_names.iter().any(|x| x.as_slice() == n) || matches!(n, b"Result" | b"Option" | b"Vec" | b"String" | b"Box"))
+            multi || inner && (std_names.iter().any(|x| x.as_slice() == n) || matches!(n, b"Result" | b"Option" | b"Vec" | b"String" | b"Box" | b"From"))
         })
     };
     let new_name = |m: usize, n: &[u8]| -> Vec<u8> {

@@ -168,7 +168,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "cloned", "format", "print", "println", "eprint", "eprintln", "write", "writeln",
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
-            "copy_from_slice", "clone_from_slice", "clone_from", "into_boxed_bytes", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
+            "copy_from_slice", "clone_from_slice", "clone_from", "into_boxed_bytes", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "last_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "split_mut", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
             "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
             "rchunks", "rchunks_exact", "rchunks_mut", "rchunks_exact_mut",
@@ -317,6 +317,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // as_deref: only for a program that names Rc / Arc with those)
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
+        ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),
         ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
         // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),

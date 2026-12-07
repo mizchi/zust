@@ -823,6 +823,28 @@ fn zustc_and_rustc(name: &str, files: &[(&str, &str)]) -> (String, String) {
 }
 
 #[test]
+fn iterator_supertrait_vtable_is_shared_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "iterator_supertrait_vtable",
+        &[
+            ("ws.txt", "lib counter counter.rs edition=2021\nbin app app.rs counter edition=2021\n"),
+            ("counter.rs", r#"
+pub trait Both: Iterator<Item = u32> + DoubleEndedIterator + ExactSizeIterator {}
+impl<T: Iterator<Item = u32> + DoubleEndedIterator + ExactSizeIterator> Both for T {}
+pub fn counter() -> Box<dyn Both> { Box::new(vec![11u32, 22u32].into_iter()) }
+"#),
+            ("app.rs", r#"
+fn main() {
+    let mut iter = counter::counter();
+    println!("{:?} {:?} {:?}", iter.next_back(), iter.next(), iter.next());
+}
+"#),
+        ],
+    );
+    assert_eq!(got, want);
+}
+
+#[test]
 fn reference_type_argument_uses_supertrait_method() {
     let (got, want) = zustc_and_rustc(
         "reference_supertrait_method",
@@ -997,13 +1019,24 @@ macro_rules! define_macro {
     };
 }
 define_macro!(generated);
+
+macro_rules! forward {
+    ($($tokens:tt)*) => { $($tokens)* };
+}
+
+forward! {
+    #[macro_export]
+    macro_rules! forwarded {
+        ($value:expr) => { ($crate::base() + $value, "$crate") };
+    }
+}
 "#);
     put("ws.txt", "lib provider provider.rs\nbin app app.rs provider\n");
     let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
     let out = dir.join("target");
     let rustc_out = dir.join("rustc");
     for value in [2, 3] {
-        put("app.rs", &format!("fn main() {{ println!(\"{{}}\", provider::generated!({value})); }}"));
+        put("app.rs", &format!("fn base() -> u32 {{ 100 }}\nfn main() {{ println!(\"{{}} {{:?}}\", provider::generated!({value}), provider::forwarded!({value})); }}"));
         let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
         session.build_workspace(&crates, &out).unwrap();
         rustc_build(&crates, &rustc_out);

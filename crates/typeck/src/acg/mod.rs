@@ -3896,8 +3896,12 @@ impl Cx<'_> {
     }
 
     pub fn block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+        self.lower_block(blk, expected, false)
+    }
+
+    fn lower_block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         let saved = self.stmt_i;
-        let r = self.block_stmts(blk, expected);
+        let r = self.block_stmts(blk, expected, propagate_divergence);
         match r {
             // (back to the statement that holds the block)
             Ok(v) => {
@@ -3925,7 +3929,7 @@ impl Cx<'_> {
         }
     }
 
-    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+    fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
         fn breaks_value(e: &Expr, depth: u32) -> bool {
             if depth > 64 || matches!(e, Expr::Closure(..)) {
                 return false;
@@ -3963,7 +3967,7 @@ impl Cx<'_> {
                 }
             }
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
-            return self.block_stmts(nb, expected);
+            return self.block_stmts(nb, expected, propagate_divergence);
         }
         self.scopes.push(vec![]);
         // (before edition 2024, the tail's temporaries outlive the block's locals: dropped after them, at the block's end.
@@ -4850,7 +4854,7 @@ impl Cx<'_> {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;
-        if diverged && result.1 == Ty::Unit {
+        if diverged && (propagate_divergence || result.1 == Ty::Unit) {
             result = (None, Ty::Never);
         }
         Ok(result)
