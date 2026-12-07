@@ -5448,7 +5448,8 @@ impl Cx<'_> {
                 return self.expr(call, expected).map(Some);
             }
         }
-        if matches!(t, Ty::Ref(true, Ty::Slice(Ty::U8))) && gargs.is_empty()
+        if matches!(method.as_str(), "write" | "write_all" | "write_vectored")
+            && matches!(t, Ty::Ref(true, Ty::Slice(Ty::U8))) && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(name, tr)| name != method || tr == "Write")
         {
             let borrowed = Expr::Ref(true, Box::new(recv.clone()));

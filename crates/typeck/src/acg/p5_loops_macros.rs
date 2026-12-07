@@ -2205,7 +2205,10 @@ impl Cx<'_> {
     /// `e?`: returns None for an Option, Err(e) for a Result, as it is
     pub(crate) fn try_(&mut self, t: &Expr) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
-        if let Some((output, optional)) = self.peek(texpr).and_then(|ty| self.prog.poll_try_output(ty)) {
+        let prog = self.prog;
+        if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
+            && let Some((output, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
+        {
             let source = if optional {
                 "match () {
                     ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled)) =>
@@ -2234,8 +2237,8 @@ impl Cx<'_> {
         let Ty::Struct(inst) = place.ty() else {
             return err(SP, format!("the `?` operator cannot be applied to type `{}`", self.prog.tn(place.ty())));
         };
-        let family = self.prog.structs[self.prog.base_of(inst) as usize].name.clone();
-        let (okn, errn) = match family.as_str() {
+        let family = prog.structs[prog.base_of(inst) as usize].name.as_str();
+        let (okn, errn) = match family {
             "Option" => ("Some", "None"),
             "Result" => ("Ok", "Err"),
             _ => {
@@ -2262,8 +2265,8 @@ impl Cx<'_> {
         // Failure side: build the None / Err of the function's return type and return
         self.b.switch_to_block(fail);
         let fn_ret = self.ret;
-        let family_of = |this: &Self, t: Ty| match t {
-            Ty::Struct(r) => Some((r, this.prog.structs[this.prog.base_of(r) as usize].name.clone())),
+        let family_of = |t: Ty| match t {
+            Ty::Struct(r) => Some((r, prog.structs[prog.base_of(r) as usize].name.as_str())),
             _ => None,
         };
         // (a Result's `?` in a fn that returns `Poll<Result<T, E>>` or `Poll<Option<Result<T, E>>>`: the error goes
@@ -2273,7 +2276,7 @@ impl Cx<'_> {
         let mut ret = fn_ret;
         if family == "Result" {
             for outer in ["Poll", "Option"] {
-                let Some((w, name)) = family_of(self, ret) else { break };
+                let Some((w, name)) = family_of(ret) else { break };
                 let inner = if outer == "Poll" { "Ready" } else { "Some" };
                 if name != outer || wraps.len() != (outer == "Option") as usize {
                     continue;
@@ -2284,7 +2287,7 @@ impl Cx<'_> {
                 ret = fty;
             }
         }
-        let rinst = match family_of(self, ret) {
+        let rinst = match family_of(ret) {
             Some((r, name)) if name == family => r,
             _ => {
                 return err(SP, format!("the `?` operator can only be used in a function that returns `{family}` (returns `{}`)", self.prog.tn(fn_ret)));

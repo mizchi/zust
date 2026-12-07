@@ -1458,17 +1458,12 @@ impl Cx<'_> {
     pub(crate) fn int_method(&mut self, mc: &Expr, t: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
-        let _ = (mc_name, mc_tf, mc_args);
-        let name = mc_name.to_string();
-        let args: Vec<&Expr> = mc_args.iter().collect();
-        if !INT_BUILTINS.contains(&name.as_str()) {
-            return Ok(None);
-        }
-        if matches!(name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase") {
+        let name = mc_name.as_str();
+        if matches!(name, "make_ascii_uppercase" | "make_ascii_lowercase") {
             if !matches!(t, Ty::U8 | Ty::Char) {
                 return Ok(None);
             }
-            if !args.is_empty() || !mc_tf.is_empty() {
+            if !mc_args.is_empty() || !mc_tf.is_empty() {
                 return err(SP, format!("`{name}` takes no arguments"));
             }
             let mut receiver = mc_recv.clone();
@@ -1500,38 +1495,42 @@ impl Cx<'_> {
             self.write(place, Some(value));
             return Ok(Some((None, Ty::Unit)));
         }
-        if matches!((name.as_str(), t.signed()), ("cast_signed", true) | ("cast_unsigned", false)) {
+        if !INT_BUILTINS.contains(&name) {
             return Ok(None);
         }
-        if matches!(name.as_str(), "cast_signed" | "cast_unsigned") && !args.is_empty() {
+        let args: Vec<&Expr> = mc_args.iter().collect();
+        if matches!((name, t.signed()), ("cast_signed", true) | ("cast_unsigned", false)) {
+            return Ok(None);
+        }
+        if matches!(name, "cast_signed" | "cast_unsigned") && !args.is_empty() {
             return err(SP, format!("`{name}` takes no arguments"));
         }
         // (a bool's or char's are `min` / `max` and the ASCII ones: another of the names is a trait's method the program
         // implements for it, `true.saturating_mul(3)` with `impl Sat for bool`)
         // (a char's `try_into` an integer is std's `TryFrom<char>` for u8 / u16 (and the widening ones): its code point)
-        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name.as_str(), "min" | "max") && !name.contains("ascii") && !(t == Ty::Char && name == "try_into") {
+        if matches!(t, Ty::Bool | Ty::Char) && !matches!(name, "min" | "max") && !name.contains("ascii") && !(t == Ty::Char && name == "try_into") {
             return Ok(None);
         }
         // (the names that exist only for signed or only for unsigned types: on the others they are no built-in
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name.as_str(), "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two");
+        let unsigned_only = matches!(name, "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
             && t.bits() == 128
             && matches!(
-                name.as_str(),
+                name,
                 "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
-        if matches!((name.as_str(), t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned", false) | ("next_multiple_of", true))
+        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned", false) | ("next_multiple_of", true))
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
             || euclid_128
         {
             return Ok(None);
         }
-        if matches!(name.as_str(), "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
+        if matches!(name, "is_multiple_of" | "saturating_add_signed") && args.len() != 1 {
             return err(SP, format!("expected 1 argument, found {}", args.len()));
         }
         // (a `try_into`'s target left by the use around it, `usize::try_from(x)` / `x.try_into().unwrap()`, is this
@@ -1569,7 +1568,7 @@ impl Cx<'_> {
                 .ins()
                 .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, x, (hi - lo) as i64)
         };
-        let r: V = match name.as_str() {
+        let r: V = match name {
             "cast_unsigned" => (Some(a), crate::ast_infer::unsigned_of(t)),
             "cast_signed" => (Some(a), crate::ast_infer::signed_of(t)),
             "wrapping_add" => {
@@ -1639,7 +1638,7 @@ impl Cx<'_> {
             "min" | "max" => {
                 let b = arg(self, 0, t)?;
                 let ins = self.b.ins();
-                let v = match (name.as_str(), s) {
+                let v = match (name, s) {
                     ("min", true) => ins.smin(a, b),
                     ("min", false) => ins.umin(a, b),
                     ("max", true) => ins.smax(a, b),
@@ -1811,7 +1810,7 @@ impl Cx<'_> {
                 self.b.switch_to_block(done);
                 let v = self.b.use_var(r);
                 let of = self.b.use_var(ofv);
-                match name.as_str() {
+                match name {
                     "checked_pow" => self.option_if(v, t, of)?,
                     "overflowing_pow" => self.pair_with_bool(v, t, of)?,
                     "pow" if checked => {
@@ -1879,7 +1878,7 @@ impl Cx<'_> {
             }
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" => {
                 let b = arg(self, 0, t)?;
-                let (v, of) = match name.as_str() {
+                let (v, of) = match name {
                     "checked_add" => self.arith_ovf(0, s, a, b, t),
                     "checked_sub" => self.arith_ovf(1, s, a, b, t),
                     "checked_mul" => self.arith_ovf(2, s, a, b, t),
@@ -1903,7 +1902,7 @@ impl Cx<'_> {
                             (q, bad)
                         } else {
                         let ins = self.b.ins();
-                        let q = match (name.as_str(), s) {
+                        let q = match (name, s) {
                             ("checked_div", true) => ins.sdiv(a, safe),
                             ("checked_div", false) => ins.udiv(a, safe),
                             ("checked_rem", true) => ins.srem(a, safe),
@@ -1993,7 +1992,7 @@ impl Cx<'_> {
             }
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
                 let b = arg(self, 0, t)?;
-                let (v, of) = match name.as_str() {
+                let (v, of) = match name {
                     "overflowing_add" => self.arith_ovf(0, s, a, b, t),
                     "overflowing_sub" => self.arith_ovf(1, s, a, b, t),
                     _ => self.arith_ovf(2, s, a, b, t),
@@ -2377,7 +2376,6 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",
     "to_le", "signum", "is_positive", "is_negative", "abs_diff", "is_ascii_digit", "is_ascii_alphabetic",
     "is_ascii_uppercase", "is_ascii_lowercase", "to_ascii_uppercase", "to_ascii_lowercase", "is_ascii_whitespace",
-    "make_ascii_uppercase", "make_ascii_lowercase",
     "is_ascii_alphanumeric", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control",
     "is_ascii", "eq_ignore_ascii_case", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "wrapping_shl", "wrapping_shr", "checked_shl",
     "checked_shr", "overflowing_shl", "overflowing_shr", "reverse_bits", "checked_div_euclid", "checked_rem_euclid",
