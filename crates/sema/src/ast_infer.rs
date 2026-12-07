@@ -3043,6 +3043,7 @@ impl Inf<'_> {
         // These macros have the same inference as a raw borrow of the place.
         let pointer_macro = match p.segs.as_slice() {
             [name] => name.name.as_str(),
+            [ptr, name] if ptr.name == "ptr" => name.name.as_str(),
             [root, ptr, name] if matches!(root.name.as_str(), "core" | "std") && ptr.name == "ptr" => name.name.as_str(),
             _ => "",
         };

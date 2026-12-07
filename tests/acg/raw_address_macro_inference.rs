@@ -1,3 +1,4 @@
+use std::ptr;
 use std::sync::Arc;
 
 static mut REGISTRY: Option<Arc<u8>> = None;
@@ -8,7 +9,7 @@ fn set_registry() -> Result<&'static Arc<u8>, u8> {
 
 fn global_registry() -> &'static Arc<u8> {
     set_registry().or_else(|err| {
-        let registry = unsafe { &*std::ptr::addr_of!(REGISTRY) };
+        let registry = unsafe { &*ptr::addr_of!(REGISTRY) };
         registry.as_ref().ok_or(err)
     }).expect("registry not initialized")
 }
