@@ -9657,6 +9657,17 @@ impl Program {
                 }
                 let arm = selected.ok_or("non-exhaustive match in constant")?;
                 let want = want.or_else(|| arms.iter().find_map(|candidate| self.static_ty(&candidate.body)));
+                if let Some(env) = env {
+                    let target = want.and_then(|kind| Ty::prim(kind.name()));
+                    let mut common = None;
+                    for candidate in arms {
+                        let Some(ty) = self.const_operand_ty(&candidate.body, env, target).filter(|ty| *ty != Ty::Never) else { continue };
+                        if common.is_some_and(|previous| previous != ty) {
+                            return Err(placed_at("incompatible match arms in constant argument".into(), crate::parse::expr_pos(&candidate.body)));
+                        }
+                        common = Some(ty);
+                    }
+                }
                 eval(&arm.body, depth + 1, want)
             }
             // (an untyped local of a block: its expression at the wanted type, once per type)
