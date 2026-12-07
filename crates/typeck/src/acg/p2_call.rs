@@ -10538,9 +10538,8 @@ impl Cx<'_> {
         (!self.prog.has_param(r)).then_some(r)
     }
 
-    /// A value of type t may be one of an opaque type (`-> impl Name`): an opaque fn's result is t or holds it
-    /// (`Option<&S>`), or a generic one's, whose instances' types are made as they are requested, may be anything
-    fn may_be_opaque(&self, t: Ty) -> bool {
+    /// A hidden type must fit the receiver and expose its method through the declared bounds.
+    fn may_be_opaque(&self, t: Ty, method_trait: &str) -> bool {
         fn holds(prog: &crate::program::Program, r: Ty, t: Ty, depth: u32) -> bool {
             if r == t {
                 return true;
@@ -10556,7 +10555,11 @@ impl Cx<'_> {
         }
         self.prog.opaque.iter().any(|&id| {
             let r = self.prog.sigs[id as usize].ret;
-            self.prog.has_param(r) || holds(self.prog, r, t, 0)
+            (self.prog.has_param(r) || holds(self.prog, r, t, 0))
+                && self.prog.opaque_return_bounds.get(&id).is_none_or(|bounds| {
+                    let exposed = Ty::Struct(self.prog.placeholder(id, OPAQUE as u32, "impl Trait", bounds));
+                    !self.prog.tdb.excludes_rigid(self.prog, exposed, method_trait)
+                })
         })
     }
 
@@ -10666,16 +10669,18 @@ impl Cx<'_> {
         // (and one that may be a value of an opaque type: as one, it would call through the opaque type's bound. Not a
         // parameter of the fn, of the type it declares (an argument-position `impl Trait` is a type parameter's):
         // `buf.put_bytes(..)` of `buf: &mut ReadBuf<'_>` (tokio's `Repeat::poll_read`, #743))
-        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && !self.is_fn_param(recv) && self.may_be_opaque(rt) {
+        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && !self.is_fn_param(recv) {
             let alt = self.ref_impl_walk(all, rt, method, Some(OPAQUE as usize), 0);
             if let Some((f, ..)) = alt.filter(|_| alt != pick) {
                 let s = &self.prog.sigs[f as usize];
                 let tr = s.impl_trait.as_deref().or(s.trait_of.as_deref()).unwrap_or("");
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
-                return Err(format!(
-                    "calls on a value of an opaque type (`impl Trait`) reached in this form (a closure's result, a pattern's binding, a method's result) are not supported for `impl<T> {tr} for &T` (#144): this `{}` may be one, whose `.{method}()` runs the impl's",
-                    self.prog.tn(rt)
-                ));
+                if self.may_be_opaque(rt, tr) {
+                    return Err(format!(
+                        "calls on a value of an opaque type (`impl Trait`) reached in this form (a closure's result, a pattern's binding, a method's result) are not supported for `impl<T> {tr} for &T` (#144): this `{}` may be one, whose `.{method}()` runs the impl's",
+                        self.prog.tn(rt)
+                    ));
+                }
             }
         }
         Ok(pick)
