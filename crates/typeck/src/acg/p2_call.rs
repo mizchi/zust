@@ -8591,7 +8591,20 @@ impl Cx<'_> {
                 }
             }
             if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
-                let ps = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
+                let ps: Vec<_> = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
+                // A speculative result can supply a closure instance before the
+                // receiver fixes the bound's argument types. Infer it again if they differ.
+                if turbofish.is_none()
+                    && let (Ty::Param(parameter), Some(ty @ Ty::Struct(sid))) = (pt, exp)
+                    && self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
+                    && let Some((input, _)) = self.closure_sig(ty)
+                    && ps.iter().zip(input).any(|(&want, got)| {
+                        !self.prog.has_param(want) && !self.prog.names_placeholder(want, 0) && want != got
+                    })
+                {
+                    exp = None;
+                    sol[parameter as usize] = None;
+                }
                 let r = Some(self.prog.partial_subst(*bret, &sol));
                 self.closure_hint = Some((ps, r));
                 // (the bound for the closure's region check: not one of the prelude's, which writes no lifetimes
