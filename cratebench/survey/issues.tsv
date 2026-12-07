@@ -42,6 +42,7 @@ cannot infer type parameter	659	type parameters left unsolved (const generics, `
 is not satisfied \(for `[^`]*`\) \(E0277\)	660	false E0277 from recursive impls (typenum)
 is not satisfied \(for `[^`]*`\)$	661	E0277: std impls the prelude lacks, found as a bound
 cannot find constant	662	a const generic parameter in an associated const / repeat length
+src/ordered_set\.rs:\d+:\d+: the parameter type `T` may not live long enough .*\(E0309\)	1419	declared outlives bounds lost at the field traversal limit
 cannot be dereferenced	663	`**x` through a Deref impl
 unsupported array constant	664	a static array built by a loop in a const block
 is forbidden as the type of a const generic parameter	665	a const generic typed by an integer alias
