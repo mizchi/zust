@@ -1,0 +1,4 @@
+Some([]) Some([])
+Some(['b']) Some(['a'])
+None None
+['j', 'p'] Some("jp")

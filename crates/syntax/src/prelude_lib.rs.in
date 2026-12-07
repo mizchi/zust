@@ -1993,6 +1993,34 @@ fn __exr_slice_split<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __Slic
     __SliceSplit { rest: s, pred, done: false }
 }
 
+pub struct __SliceRSplit<'a, T, F> {
+    split: __SliceSplit<'a, T, F>,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceRSplit<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        self.split.next_back()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.split.size_hint()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceRSplit<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        self.split.next()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceRSplit<'a, T, F> {}
+
+fn __exr_slice_rsplit<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceRSplit<'a, T, F> {
+    __SliceRSplit { split: __exr_slice_split(s, pred) }
+}
+
 // `s.splitn(n, |x| ..)`: at most n pieces between the elements pred takes, the last one the rest
 pub struct SliceSplitN<T, F> {
     ptr: *const T,
