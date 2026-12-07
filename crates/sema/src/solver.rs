@@ -508,6 +508,21 @@ impl Solver<'_> {
                                 }
                             }
                         }
+                        // (`&Arc<T>` to `&T`, a struct's `&W` to what it derefs to: a deref coercion between two different
+                        //  structs (or a mismatch, which the lowering reports), not one type. Linked, a local passed to both
+                        //  takes the type of the last call's parameter: `let h = &a; take(h); use_h(h);` with a: Arc<Handle>,
+                        //  `take(&Arc<Handle>)` and `use_h(&Handle)` gave h `&Handle` (tokio's `CurrentThread::shutdown`, #743))
+                        let base = |s: &mut Self, v: u32| -> Option<u32> {
+                            let r = s.find(v);
+                            match s.shape[r as usize] {
+                                Some(Shape::Adt(b, _, _)) => Some(b),
+                                Some(Shape::Known(Ty::Struct(sid))) => Some(s.prog.base_of(sid)),
+                                _ => None,
+                            }
+                        };
+                        if !coerce && let (Some(bx), Some(by)) = (base(self, x), base(self, y)) && bx != by {
+                            return;
+                        }
                         // (`&mut T` を `&T` に渡すのも強制変換: つなぐと、`let x = &mut v; f(x);` (f が `&T` を取る) の
                         //  x が `&T` になり、後の `*x = ..` を `&` 越しの書き込みとしてしまう)
                         if !coerce && ma == mb {

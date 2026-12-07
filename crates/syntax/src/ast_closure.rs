@@ -863,6 +863,9 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
             return macro_args_in(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
         }
         Expr::Return(Some(v), _) if takes(v, caps, None) => return true,
+        // (`c?` gives c to `Try::branch`, which takes it by value: a non-`move` async block's `child?` owns `child`
+        // (tokio's `Command::output`, `async { child?.wait_with_output().await }`, #743))
+        Expr::Try(x) if takes(x, caps, None) => return true,
         _ => {}
     }
     // (`let C(ref mut r, _) = c;` binds by reference: not a move)

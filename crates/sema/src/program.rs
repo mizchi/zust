@@ -11245,7 +11245,7 @@ impl Program {
     /// Clone for every T)
     pub fn clone_needs_args(&self, b: u32, own: bool) -> bool {
         let name = self.structs[b as usize].name.as_str();
-        own || name.starts_with("#tuple")
+        own || is_tuple_name(name)
             || matches!(name, "Option" | "Result" | "Vec" | "VecDeque" | "BinaryHeap" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "RefCell" | "Reverse" | "ManuallyDrop")
     }
 
@@ -11420,9 +11420,7 @@ impl Program {
     }
 
     pub fn is_tuple(&self, sid: u32) -> bool {
-        self.structs[self.base_of(sid) as usize]
-            .name
-            .starts_with("#tuple")
+        is_tuple_name(&self.structs[self.base_of(sid) as usize].name)
     }
 
     /// For an instance, its base definition
@@ -11714,7 +11712,7 @@ impl Program {
     /// per level: one over 512 bytes becomes its head plus a hash of the whole (the hash keeps symbol names distinct)
     fn inst_name(&self, base_name: &str, args: &[Ty]) -> String {
         let names: Vec<String> = args.iter().map(|&t| self.tn(t)).collect();
-        let full = if base_name.starts_with("#tuple") {
+        let full = if is_tuple_name(base_name) {
             if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
         } else {
             format!("{}<{}>", base_name, names.join(", "))
@@ -15726,8 +15724,15 @@ pub fn adt_region_count(prog: &Program, base: u32) -> usize {
 #[inline]
 pub fn adt_shape(prog: &Program, sid: u32) -> (&StructDef, u32, bool) {
     let sd = &prog.structs[sid as usize];
-    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
+    let tuple = sd.name.starts_with('(') || is_tuple_name(&sd.name);
     (sd, sd.base.unwrap_or(sid), tuple)
+}
+
+/// Whether a struct's name is a tuple's, `#tupleN`. Not a closure's of a method of an impl for a tuple, whose name
+/// starts with its self type's (`#tuple2::to_socket_addrs::{closure#0}` of std's `impl ToSocketAddrs for (&str, u16)`,
+/// tokio's `lookup_host`, #743): a closure, not a tuple of its captures and its result
+pub fn is_tuple_name(name: &str) -> bool {
+    name.strip_prefix("#tuple").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Variance of ADTs, computed lazily from each definition's fields.

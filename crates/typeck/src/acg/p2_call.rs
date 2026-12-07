@@ -4408,7 +4408,10 @@ impl Cx<'_> {
             }
             seen.push(at);
             match at {
-                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none() => match deref_target(s) {
+                // (nor past a Vec's or a String's builtin `drain`, `__drain` once lowered: not to the slice a Vec derefs
+                // to, `g.drain(..)` of a guard of the program's (tokio's parking_lot wrapper's, #743))
+                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none()
+                    && !(m == "drain" && self.prog.method(s, "__drain").is_some()) => match deref_target(s) {
                     Some(n) => at = n,
                     None => break,
                 },
@@ -10048,6 +10051,18 @@ impl Cx<'_> {
         None
     }
 
+    /// Whether e names a parameter of the fn (its binding in the fn's outermost scope, not one a `let` shadows it by).
+    /// Not a closure's (one whose type is inferred may be of an opaque type)
+    fn is_fn_param(&self, e: &Expr) -> bool {
+        if self.closure_body {
+            return false;
+        }
+        let Expr::Path(None, p) = strip_paren(e) else { return false };
+        let Some(n) = ident_of(p) else { return false };
+        let Some((si, loc)) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1))) else { return false };
+        si == 0 && self.scopes[0].iter().find(|b| b.0 == n).map(|b| b.1) == Some(loc)
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
             return None;
@@ -10370,8 +10385,10 @@ impl Cx<'_> {
                 }
             }
         }
-        // (and one that may be a value of an opaque type: as one, it would call through the opaque type's bound)
-        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && self.may_be_opaque(rt) {
+        // (and one that may be a value of an opaque type: as one, it would call through the opaque type's bound. Not a
+        // parameter of the fn, of the type it declares (an argument-position `impl Trait` is a type parameter's):
+        // `buf.put_bytes(..)` of `buf: &mut ReadBuf<'_>` (tokio's `Repeat::poll_read`, #743))
+        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && !self.is_fn_param(recv) && self.may_be_opaque(rt) {
             let alt = self.ref_impl_walk(all, rt, method, Some(OPAQUE as usize), 0);
             if let Some((f, ..)) = alt.filter(|_| alt != pick) {
                 let s = &self.prog.sigs[f as usize];
