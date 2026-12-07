@@ -16839,10 +16839,13 @@ impl Program {
         if self.item_of[i].is_some_and(|item| item < self.prelude_from) {
             return true;
         }
-        let Some((owner, name)) = self.names[i].rsplit_once("::") else { return true };
-        let owner = owner.strip_prefix("__p_").unwrap_or(owner);
-        crate::prelude::ITERATOR_VTABLE_METHODS.iter().find(|&&(tr, _)| tr == owner)
-            .is_none_or(|&(_, methods)| methods.contains(&name))
+        let name = &self.names[i];
+        let name = name.strip_prefix("__p_").unwrap_or(name);
+        crate::prelude::ITERATOR_VTABLE_METHODS.iter().find_map(|&(trait_name, methods)| {
+            let member = name.strip_prefix(trait_name)?.strip_prefix("::")?;
+            // The owner is the prelude trait itself, not a nested item.
+            (!member.contains("::")).then(|| methods.contains(&member))
+        }).unwrap_or(true)
     }
 
     pub fn dyn_vtable_methods(&self, tr: &str) -> impl Iterator<Item = u32> + '_ {
