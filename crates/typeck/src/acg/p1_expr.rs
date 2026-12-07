@@ -6722,7 +6722,38 @@ impl Cx<'_> {
                     }
                 };
                 if holds && !static_ret {
-                    let from: Vec<usize> = f.params.iter().enumerate().filter(|(_, p)| self.bk_ty(**p).1).map(|(i, _)| i).collect();
+                    // A result made of the enclosing function's type parameters
+                    // cannot name a reference lifetime bound by the callback.
+                    fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn) -> bool {
+                        use crate::types::TySyn;
+                        match ty {
+                            TySyn::Named(name) => sig.generics.iter().any(|(parameter, _)| parameter == name),
+                            TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty)),
+                            TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option") => {
+                                !prog.aliases.contains_key(name)
+                                    && prog.struct_index.get(name).is_some_and(|id| {
+                                        prog.struct_item.get(*id as usize).is_some_and(|&item| item >= prog.std_items_from)
+                                    })
+                                    && args.iter().all(|ty| independent(prog, sig, ty))
+                            }
+                            _ => false,
+                        }
+                    }
+                    let independent_inputs = (|| {
+                        let Expr::Path(None, path) = strip_paren(func) else { return None };
+                        let name = ident_of(path)?;
+                        if !self.bk.params.contains(&self.bk_local_of(name)?) {
+                            return None;
+                        }
+                        let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
+                        let sig = &self.prog.sigs[self.root as usize];
+                        let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
+                        let bound = bounds.iter().find(|bound| crate::ast_summary::parse_fn_bound(bound)
+                            .is_some_and(|(_, parameters, result)| parameters.len() == args.len() && independent(self.prog, sig, &result)))?;
+                        crate::ast_summary::fn_bound_elided_inputs(bound)
+                    })().unwrap_or_default();
+                    let from: Vec<usize> = f.params.iter().enumerate()
+                        .filter_map(|(i, &p)| (self.bk_ty(p).1 && !independent_inputs.contains(&i)).then_some(i)).collect();
                     self.bk_frame_end_call_from(&args, &from);
                     // (and the reborrows of those arguments' places of a `&mut`, without the region check)
                     for (i, ln) in std::mem::take(&mut self.bk.fnptr_reborrows) {
