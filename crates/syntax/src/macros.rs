@@ -4221,7 +4221,7 @@ fn expand_joined(
                 None => {
                     let (lib, name) = pm_bang.expect("a proc macro's call");
                     pm_done = true;
-                    Some(crate::pm::expand(lib, &name, None, &text[toks[i + 2].2..toks[ge].1], env).map_err(|e| {
+                    Some(crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[toks[i + 2].2..toks[ge].1], env).map_err(|e| {
                         let (line, col) = pos();
                         format!("{line}:{}: {e}", col + 1)
                     })?)
