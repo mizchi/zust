@@ -2186,7 +2186,9 @@ impl Cx<'_> {
                 // `c.borrow().get(9).unwrap()`, stores its own location in between)
                 self.caller_locs.push((method.to_string(), at, false));
             }
-        } else if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none() {
+        } else if !self.prog.track_caller.is_empty()
+            && (self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+        {
             // (a method that may be a user `#[track_caller]` one: where it is called, stored right before the call)
             let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(msp.at) };
             self.caller_locs.push((method.to_string(), at, true));
@@ -9527,7 +9529,8 @@ impl Cx<'_> {
         // were evaluated, may have been overwritten by a call among them)
         // (a user `#[track_caller]` fn: where it is called from, or where the `#[track_caller]` fn making the call was;
         // and the formatted panic of a `#[track_caller]` fn (assert_eq!), which reads it)
-        let tc = self.prog.track_caller.contains(&id) && self.prog.panic_handler.is_none();
+        let custom_tc = self.custom_panic_caller_helper().is_some();
+        let tc = self.prog.track_caller.contains(&id) && (self.prog.panic_handler.is_none() || custom_tc);
         let at = match self.caller_locs.last() {
             Some((m, at, tc_only)) if (tc || !tc_only)
                 && self.prog.names.get(id as usize).is_some_and(|n| {
@@ -9542,7 +9545,15 @@ impl Cx<'_> {
             let (l, c) = cx.loc(at);
             ((l as i64) << 16) | c as i64
         };
-        if tc {
+        let mut previous = None;
+        if tc && custom_tc {
+            let pos = match at {
+                Some(super::CallAt::Pos(pos)) => pos,
+                _ => span,
+            };
+            let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+            previous = self.swap_custom_panic_caller(location);
+        } else if tc {
             let loc = match at {
                 Some(super::CallAt::Loc(l)) => l,
                 Some(super::CallAt::Pos(p)) => loc_of(self, p),
@@ -9573,6 +9584,9 @@ impl Cx<'_> {
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), result));

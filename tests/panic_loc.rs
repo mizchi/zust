@@ -87,15 +87,16 @@ fn custom_handler_location_matches_rustc() {
         .status()
         .unwrap();
     assert!(status.success());
-    let expected = std::process::Command::new(&native).output().unwrap();
-    assert!(!expected.stdout.is_empty());
-
     let binary = dir.join("zust");
     let mut session = zustc::session::Session::new(zustc::session::Options::default());
     session.build_path(std::path::Path::new(src), src, &binary).unwrap();
-    let actual = std::process::Command::new(&binary).output().unwrap();
-    assert_eq!(actual.status.code(), Some(42));
-    assert_eq!(actual.stdout, expected.stdout);
+    for args in [&[][..], &["tracked"][..], &["tracked", "erased"][..]] {
+        let expected = std::process::Command::new(&native).args(args).output().unwrap();
+        assert!(!expected.stdout.is_empty());
+        let actual = std::process::Command::new(&binary).args(args).output().unwrap();
+        assert_eq!(actual.status.code(), Some(42));
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
 }
 
 /// The message of a panic: the line after `panicked at <location>:`

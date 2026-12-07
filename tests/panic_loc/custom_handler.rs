@@ -23,6 +23,13 @@ fn handle(info: &PanicInfo<'_>) -> ! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> i32 {
+pub extern "C" fn main(argc: i32) -> i32 {
+    if argc > 2 {
+        let erased: fn() -> ! = custom_site::forward;
+        erased()
+    }
+    if argc > 1 {
+        custom_site::forward()
+    }
     custom_site::fail()
 }

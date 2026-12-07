@@ -1614,6 +1614,19 @@ impl Cx<'_> {
         self.b.iconst_value(v)
     }
 
+    pub(crate) fn custom_panic_caller_helper(&self) -> Option<u32> {
+        if self.prog.panic_handler.is_none() { return None; }
+        let name = if self.prog.target.is_wasm() { "__exr_swap_wasm_panic_caller" } else { "__exr_swap_panic_caller" };
+        self.prog.index.get(name).copied()
+    }
+
+    pub(crate) fn swap_custom_panic_caller(&mut self, location: Value) -> Option<Value> {
+        let id = self.custom_panic_caller_helper()?;
+        let f = self.fref(id, &self.prog.sigs[id as usize]);
+        let call = self.b.ins().call(f, &[location]);
+        self.b.inst_results(call).first().copied()
+    }
+
     /// Panics: calls the `#[panic_handler]` if there is one (it does not return), and traps otherwise
     pub(crate) fn panic_call(&mut self, span: Sp) -> V {
         if let Some(h) = self.prog.panic_handler {
@@ -1644,7 +1657,16 @@ impl Cx<'_> {
     }
 
     /// Store the source location for a custom panic handler that has access to PanicInfo::location.
-    fn panic_location(&mut self, span: Sp) -> Option<Value> {
+    pub(crate) fn panic_location(&mut self, span: Sp) -> Option<Value> {
+        let Some((caller, declaration)) = self.custom_panic_caller else { return self.lexical_panic_location(span) };
+        // A call through an ordinary function pointer erases tracking and uses the function's declaration.
+        let fallback = self.lexical_panic_location(declaration).or_else(|| self.lexical_panic_location(span));
+        let Some(fallback) = fallback else { return Some(caller) };
+        let present = self.b.ins().icmp_imm(IntCC::NotEqual, caller, 0);
+        Some(self.b.ins().select(present, caller, fallback))
+    }
+
+    fn lexical_panic_location(&mut self, span: Sp) -> Option<Value> {
         if span.line == 0 || !self.prog.index.contains_key("PanicInfo::location") { return None; }
         let source = self.prog.panic_source.as_ref()?;
         let (combined_line, column) = self.origin.diagnostic_pos(span);
