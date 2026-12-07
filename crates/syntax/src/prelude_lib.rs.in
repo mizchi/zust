@@ -28550,3 +28550,150 @@ pub const _XCR_XFEATURE_ENABLED_MASK: u32 = 0;
 pub unsafe fn __core__xgetbv(register: u32) -> u64 {
     unsafe { __exr_x86_xgetbv(register) }
 }
+
+pub struct RChunks<'a, T> {
+    slice: &'a [T],
+    size: usize,
+}
+
+impl<'a, T> Iterator for RChunks<'a, T> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let (rest, next) = self.slice.split_at(len.saturating_sub(self.size));
+        self.slice = rest;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let first = (len - 1) % self.size + 1;
+        let (next, rest) = self.slice.split_at(first);
+        self.slice = rest;
+        Some(next)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for RChunks<'a, T> {
+    fn len(&self) -> usize { self.slice.len().div_ceil(self.size) }
+}
+
+pub struct RChunksExact<'a, T> {
+    chunks: RChunks<'a, T>,
+    remainder: &'a [T],
+}
+
+impl<'a, T> RChunksExact<'a, T> {
+    pub fn remainder(&self) -> &'a [T] { self.remainder }
+}
+
+impl<'a, T> Iterator for RChunksExact<'a, T> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> { self.chunks.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.chunks.size_hint() }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksExact<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> { self.chunks.next_back() }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksExact<'a, T> {
+    fn len(&self) -> usize { self.chunks.len() }
+}
+
+pub struct RChunksMut<'a, T> {
+    slice: &'a mut [T],
+    size: usize,
+}
+
+impl<'a, T> Iterator for RChunksMut<'a, T> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let slice = core::mem::replace(&mut self.slice, &mut []);
+        let (rest, next) = slice.split_at_mut(len.saturating_sub(self.size));
+        self.slice = rest;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let first = (len - 1) % self.size + 1;
+        let slice = core::mem::replace(&mut self.slice, &mut []);
+        let (next, rest) = slice.split_at_mut(first);
+        self.slice = rest;
+        Some(next)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksMut<'a, T> {
+    fn len(&self) -> usize { self.slice.len().div_ceil(self.size) }
+}
+
+pub struct RChunksExactMut<'a, T> {
+    chunks: RChunksMut<'a, T>,
+    remainder: &'a mut [T],
+}
+
+impl<'a, T> RChunksExactMut<'a, T> {
+    pub fn into_remainder(self) -> &'a mut [T] { self.remainder }
+}
+
+impl<'a, T> Iterator for RChunksExactMut<'a, T> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> { self.chunks.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.chunks.size_hint() }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksExactMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> { self.chunks.next_back() }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksExactMut<'a, T> {
+    fn len(&self) -> usize { self.chunks.len() }
+}
+
+fn __exr_slice_rchunks<'a, T>(slice: &'a [T], size: usize) -> RChunks<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    RChunks { slice, size }
+}
+
+fn __exr_slice_rchunks_exact<'a, T>(slice: &'a [T], size: usize) -> RChunksExact<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    let (remainder, slice) = slice.split_at(slice.len() % size);
+    RChunksExact { chunks: RChunks { slice, size }, remainder }
+}
+
+fn __exr_slice_rchunks_mut<'a, T>(slice: &'a mut [T], size: usize) -> RChunksMut<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    RChunksMut { slice, size }
+}
+
+fn __exr_slice_rchunks_exact_mut<'a, T>(slice: &'a mut [T], size: usize) -> RChunksExactMut<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    let excess = slice.len() % size;
+    let (remainder, slice) = slice.split_at_mut(excess);
+    RChunksExactMut { chunks: RChunksMut { slice, size }, remainder }
+}
