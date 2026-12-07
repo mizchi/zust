@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796610289829,
+  "lastUpdate": 1796610295007,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -196924,6 +196924,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 242.027,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a3b36879c21949ee97731bef7e3e9fb339832fec",
+          "message": "Support dynamic format writers and generic Cow fields (#1229)\n\n* Support dynamic format writers and generic Cow fields\n\n* Preserve slice Cows when formatting to byte writers\n\n* Match Cow arguments after substituting their borrowed types",
+          "timestamp": "2026-12-07T11:15:52+09:00",
+          "tree_id": "e8f73ed33209af1f5d607e5b4074dd6a0df3d2fb",
+          "url": "https://github.com/mizchi/zust/commit/a3b36879c21949ee97731bef7e3e9fb339832fec"
+        },
+        "date": 1796610294179,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.807,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.297,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.877,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 27.702,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.504,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 8.277,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 383.151,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 237.336,
             "unit": "MiB"
           }
         ]
