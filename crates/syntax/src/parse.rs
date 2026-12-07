@@ -572,6 +572,11 @@ pub const VARIADIC: &str = "...";
 /// FnSig::quals' mark of a result that binds an associated type to an `impl Trait` (`-> impl Tr<Assoc = impl Sized>`)
 pub const RET_BINDING_IMPL: &str = "#ret_binding_impl";
 
+/// FnSig::quals' mark of a result written `impl Future<Output = T>` (kept as `__AsyncFut<T>`) whose bounds capture no
+/// lifetime before edition 2024 (regions::captures_no_lifetime_nested): its hidden type may hold no borrow of a
+/// parameter (E0700)
+pub const OPAQUE_FUTURE: &str = "#opaque_future";
+
 /// the initializer text of a `static X: T;` declared in an extern block
 pub const EXTERN_STATIC: &str = "__exr_extern_static";
 /// the initializer text Program keeps for such a static: this, then its line in the extern block, a space and the symbol
@@ -4428,9 +4433,13 @@ impl Parser<'_> {
         let ret = if self.eat_punct("->") { Some(self.ty()?) } else { None };
         // (`-> impl Future<Output = T>` (+ Send ..): the future an `async fn` gives, `__AsyncFut<T>`, so that a trait's
         // `async fn` and an impl's desugared one agree; acg coerces another future to it, see async_fut_ty)
+        let mut no_capture = false;
         let ret = match ret {
             Some(Ty::Impl(bs)) => match future_output_bound(&bs) {
-                Some(t) => Some(async_fut_ty(t, self.pos())),
+                Some(t) => {
+                    no_capture = crate::regions::captures_no_lifetime_nested(&bs);
+                    Some(async_fut_ty(t, self.pos()))
+                }
                 None => Some(Ty::Impl(bs)),
             },
             r => r,
@@ -4444,6 +4453,9 @@ impl Parser<'_> {
         let mut quals = quals;
         if variadic {
             quals.push(VARIADIC.to_string());
+        }
+        if no_capture && !quals.iter().any(|q| q == "async") {
+            quals.push(OPAQUE_FUTURE.to_string());
         }
         if ret.is_some() {
             for k in ret_at + 1..self.i.saturating_sub(1) {

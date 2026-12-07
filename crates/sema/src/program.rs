@@ -4562,6 +4562,11 @@ impl Program {
             let i = ii as usize;
             sums.get(header(i).unwrap_or(i)).and_then(|s| s.hdr_regions.as_deref())
         };
+        // (a trait's method or its impl's whose result captures every lifetime in scope: an `async fn`'s future (also
+        // a written `impl Future<Output = T>`, kept as one), or an `impl Trait` (E0195's early_mismatch))
+        let captures_all = |s: &FnSig| {
+            matches!(s.ret, Ty::Struct(x) if p.is_async_fut(x)) || s.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
+        };
         // Whether the required methods are implemented (codegen makes the bodies of derived ones)
         let derived: HashSet<(u32, String)> = sums
             .iter()
@@ -4587,7 +4592,7 @@ impl Program {
                 let Some(&d) = found else { continue };
                 let m = p.names[d as usize].rsplit("::").next().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
-                if let Some(e) = early_mismatch(ds, ms, m) {
+                if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
                     return Err(format!("{}:1: {e}", items[ii as usize].line));
                 }
                 if let Some(at) = sig_incompatible(&p, ds, ms, tr, impl_regions(ii), user as u32) {
@@ -4652,7 +4657,7 @@ impl Program {
                         }
                         // (E0195: the method's own lifetimes that bounds make early-bound, and how many bounds each has,
                         // are the trait's: `fn bar<'a, 'b: 'a>` in the trait, `fn bar<'a, 'b>` in the impl)
-                        if let Some(e) = early_mismatch(ds, ms, m) {
+                        if let Some(e) = early_mismatch(ds, ms, m, (captures_all(ds), captures_all(ms))) {
                             return Err(format!("{line}{e}"));
                         }
                         // (a parameter's reference the trait leaves to the caller (elided, or the method's own lifetime)
@@ -15748,7 +15753,7 @@ pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
         return (own, true);
     }
     let mut names = vec![];
-    let (early, _) = early_bound(Some(r), &sig.generics, &mut names);
+    let (early, _) = early_bound(Some(r), &sig.generics, &mut names, None);
     let mut n_early = 0;
     let mut late = false;
     // (a result whose regions are not all read (`impl Sized + use<'a>`, `<T as Tr<'a>>::X`): a lifetime it may name
@@ -15770,13 +15775,17 @@ pub fn lifetime_params(sig: &FnSig) -> (usize, bool) {
 /// A method's own early-bound lifetimes: those its bounds name (`'a: 'b`, `T: Tr<'a>`), in their order. Returns
 /// whether each of its own lifetimes is early-bound, and its bounds `'a: 'b` among the early-bound ones, to
 /// `'static` (-1) and to the impl's or trait's lifetimes (-100 - k, k their name's place in `outer_names`), each own
-/// lifetime by its place among the early-bound ones
-fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], outer_names: &mut Vec<String>) -> (Vec<bool>, Vec<(i32, i32)>) {
+/// lifetime by its place among the early-bound ones. With `by_use`, also those no parameter names that the result
+/// does, or captures (`Some(true)`: a result that captures every lifetime in scope, a trait's or its impl's `async fn`
+/// future or `impl Trait`), as lifetime_params tells them
+fn early_bound(r: Option<&crate::types::RSigSyn>, g: &[(String, Vec<String>)], outer_names: &mut Vec<String>, by_use: Option<bool>) -> (Vec<bool>, Vec<(i32, i32)>) {
     let Some(r) = r else { return (vec![], vec![]) };
     let in_bounds = |l: &str| g.iter().flat_map(|x| x.1.iter()).any(|b| b.match_indices(l).any(|(k, _)| !b[k + l.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')));
+    let (ins, out) = r.slots.split_at(r.slots.len().saturating_sub(1));
+    let used = |i: usize| by_use.is_some_and(|all| !ins.iter().flatten().any(|&c| c as usize == i) && (all || out.iter().flatten().any(|&c| c as usize == i)));
     // (also a lifetime a where clause bounds a type by, of the trait's parameters too: `where T: 'a`)
     let idx: Vec<usize> = (r.outer as usize..r.lts.len())
-        .filter(|&i| in_bounds(&r.lts[i]) || r.outlives.iter().any(|&(a, b)| a as usize == i || b as usize == i) || r.ty_outlives.iter().any(|x| x.1 as usize == i))
+        .filter(|&i| in_bounds(&r.lts[i]) || r.outlives.iter().any(|&(a, b)| a as usize == i || b as usize == i) || r.ty_outlives.iter().any(|x| x.1 as usize == i) || used(i))
         .collect();
     let mut ord = |c: u8| match idx.iter().position(|&k| k == c as usize) {
         Some(p) => Some(p as i32),
@@ -16443,12 +16452,23 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
 /// lifetimes, or the same lifetimes with one early-bound where the other's is late-bound; E0276 when the impl's
 /// bounds among them are not implied by the declaration's (rustc's order of the checks). The impl's and the trait's
 /// own lifetimes are told apart by name: a bound with one of the impl's that the trait has no lifetime of that name for
-/// is not compared (the header's trait arguments, which relate them, are not kept)
-fn early_mismatch(decl: &FnSig, imp: &FnSig, m: &str) -> Option<String> {
+/// is not compared (the header's trait arguments, which relate them, are not kept). `captures`: whether the
+/// declaration's and the impl's results capture every lifetime in scope (an `async fn`'s future, an `impl Trait`)
+fn early_mismatch(decl: &FnSig, imp: &FnSig, m: &str, captures: (bool, bool)) -> Option<String> {
+    // (a lifetime no parameter names and the result does or captures is early-bound too (`async fn foo<'a>(&self)`
+    // in the trait, `async fn foo(&self)` in the impl): where both signatures' parameters are read whole, and their
+    // results too unless they capture every lifetime)
+    let read = |s: &FnSig, all: bool| {
+        s.regions.as_deref().is_none_or(|r| {
+            let (ins, out) = r.slots.split_at(r.slots.len().saturating_sub(1));
+            ins.iter().chain(if all { &[][..] } else { out }).flatten().all(|&c| c != crate::types::R_UNKNOWN)
+        })
+    };
+    let by_use = read(decl, captures.0) && read(imp, captures.1);
     let mut names = vec![];
-    let (de, drel) = early_bound(decl.regions.as_deref(), &decl.generics, &mut names);
+    let (de, drel) = early_bound(decl.regions.as_deref(), &decl.generics, &mut names, by_use.then_some(captures.0));
     let n_decl = names.len();
-    let (me, mrel) = early_bound(imp.regions.as_deref(), &imp.generics, &mut names);
+    let (me, mrel) = early_bound(imp.regions.as_deref(), &imp.generics, &mut names, by_use.then_some(captures.1));
     let count = |v: &[bool]| v.iter().filter(|&&x| x).count();
     if count(&de) != count(&me) || de.len() == me.len() && de != me {
         return Some(format!("lifetime parameters or bounds on method `{m}` do not match the trait declaration (E0195)"));
