@@ -9504,7 +9504,7 @@ impl Program {
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
-            Expr::Lit(t, _) if env.is_some() && t.starts_with('\'') => {
+            Expr::Lit(t, _) if t.starts_with('\'') => {
                 Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
             }
             Expr::Lit(t, pos) => {

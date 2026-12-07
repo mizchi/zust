@@ -3,6 +3,7 @@ const fn pick<T: Copy>(first: T, _: T) -> T { first }
 const fn identity_bool<T>(value: T) -> T { let copy = value; copy }
 const REFERENCE: &usize = &2;
 const CHARACTER: char = 'A';
+struct CharacterComparison([u8; (CHARACTER == 'A') as usize]);
 const fn width<T: Copy>(_: T) -> usize {
     let bytes = core::mem::size_of::<T>();
     id::<usize>(bytes + *REFERENCE)
@@ -21,4 +22,5 @@ fn main() {
     let inferred_char = Count::<{ id::<usize>((66 as char) as usize) }>.get();
     let same_char = Count::<{ id::<usize>(('D' as char) as usize) }>.get();
     println!("{} {} {} {} {} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound, selected, logical, inferred_char, same_char);
+    println!("{}", CharacterComparison([23]).0[0]);
 }
