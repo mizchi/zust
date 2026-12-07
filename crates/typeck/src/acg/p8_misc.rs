@@ -802,7 +802,8 @@ impl Cx<'_> {
         if !cargs.is_empty() || path.segs.last().map(|s| s.name != "default").unwrap_or(true) {
             return Ok(None);
         }
-        if !self.prog.index.contains_key("__exr_default") {
+        // An unqualified `default()` can name a local callable or a free function.
+        if qself.is_none() && path.segs.len() == 1 || !self.prog.index.contains_key("__exr_default") {
             return Ok(None);
         }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
