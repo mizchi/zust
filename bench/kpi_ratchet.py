@@ -33,7 +33,8 @@ import kpi_pr  # noqa: E402
 # a build (edit one fn +0.22% on #341, whose second push changed no code), the LSP session's more (it moves with how
 # often the client polls); the no-op builds are small counts, which a few files more to look at move by tenths of a
 # percent)
-TOLERANCE = {"no-op build": 2.0, "crates no-op": 2.0, "LSP session": 1.0}
+TOLERANCE = {"no-op build": 2.0, "crates no-op": 2.0, "LSP session": 1.0,
+             **{k: 2.0 for k in kpi_pr.KPIS if k.startswith("rw ") and k.endswith(" no-op")}}
 DEFAULT_TOLERANCE = 0.5
 
 

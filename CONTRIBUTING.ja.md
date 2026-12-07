@@ -216,6 +216,9 @@ python3 bench/ide_golden_ra.py --detail
     状態機械、trait object のプラグイン、ライフタイムを使うコピーなしの構文解析、`macro_rules!`、入れ子のモジュール、
     総称のコンテナ
   - `--lsp` を付けると、zust-analyzer のセッション
+  - `bench/realworld.py` のアプリ (`cratebench/realworld/apps/`) での zago: no-op ビルド、`fn main` の編集、derive の
+    付いた型への doc コメント。thiserror/anyhow (`rw-errors`) と serde (`rw-derive`)。重い 2 つ、tokio/futures
+    (`rw-async`) と 26 crate のサービス (`rw-service`) は `--only rw-async,rw-service` のときだけ測る (6 分と 11 分)
 
   `python3 bench/patterns.py` は、それぞれのパターンを 1 つずつ測る (コールドビルド・`check`・編集後のビルド。
   `--instructions` を付けると命令数も)。zustc でビルドしたものが rustc でビルドしたものと同じ出力かも確かめる。
@@ -308,7 +311,8 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   (`bench/budget.txt` も wild の大きさ)。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
   `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 3 つに分けて、並んだ
-  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション。
+  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション、
+  `rw-errors`、`rw-derive`。
   ベースの値は、測った環境 (ツールチェーン・valgrind・OS・C ライブラリ) をキーにして保存する。どの部分も、自分の環境が
   そのキーの環境と同じかを確かめる。pull request に書き込めるのは、コメントするジョブだけ。命令数は、同じイメージならどのランナーでも
   同じになる。ベースの値はキャッシュするので、一度測ったベースは測り直さない。`bench/kpi_pr.py` が
@@ -316,6 +320,9 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   警告を出す。head が `bench/kpi_ratchet.txt` の上限を許容幅より超えると、ジョブは失敗する (`bench/kpi_ratchet.py`)。
   main への push ごとに、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
   測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。
+- `.github/workflows/kpi-realworld.yml`: main への push ごとに走る。pull request ごとには重すぎる `rw-async` と
+  `rw-service` を、それぞれ別のランナーで測る。main の値を上限と比べ (超えたら警告)、`ratchet` ジョブと同じく、main が
+  下回った上限を下げる。新しい push でも、走っている回は取り消さない。
 - `.github/workflows/bench.yml`: main への push ごとに `bench/ci_bench.py` を走らせ、
   [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark) で gh-pages ブランチの `dev/bench/` に
   結果を積む。ダッシュボードは https://mizchi.github.io/zust/dev/bench/ (リポジトリの Settings → Pages で gh-pages ブランチを
