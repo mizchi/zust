@@ -343,24 +343,35 @@ pub fn where_subject_codes(subj: &str, lts: &[String], tparams: &[&str], self_sl
 }
 
 pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
-    fn ty_ok(t: &PTy, depth: u32) -> bool {
+    captures_none(bs, false)
+}
+
+/// captures_no_lifetime, where an `impl` type in the bounds' arguments is read the same way (`impl Future<Output =
+/// impl Sized>`: before edition 2024, neither captures a lifetime)
+pub fn captures_no_lifetime_nested(bs: &[Bound]) -> bool {
+    captures_none(bs, true)
+}
+
+fn captures_none(bs: &[Bound], nested: bool) -> bool {
+    fn ty_ok(t: &PTy, nested: bool, depth: u32) -> bool {
         depth < 16
             && match t {
+                PTy::Impl(bs) if nested => captures_none(bs, true),
                 PTy::Ref(..) | PTy::Dyn(_) | PTy::Impl(_) | PTy::Fn(..) | PTy::Macro(_) => false,
-                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_ok(i, depth + 1),
-                PTy::Tuple(ts) => ts.iter().all(|t| ty_ok(t, depth + 1)),
-                PTy::Path(q, p) => q.is_none() && path_ok(p, depth),
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => ty_ok(i, nested, depth + 1),
+                PTy::Tuple(ts) => ts.iter().all(|t| ty_ok(t, nested, depth + 1)),
+                PTy::Path(q, p) => q.is_none() && path_ok(p, nested, depth),
                 PTy::Never | PTy::Infer => true,
             }
     }
-    fn path_ok(p: &crate::parse::Path, depth: u32) -> bool {
+    fn path_ok(p: &crate::parse::Path, nested: bool, depth: u32) -> bool {
         p.segs.iter().all(|s| {
             s.fn_args.as_ref().is_none_or(|(params, ret)| {
-                params.iter().all(|t| ty_ok(t, depth + 1))
-                    && ret.as_deref().is_none_or(|t| ty_ok(t, depth + 1))
+                params.iter().all(|t| ty_ok(t, nested, depth + 1))
+                    && ret.as_deref().is_none_or(|t| ty_ok(t, nested, depth + 1))
             }) && s.args.iter().all(|a| match a {
                     GArg::Lifetime(_) => false,
-                    GArg::Ty(t) | GArg::Bind(_, t) => ty_ok(t, depth + 1),
+                    GArg::Ty(t) | GArg::Bind(_, t) => ty_ok(t, nested, depth + 1),
                     GArg::Const(_) => true,
                 })
         })
@@ -373,7 +384,7 @@ pub fn captures_no_lifetime(bs: &[Bound]) -> bool {
     }
     bs.iter().all(|b| match b {
         Bound::Lifetime(_) => false,
-        Bound::Trait(_, p) => path_ok(p, 0),
+        Bound::Trait(_, p) => path_ok(p, nested, 0),
     })
 }
 

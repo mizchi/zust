@@ -4684,6 +4684,66 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// An `async` block given for a type parameter the callee bounds by 'static (`spawn(async { .. })` with `F: Future
+    /// + 'static`): its future holds what the block captures by reference, so a borrow of a local (not of what a
+    /// reference points to, whose region the region check follows) cannot be 'static (E0373 at the block, as rustc;
+    /// issue-78938-async-block.rs). Once the arguments are lowered: their capture loans (Bk::cap_loans). Not of a
+    /// local that is a reference: a capture of it may be of what it points to (`s.len()` of an `s: &'static str`
+    /// reborrows `*s`, which may be 'static). Of a local that is not `Copy`, only where the block's every use of it
+    /// borrows it (async_block_borrows: the capture analysis may take a use that moves it, `for x in v` or `s + ".."`,
+    /// for a borrow). An `async move` block's captures: rg_static_async_block, at the call (sp)
+    fn check_static_async_block(&mut self, sig: &crate::program::FnSig, args: &[&Expr], skip: usize, sp: Sp) -> R<()> {
+        for (a, &pt) in args.iter().zip(&sig.params[skip.min(sig.params.len())..]) {
+            let Ty::Param(k) = pt else { continue };
+            let Some(c @ Expr::Closure(mv, _, _, body, cpos)) = borrowck::async_block_closure(a) else { continue };
+            let Some((n, bs)) = sig.generics.get(k as usize) else { continue };
+            let stat = bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, x)| g == n && *x == crate::types::R_STATIC));
+            if !stat {
+                continue;
+            }
+            if *mv {
+                self.rg_static_async_block(c, sp);
+                continue;
+            }
+            for &ln in self.bk.cap_loans.get(&(c as *const Expr as usize)).into_iter().flatten() {
+                let lo = &self.bk.loans[ln as usize];
+                let l = &self.bk.locals[lo.place.local as usize];
+                if lo.place.owned_len_pub() == lo.place.proj.len() && !matches!(l.ty, Ty::Ref(..)) && (l.copy || async_block_borrows(body, &l.name) == Some(true)) {
+                    let name = borrowck::path_str(&self.bk.locals, &borrowck::BPlace { local: lo.place.local, proj: vec![] });
+                    if name != borrowck::TEMP {
+                        return Err(self.at(*cpos, format!("async block may outlive the current function, but it borrows `{name}`, which is owned by the current function (E0373)")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A closure body (inputs, body) that is a call of the program's `async fn` passing one of the closure's parameters
+    /// whose bound type (bps) is a reference, where the future borrows from that argument (SigSyn::ret_from: an `async
+    /// fn`'s future holds every parameter with a lifetime): where the call is
+    fn async_result_holds_param(&self, inputs: &[(Pat, Option<crate::parse::Ty>)], body: &Expr, bps: &[Ty]) -> Option<Sp> {
+        let tail = match strip_paren(body) {
+            Expr::Block(_, _, b) => match b.stmts.as_slice() {
+                [Stmt::Expr(e, false)] => e,
+                _ => return None,
+            },
+            e => e,
+        };
+        let Expr::Call(f, args) = strip_paren(tail) else { return None };
+        let fid = self.fn_item(f)?;
+        let user = self.prog.item_of.get(fid as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+        let fs = &self.prog.sigs[fid as usize];
+        if !user || !matches!(fs.ret, Ty::Struct(s) if self.prog.is_async_fut(s)) || fs.ret_from >> 63 & 1 == 0 {
+            return None;
+        }
+        args.iter().enumerate().take(62).any(|(i, a)| {
+            let Expr::Path(None, p) = strip_paren(a) else { return false };
+            let j = inputs.iter().position(|(pat, _)| matches!(pat, Pat::Ident(false, _, n, None) if p.segs.len() == 1 && *n == p.segs[0].name));
+            fs.ret_from >> i & 1 == 1 && j.is_some_and(|j| matches!(bps.get(j), Some(Ty::Ref(..))))
+        }).then(|| super::borrowck::pos(tail))
+    }
+
     /// Whether the capture's use moves it once its type is known.
     pub(crate) fn typed_capture_move(&self, closure: &Expr, name: &String, ty: Ty) -> bool {
         matches!(ty, Ty::Struct(_))
@@ -8810,6 +8870,18 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (a closure there whose result is the future of the program's `async fn` that holds the closure's
+            // reference parameter (`foo(|x| bar(x))` with `F: Fn(&u8) -> T`, `async fn bar(_: &u8)`): the future's type
+            // has the parameter's region, which T, one type for every region, cannot name (rustc's "lifetime may not
+            // live long enough", async-await/issue-74497-lifetime-in-opaque.rs). The future's type, `__AsyncFut<T>`,
+            // has no region for the region check to follow)
+            if let (Some(x), Expr::Closure(_, inputs, None, body, _)) = (&fbt, strip_paren(a)) {
+                if let (Ty::Param(_), false, true) = (x.1, x.2.contains('\''), self.user_code) {
+                    if let Some(sp) = self.async_result_holds_param(inputs, body, &x.0) {
+                        return Err(self.at(sp, "lifetime may not live long enough (returning this value requires that `'1` must outlive `'2`: the closure's result, an `async fn`'s future, holds its parameter's region, which the bound's result type cannot name)".to_string()));
+                    }
+                }
+            }
             // (a closure passed by name where a bound wants `Fn` / `FnMut`: one that mutates its captures is only `FnMut`,
             // one that moves them out only `FnOnce` (E0525, at the closure). Passed by reference, `&c` is an `Fn..` only
             // where c is an `Fn`, `&mut c` only where c is an `FnMut`. Not where the parameter's type is the reference,
@@ -9619,6 +9691,13 @@ impl Cx<'_> {
                     self.check_spawn_value(c, v.1)?;
                 }
             }
+        }
+        // (an `async` block for a type parameter bounded by 'static: check_static_async_block. Gated on the bound, which
+        // few callees write)
+        if self.user_code && (!self.bk.cap_loans.is_empty() || self.rg.on)
+            && (sig0.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)) || sig0.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.trim() == "'static")))
+        {
+            self.check_static_async_block(&sig0, args, skip, if span.line == 0 { rg_sp } else { span })?;
         }
         // (spawn's T goes to the thread that joins: it must be Send, as std's `T: Send`. Builder::spawn's comes in a
         // Result)
@@ -11690,6 +11769,56 @@ pub(super) fn is_box_new(e: &Expr) -> bool {
         Expr::Call(f, _) => matches!(&**f, Expr::Path(None, p) if p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "new"),
         _ => false,
     }
+}
+
+/// Whether an `async` block's body e uses the local n only so that the block holds it by reference: Some(true) where
+/// every use borrows a place of it (`&n`, `&mut n.f[i]`) or is a method's receiver (`n.len()`, which the capture
+/// analysis tells from `self` by value), Some(false) with no use, None where a use may move it (by value: `for x in n`,
+/// `n + ..`, an argument, in a `move` closure or a macro's arguments)
+fn async_block_borrows(e: &Expr, n: &str) -> Option<bool> {
+    fn place(e: &Expr, n: &str) -> bool {
+        match e {
+            Expr::Path(None, p) => p.segs.len() == 1 && p.segs[0].name == n,
+            Expr::Field(x, ..) | Expr::Index(x, ..) | Expr::Paren(x) => place(x, n),
+            Expr::Unary(op, x, _) => op == "*" && place(x, n),
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr, n: &str, seen: &mut bool, depth: u32) -> bool {
+        if depth > 256 {
+            return false;
+        }
+        let mut ok = true;
+        match e {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => return false,
+            Expr::Closure(true, ..) => return !crate::ast_closure::free_vars(e).iter().any(|v| v == n),
+            Expr::Macro(_, a, _) => return !a.text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n),
+            Expr::Ref(_, x) | Expr::MethodCall(x, ..) if place(x, n) => {
+                *seen = true;
+                // (what indexes the place, and a method's arguments)
+                let mut p = &**x;
+                loop {
+                    match p {
+                        Expr::Index(b, i, _) => {
+                            ok &= walk(i, n, seen, depth + 1);
+                            p = b;
+                        }
+                        Expr::Field(b, ..) | Expr::Paren(b) | Expr::Unary(_, b, _) => p = b,
+                        _ => break,
+                    }
+                }
+                if let Expr::MethodCall(_, _, _, a, _) = e {
+                    for y in a {
+                        ok &= walk(y, n, seen, depth + 1);
+                    }
+                }
+            }
+            _ => crate::ast_closure::each_child_pub(e, &mut |c| ok &= walk(c, n, seen, depth + 1)),
+        }
+        ok
+    }
+    let mut seen = false;
+    walk(e, n, &mut seen, 0).then_some(seen)
 }
 
 /// The name of the generic struct sid was made from, and whether the prelude declares it

@@ -2035,6 +2035,9 @@ impl Cx<'_> {
             Expr::Unary(op, future, _) if op == "await" && self.peek(future).is_some_and(|t| self.prog.future_output(t).is_some()) => {
                 let f = if matches!(self.peek(future), Some(Ty::Ref(..))) { "__exr_await_mut" } else { "__exr_await" };
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**future).clone()]));
+                if self.bk_on() {
+                    self.bk.awaited.insert(e as *const Expr as usize, call);
+                }
                 self.expr(call, expected)
             }
             Expr::Unary(op, future, span) if op == "await" => {
@@ -4789,7 +4792,9 @@ impl Cx<'_> {
         }
         // (the region signature its body is checked with: from a bound not the prelude's, else from annotated
         // parameters)
-        if self.user_code && self.bk.level >= 2 && !to_prelude && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
+        // (or an `async fn`'s body, which `__exr_async` of the prelude takes: its result is the fn's output)
+        let async_body = self.rg.async_body != 0 && self.rg.async_body == c as *const Expr as usize && self.rg_on();
+        if self.user_code && self.bk.level >= 2 && (!to_prelude || async_body) && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
             if let Some((ps, r)) = self.closure_sig(Ty::Struct(sid)) {
                 self.rg_closure_sig(c, cid, &ps, r, bound.map(|b| *b));
             }
