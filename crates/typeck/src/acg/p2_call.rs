@@ -3684,6 +3684,27 @@ impl Cx<'_> {
                                 }
                             }
                         }
+                        // (`Index::index` of an array or a slice called as a method, `self.0.index(i)` of tokio's
+                        // mpsc `Values`: `&self.0[i]`, std's impl for `[T]` the array unsizes to)
+                        let mut elem = p.ty();
+                        while let Ty::Ref(_, i) = elem {
+                            elem = *i;
+                        }
+                        // (only an index by an integer or a range: not one of a type parameter,
+                        // `Index::index(self.0.as_slice(), index)` with `[T]: Index<I>`)
+                        let by = self.peek(&margs[0]);
+                        let integer_or_range = matches!(strip_paren(&margs[0]), Expr::Range(..))
+                            || by.is_some_and(|t| {
+                                t.is_int() || matches!(t, Ty::Struct(s) if self.std_struct_name(s).starts_with("Range"))
+                            });
+                        if matches!(method, "index" | "index_mut") && margs.len() == 1 && gargs.is_empty()
+                            && matches!(elem, Ty::Array(..) | Ty::Slice(_))
+                            && integer_or_range
+                        {
+                            let ix = Expr::Index(Box::new(recv.clone()), Box::new(margs[0].clone()), msp);
+                            let r: &Expr = self.keep_expr(Expr::Ref(method == "index_mut", Box::new(ix)));
+                            return self.expr(r, expected);
+                        }
                         let t = self.prog.tn(p.ty());
                         return err(SP, format!("no method `{}` on type `{t}`", method));
                     }
@@ -6277,6 +6298,42 @@ impl Cx<'_> {
     /// call (bk_call_temps_end of the result), not in the result
     fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
+        // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
+        // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
+        // until the call; the result holds what the receiver points to, not the loans of the reference it is)
+        if self.bk_on()
+            && matches!(recv_ty, Ty::Ref(..))
+            && self.bk.frames.len() == recv_mark.0
+            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+            && self.bk_ret_names_no_region(id)
+        {
+            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+            // (a `&mut self` one's two-phase borrow is taken at the call, which keeps its loans live until then)
+            if matches!(recv_ty, Ty::Ref(false, _)) {
+                self.bk_call_temp_all(&srcs);
+            }
+            let mut keep: Vec<borrowck::Src> = vec![];
+            let mut seen: Vec<u32> = vec![];
+            for s in &srcs {
+                let l = match *s {
+                    borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
+                    borrowck::Src::Local(l) => l,
+                };
+                if seen.contains(&l) || !self.bk.locals.get(l as usize).is_some_and(|x| x.refs) {
+                    continue;
+                }
+                seen.push(l);
+                let held = match self.bk.locals[l as usize].ty {
+                    Ty::Ref(_, u) => self.bk_copy_out_of(l, *u),
+                    _ => l,
+                };
+                keep.push(borrowck::Src::Local(held));
+            }
+            if let Some(f) = self.bk.frames.last_mut() {
+                f.extend(keep);
+            }
+            return Some(apart_t0);
+        }
         let kind = if self.bk_on()
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)

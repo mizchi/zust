@@ -3120,6 +3120,17 @@ impl Parser<'_> {
                 }
             } else if self.is_open("(") {
                 let args = self.call_args()?;
+                // (`({ E::V })(x)`, a constructor a macro wrote as a block (tokio's `select_variant!`): the call of
+                // `E::V`. Only a path of several segments, which no local is: a local's block moves it, a call by
+                // name borrows it)
+                if let Expr::Paren(inner) = &mut e
+                    && let Expr::Block(None, false, b) = &mut **inner
+                    && let [Stmt::Expr(Expr::Path(None, p), false)] = b.stmts.as_slice()
+                    && p.segs.len() > 1
+                {
+                    let Some(Stmt::Expr(path, _)) = b.stmts.pop() else { unreachable!() };
+                    **inner = path;
+                }
                 if let Some((spans, offset)) = self.macro_spans {
                     let mut callee = &mut e;
                     while let Expr::Paren(inner) = callee {

@@ -6722,17 +6722,7 @@ impl Cx<'_> {
             let Some(rs) = sig.regions.as_deref() else {
                 // (no written regions (a generic fn): a result of the type parameters only, `Poll<T::Output>`, when
                 // the context's type names none of them, so none can be chosen from it)
-                fn of_params(this: &Cx, t: Ty) -> bool {
-                    match t {
-                        Ty::Param(_) => true,
-                        Ty::Assoc(a) => matches!(a.base, Ty::Param(_)),
-                        Ty::Struct(s) if matches!(this.std_struct_name(s), "Poll" | "Option" | "Result") => {
-                            this.prog.structs[s as usize].args.iter().all(|&a| of_params(this, a))
-                        }
-                        t => !super::borrowck::has_refs(this.prog, t, 0),
-                    }
-                }
-                return !self.bk_ret_from(id as u32, 1) && !prog.has_param(sig.params[1]) && of_params(self, sig.ret);
+                return !self.bk_ret_from(id as u32, 1) && !prog.has_param(sig.params[1]) && self.of_params(sig.ret);
             };
             let [recv, cx, ret] = rs.slots.as_slice() else { return false };
             let named = |c: &u8| *c < R_STATIC;
