@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796658946599,
+  "lastUpdate": 1796658952097,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -345161,6 +345161,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/23f3b3ee1b8ca04728a5e0ac1e90a02ea64805bc"
         },
         "date": 1796658337020,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.41,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6013,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8112109b0dab41ea2b62df66ea50249efce1c9e3",
+          "message": "Run yoke derives with the self-hosted proc-macro worker (#1382)\n\n* Support borrowed iterator filters and VecDeque conversion for yoke derives\n\n* Exercise a self-hosted Yokeable derive against Cargo",
+          "timestamp": "2026-12-08T00:41:34+09:00",
+          "tree_id": "2c93e1f9f3c436a8a37f48893a023d063133171f",
+          "url": "https://github.com/mizchi/zust/commit/8112109b0dab41ea2b62df66ea50249efce1c9e3"
+        },
+        "date": 1796658951169,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
