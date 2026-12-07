@@ -2730,13 +2730,24 @@ impl Cx<'_> {
                 return Ok(Some((Some(x), t)));
             }
         }
-        // `f64::from_bits(u)` / `f32::from_bits(u)`
-        if name == "from_bits" && p.segs.len() == 2 && cargs.len() == 1 && matches!(p.segs[0].name.as_str(), "f64" | "f32") {
-            let f64_ = p.segs[0].name == "f64";
-            let (v, _) = self.expr(&cargs[0], Some(if f64_ { Ty::U64 } else { Ty::U32 }))?;
-            let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-            let ft = if f64_ { types::F64 } else { types::F32 };
-            return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), a)), if f64_ { Ty::F64 } else { Ty::F32 })));
+        // A concrete primitive impl's `Self::from_bits` is the inherent bitcast.
+        // In a generic impl or trait default, Self still selects the bound's method.
+        if let ([owner, member], [argument]) = (p.segs.as_slice(), cargs.as_slice())
+            && name == "from_bits" && owner.args.is_empty() && member.args.is_empty()
+        {
+            let float = if owner.name == "Self" {
+                let signature = &self.prog.sigs[self.root as usize];
+                signature.self_ty.filter(|_| signature.trait_of.is_none())
+            } else {
+                Ty::prim(&owner.name)
+            };
+            if let Some(float @ (Ty::F32 | Ty::F64)) = float {
+                let integer = if float == Ty::F64 { Ty::U64 } else { Ty::U32 };
+                let (value, actual) = self.expr(argument, Some(integer))?;
+                let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+                self.same(SP, actual, integer)?;
+                return Ok(Some((Some(self.b.ins().bitcast(clif_ty(float).unwrap(), MemFlagsData::new(), value)), float)));
+            }
         }
         // `core::arch::wasm32`'s SIMD intrinsics (`f32x4_add(a, b)`): one instruction each
         if crate::simd_sig::maybe_simd(&name) {
