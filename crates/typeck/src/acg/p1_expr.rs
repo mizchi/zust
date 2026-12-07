@@ -826,9 +826,7 @@ impl Cx<'_> {
                 // (an index of a parameter bound by std's SliceIndex, in a generic body checked as written (smallvec's `fn
                 // index(&self, index: I) -> &I::Output { &(**self)[index] }`): the place is the projection's, no code
                 // of it runs)
-                if let Ty::Struct(ks) = it
-                    && self.prog.structs[ks as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b.trim_start().starts_with("SliceIndex") || b.contains("::SliceIndex")))
-                {
+                if self.prog.is_slice_index_placeholder(it) {
                     return Ok(Place::Mem(base, 0, self.prog.slice_index_output(it, Ty::Slice(intern(elem)))));
                 }
                 self.same(SP, it, Ty::Usize)?;

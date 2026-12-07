@@ -10852,6 +10852,13 @@ impl Program {
         self.structs.any_placeholder.load(std::sync::atomic::Ordering::Relaxed) && self.structs[sid as usize].placeholder.is_some()
     }
 
+    pub fn is_slice_index_placeholder(&self, key: Ty) -> bool {
+        let Ty::Struct(sid) = key else { return false };
+        self.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| {
+            bounds.iter().any(|bound| bound.trim_start().starts_with("SliceIndex") || bound.contains("::SliceIndex"))
+        })
+    }
+
     /// The prelude's `Bound<T>` declaration, including after prelude name mangling.
     pub fn is_std_bound(&self, sid: u32) -> bool {
         let base = self.base_of(sid) as usize;
