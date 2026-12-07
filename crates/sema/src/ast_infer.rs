@@ -800,6 +800,67 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// The variants in a match can select the destination of a concrete `From` conversion.
+    fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
+        while let Expr::Paren(inner) = scrutinee {
+            scrutinee = inner;
+        }
+        let Expr::MethodCall(receiver, method, generics, args, _) = scrutinee else { return None };
+        if method != "into" || !generics.is_empty() || !args.is_empty()
+            || self.prog.user_traits.contains("Into") || self.prog.user_traits.contains("From")
+            || !self.prog.user_trait_methods(method).is_empty()
+        {
+            return None;
+        }
+        let receiver_id = receiver.as_ref() as *const Expr as usize;
+        let source_var = self.lets[mark..].iter().rev().find(|&&(expr, _)| expr == receiver_id)?.1;
+        let source = self.resolve(source_var)?;
+        let receiver_base = Self::strip_refs_ty(source);
+        // Leave ordinary method lookup in charge of receivers that can reach another `into`.
+        if matches!(receiver_base, Ty::Box(_))
+            || matches!(receiver_base, Ty::Struct(sid) if self.prog.self_method(sid, method).is_some() || self.prog.has_deref(sid))
+            || self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, _, n)| {
+                self.prog.match_ty_exact(*input, source, &mut vec![None; *n])
+            })
+        {
+            return None;
+        }
+        let prog = self.prog;
+        let family = |sid| {
+            let base = prog.base_of(sid);
+            if prog.struct_index.get("__CowStr") == Some(&base) {
+                prog.struct_index.get("Cow").copied().unwrap_or(base)
+            } else {
+                base
+            }
+        };
+        let enum_id = arms.iter().find_map(|arm| match &arm.pat {
+            Pat::TupleStruct(path, _) | Pat::Struct(path, ..) | Pat::Path(path) => self.variant_by(path).map(|(sid, _)| family(sid)),
+            _ => None,
+        })?;
+        if matches!(source, Ty::Struct(sid) if family(sid) == enum_id) {
+            return None;
+        }
+        let mut found = None;
+        for &id in prog.fns_named("from")? {
+            let sig = &prog.sigs[id as usize];
+            let (Ty::Struct(sid), [input]) = (sig.ret, sig.params.as_slice()) else { continue };
+            if sig.impl_trait.as_deref() != Some("From") || sig.self_ty != Some(sig.ret) || family(sid) != enum_id {
+                continue;
+            }
+            if sig.is_generic() && prog.match_ty_exact(*input, source, &mut vec![None; sig.generics.len()]) {
+                return None;
+            }
+            if *input == source {
+                if found.is_some_and(|other| other != sig.ret) {
+                    return None;
+                }
+                found = Some(sig.ret);
+            }
+        }
+        found
+    }
+
     /// A variant of the value's enum that a fn's `use E::*` brings in over a type of that name the module imports
     /// (regex-automata's `PatternID { ref err, what }` of DeserializeErrorKind, `Look(ref look)` of HirKind): the
     /// path, one name, is the variant's or the type's whose flattened name ends with it
@@ -2666,7 +2727,13 @@ impl Inf<'_> {
             }
             Expr::Match(x, arms) => {
                 let expected = self.aggregate_var(e);
+                let mark = self.lets.len();
                 let sv = self.expr(x);
+                let root = self.find(sv);
+                if self.shape[root as usize].is_none() && let Some(ty) = self.match_into_type(x, arms, mark) {
+                    let known = self.known(ty);
+                    self.unify(sv, known);
+                }
                 let r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
