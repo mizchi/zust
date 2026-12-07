@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796662294645,
+  "lastUpdate": 1796662300121,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -346645,6 +346645,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b45ccd9d4250bbc611ef57a225a0a4aad208bab1"
         },
         "date": 1796661151495,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6032,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c7b07a8b33e7270e5f607a1413d3b060aea54fa",
+          "message": "Run serde derives with the self-hosted proc-macro worker (#1385)\n\n* Keep independent aggregate argument borrows local to calls\n\n* Capture callable arguments by value when the body consumes them\n\n* Record the nested metadata worker build blocker\n\n* Run serde derives with the self-hosted proc-macro worker",
+          "timestamp": "2026-12-08T01:41:36+09:00",
+          "tree_id": "8bd851e1c3d9478a91b9c6a89c7ca683d4e85b84",
+          "url": "https://github.com/mizchi/zust/commit/2c7b07a8b33e7270e5f607a1413d3b060aea54fa"
+        },
+        "date": 1796662299461,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
