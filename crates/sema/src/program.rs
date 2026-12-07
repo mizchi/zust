@@ -15077,6 +15077,11 @@ impl Program {
         if let Some(r) = &s.regions {
             h.add(&**r);
         }
+        // (an `impl Trait` result that captures no lifetime of the caller's: a call's result regions are 'static,
+        // rg_call)
+        if let Some(st) = self.opaque_static.get(&id) {
+            h.add(&("opaque_static", st));
+        }
     }
 
     /// The next fn (names.len()) into the group of the last segment `last` (by_last, ref_groups)

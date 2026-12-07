@@ -4039,10 +4039,10 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
 
 fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
     let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
-    // (a result that captures no lifetime of the caller's: Program::opaque_static)
-    let st = bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"));
-    if st || crate::regions::captures_no_lifetime(bs) {
-        prog.opaque_static.entry(id).or_insert(st);
+    // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
+    let st = crate::regions::opaque_static_code(bs);
+    if st != 0 {
+        prog.opaque_static.entry(id).or_insert(st == 2);
     }
     if let Ok(mut bounds) = crate::ast_summary::bound_names(bs) {
         // Opaque return types can expose auto traits of their hidden type.

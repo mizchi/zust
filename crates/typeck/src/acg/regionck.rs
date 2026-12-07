@@ -1166,6 +1166,53 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     })
 }
 
+/// count's region slots of t, in its order: whether each is of a fn pointer type's signature (its parameters' or its
+/// result's). A call's 'static result regions leave those as they are (rg_call, Program::opaque_static): a fn
+/// pointer's parameter regions are what its caller gives it, not what the value holds (`-> impl Fn(&u8) + 'static {
+/// eat as fn(&u8) }` is called with any reference)
+fn fn_ptr_slots(prog: &Program, t: Ty, depth: u32, inside: bool, out: &mut Vec<bool>) -> Option<()> {
+    if depth > 24 {
+        return None;
+    }
+    match t {
+        Ty::Ref(_, i) => {
+            out.push(inside);
+            fn_ptr_slots(prog, *i, depth + 1, inside, out)?;
+        }
+        Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => fn_ptr_slots(prog, *i, depth + 1, inside, out)?,
+        Ty::Struct(sid) => {
+            let (sd, base, _) = adt(prog, sid);
+            if prog.closure_of_struct.contains_key(&base) {
+                let (ts, moved) = captures(prog, sid)?;
+                for (j, &a) in ts.iter().enumerate() {
+                    match (moved.get(j).copied().unwrap_or(false), a) {
+                        (false, Ty::Ptr(_, i)) => {
+                            out.push(inside);
+                            fn_ptr_slots(prog, *i, depth + 1, inside, out)?;
+                        }
+                        _ => fn_ptr_slots(prog, a, depth + 1, inside, out)?,
+                    }
+                }
+                return Some(());
+            }
+            out.extend(std::iter::repeat_n(inside, lts_of(prog, base)));
+            for &a in &sd.args {
+                fn_ptr_slots(prog, a, depth + 1, inside, out)?;
+            }
+        }
+        Ty::Dyn(_) => out.push(inside),
+        Ty::Fn(ft) => {
+            fn_ptr_slots(prog, ft.ret, depth + 1, true, out)?;
+            for &p in &ft.params {
+                fn_ptr_slots(prog, p, depth + 1, true, out)?;
+            }
+        }
+        Ty::Assoc(_) => return None,
+        _ => {}
+    }
+    Some(())
+}
+
 struct ImplRegionLayout {
     tree: RT,
     lifetimes: Vec<u32>,
@@ -5884,10 +5931,17 @@ impl Cx<'_> {
             _ => me.var(),
         });
         // (an `impl Trait` result that captures no lifetime of the caller's (Program::opaque_static): its regions are
-        // 'static, as the callee's body is checked to give them (rg_begin), not the arguments' by elision)
+        // 'static, as the callee's body is checked to give them (rg_begin), not the arguments' by elision. Not those of
+        // a fn pointer's signature in it (fn_ptr_slots), which are left as they were)
         let rtr = match prog.opaque_static.get(&id) {
             Some(&st) if st || (prog.edition_of_fn(id) < 2024 && !sig0.is_generic() && sig0.trait_of.is_none() && sig0.impl_trait.is_none()) => {
-                rtr.map(|t| vec![STATIC; t.len()])
+                rtr.map(|t| {
+                    let mut fp = Vec::with_capacity(t.len());
+                    match fn_ptr_slots(prog, ret, 0, false, &mut fp) {
+                        Some(()) if fp.len() == t.len() => t.iter().zip(&fp).map(|(&r, &f)| if f { r } else { STATIC }).collect(),
+                        _ => t,
+                    }
+                })
             }
             _ => rtr,
         };

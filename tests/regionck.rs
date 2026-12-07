@@ -10166,6 +10166,17 @@ fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
     let src = format!("{class}struct S(u8);\nimpl S {{\n    fn it(&self) -> impl Iterator<Item = u8> {{ class(&self.0).map(|p| p.0) }}\n}}\nfn st(s: &S) -> impl Iterator<Item = u8> + 'static {{ s.it() }}\nfn main() {{ for x in st(&S(0)) {{ println!(\"{{x}}\"); }} }}\n");
     let d = check_ed(&src, 2021);
     assert!(d.is_empty(), "a method mapping class, edition 2021\n{d:?}");
+    // (the regions of a fn pointer's signature in such a result are what its caller gives it, not 'static: `make(x)(x)`
+    // calls it with any reference (review of #1389))
+    for src in [
+        "fn eat(_: &u8) {}\nfn make(_: &u8) -> impl Fn(&u8) + 'static { eat as fn(&u8) }\npub fn run<'a>(x: &'a u8) { make(x)(x); }\nfn main() { run(&1); }\n",
+        "fn eat(_: &u8) {}\nfn make(_: &u8) -> impl Iterator<Item = fn(&u8)> + 'static { let v: Vec<fn(&u8)> = vec![eat]; v.into_iter() }\npub fn run<'a>(x: &'a u8) { for f in make(x) { f(x); } }\nfn main() { run(&1); }\n",
+    ] {
+        for ed in [2021, 2024] {
+            let d = check_ed(src, ed);
+            assert!(d.is_empty(), "fn pointer, edition {ed}\n{src}\n{d:?}");
+        }
+    }
     // (a result written `+ 'static`: its call holds no region of the argument in edition 2024 too)
     let src = "fn class(k: &u8) -> impl Iterator<Item = u8> + 'static {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn st(k: &u8) -> impl Iterator<Item = u8> + 'static { class(k).map(|x| x + 1) }\nfn main() { for x in st(&0) { println!(\"{x}\"); } }\n";
     for ed in [2021, 2024] {
