@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 13:32 UTC on `c1e09de`: 231 of 273 crates build (87.4% of their downloads); 837 errors in 39 packages.
+Survey of 2026-12-07 14:14 UTC on `af87a8f`: 232 of 273 crates build (87.8% of their downloads); 837 errors in 39 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.5% | 1 |
+| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.1% | 0 |
 | 2 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.9% | 1 |
 | 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.9% | 0 |
 | 4 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.9% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.9% | 1 | mismatched types (to sort by cause) |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
