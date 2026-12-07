@@ -45,3 +45,4 @@ cannot be dereferenced	663	`**x` through a Deref impl
 unsupported array constant	664	a static array built by a loop in a const block
 is forbidden as the type of a const generic parameter	665	a const generic typed by an integer alias
 unsupported item	667	a macro call in item position
+src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `'[kv]`\)	1417	slice iter() loses its element lifetimes
