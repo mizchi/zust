@@ -2484,6 +2484,12 @@ impl Inf<'_> {
                         vars[0]
                     }
                     Some(b) if self.prog.structs[b as usize].name == "Option" => self.adt_view(v, b)[0],
+                    Some(b) if self.prog.structs[b as usize].name == "Poll" => {
+                        match self.resolve(v).and_then(|ty| self.prog.poll_try_output(ty)) {
+                            Some((output, _)) => self.known(output),
+                            None => self.var(),
+                        }
+                    }
                     _ => self.var(),
                 }
             }

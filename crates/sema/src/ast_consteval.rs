@@ -81,13 +81,13 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }
-    let id = match expr {
+    let (id, callback) = match expr {
         Expr::Macro(path, tokens, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO) => {
             let name = tokens.strip_prefix('(')?.strip_suffix(')')?.trim();
             let (false, name) = str_lit(name)? else { return None };
             let name = std::str::from_utf8(&name).ok()?;
             if !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX) { return None; }
-            *prog.index.get(name)?
+            (*prog.index.get(name)?, true)
         }
         Expr::Path(None, path) if path.segs.iter().all(|part| part.args.is_empty()) => {
             let is_default = match path.segs.as_slice() {
@@ -101,12 +101,12 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
             {
                 return prog.index.get("__exr_default").map(|&f| DRef::FuncInst(f, vec![expected.ret]));
             }
-            prog.fn_by_p(&crate::program::PPath::of(path), None)?
+            (prog.fn_by_p(&crate::program::PPath::of(path), None)?, false)
         }
         _ => return None,
     };
     let signature = &prog.sigs[id as usize];
-    if !signature.is_generic() || !signature.has_body || signature.is_extern || signature.is_unsafe
+    if (!signature.is_generic() && !callback) || !signature.has_body || signature.is_extern || signature.is_unsafe
         || signature.variadic || signature.trait_of.is_some()
         || signature.params.len() != expected.params.len()
         || signature.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| bound != "?Sized"))
@@ -129,7 +129,7 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     {
         return None;
     }
-    Some(DRef::FuncInst(id, arguments))
+    Some(if callback && arguments.is_empty() { DRef::Func(id) } else { DRef::FuncInst(id, arguments) })
 }
 
 pub struct DataVal {

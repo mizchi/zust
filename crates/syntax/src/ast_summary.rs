@@ -4723,7 +4723,12 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             sm.const_regions.push((name.clone(), v));
         }
     }
-    sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, item.init_text.clone()));
+    let initializer = if owner.is_none() {
+        initializer_callbacks(&name, &item.init_text, sm)
+    } else {
+        item.init_text.clone()
+    };
+    sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, initializer));
     Ok(())
 }
 
@@ -4737,7 +4742,7 @@ fn summarize_static(item: &Item, sm: &mut Summary, m: &bool, n: &String, t: &PTy
     if let Some(u) = unsized_value(t) {
         return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
     }
-    let initializer = static_callbacks(n, &item.init_text, sm);
+    let initializer = initializer_callbacks(n, &item.init_text, sm);
     sm.statics.push((n.clone(), tysyn(t, None)?, initializer, *m));
     Ok(())
 }
@@ -4745,8 +4750,8 @@ fn summarize_static(item: &Item, sm: &mut Summary, m: &bool, n: &String, t: &PTy
 pub const STATIC_CALLBACK_PREFIX: &str = "$static_callback$";
 pub const STATIC_CALLBACK_MACRO: &str = "__zust_static_callback";
 
-/// Give a captureless closure a callable body when its static initializer needs a fn pointer.
-fn static_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
+/// Give a captureless closure a callable body when an initializer needs a fn pointer.
+fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
     if !source.contains('|') { return source.to_string(); }
     let Ok((expression, ranges)) = crate::parse::parse_expr_with_closure_ranges(source) else { return source.to_string() };
     if ranges.is_empty() { return source.to_string(); }
@@ -4754,9 +4759,8 @@ fn static_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
     let captures = ast_closure::local_closure_captures(&block, vec![]);
     let mut replacements = Vec::new();
     for (index, expression) in ast_closure::closures_of(&block).into_iter().enumerate() {
-        let Expr::Closure(_, params, None, _, position) = expression else { continue };
-        if params.iter().any(|(_, annotation)| annotation.is_some())
-            || captures.get(&position).is_none_or(|captures| !captures.vars.is_empty() || !captures.fake_reads.is_empty())
+        let Expr::Closure(_, params, result, _, position) = expression else { continue };
+        if captures.get(&position).is_none_or(|captures| !captures.vars.is_empty() || !captures.fake_reads.is_empty())
         {
             continue;
         }
@@ -4767,12 +4771,25 @@ fn static_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
             continue;
         }
         let callback = format!("{STATIC_CALLBACK_PREFIX}{index}${name}");
-        let parameters: Vec<_> = (0..params.len()).map(|i| format!("__CallbackParam{i}")).collect();
-        let result = "__CallbackResult".to_string();
+        let mut generics = Vec::new();
+        let mut callback_type = |written: Option<&PTy>, parameter: String| -> Option<TySyn> {
+            match written {
+                None | Some(PTy::Infer) => {
+                    generics.push((parameter.clone(), vec![]));
+                    Some(TySyn::Named(parameter))
+                }
+                Some(written) if !crate::regions::names_lt(written) => tysyn(written, None).ok(),
+                Some(_) => None,
+            }
+        };
+        let Some(parameters) = params.iter().enumerate().map(|(index, (_, written))| {
+            callback_type(written.as_ref(), format!("__CallbackParam{index}"))
+        }).collect::<Option<Vec<_>>>() else { continue };
+        let Some(result) = callback_type(result.as_deref(), "__CallbackResult".into()) else { continue };
         let sig = SigSyn {
-            params: parameters.iter().cloned().map(TySyn::Named).collect(),
-            ret: TySyn::Named(result.clone()),
-            generics: parameters.into_iter().chain([result]).map(|name| (name, vec![])).collect(),
+            params: parameters,
+            ret: result,
+            generics,
             symbol: format!("_x{name}.callback{index}"),
             has_body: true,
             ..Default::default()

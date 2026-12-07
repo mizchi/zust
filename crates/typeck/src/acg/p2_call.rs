@@ -3423,13 +3423,21 @@ impl Cx<'_> {
         let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
             && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
         let no_pin_self = self.user_code && pin_base.is_none() && !matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
-        let fits_pin = |id: u32| {
+        let fits_pin = |id: u32, owner: u32| {
             let sig = &prog.sigs[id as usize];
             let Some(pin) = pin_base else {
                 return !(no_pin_self && sig.has_self && sig.params.first().is_some_and(|&t| matches!(t, Ty::Struct(_)) && pin_self(t)));
             };
             match sig.params.first().copied() {
-                Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut vec![None; sig.generics.len()]),
+                Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    let mut types = vec![None; sig.generics.len()];
+                    // A default method's Self is the type being probed. It cannot
+                    // change from the Pin wrapper to its pointee to match the call.
+                    if sig.trait_of.is_some() && let Some(receiver) = types.first_mut() {
+                        *receiver = Some(Ty::Struct(owner));
+                    }
+                    t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut types)
+                }
                 Some(Ty::Ref(..)) => !pin_target_by_value,
                 _ => true,
             }
@@ -3639,11 +3647,11 @@ impl Cx<'_> {
                 }
                 let key = format!("{}::{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
                 let user = |d: u32| self.prog.item_of.get(d as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
-                match self.trait_candidate_where(&key, tr, |i| fits_pin(i) && self.self_fits(i, Ty::Struct(sid))) {
+                match self.trait_candidate_where(&key, tr, |i| fits_pin(i, sid) && self.self_fits(i, Ty::Struct(sid))) {
                     Some(c) if user(c) && self.prog.sigs[c as usize].has_self => break (a, o, sid, c),
                     Some(_) => {}
                     None => {
-                        if let Some(d) = self.trait_default(tr, &name, Ty::Struct(sid)).filter(|&d| user(d) && fits_pin(d)) {
+                        if let Some(d) = self.trait_default(tr, &name, Ty::Struct(sid)).filter(|&d| user(d) && fits_pin(d, sid)) {
                             break (a, o, sid, d);
                         }
                     }
@@ -3657,12 +3665,12 @@ impl Cx<'_> {
             // (of impls for several instances, `impl AW for C<u8>` and `impl AW for C<u16>`, the one whose `self: Pin<&mut
             //  Self>` is this pin's: the lookup gives the first of them (tokio's AsyncWrite for the io::Cursor kinds))
             let own = self.prog.self_method_at(sid, &name, wrap).and_then(|id| {
-                if fits_pin(id) {
+                if fits_pin(id, sid) {
                     return Some(id);
                 }
-                self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c))
+                self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c, sid))
             });
-            let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id))).filter(|&id| {
+            let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid))).filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
                 }
@@ -3943,7 +3951,7 @@ impl Cx<'_> {
         }
         if let (Ty::Struct(ps), true) = (self.prog.sigs[id as usize].params[0], via_deref) {
             let base = self.prog.base_of(ps);
-            if self.prog.structs[base as usize].name == "Pin" && (p0t == Ty::Struct(ps) || (pin_base == Some(base) && fits_pin(id))) {
+            if self.prog.structs[base as usize].name == "Pin" && (p0t == Ty::Struct(ps) || (pin_base == Some(base) && fits_pin(id, sid))) {
                 if let Place::Mem(a0, o0, _) = p0 {
                     let v0 = self.addr_plus(a0, o0);
                     // (a `Pin<&mut Self>` moves into the call, as it is no `&mut` a call reborrows: a use of it after is
@@ -5438,6 +5446,15 @@ impl Cx<'_> {
                     self.lets.insert(&**receiver as *const Expr as usize, Ty::Ref(mutable, intern(slice)));
                 }
                 return self.expr(call, expected).map(Some);
+            }
+        }
+        if matches!(method.as_str(), "write" | "write_all" | "write_vectored")
+            && matches!(t, Ty::Ref(true, Ty::Slice(Ty::U8))) && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(name, tr)| name != method || tr == "Write")
+        {
+            let borrowed = Expr::Ref(true, Box::new(recv.clone()));
+            if let Some(call) = self.slice_io_ufcs("Write", method, &borrowed, margs) {
+                return self.expr(&call, expected).map(Some);
             }
         }
         // At this probe step `&mut &[u8]` already is the slice implementation's `&mut Self`.
@@ -10856,12 +10873,12 @@ impl Cx<'_> {
         fin(stmts)
     }
 
-    /// Call the std implementation for `&[u8]` with its original `&mut Self` argument.
+    /// Call a standard byte-slice I/O implementation with its original `&mut Self` argument.
     fn slice_io_ufcs(&self, tr: &str, method: &str, first: &Expr, rest: &[Expr]) -> Option<Expr> {
-        if !matches!(tr, "Read" | "BufRead") || self.prog.user_traits.contains(tr) {
+        if !matches!(tr, "Read" | "BufRead" | "Write") || self.prog.user_traits.contains(tr) {
             return None;
         }
-        let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(false, Ty::Slice(Ty::U8))));
+        let is_receiver = |ty| matches!(ty, Ty::Ref(true, Ty::Ref(mutable, Ty::Slice(Ty::U8))) if *mutable == (tr == "Write"));
         if !self.peek(first).is_some_and(is_receiver) {
             // `&mut *pin` in an AsyncRead shim is a reference to the pinned slice, not to the Pin's pointer field.
             let Expr::Ref(true, value) = strip_paren(first) else { return None };

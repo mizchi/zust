@@ -7665,6 +7665,40 @@ impl Debug for Sink {
     }
 }
 
+impl Write for &mut [u8] {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        let n = if buf.len() < self.len() { buf.len() } else { self.len() };
+        let dest = __core_replace(self, &mut []);
+        let (prefix, rest) = __exr_slice_split_at_mut(dest, n);
+        let mut i = 0;
+        while i < n {
+            prefix[i] = buf[i];
+            i += 1;
+        }
+        *self = rest;
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, IoError> {
+        let mut written = 0;
+        let mut index = 0;
+        while index < bufs.len() && !self.is_empty() {
+            written += <&mut [u8] as Write>::write(self, bufs[index].buf)?;
+            index += 1;
+        }
+        Ok(written)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        let written = <&mut [u8] as Write>::write(self, buf)?;
+        if written < buf.len() {
+            Err(IoError { code: -4, os: false, cx: 0 })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Write for Vec<u8> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.__extend_copy(buf);

@@ -12682,6 +12682,36 @@ impl Program {
             && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
     }
 
+    /// The output of `?` on a standard Poll containing a Result.
+    pub fn poll_try_output(&self, input: Ty) -> Option<(Ty, bool)> {
+        let Ty::Struct(poll) = input else { return None };
+        let std_type = |sid: u32, name: &str| {
+            let base = self.base_of(sid);
+            self.structs[base as usize].name == name
+                && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        };
+        if !std_type(poll, "Poll") {
+            return None;
+        }
+        let [Ty::Struct(payload)] = self.structs[poll as usize].args.as_slice() else { return None };
+        let (result, option) = if std_type(*payload, "Option") {
+            let [Ty::Struct(result)] = self.structs[*payload as usize].args.as_slice() else { return None };
+            (*result, Some(self.base_of(*payload)))
+        } else {
+            (*payload, None)
+        };
+        if !std_type(result, "Result") {
+            return None;
+        }
+        let [output, _] = self.structs[result as usize].args.as_slice() else { return None };
+        let output = match option {
+            Some(option) => Ty::Struct(self.instantiate(option, vec![*output]).ok()?),
+            None => *output,
+        };
+        let output = self.instantiate(self.base_of(poll), vec![output]).ok()?;
+        Some((Ty::Struct(output), option.is_some()))
+    }
+
     /// The prelude's `Pin<P>` (not a program's own type of that name)
     pub fn is_prelude_pin(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
