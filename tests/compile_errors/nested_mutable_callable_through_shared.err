@@ -1,0 +1,1 @@
+12:20: the trait bound `&&&mut main::{closure#0}<*mut u8, bool>: FnOnce (& u8) -> bool` is not satisfied (for `F`)

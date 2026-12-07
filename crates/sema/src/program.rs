@@ -1803,17 +1803,22 @@ impl Insts {
                         Ty::Ref(m, Ty::Struct(s)) if prog.closure_of_struct.contains_key(&prog.base_of(*s)) || prog.structs[*s as usize].placeholder.is_some() => {
                             if m { matches!(n, "FnMut" | "FnOnce") } else { matches!(n, "Fn" | "FnMut" | "FnOnce") }
                         }
-                        // Forward a closure over shared reborrows when its signature matches the bound's
+                        // Forward a closure over nested reborrows when its signature matches the bound's
                         // explicitly borrowed arguments. The ordinary closure check still handles inferred arguments.
-                        Ty::Ref(false, Ty::Ref(false, inner)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {
-                            let mut inner = **inner;
-                            while let Ty::Ref(false, next) = inner {
-                                inner = *next;
-                            }
+                        Ty::Ref(_, Ty::Ref(..)) if matches!(n, "Fn" | "FnMut" | "FnOnce") => {
                             (|| {
+                                let mut inner = t;
+                                let mut need = n;
+                                while let Ty::Ref(mutable, next) = inner {
+                                    if mutable && need == "Fn" {
+                                        return None;
+                                    }
+                                    need = if mutable { "FnMut" } else { "Fn" };
+                                    inner = *next;
+                                }
                                 let Ty::Struct(s) = inner else { return None };
                                 let cid = *prog.closure_of_struct.get(&prog.base_of(s))?;
-                                if self.fnonce_clo.contains(&cid) || prog.closures[&cid].mutated.contains(&true) {
+                                if self.fnonce_clo.contains(&cid) || need == "Fn" && prog.closures[&cid].mutated.contains(&true) {
                                     return None;
                                 }
                                 let (_, params, ret) = parse_fn_bound(tr)?;
