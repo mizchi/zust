@@ -622,6 +622,9 @@ pub struct Summary {
     /// A type alias's own lifetime parameters, how many (`type Alias<'a, T> = ..`: 1), when it has some: a use that
     /// writes another number is E0107
     pub alias_lts: Vec<(String, u8)>,
+    /// The std marker traits (ast_summary::MARKER_TRAITS, one bit each) the item writes right before a `<`, in a fn's
+    /// signature or any other item's text (`T: Copy<U>`, `?Sized<i32>`): read only where one is (E0107 in session)
+    pub marker_args: u8,
 }
 
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of

@@ -5726,7 +5726,38 @@ pub fn rpitit_captured<'f>(text: &str, names: &[String], free: &'f [String]) -> 
 }
 
 /// Parses and summarizes one lexer item (front.rs's parse_and_summarize)
+/// The std marker traits that take no arguments, whose names a `<` right after makes E0107 in a bound (Summary::marker_args)
+pub const MARKER_TRAITS: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
+
+/// Summary::marker_args of an item's text: a fn's signature (not its body, where no bound is written), any other item
+/// whole. One pass over its bytes: the names end in `y`, `d`, `c` or `n`
+pub fn marker_args(text: &str, in_fn: bool) -> u8 {
+    let b = text.as_bytes();
+    let mut m = 0;
+    for i in 1..b.len() {
+        match b[i] {
+            b'{' if in_fn => break,
+            b'<' if matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') => {
+                for (k, n) in MARKER_TRAITS.iter().enumerate() {
+                    if b[..i].ends_with(n.as_bytes()) {
+                        m |= 1 << k;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
 pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
+    let mut sm = summarize_item(src, it, owner)?;
+    let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
+    sm.marker_args = marker_args(&src[it.start..it.end], in_fn);
+    Ok(sm)
+}
+
+fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
     let text = &src[it.start..it.end];
     if let LexKind::InnerAttr = it.kind {
         return Ok(Summary::default());

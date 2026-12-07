@@ -1778,10 +1778,11 @@ impl Session {
                 }
             }
             // (and E0107 of a struct that declares no lifetime, given some, `Box<'a, isize>`
-            // (box/box-lifetime-argument-not-allowed): only an item that writes `Name<'` of a name not in adts)
+            // (box/box-lifetime-argument-not-allowed): only a struct, enum or alias that writes `Name<'` of a name not
+            // in adts, not an impl's whole text)
             let mut zero: Option<FxMap<&str, usize>> = None;
             for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
-                if sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty() && sm.consts.is_empty() && sm.statics.is_empty() && sm.assocs.is_empty() {
+                if sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty() {
                     continue;
                 }
                 let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("<'")) else { continue };
@@ -2605,7 +2606,8 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        if has_attrs && attr_denies(own_src0) {
+        let attrs_deny = has_attrs && attr_denies(own_src0);
+        if attrs_deny {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
@@ -2699,8 +2701,8 @@ impl Session {
             }
         }
         // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements: allowed by default, looked
-        // at only where the source names one of them or their group)
-        if has_attrs && lifetimes::named(src0) {
+        // at only where an attribute denies or forbids something and the source names one of them or their group)
+        if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
@@ -5341,55 +5343,21 @@ fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums
                 || (before.ends_with(['{', ',']) || before.ends_with("::")) && after.starts_with([';', ',', '}'])
         })
     };
-    // (where a bound is written: a fn's signature, not its body, which is most of a program's text; any other item
-    // whole. One pass over its bytes, which also finds the markers written right before a `<`: their names end in
-    // `y`, `d`, `c` or `n`)
-    let scan = |k: usize, written: &mut [bool; 5]| -> &str {
-        let (it, sm) = (&items[k], &sums[k]);
-        let text = &src[it.start..it.end];
-        let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
-        // (a fn without generics whose types write no `<` (`fn f(x: u64) -> u64`), the most common, has no bound to read)
-        fn plain(t: &crate::types::TySyn) -> bool {
-            use crate::types::TySyn;
-            match t {
-                TySyn::Prim(_) | TySyn::Str | TySyn::Infer => true,
-                TySyn::Named(n) => !n.contains(['<', ' ']),
-                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => plain(i),
-                TySyn::Tuple(ts) => ts.iter().all(plain),
-                _ => false,
-            }
-        }
-        if in_fn && sm.fns.iter().all(|(_, sig)| sig.generics.is_empty() && sig.params.iter().all(plain) && plain(&sig.ret)) {
-            return "";
-        }
-        let b = text.as_bytes();
-        for i in 1..b.len() {
-            match b[i] {
-                b'{' if in_fn => return &text[..i],
-                b'<' if matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') => {
-                    for (m, (n, _)) in MARKERS.iter().enumerate() {
-                        written[m] |= b[..i].ends_with(n.as_bytes());
-                    }
-                }
-                _ => {}
-            }
-        }
-        text
-    };
-    let mut written = [false; 5];
-    for k in 0..items.len().min(sums.len()) {
-        scan(k, &mut written);
-    }
-    if !written.contains(&true) {
+    // (the markers the items write right before a `<`, from their summaries: Summary::marker_args)
+    let written = sums.iter().fold(0u8, |m, sm| m | sm.marker_args);
+    if written == 0 {
         return None;
     }
-    let names: Vec<&str> = MARKERS.iter().zip(written).filter(|&((n, _), w)| w && !declared(n)).map(|((n, _), _)| *n).collect();
+    let names: Vec<&str> = MARKERS.iter().enumerate().filter(|&(k, (n, _))| written & (1 << k) != 0 && !declared(n)).map(|(_, (n, _))| *n).collect();
     if names.is_empty() {
         return None;
     }
     let plural = |n: usize, what: &str| format!("{n} {what} argument{}", if n == 1 { "" } else { "s" });
-    for (k, it) in items.iter().enumerate().take(sums.len()) {
-        let text = scan(k, &mut [false; 5]);
+    for (it, sm) in items.iter().zip(sums).filter(|(_, sm)| sm.marker_args != 0) {
+        // (a fn's signature, the rest of any other item)
+        let text = &src[it.start..it.end];
+        let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
+        let text = if in_fn { text.find('{').map_or(text, |k| &text[..k]) } else { text };
         // (not a macro's definition, whose fragments may never be expanded)
         if !MARKERS.iter().any(|(n, p)| names.contains(n) && text.contains(p)) || text.contains("macro_rules") {
             continue;
