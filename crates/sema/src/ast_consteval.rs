@@ -560,6 +560,16 @@ fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> 
     })())
 }
 
+fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
+    if PROMOTING_REFERENCE.get() {
+        let normalized = crate::program::PPath::of(path);
+        let (owner, variant) = prog.variant_by_p(&normalized, None)?;
+        return (prog.base_of(owner) == prog.base_of(sid) && prog.fn_by_p(&normalized, None).is_none()).then_some(variant);
+    }
+    let name = &path.segs.last()?.name;
+    prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
+}
+
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
@@ -614,8 +624,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 let value = inline_enum_const_fn(prog, parameters, body, &args, bindings, depth + 1)?;
                 return write(prog, &value, ty, v, off, depth + 1);
             }
-            let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
-                && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
+            let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum && const_variant(prog, sid, p).is_some());
             let name = (!variant).then(|| prog.const_fn_name(p).or_else(|| {
                 // The standard NonNull constructor stores the pointer unchanged.
                 if !PROMOTING_REFERENCE.get() || !p.segs.last().is_some_and(|item| item.name == "new_unchecked")
@@ -875,7 +884,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             let sd = &prog.structs[sid as usize];
             let vi_of = |p: &Path| -> R<usize> {
                 let n = &p.segs.last().ok_or("empty path")?.name;
-                sd.variants.iter().position(|x| &x.name == n).ok_or_else(|| format!("no variant `{n}`"))
+                const_variant(prog, sid, p).ok_or_else(|| format!("no variant `{n}`"))
             };
             let fields_of = |vi: Option<usize>| -> Vec<(String, Ty, u32)> {
                 match vi {

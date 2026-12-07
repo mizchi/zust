@@ -129,6 +129,23 @@ struct Fraction { value: f64 }
 
 const PRECISION: &Fraction = &Fraction { value: (16_777_217.0f64 as f32) as f64 };
 
+enum Choice {
+    Value(u8),
+    Other,
+}
+
+struct Factory;
+
+impl Factory {
+    #[allow(non_snake_case)]
+    const fn Value(_: u8) -> Choice {
+        Choice::Other
+    }
+}
+
+const FACTORY_CHOICE: &Choice = &Factory::Value(7);
+const DIRECT_CHOICE: &Choice = &Choice::Value(11);
+
 fn main() {
     let first = get::<Marker>();
     let octets = octets();
@@ -142,4 +159,8 @@ fn main() {
     println!("{} {}", BITS.widened, FROM_BITS.widened);
     println!("{} {}", INFERRED.widened, INFERRED.byte);
     println!("{}", PRECISION.value as u64);
+    println!("{}", matches!(FACTORY_CHOICE, Choice::Other));
+    if let Choice::Value(value) = DIRECT_CHOICE {
+        println!("{}", value);
+    }
 }
