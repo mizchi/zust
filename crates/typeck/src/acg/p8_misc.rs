@@ -1101,9 +1101,12 @@ impl Cx<'_> {
             if let (Some((trait_name, formals)), Expr::Path(Some(_), path)) = (&decl.trait_args, p)
                 && let Some(qualifier) = path.segs.len().checked_sub(2).and_then(|i| path.segs.get(i))
                 && &qualifier.name == trait_name
-                && let Some(arguments) = self.const_qualifier_args(qualifier)
+                && let Some(mut arguments) = self.const_qualifier_args(qualifier).or_else(|| qualifier.args.is_empty().then(Vec::new))
             {
-                if formals.len() != arguments.len()
+                let mut formals = formals.clone();
+                prog.fill_trait_type_defaults(trait_name, decl.self_ty, &mut formals).ok()?;
+                prog.fill_trait_type_defaults(trait_name, self_ty, &mut arguments).ok()?;
+                if formals.len() < arguments.len()
                     || !formals.iter().zip(arguments).all(|(&formal, argument)| {
                         if argument == Ty::Param(crate::program::HOLE) {
                             return true;

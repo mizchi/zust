@@ -507,14 +507,14 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
 /// `const N: usize = DEFAULT` as `[(); DEFAULT]`), by place; empty when none has one
-fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
+fn adt_defaults(g: &Generics, names: &[String], self_ty: Option<&TySyn>) -> R<Vec<Option<TySyn>>> {
     if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, _, Some(_)) | GParam::Const(_, _, Some(_)))) {
         return Ok(vec![]);
     }
     let mut v = vec![None; names.len()];
     for p in &g.params {
         let (n, d) = match p {
-            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, None)?),
+            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, self_ty)?),
             // (one zustc cannot read stays without a default: a use that leaves it out is an error, as before)
             GParam::Const(n, _, Some(d)) => match crate::ast_types::const_arg_syn(d) {
                 Ok(t) => (n, t),
@@ -4712,7 +4712,7 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     }
     // (the defaults of its parameters, `type Result<T, E = Error>`, in adt_defaults, which an alias's summary does not
     // use otherwise: a use may leave them out, `Result<()>`)
-    sm.adt_defaults = adt_defaults(g, &names)?;
+    sm.adt_defaults = adt_defaults(g, &names, None)?;
     sm.aliases.push((n.clone(), names, tysyn(t, None)?));
     let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
     if !own.is_empty() {
@@ -4861,6 +4861,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
+    let trait_parameters: Vec<_> = sm.trait_generics.iter().map(|(name, _)| name.clone()).collect();
+    sm.adt_defaults = adt_defaults(g, &trait_parameters, Some(&TySyn::Named("Self".into())))?;
     hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
@@ -5528,7 +5530,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         }
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
@@ -5677,7 +5679,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         sm.reprs.push((sn.clone(), r));
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
