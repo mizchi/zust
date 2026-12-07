@@ -18,5 +18,7 @@ fn main() {
     let compound = Count::<{ id::<usize>((if true { 'B' } else { 'C' }) as usize) }>.get();
     let selected = Count::<{ id::<usize>(if true { 7 } else { 1usize / 0 }) }>.get();
     let logical = Choice::<{ identity_bool(true || 1usize / 0 == 5) }>.get();
-    println!("{} {} {} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound, selected, logical);
+    let inferred_char = Count::<{ id::<usize>((66 as char) as usize) }>.get();
+    let same_char = Count::<{ id::<usize>(('D' as char) as usize) }>.get();
+    println!("{} {} {} {} {} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound, selected, logical, inferred_char, same_char);
 }

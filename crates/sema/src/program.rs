@@ -9534,11 +9534,12 @@ impl Program {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
                 if env.is_some() && target == "char" {
-                    let (value, actual) = eval(x, depth, None)?;
-                    if actual == It::of_name("u8") {
+                    let byte = It::of_name("u8");
+                    let (value, actual) = eval(x, depth, byte)?;
+                    if actual == byte || actual == Some(It::CHAR) {
                         return Ok((value, Some(It::CHAR)));
                     }
-                    return Err("only `u8` can be cast to `char` in a scalar constant".into());
+                    return Err("cannot cast this scalar constant to `char`".into());
                 }
                 if env.is_some() && it.is_none() {
                     return Err("unsupported cast target in scalar constant".into());
