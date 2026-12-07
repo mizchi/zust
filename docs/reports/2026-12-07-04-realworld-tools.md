@@ -19,9 +19,9 @@ In short:
 
 - **errors, the smallest app (4 crates):** zago's edit builds are the fastest of the three tools, at 0.5-0.8x the
   others' times.
-- **async and service (14 and 26 crates):** zago's edit builds take 10-21x the others' times, and its no-op builds 11-12x.
+- **async and service (14 and 26 crates):** zago's edit builds take 7-21x the others' times, and its no-op builds 11-12x.
 - **forge against cargo:** forge's edit-app builds are slower than cargo's in all four apps, and its edit-type builds
-  are faster in three.
+  are faster in two (async and derive).
 
 ## How it was measured
 
@@ -81,7 +81,8 @@ zago's time over each tool's:
 
 On errors (thiserror and anyhow, 4 crates), zago's edit-app build takes 149 ms, against cargo's 204 ms and forge's
 301 ms. The function-level cache pays off when there is little else to do: an edit recompiles the functions that
-changed and relinks. The other tools run rustc's front end over the whole edited crate.
+changed and relinks. The other tools go through rustc, which parses and expands the whole edited crate again
+before its incremental caches apply.
 
 ### 2. With a large graph, zago's own work on the dependencies dominates
 
@@ -102,9 +103,9 @@ forge replaces LLVM, so it can only change the time of code generation. In a deb
   incremental compilation reuses the codegen units an edit leaves alone. forge's code generation seems to redo more
   of the edited crate (not traced further here). Its store is per crate, so it helps the crates that did not change,
   not the one that did.
-- **edit-type:** faster than cargo's in async, derive and service (315 against 503 ms in async, 771 against 1051 ms in
-  derive). There the derives' expansion changes much of the crate, which cargo's incremental compilation reuses
-  little of.
+- **edit-type:** faster than cargo's in async and derive (315 against 503 ms in async, 771 against 1051 ms in
+  derive): the derives' expansion changes much of the crate, which cargo's incremental compilation reuses little of.
+  A little slower in errors and service (300 against 242 ms, 420 against 397 ms).
 - **cold builds:** about cargo's, with an empty store.
 
 forge aims at release builds (run time and binary size against LLVM's), which these scenarios do not measure.

@@ -60,6 +60,7 @@ from ci_bench import VG_ENV  # noqa: E402
 APPS_DIR = os.path.join(ROOT, "cratebench/realworld/apps")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 WORK = os.environ.get("ZUST_REALWORLD_WORK") or os.path.expanduser("~/.cache/zust-realworld")
+RUN_TIMEOUT = 60
 # The build tools compared with zago: the command (its program first, from $<NAME> or the PATH), what runs before a cold
 # build, and where the program is. Each builds a copy of the app in WORK/<app>-<tool>
 TOOLS = {
@@ -78,7 +79,8 @@ def tool_bin(tool):
     if not found and tool == "forge":
         found = shutil.which("forge", path=os.path.expanduser("~/.forge/bin"))
     return found
-RUN_TIMEOUT = 60
+
+
 
 # app -> the type edit-type documents: (file, the text its line starts with)
 TYPE_EDIT = {
@@ -382,18 +384,19 @@ def markdown(results, header):
         errs = [(r["app"], t, x["error"]) for r in results for t, x in r.get("tools", {}).items() if "error" in x]
         if errs:
             out += ["", "Where a tool could not build an app:", ""] + [f"- {a} / {t}: {e}" for a, t, e in errs]
-        if "cargo" in tools:
-            out += ["", "zago's time over each tool's:", "", "| app | tool | cold | " + " | ".join(SCENARIOS) + " |",
-                    "|---|---|---:|" + "---:|" * len(SCENARIOS)]
-            for r in results:
-                if "error" in r:
+        ratios = []
+        for r in results:
+            if "error" in r:
+                continue
+            for t in tools:
+                c = r.get("tools", {}).get(t)
+                if not c or "error" in c:
                     continue
-                for t in tools:
-                    c = r.get("tools", {}).get(t)
-                    if not c or "error" in c:
-                        continue
-                    x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
-                    out.append(f"| {r['app']} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
+                x = " | ".join(f"{r['times'][s] / c['times'][s]:.1f}x" for s in SCENARIOS)
+                ratios.append(f"| {r['app']} | {t} | {r['cold_ms'] / c['cold_ms']:.1f}x | {x} |")
+        if ratios:
+            out += ["", "zago's time over each tool's:", "", "| app | tool | cold | " + " | ".join(SCENARIOS) + " |",
+                    "|---|---|---:|" + "---:|" * len(SCENARIOS), *ratios]
     kinds = sorted({k for r in results if "error" not in r for by in r["by_process"].values() for k in by})
     if kinds:
         out += ["", "Instructions (M) by process:", "", "| app | scenario | " + " | ".join(kinds) + " |", "|---|---|" + "---:|" * len(kinds)]

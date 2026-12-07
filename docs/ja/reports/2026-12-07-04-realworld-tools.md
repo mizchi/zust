@@ -20,9 +20,9 @@ zago と cargo を比べた。`bench/realworld.py` は、同じシナリオを�
 
 - **いちばん小さい errors (4 crate):** zago の編集ビルドは 3 つのツールでいちばん速く、ほかのツールの 0.5-0.8 倍の
   時間で済む。
-- **async と service (14 と 26 crate):** zago の編集ビルドはほかのツールの 10-21 倍、no-op ビルドは 11-12 倍かかる。
-- **forge と cargo:** forge の edit-app ビルドは 4 つのアプリすべてで cargo より遅く、edit-type ビルドは 3 つのアプリで
-  速い。
+- **async と service (14 と 26 crate):** zago の編集ビルドはほかのツールの 7-21 倍、no-op ビルドは 11-12 倍かかる。
+- **forge と cargo:** forge の edit-app ビルドは 4 つのアプリすべてで cargo より遅く、edit-type ビルドは 2 つのアプリ
+  (async と derive) で速い。
 
 ## 計り方
 
@@ -82,7 +82,8 @@ zago の時間とそれぞれのツールの時間の比:
 
 errors (thiserror と anyhow、4 crate) では、zago の edit-app ビルドは 149 ms で、cargo は 204 ms、forge は 301 ms。
 ほかの仕事が少ないときは、関数単位のキャッシュが効く。編集は変わった関数をコンパイルし直してリンクし直すだけで済む。
-ほかのツールは、編集した crate 全体に rustc のフロントエンドを走らせる。
+ほかのツールは rustc を通すので、インクリメンタルのキャッシュが効く前に、編集した crate 全体を構文解析し直し、
+マクロを展開し直す。
 
 ### 2. グラフが大きいと、依存に対する zago 自身の仕事が大半を占める
 
@@ -103,8 +104,9 @@ forge が置き換えるのは LLVM なので、変えられるのはコード�
   インクリメンタルコンパイルは、編集が触れなかったコード生成単位を使い回す。forge のコード生成は、編集した crate の
   より多くをやり直しているように見える (ここではそれ以上追っていない)。forge のストアは crate 単位なので、効くのは
   変わらなかった crate で、変わった crate には効かない。
-- **edit-type:** async、derive、service で cargo より速い (async で 315 ms 対 503 ms、derive で 771 ms 対 1051 ms)。
-  ここでは derive の展開が crate の多くを変えるので、cargo のインクリメンタルコンパイルが使い回せるものが少ない。
+- **edit-type:** async と derive で cargo より速い (async で 315 ms 対 503 ms、derive で 771 ms 対 1051 ms)。derive の
+  展開が crate の多くを変えるので、cargo のインクリメンタルコンパイルが使い回せるものが少ない。errors と service では
+  わずかに遅い (300 ms 対 242 ms、420 ms 対 397 ms)。
 - **cold ビルド:** ストアが空なら、cargo とほぼ同じ。
 
 forge が狙うのはリリースビルド (LLVM に対する実行時間とバイナリサイズ) で、ここのシナリオはそれを計っていない。
