@@ -6076,7 +6076,7 @@ impl Program {
                             .all(|f| self.implements(f.1, tr)))
             }
             // The prelude flattens either a collection or an iterator.
-            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" => self.flat_collection_item(t).is_some() || self.implements(t, "Iterator"),
+            Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some() || self.implements(t, "Iterator"),
             // Tuples: when every element implements it (as core's impls do)
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
@@ -12756,11 +12756,15 @@ impl Program {
     }
 
     fn flat_collection_item(&self, t: Ty) -> Option<Ty> {
-        let Ty::Struct(sid) = t else { return None };
-        if self.is_flat_collection(self.base_of(sid)) {
-            self.structs[sid as usize].args.first().copied()
-        } else {
-            None
+        match t {
+            Ty::Struct(sid) if self.is_flat_collection(self.base_of(sid)) => self.structs[sid as usize].args.first().copied(),
+            Ty::Ref(false, Ty::Struct(sid)) => {
+                let base = self.base_of(*sid) as usize;
+                (self.structs[base].name == "BTreeSet" && self.struct_item.get(base).is_some_and(|&i| i >= self.std_items_from))
+                    .then(|| self.structs[*sid as usize].args.first().map(|&item| Ty::Ref(false, intern(item))))
+                    .flatten()
+            }
+            _ => None,
         }
     }
 
