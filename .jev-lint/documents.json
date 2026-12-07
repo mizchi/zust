@@ -9,6 +9,14 @@
       "path": "CONTRIBUTING.ja.md",
       "role": "document"
     },
+    "docs_reports_tekitalk_en.en": {
+      "path": "docs/reports/tekitalk.en.md",
+      "role": "document"
+    },
+    "docs_reports_tekitalk_en.ja": {
+      "path": "docs/reports/tekitalk.md",
+      "role": "document"
+    },
     "docs_architecture.en": {
       "path": "docs/architecture.md",
       "role": "document"
@@ -60,6 +68,17 @@
       },
       "target": {
         "source": "CONTRIBUTING.ja"
+      }
+    },
+    {
+      "id": "docs_reports_tekitalk_en",
+      "topic": "The Japanese file docs/reports/tekitalk.md is a faithful translation of docs/reports/tekitalk.en.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_tekitalk_en.en"
+      },
+      "target": {
+        "source": "docs_reports_tekitalk_en.ja"
       }
     },
     {
