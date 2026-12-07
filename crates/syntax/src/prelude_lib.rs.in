@@ -262,13 +262,11 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
-pub unsafe fn __core_read_volatile<T: Copy>(p: *const T) -> T {
-    unsafe { *p }
+pub unsafe fn __core_read_volatile<T>(p: *const T) -> T {
+    unsafe { p.read_volatile() }
 }
-pub unsafe fn __core_write_volatile<T: Copy>(p: *mut T, v: T) {
-    unsafe {
-        *p = v;
-    }
+pub unsafe fn __core_write_volatile<T>(p: *mut T, v: T) {
+    unsafe { p.write_volatile(v) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
