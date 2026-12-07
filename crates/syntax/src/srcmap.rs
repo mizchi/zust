@@ -1266,6 +1266,34 @@ fn main() {}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn file_module_macros_keep_generated_definitions_and_columns() {
+        let main = r#"
+macro_rules! load {
+    ($name:ident) => {
+        mod $name;
+        macro_rules! value {
+            () => { $name::VALUE };
+        }
+        const COLUMN: u32 = column!();
+    };
+}
+    load!(supplied);
+fn main() { println!("{} {}", value!(), COLUMN); }
+"#;
+        let dir = tmp_crate("module_macro_origins", &[
+            ("main.rs", main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let cfg = crate::cfg::CfgSet::default();
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
+        let expanded = crate::macros::expand_with(&src, Some(&cfg), &[]).unwrap().unwrap();
+        let norm = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(norm.contains("supplied :: VALUE"), "{norm}");
+        assert!(norm.contains("COLUMN : u32 = 5u32"), "{norm}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place
     /// of the declaration, and the lines after it go on from the declaration's line (tests/ui
     /// macros/cross-file-errors.rs reports at the invocation, line 5)
