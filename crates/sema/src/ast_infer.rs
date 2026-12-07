@@ -5277,9 +5277,15 @@ impl Inf<'_> {
             }
             let vec_id = self.prog.struct_index.get("Vec").copied();
             let opt_id = self.prog.struct_index.get("Option").copied();
+            let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
-                Some(Ty::Struct(s)) => Some(self.prog.base_of(s)) == vec_id || Some(self.prog.base_of(s)) == opt_id,
+                Some(Ty::Struct(s)) => {
+                    let id = Some(self.prog.base_of(s));
+                    id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                }
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
