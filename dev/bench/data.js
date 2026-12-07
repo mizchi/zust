@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796624707334,
+  "lastUpdate": 1796624713736,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -200800,6 +200800,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 241.641,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "afb5a6bc451d697cb3e8a8f403479b47cfe46049",
+          "message": "Keep borrowed constant tables in static storage (#1240)\n\n* Keep borrowed constant slice data in static storage\n\n* Preserve inherited fields when evaluating struct updates\n\n* Require known constructors for borrowed constant promotion\n\n* Preserve typed locals in borrowed constant promotion\n\n* Promote typed pointer constructors and function arguments correctly\n\n* Keep floating-point values on the ordinary initializer path\n\n* Defer ambiguous integer locals to ordinary constant lowering\n\n* Resolve complete variant paths during constant promotion\n\n* Keep original allocations when lowering pointer casts\n\n* Defer noninteger scalar casts during constant promotion",
+          "timestamp": "2026-12-07T15:11:59+09:00",
+          "tree_id": "e73867a301309b94be38085df9f6298a2abb8435",
+          "url": "https://github.com/mizchi/zust/commit/afb5a6bc451d697cb3e8a8f403479b47cfe46049"
+        },
+        "date": 1796624712695,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.931,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.423,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.073,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 52.676,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.127,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.761,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.654,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 458.089,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 235.695,
             "unit": "MiB"
           }
         ]
