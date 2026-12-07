@@ -5739,18 +5739,25 @@ pub fn rpitit_captured<'f>(text: &str, names: &[String], free: &'f [String]) -> 
 pub const MARKER_TRAITS: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
 
 /// Summary::marker_args of an item's text: a fn's signature (not its body, where no bound is written), any other item
-/// whole. At each `<` (found by memchr) after a name's last letter: they end in `y`, `d`, `c` or `n`
+/// whole. One pass over its bytes, at each `<` after a name's last letter (they end in `y`, `d`, `c` or `n`)
 pub fn marker_args(text: &str, in_fn: bool) -> u8 {
-    let text = if in_fn { text.find('{').map_or(text, |k| &text[..k]) } else { text };
     let b = text.as_bytes();
+    let at = |k: usize, j: usize| b[..k].ends_with(MARKER_TRAITS[j].as_bytes()) as u8;
     let mut m = 0;
-    for (i, _) in text.match_indices('<') {
-        if i > 0 && matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') {
-            for (k, n) in MARKER_TRAITS.iter().enumerate() {
-                if b[..i].ends_with(n.as_bytes()) {
-                    m |= 1 << k;
+    for k in 1..b.len() {
+        match b[k] {
+            b'{' if in_fn => break,
+            // (`Option<` and `Vec<`, common, end in one of the letters too)
+            b'<' => {
+                m |= match b[k - 1] {
+                    b'y' => at(k, 0),
+                    b'd' => at(k, 1) << 1 | at(k, 3) << 3,
+                    b'c' => at(k, 2) << 2,
+                    b'n' => at(k, 4) << 4,
+                    _ => 0,
                 }
             }
+            _ => {}
         }
     }
     m
