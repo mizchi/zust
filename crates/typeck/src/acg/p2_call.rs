@@ -3692,14 +3692,15 @@ impl Cx<'_> {
                         }
                         // (only an index by an integer or a range: not one of a type parameter,
                         // `Index::index(self.0.as_slice(), index)` with `[T]: Index<I>`)
-                        let by = self.peek(&margs[0]);
-                        let integer_or_range = matches!(strip_paren(&margs[0]), Expr::Range(..))
-                            || by.is_some_and(|t| {
-                                t.is_int() || matches!(t, Ty::Struct(s) if self.std_struct_name(s).starts_with("Range"))
-                            });
+                        let integer_or_range = |this: &Self, a: &Expr| {
+                            matches!(strip_paren(a), Expr::Range(..))
+                                || this.peek(a).is_some_and(|t| {
+                                    t.is_int() || matches!(t, Ty::Struct(s) if this.std_struct_name(s).starts_with("Range"))
+                                })
+                        };
                         if matches!(method, "index" | "index_mut") && margs.len() == 1 && gargs.is_empty()
                             && matches!(elem, Ty::Array(..) | Ty::Slice(_))
-                            && integer_or_range
+                            && integer_or_range(self, &margs[0])
                         {
                             let ix = Expr::Index(Box::new(recv.clone()), Box::new(margs[0].clone()), msp);
                             let r: &Expr = self.keep_expr(Expr::Ref(method == "index_mut", Box::new(ix)));
