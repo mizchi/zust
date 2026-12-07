@@ -34,4 +34,8 @@ fn main() {
     (*s).make_ascii_uppercase();
     println!("{}", s);
     println!("{:?}", parse_value(&Text(String::from("713"))));
+
+    let shared = &s;
+    let other = String::from("ABCé");
+    println!("{} {} {}", **shared == other, other != **shared, **shared == *other);
 }

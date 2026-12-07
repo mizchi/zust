@@ -2818,9 +2818,8 @@ impl Cx<'_> {
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, Some(Ty::Ref(false, i)));
             }
-            // (and `**self` of a Deref type whose target is unsized, `(**self).partial_cmp(other)` of bytes' BytesMut:
-            // borrowed through its place, `*self.deref()`)
-            if op == "*" && self.unsized_deref_method(x, self.bk.place_mut).is_some() {
+            // Borrow an unsized Deref target through its place, including String's builtin `str` target.
+            if op == "*" && (self.is_string_deref(e) || self.unsized_deref_method(x, self.bk.place_mut).is_some()) {
                 let r = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
                 return self.expr(r, None);
             }
