@@ -1776,8 +1776,8 @@ macro_rules! assertion {
 }
 
 // A dependency that expands another edition's macros keeps their spans in its cached expansion (`<crate>.prep`): when
-// the binary changes, the library's expansion comes from the cache, and the 2021 macro's `set_var` in its generic fn,
-// checked in the 2024 binary, still needs no `unsafe`
+// the binary changes, the library's expansion comes from the cache (the file is not written again), and the 2021
+// macro's `set_var` in its generic fn, checked in the 2024 binary, still needs no `unsafe`
 #[test]
 fn workspace_cached_expansion_keeps_macro_spans() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cached_expansion_macro_spans");
@@ -1790,6 +1790,7 @@ fn workspace_cached_expansion_keeps_macro_spans() {
     let crates = zustc::session::read_workspace(&ws).unwrap();
     let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
     let target = dir.join("target");
+    let mut written = None;
     for (k, line) in ["", "    let _edited = 1;\n", "    let _edited = 2;\n"].iter().enumerate() {
         std::fs::write(dir.join("app.rs"), format!("fn main() {{\n{line}    wrapper::set({k});\n    println!(\"{{}}\", std::env::var(\"ZUST_SPAN_CACHE\").unwrap());\n}}\n")).unwrap();
         session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("build {k}: {e}"));
@@ -1798,6 +1799,11 @@ fn workspace_cached_expansion_keeps_macro_spans() {
         // (the library's expansion is cached, with its spans on the line after the key)
         let cached = std::fs::read_to_string(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
         assert!(cached.lines().nth(1).is_some_and(|spans| spans.contains("2021.")), "build {k}: {}", &cached[..cached.len().min(300)]);
+        let modified = std::fs::metadata(target.join("wrapper.prep")).and_then(|m| m.modified()).unwrap();
+        if k > 0 {
+            assert_eq!(Some(modified), written, "build {k}: the library's expansion was made again, not read from its cache");
+        }
+        written = Some(modified);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

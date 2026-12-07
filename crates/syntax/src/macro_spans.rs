@@ -34,6 +34,7 @@ mod tests {
         assert!(MacroSpans::from_text(&MacroSpans::new(2018).to_text()).is_some_and(|s| s.changes.is_empty()));
         assert!(MacroSpans::from_text("x").is_none());
         assert!(MacroSpans::from_text("1 2021.0.2").is_none());
+        assert!(MacroSpans::from_text("0 2024.0.0").is_none());
     }
 
     #[test]
@@ -156,7 +157,8 @@ impl MacroSpans {
             })
         };
         let mut words = s.split(' ');
-        let next_expansion = words.next()?.parse().ok()?;
+        // (ids start at 1: append counts the ones already given from it)
+        let next_expansion = words.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
         let root = origin(words.next()?)?;
         let mut changes = vec![];
         for w in words {
