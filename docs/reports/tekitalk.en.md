@@ -1,8 +1,8 @@
 # The Build-My-Own-rustc Challenge
 
-Talk notes. The crate survey uses `18a8fc6` from 2026-12-07 and the UI results use `fdaff629` from the same day. Each performance result includes its measurement conditions.
+Talk notes. The crate survey uses `7d24baa` from 2026-12-07 and the UI results use `fdaff629` from the same day. Each performance result includes its measurement conditions.
 
-> I wanted faster Rust builds after edits, so I wrote a compiler for myself. It can now compile itself and build 228 of the 273 configurations in our survey of popular crates. Then I ran into a new problem. I had to keep deciding what to fix next before I could actually use it in place of rustc.
+> I wanted faster Rust builds after edits, so I wrote a compiler for myself. It can now compile itself and build 229 of the 273 configurations in our survey of popular crates. Then I ran into a new problem. I had to keep deciding what to fix next before I could actually use it in place of rustc.
 
 ## Why I started and what the prototype could do
 
@@ -10,7 +10,7 @@ The first version, `exrustc`, compiled a subset of Rust for development builds w
 
 On November 15 it compiled its own lexer. On November 16 it rebuilt itself and produced the same artifact. I added rustc's `tests/ui` on November 18 and started tracking popular crates from crates.io on November 26 (UTC). Linux x86-64 is the main target. `zago` builds Cargo packages. [Self-hosting commit](https://github.com/mizchi/zust/commit/9275b8d36) · [Adopting the UI tests](2026-11-18-07-rustc-ui-tests.md) · [How zago works](../zago.md)
 
-## Where we are. The crate build rate rose from 13.9% to 83.5%
+## Where we are. The crate build rate rose from 13.9% to 83.9%
 
 | Date (UTC) | Successful builds | Success rate |
 | --- | ---: | ---: |
@@ -20,9 +20,10 @@ On November 15 it compiled its own lexer. On November 16 it rebuilt itself and p
 | 12/05 | 144 / 273 | 52.7% |
 | 12/06 | 204 / 273 | 74.7% |
 | 12/07 05:38 (`64ed848`) | 220 / 273 | 80.6% |
-| 12/07 10:12 (`18a8fc6`) | **228 / 273** | **83.5%** |
+| 12/07 10:12 (`18a8fc6`) | 228 / 273 | 83.5% |
+| 12/07 10:39 (`7d24baa`) | **229 / 273** | **83.9%** |
 
-Another 190 configurations built over roughly 11 days. `serde`, `serde_json`, `syn`, `regex`, and `anyhow` are among the successful crates. Of the 45 remaining configurations, 31 have diagnostics in the crate itself and 14 stop in a dependency. Weighted by downloads, the build success rate is 86.6%. [Survey totals](../../CRATES_SUPPORT.md#summary) · [Measurement history](../../cratebench/survey/history.tsv)
+Another 191 configurations built over roughly 11 days. `serde`, `serde_json`, `syn`, `regex`, and `anyhow` are among the successful crates. Of the 44 remaining configurations, 31 have diagnostics in the crate itself and 13 stop in a dependency. Weighted by downloads, the build success rate is 87.0%. [Survey totals](https://github.com/mizchi/zust/blob/d75f191da/CRATES_SUPPORT.md#summary) · [Measurement history](../../cratebench/survey/history.tsv)
 
 The survey generates a small library with one popular crate as its only direct dependency and uses `zago build` on the full dependency graph with the chosen features. The 273 configurations were surveyed on Linux x86-64, excluding 19 host proc-macro crates and 24 crates for other platforms. Running a crate's own tests is a separate measurement. The feature selection for one `derive_more` configuration changed during this period. [Crate dashboard](https://mizchi.github.io/zust/crates/) · [Survey method](../../cratebench/survey/README.md) · [Feature selection change](https://github.com/mizchi/zust/commit/3982004fc)
 
@@ -97,7 +98,7 @@ The four kinds represent different test sets. The 92.59% `build-pass` rate gives
 
 | Milestone | Remaining work we can measure |
 | --- | --- |
-| Build 90% of surveyed configurations | **18 more** with the current denominator of 273. Reaching 95% takes **32 more**. |
+| Build 90% of surveyed configurations | **17 more** with the current denominator of 273. Reaching 95% takes **31 more**. |
 | Pass 90% of eligible `tests/ui` in every category | **653 more** `compile-fail` cases with the current denominator. |
 | Use zust in place of rustc for a defined workload | Build the intended configurations, compare output, and compare which invalid programs the compilers reject. Broader substitution still depends on work such as `async` suspension and resumption, panic unwinding, the standard library, and the range of proc macros the worker can handle. |
 
