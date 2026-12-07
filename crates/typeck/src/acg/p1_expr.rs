@@ -1857,7 +1857,12 @@ impl Cx<'_> {
                 let id = self.fn_item(e).unwrap();
                 self.fn_value(e, id, expected)
             }
-            Expr::Path(Some(owner), _) if matches!(&**owner, crate::parse::Ty::Path(Some(_), _)) => self.path_value(e, expected),
+            Expr::Path(Some(owner), p)
+                if matches!(&**owner, crate::parse::Ty::Path(Some(_), _))
+                    || p.segs.len() == 1 && self.callee(e).is_some_and(|(_, sig)| sig.has_body || sig.is_extern) =>
+            {
+                self.path_value(e, expected)
+            }
             Expr::Path(..) | Expr::Field(..) => {
                 // (reading a union field needs `unsafe`, E0133; writing one does not)
                 if let Expr::Field(b, _, sp) = e {

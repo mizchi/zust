@@ -200,6 +200,8 @@ pub struct Bk {
     pub loans: Vec<Loan>,
     /// Sources flowing into the value being computed (one frame per `let` initializer / assigned value)
     pub frames: Vec<Vec<Src>>,
+    /// Storage loans of copied items that an iterator collection does not retain, by call address.
+    pub collected_map_loans: HashMap<usize, Vec<u32>>,
     /// Nesting of `place()`: only the outermost records an access
     pub place_depth: u32,
     /// The next outermost `place()` is the left side of an assignment
@@ -6209,6 +6211,10 @@ impl Cx<'_> {
                 // whose results hold no reference borrow (Bk::confined))
                 if out.len() > n0 && self.bk_any_confined() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t)) {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
+                    out.extend(tail);
+                }
+                if let Some(loans) = self.bk.collected_map_loans.get(&(e as *const Expr as usize)) {
+                    let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(id) if loans.contains(id))).collect();
                     out.extend(tail);
                 }
             }

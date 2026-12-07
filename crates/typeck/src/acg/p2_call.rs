@@ -94,6 +94,93 @@ impl Cx<'_> {
             || self.prog.structs[sid as usize].args.iter().any(|&a| matches!(a, Ty::Struct(x) if self.copies_items(x, depth + 1)))
     }
 
+    /// Locate the vector storage borrows from which this map only copies items.
+    fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
+        let prelude = |e| self.peek(e).and_then(|ty| match ty {
+            Ty::Struct(sid) => Some(crate::prelude::unrenamed(self.std_struct_name(sid))),
+            _ => None,
+        });
+        let Expr::MethodCall(iter, method, _, args, _) = strip_paren(recv) else { return vec![] };
+        if method != "map" || prelude(recv) != Some("Map") || self.own_collect(iter, "map") {
+            return vec![];
+        }
+        let [closure] = args.as_slice() else { return vec![] };
+        let Expr::Closure(_, params, _, body, _) = strip_paren(closure) else { return vec![] };
+        let [(pattern, _)] = params.as_slice() else { return vec![] };
+        let mut inputs = Vec::new();
+        if let (Pat::Tuple(parts), Expr::MethodCall(left, method, _, args, _)) = (pattern, strip_paren(iter))
+            && method == "zip" && prelude(iter.as_ref()) == Some("Zip") && !self.own_collect(left, "zip")
+            && let ([a, b], [right]) = (parts.as_slice(), args.as_slice())
+        {
+            inputs.extend([(left.as_ref(), a), (right, b)]);
+        } else {
+            inputs.push((iter.as_ref(), pattern));
+        }
+        inputs.into_iter().filter_map(|(input, pattern)| {
+            let (iter, copied) = match strip_paren(input) {
+                Expr::MethodCall(iter, method, _, args, _)
+                    if args.is_empty() && matches!((method.as_str(), prelude(input)), ("copied", Some("Copied")) | ("cloned", Some("Cloned")))
+                        && !self.own_collect(iter, method) => (iter.as_ref(), true),
+                _ => (input, false),
+            };
+            let Expr::MethodCall(vector, method, _, args, _) = strip_paren(iter) else { return None };
+            if method != "iter" || !args.is_empty() || prelude(iter) != Some("Iter") || prelude(vector.as_ref()) != Some("Vec") {
+                return None;
+            }
+            let Ty::Struct(sid) = self.peek(vector)? else { return None };
+            let [item] = self.prog.structs[sid as usize].args.as_slice() else { return None };
+            if !copied && !(matches!(item, Ty::Ref(false, _)) && self.map_copies_shared_ref(pattern, body, *item)) {
+                return None;
+            }
+            let (place, _) = self.bk_place(vector)?;
+            let pos = err_pos(vector);
+            (pos.line != 0).then_some((place, pos))
+        }).collect()
+    }
+
+    /// The callback reads an `&&T` only by copying the inner `&T`.
+    fn map_copies_shared_ref(&self, pattern: &Pat, body: &Expr, item: Ty) -> bool {
+        if matches!(pattern, Pat::Ref(false, inner) if matches!(&**inner, Pat::Ident(false, _, _, None))) {
+            return true;
+        }
+        let Pat::Ident(false, _, name, None) = pattern else { return false };
+        let mut body = strip_paren(body);
+        while let Expr::Block(None, _, block) = body {
+            let [Stmt::Expr(tail, false)] = block.stmts.as_slice() else { return false };
+            body = strip_paren(tail);
+        }
+        let binding = |e: &Expr| matches!(strip_paren(e), Expr::Path(None, p) if ident_of(p) == Some(name.as_str()));
+        let deref = |e: &Expr| matches!(strip_paren(e), Expr::Unary(op, x, _) if op == "*" && binding(x));
+        if deref(body) {
+            return true;
+        }
+        let Expr::Call(f, args) = body else { return false };
+        let Some((id, sig)) = self.callee(strip_paren(f)) else { return false };
+        if sig.is_generic() || sig.has_self || sig.params.len() != args.len()
+            || self.prog.overloads.contains_key(&self.prog.names[id as usize])
+        {
+            return false;
+        }
+        fn uses(e: &Expr, name: &str, depth: u8) -> bool {
+            if depth == 0 || matches!(e, Expr::Macro(..) | Expr::Closure(..)) {
+                return true;
+            }
+            if matches!(e, Expr::Path(None, p) if ident_of(p) == Some(name)) {
+                return true;
+            }
+            let mut found = false;
+            crate::ast_closure::each_child_pub(e, &mut |e| {
+                if !found {
+                    found = uses(e, name, depth - 1);
+                }
+            });
+            found
+        }
+        !uses(f, name, 32) && args.iter().zip(&sig.params).all(|(arg, &param)| {
+            deref(arg) || binding(arg) && param == item || !uses(arg, name, 32)
+        })
+    }
+
     /// Whether the type of `r` (past its references) is one with a Drop impl
     #[cold]
     fn has_drop_impl(&mut self, r: &Expr) -> bool {
@@ -432,7 +519,17 @@ impl Cx<'_> {
         } else {
             None
         };
-        if copy_out.is_some() || drained_from.is_some() {
+        let map_slots = if self.bk_on()
+            && let Expr::MethodCall(recv, method, _, args, _) = e
+            && method == "collect" && args.is_empty()
+        {
+            let slots = self.collected_map_slots(recv);
+            if !slots.is_empty() && self.own_collect(recv, method) { vec![] } else { slots }
+        } else {
+            vec![]
+        };
+        let map_first_loan = self.bk.loans.len();
+        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() {
             self.bk_frame();
         }
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
@@ -469,17 +566,42 @@ impl Cx<'_> {
                 }
                 self.bk.src(source);
             }
-        } else if let Some(u) = copy_out {
-            let srcs = self.bk.frames.pop().unwrap_or_default();
+        } else if copy_out.is_some() || !map_slots.is_empty() {
+            let mut srcs = self.bk.frames.pop().unwrap_or_default();
+            let collected_vec = |ty| {
+                let Ty::Struct(sid) = ty else { return false };
+                let sid = match crate::prelude::unrenamed(self.std_struct_name(sid)) {
+                    "Vec" => return true,
+                    "Result" => match self.prog.structs[sid as usize].args.first() {
+                        Some(Ty::Struct(sid)) => *sid,
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                crate::prelude::unrenamed(self.std_struct_name(sid)) == "Vec"
+            };
+            if !map_slots.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| collected_vec(ty)) {
+                let loans: Vec<u32> = map_slots.iter().filter_map(|(place, pos)| {
+                    let mut candidates = self.bk.loans.iter().enumerate().skip(map_first_loan).filter(|(_, loan)| {
+                        !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
+                    });
+                    let (id, _) = candidates.next()?;
+                    candidates.next().is_none().then_some(id as u32)
+                }).collect();
+                srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
+                if !loans.is_empty() {
+                    self.bk.collected_map_loans.insert(e as *const Expr as usize, loans);
+                }
+            }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
-            let u = u.or_else(|| match r.as_ref().ok().map(|x| x.1) {
+            let u = copy_out.and_then(|u| u.or_else(|| match r.as_ref().ok().map(|x| x.1) {
                 Some(t @ Ty::Struct(sid)) => match base_name(self, Some(t)) {
                     Some((_, "Option")) => self.prog.structs[sid as usize].args.first().copied(),
                     Some((_, "Copied" | "Cloned")) => None,
                     _ => Some(t),
                 },
                 t => t,
-            });
+            }));
             match u.filter(|&u| self.bk_ty(u).1) {
                 Some(u) => self.bk_copy_out(&srcs, u),
                 None => {

@@ -1134,6 +1134,10 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         export: false,
         panic_handler: false,
         ret_from: ret_from(sig),
+        opaque_static: match &sig.ret {
+            Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
+            _ => 0,
+        },
         regions: {
             let otp: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
             let base = lifted_sig.as_ref().unwrap_or(sig);
