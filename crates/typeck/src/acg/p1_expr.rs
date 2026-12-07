@@ -1473,6 +1473,13 @@ impl Cx<'_> {
         // `Box<T>` → `Box<dyn Trait>`
         if let (Some(want @ Ty::Box(Ty::Dyn(tr))), Some(v), Ty::Box(inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) {
+                let bound = crate::types::dyn_autos(tr).0;
+                if let Some((projection, wanted, found)) = self.prog.binding_mismatch(*inner, bound, &[], &[]) {
+                    return err(expr_start(e), format!(
+                        "type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
+                        self.prog.tn(wanted), self.prog.tn(found),
+                    ));
+                }
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
             }
@@ -2965,12 +2972,12 @@ impl Cx<'_> {
                         self.try_into_hint = Some(t);
                         // (taken by a builtin integer's try_into; one that is not (a type's own `try_into`) leaves it,
                         // so it is cleared after the `?`, not left for a later try_into)
-                        let r = self.try_(e);
+                        let r = self.try_(e, expected);
                         self.try_into_hint = None;
                         return r;
                     }
                 }
-                self.try_(e)
+                self.try_(e, expected)
             }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {

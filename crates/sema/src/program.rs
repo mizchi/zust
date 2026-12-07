@@ -13341,6 +13341,37 @@ impl Program {
         })
     }
 
+    /// Recover a callable's signature from an associated type fixed by the caller.
+    pub fn projected_callable(&self, bounds: &[String], name: &str, output: Ty) -> Option<Ty> {
+        let (name, trait_name) = crate::ast_types::split_trait_assoc(name);
+        let mut inferred = None;
+        for def in &self.assocs {
+            let Some((params, ret)) = &def.fn_bound else { continue };
+            if def.name != name || def.ngat != 0
+                || trait_name.is_some_and(|name| name != def.trait_name)
+                || !def.trait_args.as_ref().is_some_and(Vec::is_empty)
+                || !bounds.iter().any(|bound| bound.rsplit("::").next() == Some(def.trait_name.as_str()))
+            {
+                continue;
+            }
+            let mut solution = vec![None; def.ngen];
+            if !self.match_ty_exact(def.value, output, &mut solution) || self.partial_subst(def.value, &solution) != output {
+                continue;
+            }
+            let params: Vec<_> = params.iter().map(|&param| self.partial_subst(param, &solution)).collect();
+            let ret = self.partial_subst(*ret, &solution);
+            if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
+                continue;
+            }
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret }));
+            if inferred.is_some_and(|previous| previous != candidate) {
+                return None;
+            }
+            inferred = Some(candidate);
+        }
+        inferred
+    }
+
     /// The F of the prelude's `AssertUnwindSafe<F>`, which is callable as F is, without arguments (std's `impl<R, F:
     /// FnOnce() -> R> FnOnce<()> for AssertUnwindSafe<F>`): `catch_unwind(AssertUnwindSafe(|| ..))`
     pub fn unwind_safe_inner(&self, t: Ty) -> Option<Ty> {
