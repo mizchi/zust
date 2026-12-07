@@ -136,16 +136,24 @@ impl IntoIterator for TokenStream {
 
 impl std::iter::FromIterator<TokenTree> for TokenStream {
     fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> Self {
-        Self::Input(Vec::from_iter(trees))
+        let mut tokens = Vec::new();
+        for tree in trees {
+            tokens.push(tree);
+        }
+        Self::Input(tokens)
     }
 }
 
 impl Extend<TokenTree> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
         match self {
-            Self::Input(existing) => existing.extend(trees),
+            Self::Input(existing) => {
+                for tree in trees {
+                    existing.push(tree);
+                }
+            }
             Self::Output(source) => {
-                let added: Self = trees.into_iter().collect();
+                let added = Self::from_iter(trees);
                 if !added.is_empty() {
                     source.push('\n');
                     render(&added, source);
