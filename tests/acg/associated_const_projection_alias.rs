@@ -24,8 +24,17 @@ impl Host {
     fn mark<F: FloatWithTag<u16>, A>() -> u8 { TaggedBits::<F, u16>::MARK }
 }
 
+trait LocalWord { const VALUE: u8; }
+impl LocalWord for u16 { const VALUE: u8 = 11; }
+
+#[allow(non_snake_case)]
+fn value<T: LocalWord>() -> u8 {
+    let T = 3;
+    T::VALUE + T
+}
+
 #[allow(non_snake_case)]
 fn main() {
     let ConcreteAlias = 5u8;
-    println!("{} {} {} {}", zero::<f32>(), ConcreteAlias::ZERO.0, Host::mark::<f32, u32>(), ConcreteAlias);
+    println!("{} {} {} {} {}", zero::<f32>(), ConcreteAlias::ZERO.0, Host::mark::<f32, u32>(), ConcreteAlias, value::<u16>());
 }

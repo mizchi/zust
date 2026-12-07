@@ -4316,11 +4316,9 @@ impl Cx<'_> {
             let parameter = self.env.params.iter().any(|(name, _)| *name == a);
             let ty = if a == "Self" {
                 self.env.self_ty.or(self.self_sid.map(Ty::Struct))
-            } else if self.prog.aliases.contains_key(&a) {
-                // A local of the same name does not change the type alias.
+            } else if parameter || self.prog.aliases.contains_key(&a) {
+                // Resolve the type namespace even when a local has the same name.
                 self.prog.path_self(p, &self.env)
-            } else if parameter {
-                self.path_self_ty(p)
             } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
                 // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
                 // its impl's const under the name the impl wrote)
