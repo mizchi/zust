@@ -2659,6 +2659,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("VecDeque") {
         need.extend(["next", "Drop", "index", "index_mut"]);
     }
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+        need.insert("into_iter");
+    }
     if need.contains("BTreeMap") {
         need.insert("index");
     }

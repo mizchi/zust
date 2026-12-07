@@ -362,6 +362,16 @@ struct AppError;
 fn main() { println!("{}", AppError); }
 "#, "unavailable\n"),
         (r#"#[derive(Debug, thiserror::Error)]
+#[error("invalid value {0}")]
+struct AppError(u32);
+fn main() { println!("{}", AppError(42)); }
+"#, "invalid value 42\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+#[error("invalid value {value}")]
+struct AppError { value: u32 }
+fn main() { println!("{}", AppError { value: 42 }); }
+"#, "invalid value 42\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
 enum AppError {
     #[error("invalid value {0}")]
     Invalid(u32),

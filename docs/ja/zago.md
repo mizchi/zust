@@ -217,9 +217,9 @@ worker は呼び出し位置の span を持つトークン木を受け取り、�
 各 derive は個別に実行し、実行ファイルの出力を Cargo と比較する。両方を同じモジュールに置くと、
 生成した補助トレイトのスコープを分けられず、zago のどちらの経路でも失敗する。
 
-`thiserror-impl` 2.0.21 の worker は、ユニット構造体、位置指定でフィールドをメッセージに差し込む
-enum、名前でフィールドを差し込む enum を展開できる。ツールチェーンのサーバーを無効にしても、
-ユニット構造体は `unavailable`、2 つの enum はどちらも `invalid value 42 / unavailable` を出力し、Cargo と一致する。
+`thiserror-impl` 2.0.21 の worker は、ユニット構造体と、フィールドを位置や名前でメッセージに
+差し込む構造体や enum を展開できる。ツールチェーンのサーバーを無効にしても実行結果は Cargo と一致し、
+同じ設定でリアルワールドの `errors` ベンチマークも期待どおりの出力になる。
 `serde_derive` 1.0.229 は、借用した `BTreeSet<Name>` を走査する `for` ループを通過した。
 次はフィールドを変換するイテレータと借用した `TokenStream` を同じ `quote!` の反復に渡す箇所で止まる。
 `yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する `collect()` を通過した。
