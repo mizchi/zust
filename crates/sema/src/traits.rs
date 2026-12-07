@@ -1846,11 +1846,16 @@ impl Cx<'_> {
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.p.structs[sid as usize].placeholder {
                 if self.strict && self.rigid_env {
-                    if args.is_none_or(|a| a.is_empty())
-                        && self.db.clauses.get(tr).is_none_or(|clauses| clauses.iter().all(|clause| clause.args.as_ref().is_some_and(Vec::is_empty)))
-                        && bs.iter().any(|b| self.p.bound_implies(b, &[tr], false, 0))
-                    {
-                        return Ans::Yes;
+                    if bs.iter().any(|b| self.p.bound_implies(b, &[tr], false, 0)) {
+                        // A matching trait name is enough for a marker trait. Keep
+                        // parameterized supertraits open until their arguments are proved.
+                        return if args.is_none_or(|a| a.is_empty())
+                            && self.db.clauses.get(tr).is_none_or(|clauses| clauses.iter().all(|clause| clause.args.as_ref().is_some_and(Vec::is_empty)))
+                        {
+                            Ans::Yes
+                        } else {
+                            Ans::Overflow
+                        };
                     }
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
