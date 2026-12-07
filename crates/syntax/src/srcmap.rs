@@ -1276,21 +1276,24 @@ macro_rules! load {
             () => { $name::VALUE };
         }
         const COLUMN: u32 = column!();
+        const MODULE: &str = module_path!();
     };
 }
     load!(supplied);
 fn main() { println!("{} {}", value!(), COLUMN); }
 "#;
         let dir = tmp_crate("module_macro_origins", &[
-            ("main.rs", main),
-            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+            ("main.rs", "mod child;\n"),
+            ("child.rs", main),
+            ("child/supplied.rs", "pub const VALUE: u8 = 42;\n"),
         ]);
-        let cfg = crate::cfg::CfgSet::default();
+        let cfg = crate::cfg::CfgSet { crate_name: Some("probe".to_owned()), ..Default::default() };
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
         let expanded = crate::macros::expand_with(&src, Some(&cfg), &[]).unwrap().unwrap();
         let norm = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(norm.contains("supplied :: VALUE"), "{norm}");
         assert!(norm.contains("COLUMN : u32 = 5u32"), "{norm}");
+        assert!(norm.contains(r#""probe::child""#), "{norm}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

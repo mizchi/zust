@@ -3695,6 +3695,16 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
             break;
         }
     }
+    // The isolated source has no enclosing module or workspace source map.
+    let probe_cfg = crate::cfg::CfgSet {
+        crate_name: None,
+        source_files: None,
+        source_lines: vec![],
+        builtin_reexports: vec![],
+        macro_editions: vec![],
+        macro_reexports: vec![],
+        ..cfg.clone()
+    };
     let mut output = None::<String>;
     for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
         if !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start) {
@@ -3716,7 +3726,7 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         let joined = join_macro_rules_bang(&isolated);
         let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
         let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
-        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(cfg), &[], None, false, true, None, None, true);
+        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, true, None, None, true);
         EXPORTED.with(|current| *current.borrow_mut() = exports);
         BAD_DEF.with(|bad| bad.set(bad_definition));
         let Ok((Some(expanded), _)) = expanded else { continue };
