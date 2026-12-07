@@ -19122,6 +19122,9 @@ impl NonZero<i8> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroI16 = NonZero<i16>;
@@ -19137,6 +19140,9 @@ impl NonZero<i16> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
@@ -19154,6 +19160,9 @@ impl NonZero<i32> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroI64 = NonZero<i64>;
@@ -19169,6 +19178,9 @@ impl NonZero<i64> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
@@ -19186,6 +19198,9 @@ impl NonZero<i128> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroIsize = NonZero<isize>;
@@ -19201,6 +19216,9 @@ impl NonZero<isize> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
