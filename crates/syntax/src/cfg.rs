@@ -254,10 +254,9 @@ fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
                 k = m + 1;
                 continue;
             }
-            // A match or block in the condition can be followed by an operator.
-            // After the complete statement, a token such as && may start a
-            // separate expression instead.
-            if b == b"{" && matches!(t(j), b"if" | b"while") && cond_goes_on(s, toks, m + 1)
+            // A match or block in the condition can be followed by an operator or the body.
+            // After the complete statement, `&&x` or a block can be a separate expression.
+            if b == b"{" && matches!(t(j), b"if" | b"while") && (t(m + 1) == b"{" || cond_goes_on(s, toks, m + 1))
                 && std::str::from_utf8(&s[toks[j].1..toks[m].2]).is_ok_and(|prefix| !crate::parse::valid_expr_fragment(prefix))
             {
                 k = m + 1;
@@ -1178,6 +1177,16 @@ mod tests {
     fn cfg_on_if_keeps_the_next_reference_statement() {
         let src = "fn f() { #[cfg(any())] if true {} &&side_effect(); }";
         assert_eq!(run(src, &[]), "fn f() { &&side_effect(); }");
+    }
+
+    #[test]
+    fn cfg_on_a_condition_with_match_keeps_the_next_block() {
+        let src = "fn f() { #[cfg(any())] if match x { _ => true } && match y { _ => true } { hidden(); } { after(); } }";
+        assert_eq!(run(src, &[]), "fn f() { { after(); } }");
+        let src = "fn f() { #[cfg(any())] while match x { _ => true } { hidden(); } after(); }";
+        assert_eq!(run(src, &[]), "fn f() { after(); }");
+        let src = "fn f() { #[cfg(any())] if true {} { after(); } }";
+        assert_eq!(run(src, &[]), "fn f() { { after(); } }");
     }
 
     #[test]
