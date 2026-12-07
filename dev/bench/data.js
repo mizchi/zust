@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796665314299,
+  "lastUpdate": 1796665320163,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -287835,6 +287835,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d"
         },
         "date": 1796662953071,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 81.818,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.718,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a3f0929bc19b4330418b2c6dfe2c3ccdeaea7f5",
+          "message": "Fix compiler diagnostics found by the proc-macro worker survey (#1390)\n\n* Keep vec macro pushes on the prelude Vec method\n\n* Convert bytes to char through Into\n\n* Preserve include macro expression terminators\n\n* Record driver output for the two compiler regressions",
+          "timestamp": "2026-12-08T02:32:00+09:00",
+          "tree_id": "b0418c33b325d88d4ee5a660babec0e9429d3993",
+          "url": "https://github.com/mizchi/zust/commit/2a3f0929bc19b4330418b2c6dfe2c3ccdeaea7f5"
+        },
+        "date": 1796665319535,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
