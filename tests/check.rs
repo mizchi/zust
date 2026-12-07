@@ -9,6 +9,39 @@ fn bound_method_calls_in_macro_expansions_check_like_written_calls() {
 }
 
 #[test]
+fn explicit_slice_index_calls_keep_the_receivers_index_bound() {
+    let source = r#"
+use std::ops::{Index, IndexMut};
+
+struct Items<T>(Vec<T>);
+
+impl<T, I> Index<I> for Items<T>
+where
+    [T]: Index<I>,
+{
+    type Output = <[T] as Index<I>>::Output;
+
+    fn index(&self, index: I) -> &Self::Output {
+        Index::index(self.0.as_slice(), index)
+    }
+}
+
+impl<T, I> IndexMut<I> for Items<T>
+where
+    [T]: IndexMut<I>,
+{
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        IndexMut::index_mut(self.0.as_mut_slice(), index)
+    }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn opaque_returned_closure_must_match_its_declared_signature() {
     let source = r#"
 fn make() -> u32 { 17 }

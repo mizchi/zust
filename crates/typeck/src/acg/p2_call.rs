@@ -10794,6 +10794,8 @@ impl Cx<'_> {
         if !self.const_fn && let [receiver, subscript] = cargs.as_slice()
             && let Some(mutable) = self.prog.std_index_call(p)
             && matches!(self.peek(receiver), Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) if m || !mutable)
+            // An explicit `[T]: Index<I>` bound can supply its own Output for an abstract I.
+            && self.peek(subscript).is_none_or(|key| !self.prog.is_placeholder_ty(key) || self.prog.is_slice_index_placeholder(key))
         {
             let span = crate::parse::Span { start: p.pos, at: p.pos };
             let index = Expr::Index(Box::new(receiver.clone()), Box::new(subscript.clone()), span);
