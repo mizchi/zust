@@ -9696,9 +9696,10 @@ pub struct CString {
     b: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CStr {
-    b: Vec<u8>,
+    b: [u8],
 }
 
 /// std's Debug of a C string: its bytes before the 0 in quotes. An ASCII byte as `escape_ascii` writes it (`\x01`,
@@ -9799,9 +9800,14 @@ fn __exr_cstr_ptr(b: &[u8]) -> *const i8 {
     if b.is_empty() { b"\0".as_ptr() as *const i8 } else { b.as_ptr() as *const i8 }
 }
 
+/// The C string backed by bytes already checked for a terminating zero.
+fn __exr_cstr_borrow(b: &[u8]) -> &CStr {
+    unsafe { &*(b as *const [u8] as *const CStr) }
+}
+
 /// `c"..."`: the bytes with their 0 (codegen calls it with them)
-pub fn __exr_cstr_lit(b: &[u8]) -> &'static CStr {
-    Box::leak(Box::new(CStr { b: b.to_vec() }))
+pub fn __exr_cstr_lit(b: &'static [u8]) -> &'static CStr {
+    __exr_cstr_borrow(b)
 }
 
 /// `CString::new` of bytes with a 0 in them: where it is, and the bytes
@@ -9930,13 +9936,14 @@ impl CString {
         __exr_cstr_ptr(&self.b)
     }
     pub fn as_c_str(&self) -> &CStr {
-        unsafe { &*(self as *const CString as *const CStr) }
+        __exr_cstr_borrow(self.as_bytes_with_nul())
     }
     pub fn to_string_lossy(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(self.as_bytes())
     }
     pub fn into_boxed_c_str(self) -> Box<CStr> {
-        Box::new(CStr { b: self.b })
+        let raw = Box::into_raw(self.into_bytes_with_nul().into_boxed_slice());
+        unsafe { Box::from_raw(raw as *mut CStr) }
     }
 }
 
@@ -9949,18 +9956,15 @@ impl From<&CStr> for CString {
 impl CStr {
     /// (`<&CStr>::default()`: the empty C string)
     pub fn default() -> &'static CStr {
-        // (not `vec![0u8]`: the prelude selects vec!'s helpers by the program's text, which may not write `vec`)
-        let mut b = Vec::new();
-        b.push(0u8);
-        Box::leak(Box::new(CStr { b }))
+        __exr_cstr_lit(b"\0")
     }
-    /// (bytes whose only 0 is the last: a copy of them, as `from_ptr`'s)
+    /// The bytes whose only zero is the last byte.
     pub fn from_bytes_with_nul(b: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
         let mut i = 0usize;
         while i < b.len() {
             if b[i] == 0 {
                 if i + 1 == b.len() {
-                    return Ok(Box::leak(Box::new(CStr { b: b.to_vec() })));
+                    return Ok(__exr_cstr_borrow(b));
                 }
                 return Err(FromBytesWithNulError::InteriorNul { position: i });
             }
@@ -9973,25 +9977,20 @@ impl CStr {
         let mut i = 0usize;
         while i < b.len() {
             if b[i] == 0 {
-                return Ok(Box::leak(Box::new(CStr { b: b[..i + 1].to_vec() })));
+                return Ok(__exr_cstr_borrow(&b[..i + 1]));
             }
             i += 1;
         }
         Err(FromBytesUntilNulError(()))
     }
-    /// (a copy of the C string at p, up to its 0)
+    /// Borrow the C string at p, through its terminating zero.
     pub unsafe fn from_ptr<'a>(p: *const i8) -> &'a CStr {
-        let mut b: Vec<u8> = Vec::new();
-        let mut i = 0usize;
-        loop {
-            let c = unsafe { *(p as *const u8).add(i) };
-            b.push(c);
-            if c == 0 {
-                break;
-            }
+        let p = p as *const u8;
+        let mut i = 0;
+        while unsafe { *p.add(i) } != 0 {
             i += 1;
         }
-        Box::leak(Box::new(CStr { b }))
+        __exr_cstr_borrow(unsafe { core::slice::from_raw_parts(p, i + 1) })
     }
     pub fn to_bytes(&self) -> &[u8] {
         __exr_cstr_body(&self.b)
@@ -10015,7 +10014,7 @@ impl CStr {
         String::__from_utf8_lossy_owned(__exr_cstr_body(&self.b))
     }
     pub fn to_owned(&self) -> CString {
-        CString { b: self.b.clone() }
+        CString { b: self.b.to_vec() }
     }
 }
 

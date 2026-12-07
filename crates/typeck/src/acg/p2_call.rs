@@ -2683,9 +2683,12 @@ impl Cx<'_> {
                             return Ok(self.zero_of(if ty == Ty::Never { ty } else { converted }));
                         }
                         if let Some(id) = self.prog.method(sid, "from") {
-                            // (an unsized receiver, `b"ab"[..].into()` as a `Cow<[u8]>`: by reference, as the method
-                            // probe takes it (`From<&[T]>`))
-                            let recv: &Expr = if matches!(self.peek(recv), Some(Ty::Slice(_) | Ty::Str)) { self.keep_expr(Expr::Ref(false, Box::new(paren(recv.clone())))) } else { recv };
+                            // An unsized receiver can be borrowed for From<&T> after autoderef.
+                            let recv: &Expr = if self.peek(recv).is_some_and(Ty::is_unsized) {
+                                self.keep_expr(Expr::Ref(false, Box::new(paren(recv.clone()))))
+                            } else {
+                                recv
+                            };
                             let args: [&Expr; 1] = [recv];
                             return self.call_fn(id, None, &args, None, Some(Ty::Struct(sid)), SP);
                         }
@@ -8922,9 +8925,13 @@ impl Cx<'_> {
             // `set.get(&t)` (要素が `&T` の HashSet / HashMap: std の Borrow 相当): `&T` を `&&T` にする
             if let (Ty::Ref(_, Ty::Ref(wm, wx)), Ty::Ref(tm, tx), Some(val)) = (want, t, v) {
                 if **wx == *tx && !tx.is_fat() && !self.prog.has_param(want) && (!*wm || tm) {
-                    let tmp = self.temp(Ty::Ref(*wm, wx));
-                    self.b.ins().store(mf(), val, tmp, 0);
-                    v = Some(tmp);
+                    // A fat reference's value already points to its
+                    // two-word representation, so it can be borrowed as is.
+                    if !t.is_fat() {
+                        let tmp = self.temp(Ty::Ref(*wm, wx));
+                        self.b.ins().store(mf(), val, tmp, 0);
+                        v = Some(tmp);
+                    }
                     t = want;
                 }
             }

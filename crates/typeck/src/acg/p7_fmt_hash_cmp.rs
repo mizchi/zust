@@ -1242,6 +1242,14 @@ impl Cx<'_> {
         Ok(self.b.use_var(h))
     }
 
+    /// The trailing slice or str of a one-field DST shares its fat pointer.
+    pub(crate) fn unsized_newtype_field(&self, sid: u32) -> Option<Ty> {
+        if let [(_, ty @ (Ty::Str | Ty::Slice(_)), 0)] = self.prog.structs[sid as usize].fields.as_slice() {
+            return Some(*ty);
+        }
+        None
+    }
+
     pub(crate) fn hash_at(&mut self, x: Value, t: Ty) -> R<Value> {
         let span = SP;
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
@@ -1262,6 +1270,7 @@ impl Cx<'_> {
             }
             Ty::Str => self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(x, u8s)], span)?.0.unwrap(),
             Ty::Ref(_, Ty::Str) => self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(x, u8s)], span)?.0.unwrap(),
+            Ty::Ref(_, i) | Ty::Box(i) if i.is_dst_struct() => self.hash_at(x, *i)?,
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
                 self.hash_call(p, *i)?
@@ -1288,6 +1297,9 @@ impl Cx<'_> {
                 h
             }
             Ty::Struct(sid) => {
+                if t.is_dst_struct() && let Some(field) = self.unsized_newtype_field(sid) {
+                    return self.hash_at(x, Ty::Ref(false, intern(field)));
+                }
                 let sd = &self.prog.structs[sid as usize];
                 let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                 // A String by its bytes
@@ -1530,6 +1542,7 @@ impl Cx<'_> {
                 let lb = self.b.ins().load(types::I64, mf(), b, 8);
                 self.cmp_seq(pa, la, pb, lb, e)?
             }
+            Ty::Ref(_, i) | Ty::Box(i) if i.is_dst_struct() => self.cmp_at(a, b, *i)?,
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
                 let pa = self.b.ins().load(PTR, mf(), a, 0);
                 let pb = self.b.ins().load(PTR, mf(), b, 0);
@@ -1576,6 +1589,9 @@ impl Cx<'_> {
                     let (v, _) = self.expr(e, Some(Ty::I32))?;
                     self.scopes.pop();
                     return Ok(v.unwrap());
+                }
+                if t.is_dst_struct() && let Some(field) = self.unsized_newtype_field(sid) {
+                    return self.cmp_at(a, b, Ty::Ref(false, intern(field)));
                 }
                 let sd = &self.prog.structs[sid as usize];
                 let is_enum = sd.is_enum;
