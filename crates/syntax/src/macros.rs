@@ -1167,7 +1167,8 @@ pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16)
     })
 }
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, edition: u16) -> bool {
-    match match_prefix(pat, toks, binds, None, true, edition) {
+    let mut statements = StatementMatcher { tokens: toks, source: None };
+    match match_prefix(pat, toks, binds, None, true, edition, &mut statements) {
         Some(n) => n == toks.len(),
         None => false,
     }
@@ -1247,8 +1248,58 @@ fn raw_doc_tokens(tokens: TokenStream, source: &str) -> TokenStream {
     }).collect()
 }
 
+/// Statement parsing uses one tokenized source for the matcher at this delimiter level.
+struct StatementMatcher<'a> {
+    tokens: &'a [TokenTree],
+    source: Option<(Vec<usize>, crate::parse::MacroStatements)>,
+}
+
+impl StatementMatcher<'_> {
+    fn take(&mut self, remaining: &[TokenTree]) -> Option<usize> {
+        if punct_at(remaining, 0, ';') {
+            return Some(1);
+        }
+        let index = self.tokens.len() - remaining.len();
+        if self.source.is_none() {
+            let mut src = String::new();
+            let mut starts = Vec::with_capacity(self.tokens.len());
+            let mut joint = false;
+            for tok in self.tokens {
+                if !joint && !src.is_empty() {
+                    src.push(' ');
+                }
+                starts.push(src.len());
+                src.push_str(&tok.to_string());
+                joint = matches!(tok, TokenTree::Punct(p) if p.spacing() == Spacing::Joint);
+            }
+            self.source = Some((starts, crate::parse::MacroStatements::new(&src)?));
+        }
+        let (starts, source) = self.source.as_mut()?;
+        let end = source.statement_end(*starts.get(index)?)?;
+        Some(starts[index..].partition_point(|&start| start < end))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn statement_capture_reuses_the_argument_source() {
+    let source = "value += 1;".repeat(1024);
+    let tokens: Vec<_> = macro_arguments(&source).unwrap().into_iter().collect();
+    let mut matcher = StatementMatcher { tokens: &tokens, source: None };
+    let mut offset = 0;
+    for _ in 0..1024 {
+        let mut remaining = &tokens[offset..];
+        let count = matcher.take(remaining).unwrap();
+        assert_eq!(count, 4);
+        offset += count;
+        remaining = &tokens[offset..];
+        offset += matcher.take(remaining).unwrap();
+    }
+    assert_eq!(offset, tokens.len());
+}
+
 /// pat を toks の前から合わせ、使ったトークン数を返す。full: the caller needs all of toks matched (a rule, a group)
-fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, follow: Option<&Stop>, full: bool, edition: u16) -> Option<usize> {
+fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, follow: Option<&Stop>, full: bool, edition: u16, statements: &mut StatementMatcher<'_>) -> Option<usize> {
     let mut i = 0;
     for (k, p) in pat.iter().enumerate() {
         match p {
@@ -1271,7 +1322,12 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
             },
             Pt::Var(name, kind) => {
                 let stop = next_lit(pat, k + 1, follow);
-                let Some((n, wrap)) = take_frag(&toks[i..], kind, stop.as_ref(), edition) else {
+                let fragment = if kind == "stmt" {
+                    statements.take(&toks[i..]).map(|n| (n, false))
+                } else {
+                    take_frag(&toks[i..], kind, stop.as_ref(), edition)
+                };
+                let Some((n, wrap)) = fragment else {
                     if kind == "ty" && ty_may_begin(&toks[i..], edition) {
                         FRAG_FATAL.with(|c| c.set(Some("ty")));
                     } else if kind == "path" && (matches!(toks.get(i), Some(TokenTree::Ident(_))) || pair_at(toks, i, ':', ':')) {
@@ -1320,7 +1376,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                         }
                     }
                     let mut b = HashMap::default();
-                    let Some(n) = match_prefix(inner, &toks[i..], &mut b, sep_stop.as_ref().or(stop.as_ref()), false, edition) else {
+                    let Some(n) = match_prefix(inner, &toks[i..], &mut b, sep_stop.as_ref().or(stop.as_ref()), false, edition, statements) else {
                         // A token that cannot begin the fragment ends the repetition.
                         // A type/path whose parse has already started commits this rule.
                         if FRAG_FATAL.with(|c| c.get()) != fatal { return None; }
@@ -1374,7 +1430,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                         let at = if c == 0 { start } else { ends[c - 1] };
                         let mut b = binds.clone();
                         bind(&mut b, &items[..c]);
-                        if let Some(m) = match_prefix(&pat[k + 1..], &toks[at..], &mut b, follow, full, edition) {
+                        if let Some(m) = match_prefix(&pat[k + 1..], &toks[at..], &mut b, follow, full, edition, statements) {
                             if !full || at + m == toks.len() {
                                 *binds = b;
                                 return Some(at + m);

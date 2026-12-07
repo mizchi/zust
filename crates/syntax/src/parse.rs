@@ -1365,6 +1365,27 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     }).collect())
 }
 
+/// Reuse the lexer output across statement captures in one macro argument list.
+pub(crate) struct MacroStatements {
+    toks: Vec<Tok>,
+    len: usize,
+}
+
+impl MacroStatements {
+    pub(crate) fn new(src: &str) -> Option<Self> {
+        Some(Self { toks: tokenize_source(src, true).ok()?, len: src.len() })
+    }
+
+    pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
+        let i = self.toks.partition_point(|tok| (tok.lo as usize) < start);
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false };
+        let end = (p.stmt_mode(true).is_ok() && p.i > i)
+            .then(|| p.toks.get(p.i).map_or(self.len, |tok| tok.lo as usize));
+        self.toks = p.toks;
+        end
+    }
+}
+
 /// The source position of byte offset off in text (which starts at position base)
 pub fn pos_at(text: &str, off: usize, base: Pos) -> Pos {
     let before = &text[..off.min(text.len())];
@@ -3871,6 +3892,10 @@ impl Parser<'_> {
     }
 
     fn stmt(&mut self) -> R<Stmt> {
+        self.stmt_mode(false)
+    }
+
+    fn stmt_mode(&mut self, macro_capture: bool) -> R<Stmt> {
         let attrs = self.attrs()?;
         if self.item_follows() {
             let spos = self.pos();
@@ -3878,6 +3903,13 @@ impl Parser<'_> {
             let mut a = attrs;
             a.extend(it.attrs);
             it.attrs = a;
+            // A brace-delimited macro definition ends at its closing brace.
+            // In a stmt matcher, a following semicolon is a separate statement.
+            if macro_capture && matches!(&it.kind, ItemKind::MacroRules(_, body) if body.starts_with('{'))
+                && self.toks.get(self.i.wrapping_sub(1)).is_some_and(|token| token.text == ";")
+            {
+                self.i -= 1;
+            }
             // (a `const` / `static` in a body (often from a macro): an immutable binding of its value)
             match it.kind {
                 ItemKind::Const(n, t, Some(e)) => {
@@ -3894,9 +3926,15 @@ impl Parser<'_> {
             self.i += 1;
             let p = self.pat()?;
             let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
-            let init = if self.eat_punct("=") { Some(self.expr(true)?) } else { None };
+            let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
+                Some(self.expr(true)?)
+            } else {
+                None
+            };
             let els = if self.eat_ident("else") { Some(self.block()?) } else { None };
-            self.expect_punct(";")?;
+            if !macro_capture {
+                self.expect_punct(";")?;
+            }
             return Ok(Stmt::Let(p, t, init, els, spos));
         }
         // (a statement starting with `if .. {}` / `match .. {}` / `{ .. }` etc. ends there: the next `*p = 1;` is not made a multiplication)
@@ -3905,7 +3943,7 @@ impl Parser<'_> {
             let start = self.pos();
             let e = self.primary_expr(true)?;
             if !(self.is_punct(".") || self.is_punct("?")) {
-                let semi = self.eat_punct(";");
+                let semi = !macro_capture && self.eat_punct(";");
                 return Ok(Stmt::Expr(e, semi));
             }
             let e = self.postfix_rest(e, first)?;
@@ -3914,10 +3952,13 @@ impl Parser<'_> {
             let e = self.bin_continue(e, start)?;
             // (`{ x }.a = 1;` / `{ t }.0 += 1;`: an assignment to the place)
             let e = if self.tok(0).is_some_and(|t| t.kind == TokKind::Punct && t.text != ";") { self.place_assign(e, start)? } else { e };
-            let semi = self.eat_punct(";");
+            let semi = !macro_capture && self.eat_punct(";");
             return Ok(Stmt::Expr(e, semi));
         }
         let e = self.expr(true)?;
+        if macro_capture {
+            return Ok(Stmt::Expr(e, false));
+        }
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e, true));
         }
