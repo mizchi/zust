@@ -1695,21 +1695,8 @@ impl Cx<'_> {
         if !self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
             return None;
         }
-        Some(match self.prog.structs[b as usize].name.as_str() {
-            "NonZeroU8" => Ty::U8,
-            "NonZeroU16" => Ty::U16,
-            "NonZeroU32" => Ty::U32,
-            "NonZeroU64" => Ty::U64,
-            "NonZeroU128" => Ty::U128,
-            "NonZeroUsize" => Ty::Usize,
-            "NonZeroI8" => Ty::I8,
-            "NonZeroI16" => Ty::I16,
-            "NonZeroI32" => Ty::I32,
-            "NonZeroI64" => Ty::I64,
-            "NonZeroI128" => Ty::I128,
-            "NonZeroIsize" => Ty::Isize,
-            _ => return None,
-        })
+        let [inner] = self.prog.structs[sid as usize].args.as_slice() else { return None };
+        (matches!(self.prog.structs[b as usize].name.as_str(), "NonZero" | "__p_NonZero") && inner.is_int()).then_some(*inner)
     }
 }
 

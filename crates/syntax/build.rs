@@ -257,7 +257,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
 
 fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str> {
     idents.iter().map(|&(a, b)| &src[a as usize..b as usize]).find(|w| {
-        matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__PathComponents" | "__PathStripPrefix" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc"
+        matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__PathComponents" | "__PathStripPrefix" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc" | "__NonZeroInt"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
@@ -272,6 +272,18 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
     words.clear();
     words.extend(idents.iter().map(|&(a, b)| &src[a as usize..b as usize]));
     match words.as_slice() {
+        ["impl", "NonZero", "u8"] => Some("NonZeroU8"),
+        ["impl", "NonZero", "u16"] => Some("NonZeroU16"),
+        ["impl", "NonZero", "u32"] => Some("NonZeroU32"),
+        ["impl", "NonZero", "u64"] => Some("NonZeroU64"),
+        ["impl", "NonZero", "u128"] => Some("NonZeroU128"),
+        ["impl", "NonZero", "usize"] => Some("NonZeroUsize"),
+        ["impl", "NonZero", "i8"] => Some("NonZeroI8"),
+        ["impl", "NonZero", "i16"] => Some("NonZeroI16"),
+        ["impl", "NonZero", "i32"] => Some("NonZeroI32"),
+        ["impl", "NonZero", "i64"] => Some("NonZeroI64"),
+        ["impl", "NonZero", "i128"] => Some("NonZeroI128"),
+        ["impl", "NonZero", "isize"] => Some("NonZeroIsize"),
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["unsafe", "impl", "GlobalAlloc", "for", "System"] | ["impl", "GlobalAlloc", "for", "System"] => Some("System"),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
