@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796632034056,
+  "lastUpdate": 1796632762561,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -141986,6 +141986,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 55.482,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8",
+          "message": "Prepared interfaces for workspace dependency crates (ZUSTC_RMETA) (#1264)\n\nUnder ZUSTC_RMETA=1, a workspace build prepares each stale crate's\ndependency crates once, in their own canonical view (their transitive\ndependencies' stubs, unpruned, with their own cfg and crate names), and\nkeeps the chunk outputs keyed by (chunk hash, enclosing context hash) in\n<out>/<crate>.rmeta. A dependent then preprocesses only its own chunks,\nin a text where the dependency chunks are skeletons, and splices the\nstored outputs in. ZUSTC_RMETA_VERIFY=1 compares every such result with\nthe full preprocessing.\n\nMaking a dependency's prepared text independent of its dependents:\n- qualify_glob_variants: the \"variant shared with another enum\" check\n  looks only at enums in the same top-level crate module\n- stub pruning is off for dependencies that have a prepared interface\n- skeleton: `const`/`static` after `'` (a lifetime) is no initializer\n- column shifts are compared per line (their cross-line order differs,\n  which SrcMap::fix_col does not read)\n\nCrates with macro spans (mixed editions, span lints) are skipped.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T08:25:34Z",
+          "tree_id": "8ce3b65d592f0ee2cbe1b41bc943e8e026f98676",
+          "url": "https://github.com/mizchi/zust/commit/f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8"
+        },
+        "date": 1796632759340,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.369,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.222,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 27.531,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 73.504,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 28.656,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.567,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.405,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 803.046,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 776.413,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.277,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 97.239,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 341.476,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 60.754,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.567,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 624.496,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3963.075,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 81.83,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 157.494,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.339,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 86.715,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 100.494,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 224.52,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 75.313,
             "unit": "ms"
           }
         ]
