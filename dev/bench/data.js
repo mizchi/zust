@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796662954004,
+  "lastUpdate": 1796662960280,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -347016,6 +347016,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2c7b07a8b33e7270e5f607a1413d3b060aea54fa"
         },
         "date": 1796662299461,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6032,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d",
+          "message": "Keep a pinned future's poll result apart from the pin's loan (issue 1365) (#1386)\n\nA future pinned in a local and polled in place (`let mut future =\nPin::new_unchecked(&mut fut); future.as_mut().poll(&mut cx)`) gave a\nresult that held the pin's loan of `fut`, so `block_on` returning a\n`&'static str` reported E0515. The same held through tokio's\nCurrentThread::block_on shapes:\n\n- a named pin local as the receiver of `poll`: the result holds what\n  the future holds, not the pin's loan;\n- closures that only poll a captured pin (`poll_fn(|cx|\n  future.as_mut().poll(cx))`, nested ones too) or only pass a captured\n  `Context` to polls: a result that cannot hold the closure holds what\n  the future holds, not the closure's loans (`if let` scrutinees too);\n- a callable parameter `F: FnOnce(Box<Core>, &Ctx) -> (Box<Core>, R)`:\n  its result cannot hold the elided `&Ctx` argument, called directly\n  or from a closure (tokio's CoreGuard::enter).\n\nA `Context` is kept apart only while every `poll` of the program is\nstd's `Future::poll` or one whose result names no lifetime of the\ncontext (an inherent `fn poll<'a>(.., cx: &mut Context<'a>) ->\nPoll<&'a Waker>` keeps it).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GokUemhzj5xUVkRtGGb",
+          "timestamp": "2026-12-07T16:49:59Z",
+          "tree_id": "d74b8a6468e614ad9e2f66a35608522f03e26701",
+          "url": "https://github.com/mizchi/zust/commit/fbc2edd78af926fce7ebba50c6cb72ac9cea0f3d"
+        },
+        "date": 1796662959016,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
