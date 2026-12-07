@@ -165,8 +165,10 @@ impl Cx<'_> {
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_first_mut" => Some(("__exr_slice_split_first_mut", true)),
             "split_last" => Some(("__exr_slice_split_last", false)),
+            "split_last_mut" => Some(("__exr_slice_split_last_mut", true)),
             "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
             "rsplit" if self.slice_recv(mc_recv) => Some(("__exr_slice_rsplit", false)),
+            "split_mut" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_mut", true)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
             "splitn" if self.slice_splitn(mc_recv, mc_args) => Some(("__exr_slice_splitn", false)),
@@ -481,7 +483,7 @@ impl Cx<'_> {
                 }
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
-                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_split_first_mut")
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
