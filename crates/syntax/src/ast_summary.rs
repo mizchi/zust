@@ -4061,7 +4061,16 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         let generic_constructor = !sig.has_self && sig.ret == ow.self_ty
             && matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
                 && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
-        if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized || string_view {
+        let const_generic_result = match &sig.ret {
+            TySyn::App(ret, _) => !sig.is_unsafe && matches!(ret.as_str(), "Option" | "Result"),
+            TySyn::Array(..) => true,
+            _ => false,
+        };
+        if !sig.has_self && const_generic_result && !sig.generics.is_empty()
+            && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), false);
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method)) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
@@ -4617,7 +4626,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
 
 /// Store a const fn's body and parameter types for the evaluator.
 fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
-    if item.init_text.is_empty() || !fs.generics.params.is_empty() {
+    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {

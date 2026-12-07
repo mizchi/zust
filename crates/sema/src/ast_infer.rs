@@ -450,6 +450,12 @@ pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) 
     (inferred, margs, texts)
 }
 
+/// Infer local types for the interpreter of an already instantiated const function.
+pub(crate) fn const_fn_locals(prog: &Program, env: &TyEnv, body: &Block, args: &[(String, Ty)], result: Ty) -> LetTypes {
+    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false);
+    locals
+}
+
 /// Infer an opaque return using the declared associated type equalities and call signature.
 pub fn infer_opaque_return(
     prog: &Program,
