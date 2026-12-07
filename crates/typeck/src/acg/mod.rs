@@ -720,9 +720,14 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
 fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
     use crate::parse::{Expr, Stmt};
 
-    let (owner, method) = prog.names[body_id as usize].rsplit_once("::")?;
-    if !matches!((owner, method), ("FlatMap" | "Flatten", "next" | "drop"))
-        || !prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from) {
+    let (owner, method) = match prog.names[body_id as usize].as_str() {
+        "FlatMap::next" => ("FlatMap", "next"),
+        "Flatten::next" => ("Flatten", "next"),
+        "FlatMap::drop" => ("FlatMap", "drop"),
+        "Flatten::drop" => ("Flatten", "drop"),
+        _ => return None,
+    };
+    if !prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from) {
         return None;
     }
     let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
