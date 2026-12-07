@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796686113358,
+  "lastUpdate": 1796686119872,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -351097,6 +351097,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/35fec91fe915976c68f6ecd314ffb42cb8c833c0"
         },
         "date": 1796685619094,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6033,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ccb0a1b09335141ec6405d21d21aee69bb45f3ce",
+          "message": "zago: cache the expansion of crates that track macro spans (#1414)\n\n* zago: cache the expansion of crates that track macro spans\n\nA crate that expands macros of another edition (tokio, 2021, expands\npin-project-lite's, 2018) or reads lints that need the macros' context\ntracks macro spans, and its expansion was not cached: the `.prep` text\ncache had no place for the spans. Every build that had such a crate\nstale or as a dependency of a stale one expanded it again. In the async\nreal-world app, tokio's 5.4 MB took 1.15 s of every edit-app build.\n\nThe cache now holds the spans of the crate's own text and of its\ninterface (MacroSpans::to_text / from_text), each on a line after the\nkey, and the key adds the macros' definition editions. A cached\nexpansion's text, interface, generated exports and both spans were\nchecked equal to a fresh expansion for every crate of the async and\nservice apps.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n* Reject a zero expansion id in cached spans; check the test reads the cache\n\nMacroSpans::from_text took a next expansion id of 0, which append would\nthen underflow on; a cache line with it is now not read (the crate is\nexpanded again). The workspace test also checks that the library's\n.prep is not written again on the builds after the first, so a cache\nthat is never read fails it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T23:13:17Z",
+          "tree_id": "cea6a39ff216e1cd52fd36e167bc4bea0cba2a7c",
+          "url": "https://github.com/mizchi/zust/commit/ccb0a1b09335141ec6405d21d21aee69bb45f3ce"
+        },
+        "date": 1796686118875,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
