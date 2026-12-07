@@ -3865,6 +3865,17 @@ impl Cx<'_> {
     }
 
     fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
+        fn breaks_value(e: &Expr, depth: u32) -> bool {
+            if depth > 64 || matches!(e, Expr::Closure(..)) {
+                return false;
+            }
+            if matches!(e, Expr::Break(_, Some(_), _)) {
+                return true;
+            }
+            let mut found = false;
+            crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
+            found
+        }
         // (`let V(s) = cap else { .. };` with cap held by value by the closure: `let t = cap;` first, as for match)
         if !self.caps.is_empty()
             && blk.stmts.iter().any(|st| matches!(st, Stmt::Let(pat, _, Some(init), els, ..) if (!is_simple_let(pat) || els.is_some()) && self.takes_capture(init, &[pat])))
@@ -4401,9 +4412,13 @@ impl Cx<'_> {
                     self.bk.macro_let = ml0;
                     self.bk.direct.truncate(ext0);
                     self.bk.extended.truncate(ext1);
-                    // The initializer's borrows belong to its binding. A use of that binding
-                    // can carry them into the block's result.
-                    let srcs = self.bk_frame_end_quiet();
+                    // The initializer's borrows belong to its binding. A break value can
+                    // carry borrows out of the initializer directly.
+                    let srcs = if self.bk_on() && breaks_value(init, 0) {
+                        self.bk_frame_end()
+                    } else {
+                        self.bk_frame_end_quiet()
+                    };
                     let (mut v, mut t) = r?;
                     if t == Ty::Never {
                         // (the code after it is unreachable but still checked: `let y: u32 = x;` with `x: !`)
@@ -4631,17 +4646,6 @@ impl Cx<'_> {
                     let made_value = made_here && !matches!(strip_paren(e), Expr::Block(None, ..));
                     // (a statement's value is discarded: what it holds is no part of the enclosing value
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
-                    fn breaks_value(e: &Expr, depth: u32) -> bool {
-                        if depth > 64 || matches!(e, Expr::Closure(..)) {
-                            return false;
-                        }
-                        if matches!(e, Expr::Break(_, Some(_), _)) {
-                            return true;
-                        }
-                        let mut found = false;
-                        crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
-                        found
-                    }
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
                     let r = self.expr(e, exp);
                     if let Some((n, k)) = stmt_mark {
