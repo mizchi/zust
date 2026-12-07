@@ -302,6 +302,15 @@ pub fn twice(input: TokenStream) -> TokenStream {
     format!("({0}) + ({0})", input).parse().unwrap()
 }
 
+struct Remaining(token_stream::IntoIter);
+
+impl Iterator for Remaining {
+    type Item = TokenTree;
+    fn next(&mut self) -> Option<TokenTree> {
+        self.0.next()
+    }
+}
+
 #[proc_macro]
 pub fn constant(input: TokenStream) -> TokenStream {
     assert!(input.is_empty());
@@ -320,9 +329,13 @@ pub fn constant(input: TokenStream) -> TokenStream {
         TokenTree::from(plus),
         TokenTree::from("1".parse::<Literal>().unwrap()),
     ]);
-    let iter: token_stream::IntoIter = tokens.into_iter();
+    let mut remaining = Remaining(tokens.into_iter());
+    let mut stream = TokenStream::new();
+    stream.extend(&mut remaining);
+    let mut remaining = Remaining(stream.into_iter());
+    let collected: TokenStream = (&mut remaining).collect();
     let mut output: TokenStream = "0 +".parse().unwrap();
-    output.extend(iter);
+    output.extend(&mut Remaining(collected.into_iter()));
     output
 }
 
