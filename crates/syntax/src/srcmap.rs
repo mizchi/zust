@@ -1297,6 +1297,21 @@ fn main() { println!("{} {}", value!(), COLUMN); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn file_module_macro_keeps_following_tokens_at_their_columns() {
+        let invocation = "load!(supplied); const COLUMN: u32 = column!();";
+        let main = format!("macro_rules! load {{ ($name:ident) => {{ mod $name; }} }}\n{invocation}\n");
+        let dir = tmp_crate("file_module_macro_columns", &[
+            ("main.rs", &main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        let line = src.lines().find(|line| line.contains("const COLUMN")).unwrap();
+        assert_eq!(line.find("column!()"), invocation.find("column!()"), "{src}");
+        assert!(src.contains("pub const VALUE: u8 = 42"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place
     /// of the declaration, and the lines after it go on from the declaration's line (tests/ui
     /// macros/cross-file-errors.rs reports at the invocation, line 5)

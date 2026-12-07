@@ -3740,12 +3740,22 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         }) {
             continue;
         }
-        let lines = src[start..end].bytes().filter(|&c| c == b'\n').count();
+        let invocation = &src[start..end];
+        let lines = invocation.bytes().filter(|&c| c == b'\n').count();
         let emitted_lines = replacement.bytes().filter(|&c| c == b'\n').count();
         if emitted_lines > lines {
             continue;
         }
-        let replacement = format!("{replacement}{}", "\n".repeat(lines - emitted_lines));
+        let mut replacement = format!("{replacement}{}", "\n".repeat(lines - emitted_lines));
+        let suffix = src[end..].split('\n').next().unwrap_or("");
+        if !crate::lexer::tokenize(suffix.as_bytes()).is_empty() {
+            let last_width = |text: &str| text.rsplit('\n').next().unwrap_or("").chars().count();
+            let Some(padding) = last_width(invocation).checked_sub(last_width(&replacement)) else {
+                // A larger expansion would move source tokens on the same line.
+                continue;
+            };
+            replacement.extend(std::iter::repeat_n(' ', padding));
+        }
         output.get_or_insert_with(|| src.to_owned()).replace_range(start..end, &replacement);
     }
     output
