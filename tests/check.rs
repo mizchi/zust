@@ -2,6 +2,31 @@
 use zustc::{Options, Session};
 
 #[test]
+fn callable_output_constrains_impl_parameter_when_input_is_a_projection() {
+    let source = r#"
+trait Source { type Error; }
+trait Service { type Error; }
+struct Map<S, F>(S, F);
+
+impl<S, F, Error> Service for Map<S, F>
+where
+    S: Source,
+    F: FnOnce(INPUT) -> Error,
+{
+    type Error = Error;
+}
+fn main() {}
+"#;
+    for projection in ["S::Error", "<S as Source>::Error"] {
+        let errors = Session::new(Options::default()).check(&source.replace("INPUT", projection));
+        assert!(errors.is_empty(), "{projection}: {errors:?}");
+    }
+    let errors = Session::new(Options::default()).check(&source.replace("INPUT", "Error"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].msg.contains("E0207"), "{errors:?}");
+}
+
+#[test]
 fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
     let source = r#"
 trait Layer<S> where Self: 'static {}

@@ -26,6 +26,7 @@ mismatched types: expected `usize`, found `\w+__\w+`	319	a program's `Index<Id>`
 mismatched types: expected `T0`, found `f(32|64)`	320	float literals for a generic's parameter left unsolved (`T0`)
 mismatched types: expected `(\w+__\w+)<[A-Z][^`]*>`, found `\1<[^`]*>`	321	a generic type's default parameters taken where inference gives them
 mismatched types: expected	259	mismatched types (to sort by cause)
+src/util/map_err\.rs:\d+:\d+: the type parameter `Error` is not constrained.*\(E0207\)	1420	an associated type name mistaken for an input parameter
 missing generics for `	260	`missing generics for` a type used without its parameters
 the trait bound `[^`]*` is not satisfied \(E0277\)	261	false E0277: a bound zustc does not see
 cannot infer the `[^`]*` return type of	262	cannot infer an `impl Trait` return type
