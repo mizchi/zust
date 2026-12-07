@@ -7183,6 +7183,30 @@ fn main() {}
 }
 
 #[test]
+fn boxed_error_conversion_does_not_erase_a_local_borrow() {
+    let source = r#"
+use std::{error::Error, fmt};
+#[derive(Debug)]
+struct Borrowed<'a>(&'a u32);
+impl fmt::Display for Borrowed<'_> {
+    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(writer, "{}", self.0)
+    }
+}
+impl Error for Borrowed<'_> {}
+fn wrap<C: Into<Box<dyn Error + Send + Sync>>>(cause: C) -> Box<dyn Error + Send + Sync> {
+    cause.into()
+}
+fn main() {
+    let local = 42;
+    println!("{}", wrap(Borrowed(&local)));
+}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("the trait bound `Borrowed: Into")), "{diagnostics:?}");
+}
+
+#[test]
 fn placeholder_projection_through_supertrait_is_one_type() {
     // `L: Item` with `trait Item: Link`: `L::Handle` is `Link`'s, the same type the list's method gives, so the
     // popped handle holds no borrow of the guard it came through (tokio's ShardedList::pop_back)
