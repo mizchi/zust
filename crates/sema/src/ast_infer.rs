@@ -368,6 +368,8 @@ struct Inf<'p> {
     /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
     ordered_arguments: bool,
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
+    /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
+    cow_collects: Vec<(u32, u32, usize)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -562,6 +564,7 @@ fn infer_block(
         ambiguous_numeric: None,
         ordered_arguments,
         aggregate_expected: None,
+        cow_collects: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -647,6 +650,7 @@ fn infer_block(
     s.finish_unsize();
     s.finish_late_bounds();
     s.finish_bound_hints();
+    s.finish_cow_collects();
     s.finish_collects();
     s.finish_assocs();
     s.finish_int_into_conversions();
@@ -763,6 +767,22 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    fn finish_cow_collects(&mut self) {
+        for (result, collection, variant) in std::mem::take(&mut self.cow_collects) {
+            let cow = self.prog.struct_index["Cow"];
+            let string_cow = self.prog.struct_index["__CowStr"];
+            let string = self.prog.struct_index.get("String").copied().map(Ty::Struct);
+            let base = match self.resolve(result) {
+                Some(Ty::Struct(id)) if id == string_cow => string_cow,
+                Some(Ty::Struct(id)) if self.prog.base_of(id) == cow => cow,
+                _ if self.resolve(collection).is_some_and(|ty| Some(ty) == string) => string_cow,
+                _ => cow,
+            };
+            let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), collection)]);
+            self.unify(result, inferred);
+        }
+    }
+
     /// 書かれた型 (`Self` は env から)
     fn parse_ty(&self, t: &PTy) -> Option<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?;
@@ -3857,6 +3877,24 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
+                    // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
+                    if let [argument] = args
+                        && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)
+                        && method == "collect" && types.is_empty() && values.is_empty()
+                        && p.segs.iter().all(|seg| seg.args.is_empty())
+                        && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid))
+                        && self.prog.struct_index.contains_key("__CowStr")
+                        && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+                        && self.prog.structs[sid as usize].variants[vi].name == "Owned"
+                    {
+                        let collection = self.expr(argument);
+                        let result = self.var();
+                        if let Some(expected) = expected {
+                            self.unify(result, expected);
+                        }
+                        self.cow_collects.push((result, collection, vi));
+                        return result;
+                    }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
                     // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
                     // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
