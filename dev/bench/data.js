@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796670755968,
+  "lastUpdate": 1796670761514,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -289984,6 +289984,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/425cf92c774cbbf8f96428e964c423b56a285d40"
         },
         "date": 1796670093420,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.639,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3a5bbb6b9925128559428a19dc0b9641426ffa54",
+          "message": "Type borrowed try results before lowering for loops (#1404)",
+          "timestamp": "2026-12-08T04:00:43+09:00",
+          "tree_id": "659bcfaa509feee0d8eff33fed5895eddd0165e4",
+          "url": "https://github.com/mizchi/zust/commit/3a5bbb6b9925128559428a19dc0b9641426ffa54"
+        },
+        "date": 1796670760702,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
