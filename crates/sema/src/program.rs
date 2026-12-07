@@ -6126,33 +6126,62 @@ impl Program {
             supertraits.insert(name, repeated);
             pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
         }
-        // Resolve the supertrait's written arguments, then replace their parameter names with this impl's argument syntax.
-        let mut parameters: Vec<String> = (0..arguments.len()).map(|index| format!("__zust_super_arg_{index}")).collect();
-        parameters.push("Self".to_string());
-        let substitutions: Vec<TySyn> = arguments.iter().chain(std::iter::once(self_ty)).cloned().collect();
-        let mut inherited = FxMap::<String, Option<TySyn>>::default();
+        let Some(arguments) = arguments.iter().map(|argument| self.inherited_arg_text(argument)).collect::<Option<Vec<_>>>() else { return };
+        let Some(self_text) = self.inherited_arg_text(self_ty) else { return };
+        let mut owners = FxMap::<&str, Option<&str>>::default();
         for (owner, name) in self.assoc_bounds.keys() {
-            if owner == trait_name || supertraits.get(owner.as_str()) != Some(&false)
-                || own.iter().any(|(defined, _, _)| defined == name)
+            if owner == trait_name || own.iter().any(|(defined, _, _)| defined == name)
                 || self.assoc_bounds.contains_key(&(trait_name.to_string(), name.clone()))
             {
                 continue;
             }
-            let Some(super_arguments) = self.super_args(trait_name, &parameters[..arguments.len()], owner, 0).filter(|args| !args.is_empty()) else {
+            if let Some(&repeated) = supertraits.get(owner.as_str()) {
+                owners.entry(name).and_modify(|earlier| *earlier = None).or_insert((!repeated).then_some(owner));
+            }
+        }
+        for (name, owner) in owners {
+            let Some(owner) = owner else { continue };
+            let Some(super_arguments) = self.super_args(trait_name, &arguments, owner, 0).filter(|args| !args.is_empty()) else {
                 continue;
             };
             let written = format!("{owner}<{}>", super_arguments.join(","));
-            let Some((_, super_arguments)) = crate::ast_summary::bound_args(&written) else { continue };
-            let parts = std::iter::once(self_ty.clone())
-                .chain(super_arguments.iter().map(|argument| subst_names_syn(argument, &parameters, &substitutions, 0))).collect();
+            let substituted = crate::parse::rewrite_tokens(&written, &mut |index, tokens| {
+                (tokens[index].text == "Self").then(|| self_text.clone())
+            });
+            let Some((_, super_arguments)) = crate::ast_summary::bound_args(substituted.as_deref().unwrap_or(&written)) else { continue };
+            let parts = std::iter::once(self_ty.clone()).chain(super_arguments).collect();
             let projection = TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX));
-            inherited.entry(name.clone()).and_modify(|earlier| {
-                if earlier.as_ref() != Some(&projection) {
-                    *earlier = None;
-                }
-            }).or_insert(Some(projection));
+            own.push((name.to_string(), vec![], projection));
         }
-        own.extend(inherited.into_iter().filter_map(|(name, projection)| Some((name, vec![], projection?))));
+    }
+
+    /// Render an impl's argument as written type syntax for substitution into a supertrait path.
+    fn inherited_arg_text(&self, ty: &TySyn) -> Option<String> {
+        let inner = |ty: &TySyn| self.inherited_arg_text(ty);
+        let list = |types: &[TySyn]| types.iter().map(inner).collect::<Option<Vec<_>>>().map(|types| types.join(","));
+        Some(match ty {
+            TySyn::Named(name) => name.clone(),
+            TySyn::Prim(ty) => self.tn(*ty),
+            TySyn::App(name, args) => format!("{name}<{}>", list(args)?),
+            TySyn::Tuple(types) if types.len() == 1 => format!("({},)", inner(&types[0])?),
+            TySyn::Tuple(types) => format!("({})", list(types)?),
+            TySyn::Ref(mutable, ty) => format!("&{}({})", if *mutable { "mut " } else { "" }, inner(ty)?),
+            TySyn::Ptr(mutable, ty) => format!("*{} ({})", if *mutable { "mut" } else { "const" }, inner(ty)?),
+            TySyn::Array(ty, len) => {
+                let len = match len { ArrLen::Lit(len) => len.to_string(), ArrLen::Const(len) => len.clone() };
+                format!("[{}; {len}]", inner(ty)?)
+            }
+            TySyn::ConstExpr(expr) => format!("{{{expr}}}"),
+            TySyn::Slice(ty) => format!("[{}]", inner(ty)?),
+            TySyn::Str => "str".to_string(),
+            TySyn::Dyn(bounds) => format!("dyn {bounds}"),
+            TySyn::FnPtr(types) => {
+                let (result, parameters) = types.split_last()?;
+                format!("fn({}) -> {}", list(parameters)?, inner(result)?)
+            }
+            TySyn::Infer => "_".to_string(),
+            TySyn::Assoc(..) => return None,
+        })
     }
 
     /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super
