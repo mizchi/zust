@@ -1,6 +1,15 @@
 // A range of a `Cow<[T]>` as a method's receiver: the slice it derefs to (data-encoding's
 // `self.0[0 .. 256].try_into().unwrap()`).
 use std::borrow::Cow;
+
+struct GenericCow<'a, B: ToOwned + ?Sized>(Cow<'a, B>, Option<Cow<'a, B>>);
+
+fn wrap<'a, B: ToOwned + ?Sized>(value: Cow<'a, B>) -> GenericCow<'a, B> {
+    GenericCow(value, None)
+}
+
+type Text = str;
+
 struct V(Vec<u8>);
 impl V {
     fn sym(&self) -> &[u8; 2] { self.0[0..2].try_into().unwrap() }
@@ -34,4 +43,7 @@ fn main() {
     println!("{} {:?} {:?}", w[1..].iter().map(|x| *x as u32).sum::<u32>(), w[1..].to_vec(), w[..1].first());
     let t: Cow<'static, [u16]> = Cow::Owned(vec![300, 400, 500]);
     println!("{:?} {}", &t[1..], t[..2].contains(&400));
+    let text = wrap::<Text>(Cow::Borrowed("word"));
+    let bytes = wrap::<[u8]>(Cow::Borrowed(&[1, 2, 3]));
+    println!("{} {:?}", &text.0[1..], &bytes.0[1..]);
 }

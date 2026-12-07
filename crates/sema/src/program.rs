@@ -5958,9 +5958,14 @@ impl Program {
             }
             Ty::Str => {
                 matches!(tr, "Display" | "Debug" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord")
+                    || tr == "ToOwned" && !self.user_traits.contains(tr)
                     || self.prim_has(Ty::Str, tr)
             }
-            Ty::Slice(e) => (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr)) || self.slice_impl_fits(t, tr),
+            Ty::Slice(e) => {
+                (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr))
+                    || tr == "ToOwned" && !self.user_traits.contains(tr) && self.implements(*e, "Clone")
+                    || self.slice_impl_fits(t, tr)
+            }
             // (`dyn Tr` implements Tr, and the other traits written in it: `dyn Tr + Send`; the bindings of
             // `dyn Tr<Y = T>` must meet the bounds of `type Y: B;`)
             Ty::Dyn(d) => d.split('+').any(|p| {
@@ -7890,22 +7895,6 @@ impl Program {
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
-                }
-            }
-            // `Cow<'a, [T]>` is the prelude's `Cow<T>` (a borrowed slice or a Vec), `Cow<'a, str>` is `__CowStr`
-            TySyn::App(n, args) if n == "Cow" && args.len() == 1 && matches!(args[0], TySyn::Slice(_) | TySyn::Str) => {
-                match &args[0] {
-                    TySyn::Slice(e) => {
-                        let Some(&id) = self.struct_index.get("Cow") else {
-                            return Err("cannot find type `Cow`".into());
-                        };
-                        let e = r(e)?;
-                        Ty::Struct(self.instantiate(id, vec![e])?)
-                    }
-                    _ => match self.struct_index.get("__CowStr") {
-                        Some(&id) => Ty::Struct(id),
-                        None => return Err("cannot find type `Cow`".into()),
-                    },
                 }
             }
             TySyn::App(n, args) if n == "Box" && args.len() == 1 && !self.struct_index.contains_key(n) => {
@@ -11250,7 +11239,19 @@ impl Program {
         }
     }
 
-    pub fn instantiate(&self, base: u32, args: Vec<Ty>) -> R<u32> {
+    pub fn instantiate(&self, base: u32, mut args: Vec<Ty>) -> R<u32> {
+        // A substituted `Cow<B>` still chooses its representation by the borrowed type.
+        // String Cows use `__CowStr`; slice Cows use the prelude's `Cow<T>` over the element type.
+        if let [borrowed @ (Ty::Str | Ty::Slice(_))] = args.as_slice()
+            && self.struct_index.get("Cow") == Some(&base)
+            && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            match *borrowed {
+                Ty::Str => return self.struct_index.get("__CowStr").copied().ok_or_else(|| "cannot find type `Cow`".into()),
+                Ty::Slice(element) => args[0] = *element,
+                _ => unreachable!(),
+            }
+        }
         if let Some(&id) = self.structs.inst.lock().unwrap().get(&(base, args.clone())) {
             return Ok(id);
         }
@@ -12179,10 +12180,17 @@ impl Program {
 
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
-    /// since the built-in `str: ToOwned` need not appear in the impl list.
+    /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
-        if t == Ty::Str && name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
-            return self.struct_index.get("String").copied().map(Ty::Struct);
+        if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
+            match t {
+                Ty::Str => return self.struct_index.get("String").copied().map(Ty::Struct),
+                Ty::Slice(element) => {
+                    let &base = self.struct_index.get("Vec")?;
+                    return self.instantiate(base, vec![*element]).ok().map(Ty::Struct);
+                }
+                _ => {}
+            }
         }
         let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
         if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
@@ -12956,6 +12964,16 @@ impl Program {
             }
             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
                 let (sa, sb) = (&self.structs[a as usize], &self.structs[b as usize]);
+                // A solved borrowed type can change the representation of a symbolic Cow.
+                if let [Ty::Param(param)] = sa.args.as_slice()
+                    && matches!(sol.get(*param as usize), Some(Some(Ty::Str | Ty::Slice(_))))
+                    && let Some(base) = sa.base
+                    && self.struct_index.get("Cow") == Some(&base)
+                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && self.partial_subst(pt, sol) == at
+                {
+                    return true;
+                }
                 match (sa.base, sb.base) {
                     (Some(x), Some(y)) if x == y => sa
                         .args
