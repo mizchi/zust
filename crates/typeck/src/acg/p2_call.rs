@@ -714,7 +714,6 @@ impl Cx<'_> {
         !fits(id)
             && !self.prog.has_param(t)
             && !has_hole(self.prog, t)
-            && self.prog.method(sid, "deref").is_none()
             && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
@@ -3916,14 +3915,15 @@ impl Cx<'_> {
                 // (inherent overloads, in impls for other instances of the type: the one for this receiver's, before its
                 // receiver is borrowed (or not) as that method takes self)
                 let c = self.prog.inherent_overload_for(id, Ty::Struct(sid));
-                // (only in impls for other instances (`impl Point<f64> { fn distance(&self) }` and a `Point<i32>`):
-                // rustc finds no method)
-                if self.user_code && self.other_instances_only(c, sid) {
+                // Inherent methods on other instances do not stop the dereference search.
+                if !self.other_instances_only(c, sid) {
+                    break (a, o, sid, c);
+                }
+                if self.user_code && self.prog.method(sid, "deref").is_none() {
                     let b = self.prog.base_of(sid);
                     let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
                     return err(SP, format!("no method named `{name}` found for {what} `{}` in the current scope (E0599)", self.prog.tn(Ty::Struct(sid))));
                 }
-                break (a, o, sid, c);
             }
             // The receiver's concrete type can become available only after
             // lowering an inferred aggregate. It is already evaluated here.
