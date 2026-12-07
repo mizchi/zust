@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796617479928,
+  "lastUpdate": 1796617485728,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -198748,6 +198748,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 237.516,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fee9af4e81b426a553488548fcd535294aa9f61d",
+          "message": "Build Hyper 1.13 with the HTTP/1 client enabled (#1236)\n\n* Support pinned Hyper HTTP/1 client builds\n\n* Keep existing method and try dispatch allocation-free\n\n* Use the measured main baseline for the pattern check KPI",
+          "timestamp": "2026-12-07T13:15:28+09:00",
+          "tree_id": "45228234e1fb316dbe7209f457e3340bcb9db94d",
+          "url": "https://github.com/mizchi/zust/commit/fee9af4e81b426a553488548fcd535294aa9f61d"
+        },
+        "date": 1796617484892,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.651,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.421,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.59,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 46.901,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.836,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.644,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.549,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 384.343,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 237.676,
             "unit": "MiB"
           }
         ]
