@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796610300345,
+  "lastUpdate": 1796610305738,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -319933,6 +319933,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6d3b3aa95b6ef2d4ff6f86686fee20c77748d70d"
         },
         "date": 1796609726327,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a3b36879c21949ee97731bef7e3e9fb339832fec",
+          "message": "Support dynamic format writers and generic Cow fields (#1229)\n\n* Support dynamic format writers and generic Cow fields\n\n* Preserve slice Cows when formatting to byte writers\n\n* Match Cow arguments after substituting their borrowed types",
+          "timestamp": "2026-12-07T11:15:52+09:00",
+          "tree_id": "e8f73ed33209af1f5d607e5b4074dd6a0df3d2fb",
+          "url": "https://github.com/mizchi/zust/commit/a3b36879c21949ee97731bef7e3e9fb339832fec"
+        },
+        "date": 1796610304829,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
