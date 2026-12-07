@@ -5307,7 +5307,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
 }
 
 /// Owner::preds from a header's summary (hdr_assoc_preds)
-fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, tr, bs) in &hs.assoc_bounds {
         if bs.first().is_none_or(|b| b != "#hdr") {
