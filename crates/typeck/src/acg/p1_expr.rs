@@ -7348,25 +7348,33 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
-        // A type's other From implementations leave the reflexive std impl
-        // available when the argument has the destination type.
+        // The standard reflexive conversion is available even when the type has
+        // no explicit From implementation.
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice())
-            && let [owner, method] = p.segs.as_slice()
+            && let [owner @ .., method] = p.segs.as_slice()
+            && let Some(last) = owner.last()
             && method.name == "from" && method.args.is_empty()
-            && owner.fn_args.is_none()
+            && last.fn_args.is_none()
             && !self.prog.user_traits.contains("From")
-            && let Some((id, sig)) = self.callee(func)
-            && (sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
-                || (sig.impl_trait.is_none()
-                    && owner.name == "String"
-                    && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)))
             && let Some(ty) = self.peek(x)
         {
             let owner = crate::parse::Ty::Path(None, crate::parse::Path {
-                segs: vec![owner.clone()], call_origin: None, global: p.global, pos: p.pos,
+                segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
-                return self.expr_with_fixed_type(x, ty);
+                let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
+                    Ty::Struct(sid) => self.prog.method(sid, "from"),
+                    _ => None,
+                });
+                if candidate.is_none_or(|id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
+                        || (sig.impl_trait.is_none()
+                            && last.name == "String"
+                            && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from))
+                }) {
+                    return self.expr_with_fixed_type(x, ty);
+                }
             }
         }
         // (`T::A::m(..)` / `<T as Tr>::A::m(..)` / `<u16 as From<u8>>::from(..)` that no fn of the program answers: the
