@@ -800,6 +800,34 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A match can unsize a boxed arm to another arm's trait object.
+    fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ar, br) = (self.find(a), self.find(b));
+        let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
+        let (ap, bp) = (self.find(ap), self.find(bp));
+        let (result, source, bound) = match (self.shape[ap as usize], self.shape[bp as usize]) {
+            (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => return None,
+            (Some(Shape::Known(Ty::Dyn(bound))), _) => (a, bp, bound),
+            (_, Some(Shape::Known(Ty::Dyn(bound)))) => (b, ap, bound),
+            _ => return None,
+        };
+        // Keep the concrete box's type. Only constrain its associated types through the object.
+        let bound = crate::types::dyn_autos(bound).0;
+        if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
+            let tr = tr.trim().rsplit("::").next().unwrap_or(tr);
+            for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
+                let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                if let Ok(want) = self.prog.resolve_g(&syn, &[])
+                    && let Some(found) = self.assoc_var(source, &name)
+                {
+                    let expected = self.known(want);
+                    self.unify(found, expected);
+                }
+            }
+        }
+        Some(result)
+    }
+
     /// The variants in a match can select the destination of a concrete `From` conversion.
     fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
         while let Expr::Paren(inner) = scrutinee {
@@ -2758,7 +2786,7 @@ impl Inf<'_> {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
-                let r = self.var();
+                let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 for arm in arms {
@@ -2784,7 +2812,11 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    self.unify(r, next);
+                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                        r = result;
+                    } else {
+                        self.unify(r, next);
+                    }
                     self.scopes.pop();
                 }
                 // The match's common reference is independent of arm order.

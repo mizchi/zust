@@ -1473,6 +1473,13 @@ impl Cx<'_> {
         // `Box<T>` → `Box<dyn Trait>`
         if let (Some(want @ Ty::Box(Ty::Dyn(tr))), Some(v), Ty::Box(inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) {
+                let bound = crate::types::dyn_autos(tr).0;
+                if let Some((projection, wanted, found)) = self.prog.binding_mismatch(*inner, bound, &[], &[]) {
+                    return err(expr_start(e), format!(
+                        "type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
+                        self.prog.tn(wanted), self.prog.tn(found),
+                    ));
+                }
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
             }
