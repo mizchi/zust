@@ -2386,20 +2386,23 @@ impl RgSt {
                 }
                 // (the fields: what the definition's types require of its parameters)
                 let base = prog.base_of(sid);
-                if prog.adt_regions.contains_key(&base) && depth < 3 {
+                if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    let nf = if self.wf_no_fields { 0 } else { bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>() };
-                    let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
-                    for i in 0..nf {
-                        let n0 = self.n;
-                        if let (Some(ft), Some(fr)) = (fts.get(i).copied(), self.field(prog, sid, i, &me)) {
-                            // (only the field's regions that are the struct's: fresh ones were made for nothing)
-                            if fr.iter().all(|&x| x <= n0) {
-                                self.implied(prog, ft, &fr, depth + 1);
+                    if depth < 3 && !self.wf_no_fields {
+                        let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
+                        let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
+                        for i in 0..nf {
+                            let n0 = self.n;
+                            if let (Some(ft), Some(fr)) = (fts.get(i).copied(), self.field(prog, sid, i, &me)) {
+                                // (only the field's regions that are the struct's: fresh ones were made for nothing)
+                                if fr.iter().all(|&x| x <= n0) {
+                                    self.implied(prog, ft, &fr, depth + 1);
+                                }
                             }
                         }
                     }
-                    if let Some(ar) = prog.adt_regions.get(&base).cloned() {
+                    // Declared bounds apply to this type even at the limit for field traversal.
+                    if !ar.outlives.is_empty() || !ar.ty_outlives.is_empty() {
                         let (own, args) = self.split_adt(prog, sid, &me).unwrap_or_default();
                         for &(a, b) in &ar.outlives {
                             if let (Some(&x), Some(&y)) = (own.get(a as usize), own.get(b as usize)) {
