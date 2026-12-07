@@ -6207,12 +6207,16 @@ impl Cx<'_> {
     fn recv_apart_begin(&mut self, id: u32, recv_ty: Ty, recv_mark: (usize, usize), via_deref: bool) -> Option<usize> {
         let apart_t0 = self.bk.call_temps.len();
         let kind = if self.bk_on()
-            && !via_deref
-            && !matches!(recv_ty, Ty::Ref(..))
             && self.bk.frames.len() == recv_mark.0
             && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
         {
-            self.recv_apart(id, recv_ty)
+            if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
+                Some(true)
+            } else if !via_deref && !matches!(recv_ty, Ty::Ref(..)) {
+                self.recv_apart(id, recv_ty)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -8799,7 +8803,8 @@ impl Cx<'_> {
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
-                && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip) && self.arg_apart(&sig0, pt, &fb)));
+                && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
+                    && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -11749,6 +11754,21 @@ impl Cx<'_> {
             && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+
+    /// A concrete result whose written references are all independent of local loans.
+    fn static_result(&self, sig: &crate::program::FnSig) -> bool {
+        let Some(regions) = &sig.regions else { return false };
+        let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
+        if !slots.contains(&crate::types::R_STATIC) || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || self.prog.has_param(sig.ret)
+        {
+            return false;
+        }
+        let mut state = regionck::RgSt::default();
+        let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
+        state.instantiate(self.prog, sig.ret, Some(slots), &named, &[], &mut regionck::RgSt::var)
+            .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
     }
 }
 
