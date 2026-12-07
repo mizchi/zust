@@ -853,7 +853,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             };
             let tag_bytes = sd.tag.bits() / 8;
             match e {
-                Expr::Struct(p, fvs, _) => {
+                Expr::Struct(p, fvs, rest) => {
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if let Some(vi) = vi {
                         put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
@@ -864,6 +864,30 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             return Err(format!("no field `{name}`"));
                         };
                         write(prog, x, *ft, v, off + fo, depth + 1)?;
+                    }
+                    if let Some(base) = rest {
+                        let base_ty = prog.const_ty_of(base).unwrap_or(ty);
+                        let Ty::Struct(base_id) = base_ty else { return Err("invalid constant struct update base".into()) };
+                        if sd.is_enum || prog.base_of(base_id) != prog.base_of(sid) {
+                            return Err("invalid constant struct update base".into());
+                        }
+                        let mut data = eval_at(prog, base, base_ty, depth + 1)?;
+                        for (name, field_ty, field_offset) in &fs {
+                            if fvs.iter().any(|(written, _)| written == name) {
+                                continue;
+                            }
+                            let (source_ty, source) = prog.field(base_id, name).ok_or("missing constant struct update field")?;
+                            if source_ty != *field_ty {
+                                return Err("incompatible constant struct update field".into());
+                            }
+                            let size = prog.size_align(*field_ty).0;
+                            let destination = off + field_offset;
+                            v.bytes[destination as usize..(destination + size) as usize]
+                                .copy_from_slice(&data.bytes[source as usize..(source + size) as usize]);
+                            for (at, target) in data.relocs.extract_if(.., |(at, _)| (source..source + size).contains(at)) {
+                                v.relocs.push((destination + (at - source), target));
+                            }
+                        }
                     }
                     Ok(())
                 }

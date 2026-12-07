@@ -76,6 +76,15 @@ impl<T: Element> Packed<T> {
 
 const PACKED: &Packed<u8> = &Packed::from_bytes(b"cdef");
 
+struct Fields {
+    replaced: &'static str,
+    inherited: &'static str,
+    count: u8,
+}
+
+const ORIGINAL: Fields = Fields { replaced: "old", inherited: "kept", count: 2 };
+const UPDATED: &Fields = &Fields { replaced: "new", ..ORIGINAL };
+
 fn main() {
     let first = get::<Marker>();
     let seed = churn(7);
@@ -83,4 +92,5 @@ fn main() {
     println!("{} {}", seed, table.at(1));
     let pair = unsafe { PACKED.0.as_ref()[1] };
     println!("{:?}", pair.0);
+    println!("{} {} {}", UPDATED.replaced, UPDATED.inherited, UPDATED.count);
 }
