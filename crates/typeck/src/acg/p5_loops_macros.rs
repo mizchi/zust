@@ -2422,6 +2422,19 @@ impl Cx<'_> {
         };
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
         let sflag = self.last_scrut;
+        // (a capture held by value, or a local's field, is emptied (zeroed) by the release, which assumes what a
+        //  pattern binds was read already: the Ok / Err value is read below, so read it from a copy. Without it
+        //  `move || { let v = cap?; .. }` saw `None` / `Ok(0)`, tokio's `async { child?.wait_with_output().await }`, #743)
+        let place = match place {
+            Place::Mem(..) if is_place_expr(texpr) && self.needs_drop(place.ty()) && self.zeroable(place.ty()) => {
+                let t = place.ty();
+                let copy = self.temp(t);
+                let (v, _) = self.read(place);
+                self.write(Place::Mem(copy, 0, t), v);
+                Place::Mem(copy, 0, t)
+            }
+            p => p,
+        };
         self.release(texpr, sflag)?;
         let (place, _) = self.pat_deref(place, BindMode::Move);
         let Ty::Struct(inst) = place.ty() else {
