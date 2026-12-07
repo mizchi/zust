@@ -194,10 +194,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // `A::B` or `B`
         let (ty, name, last) = if k + 3 < toks.len() && is_sym(k + 1, b':') && is_sym(k + 2, b':') && toks[k + 3].0 == 0 {
-            (String::from_utf8_lossy(tok(k)).into_owned(), String::from_utf8_lossy(tok(k + 3)).into_owned(), k + 3)
+            (String::from_utf8_lossy(tok(k)), String::from_utf8_lossy(tok(k + 3)), k + 3)
         } else {
-            (String::new(), String::from_utf8_lossy(tok(k)).into_owned(), k)
+            ("".into(), String::from_utf8_lossy(tok(k)), k)
         };
+        let (ty, name) = (ty.as_ref(), name.as_ref());
         // (a turbofish after it: `P::<u16>` / `Some::<u32>`, kept on the call)
         let mut last = last;
         if is_sym(last + 1, b':') && is_sym(last + 2, b':') && is_sym(last + 3, b'<') {
@@ -227,11 +228,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // the types choose then answer as a call does)
         if next_ok
             && last == k + 3
-            && matches!(name.as_str(), "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
+            && matches!(name, "from" | "into" | "to_string" | "to_owned" | "clone" | "as_ref" | "as_mut" | "try_from" | "try_into" | "borrow")
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
         {
-            let owner = matches!(ty.as_str(), "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
-                || crate::types::Ty::prim(&ty).is_some();
+            let owner = matches!(ty, "From" | "Into" | "ToString" | "ToOwned" | "Clone" | "AsRef" | "AsMut" | "TryFrom" | "TryInto" | "Borrow" | "str")
+                || crate::types::Ty::prim(ty).is_some();
             if owner {
                 repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
                 k = last + 1;
@@ -243,11 +244,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         if next_ok
             && last == k + 3
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
-            && (PRIM_UNARY.contains(&name.as_str())
-                && primitive_alias(s, &toks, &ty)
+            && (PRIM_UNARY.contains(&name)
+                && primitive_alias(s, &toks, ty)
                     .is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
                 // (`str`'s, `.map(str::len)` / `.map(str::trim)`)
-                || ty == "str" && STR_UNARY.contains(&name.as_str()))
+                || ty == "str" && STR_UNARY.contains(&name))
         {
             repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
             k = last + 1;
@@ -269,7 +270,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             ar.iter().filter(|(owner, _, count)| !owner.is_empty() && *count != 0)
                 .map(|(_, variant, _)| variant.as_str())
                 .collect::<crate::fxhash::FxSet<_>>()
-        }).contains(name.as_str()) {
+        }).contains(name) {
             k += 1;
             continue;
         }
@@ -288,9 +289,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             } else {
                 alias_of(s, &toks, owner, false).map_or(owner.as_str(), |(alias, _)| alias)
             };
-            if self_variant { (owner, name.as_str()) } else { ("", owner) }
+            if self_variant { (owner, name) } else { ("", owner) }
         } else {
-            (ty.as_str(), name.as_str())
+            (ty, name)
         };
         let n = match (ty, name) {
             ("" | "Option", "Some") | ("" | "Result", "Ok") | ("" | "Result", "Err") => Some(1),
