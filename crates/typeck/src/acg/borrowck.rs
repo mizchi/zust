@@ -402,6 +402,10 @@ pub struct Bk {
     pub held_by: Vec<(u32, Vec<u32>)>,
     /// The loan of each method call's receiver, by the call's address (while the region check is on)
     pub recv_loans: HashMap<usize, u32>,
+    /// Receiver loan that does not flow into the first field of this call's tuple result.
+    pub tuple_call_receiver: Option<(usize, u32)>,
+    /// The loan to omit when directly destructuring that tuple's first field by value.
+    pub tuple_first_receiver: Option<u32>,
     /// bk_loan_only is taking a method's receiver (`for x in v.iter_mut()`): a reference is auto-dereferenced
     pub recv_deref: bool,
     /// The scrutinee being lowered is a `let`'s initializer (its temporary is extended)
@@ -4301,6 +4305,52 @@ impl Cx<'_> {
         let m = self.bk_opaque_mask(id, sig.ret_from).unwrap_or(sig.ret_from);
         // (not known: say no, so that a borrow is never kept alive by a guess)
         m != 0 && i < 63 && m >> i & 1 == 1
+    }
+
+    /// A returned NonNull can carry a lifetime from inside the receiver independently of its outer borrow.
+    pub(crate) fn bk_separate_tuple_receiver(&self, id: u32) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let [Ty::Ref(_, _)] = sig.params.as_slice() else { return false };
+        let Ty::Struct(tuple) = sig.ret else { return false };
+        if !self.prog.is_tuple(tuple) || self.prog.overloads.contains_key(&self.prog.names[id as usize]) {
+            return false;
+        }
+        let [Ty::Struct(first), rest @ ..] = self.prog.structs[tuple as usize].args.as_slice() else { return false };
+        let base = self.prog.base_of(*first) as usize;
+        if crate::prelude::unrenamed(&self.prog.structs[base].name) != "NonNull"
+            || !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from)
+        {
+            return false;
+        }
+        let Some(regions) = sig.regions.as_deref() else {
+            // A type parameter chosen independently of the elided receiver borrow cannot contain that borrow.
+            return match self.prog.structs[*first as usize].args.as_slice() {
+                [Ty::Param(_)] => true,
+                [Ty::Assoc(projection)] => matches!(projection.base, Ty::Param(_)),
+                _ => false,
+            };
+        };
+        let [receiver, result] = regions.slots.as_slice() else { return false };
+        if receiver.first() != Some(&R_ELIDED) {
+            return false;
+        }
+
+        // Each remaining field must have a known number of written region slots.
+        let scalar = |ty: Ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char | Ty::F32 | Ty::F64 | Ty::Unit);
+        let mut tail_slots = 0;
+        for &field in rest {
+            match field {
+                Ty::Ref(_, inner) if scalar(*inner) => tail_slots += 1,
+                ty if scalar(ty) => {}
+                _ => return false,
+            }
+        }
+        result.len().checked_sub(tail_slots).is_some_and(|end| {
+            let slots = &result[..end];
+            // NonNull has no lifetime parameters of its own. Its pointee can still have elided lifetimes.
+            slots.strip_prefix(&[R_ELIDED_ADT]).unwrap_or(slots).iter().all(|&code| code <= R_STATIC)
+        })
     }
 
     pub(crate) fn bk_push(&mut self, e: Option<Ev>) {

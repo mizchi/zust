@@ -4062,7 +4062,11 @@ impl Cx<'_> {
                     let ap0 = std::mem::replace(&mut self.at_pat_at, Some(Sp { line: let_at.line, col: let_at.col + 4 }).filter(|s| s.line != 0));
                     let owned_before_pattern = self.owned.len();
                     let assignment = std::mem::replace(&mut self.in_destructuring_assignment, blk.spos.is_assignment(i));
+                    self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
+                        .filter(|&(at, _)| matches!(pat, Pat::Tuple(_)) && at == strip_paren(init) as *const Expr as usize)
+                        .map(|(_, loan)| loan);
                     let r = self.pat_bind(pat, place, BindMode::Move);
+                    self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
                     self.at_pat_at = ap0;
                     self.bk_bind_end();
