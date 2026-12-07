@@ -398,6 +398,8 @@ pub struct GenericConst {
     pub value_ty: Option<Ty>,
     /// The callable bound on the impl's self parameter, resolved over these parameters.
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
+    /// The implemented trait and its type arguments, over the impl's parameters.
+    pub trait_args: Option<(String, Vec<Ty>)>,
     /// The initializer itself names an impl parameter or `Self`.
     pub init_uses_params: bool,
 }
@@ -1077,6 +1079,7 @@ pub struct Program {
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
     trait_params: FxMap<String, Vec<String>>,
+    trait_type_defaults: FxMap<String, (u16, Vec<Option<TySyn>>)>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
     pub impl_targs: FxMap<String, Vec<(Ty, Vec<Ty>, usize)>>,
@@ -2436,6 +2439,7 @@ impl Program {
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
             trait_params: FxMap::default(),
+            trait_type_defaults: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
             impl_targs_lts: HashSet::default(),
@@ -3369,7 +3373,13 @@ impl Program {
                         {
                             let params = gn.iter().map(|g| g.to_string()).collect();
                             let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, init_uses_params });
+                            let trait_args = if hs.impl_trait.is_some() {
+                                let (name, arguments) = impl_trait_of(&p, items, sums, ii, &gn);
+                                arguments.map(|args| (name, args))
+                            } else {
+                                None
+                            };
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params });
                         }
                     }
                 }
@@ -3964,6 +3974,9 @@ impl Program {
                 }
                 let params: Vec<_> = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
                 p.trait_ngen.insert(tr.clone(), 1 + params.len());
+                if !sm.adt_defaults.is_empty() {
+                    p.trait_type_defaults.insert(tr.clone(), (p.edition, sm.adt_defaults.clone()));
+                }
                 if !params.is_empty() {
                     p.trait_params.insert(tr.clone(), params);
                 }
@@ -6565,11 +6578,26 @@ impl Program {
     #[cold]
     #[inline(never)]
     fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
+        self.fill_defaults_with_self(params, defaults, vals, edition, None)
+    }
+
+    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>) -> R<()> {
         for d in &defaults[vals.len()..] {
             let d = d.as_ref().ok_or("generic parameter without a default")?;
             let earlier = &params[..vals.len()];
-            let v = self.resolve_with_edition(d, &|name| earlier.iter().position(|p| p == name).map(|i| vals[i]), edition)?;
+            let v = self.resolve_with_edition(d, &|name| {
+                if name == "Self" { self_ty } else { earlier.iter().position(|p| p == name).map(|i| vals[i]) }
+            }, edition)?;
             vals.push(v);
+        }
+        Ok(())
+    }
+
+    pub fn fill_trait_type_defaults(&self, trait_name: &str, self_ty: Ty, args: &mut Vec<Ty>) -> R<()> {
+        if let Some((edition, defaults)) = self.trait_type_defaults.get(trait_name)
+            && args.len() < defaults.len()
+        {
+            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty))?;
         }
         Ok(())
     }
@@ -6587,11 +6615,18 @@ impl Program {
             if summary.adt_defaults.is_empty() {
                 continue;
             }
-            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            let trait_parameters = summary.trait_decl.as_ref().map(|_| {
+                summary.trait_generics.iter().filter(|(name, _)| !name.starts_with('#'))
+                    .map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            });
+            let parameters = trait_parameters.as_ref().unwrap_or_else(|| {
+                summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics)
+            });
+            let bounds = if trait_parameters.is_some() { &summary.trait_generics } else { &summary.adt_bounds };
             for (index, default) in summary.adt_defaults.iter().enumerate() {
                 let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
-                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                    bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
                         declared_const_param(bounds)
                     })
                 });
