@@ -2,13 +2,13 @@ struct Bytes<const N: usize>([u8; N]);
 
 impl<const N: usize> Bytes<N> {
     const fn from_marker(marker: u8) -> Option<Self> {
-        let mut bytes = [0u8; N];
+        let mut bytes = [0; N];
         let mut index = 0;
         while index < N {
             if marker == 0 {
                 return None;
             }
-            bytes[index] = marker + index as u8;
+            bytes[index] = (!0 >> 4) & 255;
             index += 1;
         }
         if marker != 0 {

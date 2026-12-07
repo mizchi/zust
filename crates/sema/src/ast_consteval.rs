@@ -1162,9 +1162,9 @@ fn const_enum_value(prog: &Program, expression: &Expr, expected: Option<Ty>, dep
             let args = static_const_args(prog, name, args, depth + 1)?;
             let tail = match inline_enum_const_fn(prog, parameters, body, &args, const_args.clone(), depth + 1) {
                 Ok(tail) => tail,
-                Err(error) if !const_args.is_empty() && matches!(error.as_str(),
+                Err(error) if !const_args.is_empty() && let Some(result) = expected && matches!(error.as_str(),
                     "unsupported const fn body in a constant" | "unsupported expression in a const fn of a constant") => {
-                    run_enum_const_fn(prog, parameters, body, &args, const_args, depth + 1)?
+                    run_enum_const_fn(prog, path, result, function, &args, const_args, depth + 1)?
                 }
                 Err(error) => return Err(error),
             };
@@ -1241,11 +1241,25 @@ fn inline_enum_const_fn(prog: &Program, parameters: &[String], src: &str, args: 
     inline_const_stmts(prog, stmts, env)
 }
 
-fn run_enum_const_fn(prog: &Program, parameters: &[String], body: &str, args: &[Expr], bindings: Vec<(String, Expr)>, depth: u32) -> R<Expr> {
+fn run_enum_const_fn(prog: &Program, path: &Path, result: Ty, (parameters, body): &(Vec<String>, String), args: &[Expr], bindings: Vec<(String, Expr)>, depth: u32) -> R<Expr> {
     if parameters.len() != args.len() {
         return Err("wrong number of arguments in a constant call".into());
     }
     let Expr::Block(None, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
+    let id = prog.fn_by_p(&crate::program::PPath::of(path), None).ok_or("unsupported const fn")?;
+    let signature = &prog.sigs[id as usize];
+    let const_params: Vec<_> = bindings.iter().map(|(name, value)| {
+        let value = prog.eval_const_as(value, Ty::Usize)?;
+        Ok((name.clone(), Ty::const_argument(value as u128)))
+    }).collect::<R<_>>()?;
+    let const_args: Vec<_> = const_params.iter().map(|(_, ty)| *ty).collect();
+    let self_ty = signature.self_ty.map(|owner| prog.subst(owner, &const_args));
+    let self_sid = match self_ty { Some(Ty::Struct(sid)) => Some(sid), _ => None };
+    let type_env = crate::program::TyEnv { self_ty, self_sid, params: const_params };
+    let param_types: Vec<_> = parameters.iter().zip(&signature.params)
+        .map(|(name, &ty)| (name.clone(), prog.subst(ty, &const_args)))
+        .collect();
+    let locals = crate::ast_infer::const_fn_locals(prog, &type_env, &block, &param_types, result);
     let mut env = parameters.iter().cloned().zip(args.iter().cloned()).chain(bindings).map(|(name, value)| {
         let local = match const_string_bytes(prog, &value, depth) {
             Some((ConstStringKind::Str, _)) => CVal::Str(value),
@@ -1257,7 +1271,7 @@ fn run_enum_const_fn(prog: &Program, parameters: &[String], body: &str, args: &[
         };
         Ok((name, local))
     }).collect::<R<Vec<_>>>()?;
-    let ArrayFlow::Return(value) = run_array_const_block(prog, &block.stmts, &mut env, None)? else {
+    let ArrayFlow::Return(value) = run_array_const_block(prog, &block.stmts, &mut env, None, Some(&locals))? else {
         return Err("missing return value in a constant call".into());
     };
     Ok(*value)
@@ -1493,7 +1507,7 @@ fn array_block(prog: &Program, b: &crate::parse::Block, et: Ty, n: u32) -> R<Vec
 
 fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, et: Ty, n: u32) -> R<Vec<i128>> {
     let mut env = Vec::new();
-    if !matches!(run_array_const_block(prog, stmts, &mut env, Some((name, et)))?, ArrayFlow::Next) {
+    if !matches!(run_array_const_block(prog, stmts, &mut env, Some((name, et)), None)?, ArrayFlow::Next) {
         return Err("unsupported array constant".into());
     }
     match env.iter().rev().find(|(k, _)| k == name) {
@@ -1503,7 +1517,7 @@ fn array_block_local(prog: &Program, stmts: &[crate::parse::Stmt], name: &str, e
     }
 }
 
-fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut Vec<(String, CVal)>, tail: Option<(&str, Ty)>) -> R<ArrayFlow> {
+fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut Vec<(String, CVal)>, tail: Option<(&str, Ty)>, locals: Option<&crate::ast_infer::LetTypes>) -> R<ArrayFlow> {
     use crate::parse::{Arm, Block, Pat, Stmt};
     let mut steps = 0u32;
     // (a `let`'s written type: a number's, or an array's element's)
@@ -1812,24 +1826,24 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         }
         Ok(())
     }
-    fn scoped(prog: &Program, block: &Block, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, implicit_return: bool) -> R<ArrayFlow> {
+    fn scoped(prog: &Program, block: &Block, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, implicit_return: bool, locals: Option<&crate::ast_infer::LetTypes>) -> R<ArrayFlow> {
         let outer_len = env.len();
-        let flow = run(prog, &block.stmts, env, steps, eit, None, implicit_return);
+        let flow = run(prog, &block.stmts, env, steps, eit, None, implicit_return, locals);
         env.truncate(outer_len);
         flow
     }
-    fn branch(prog: &Program, mut e: &Expr, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, implicit_return: bool) -> R<ArrayFlow> {
+    fn branch(prog: &Program, mut e: &Expr, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, implicit_return: bool, locals: Option<&crate::ast_infer::LetTypes>) -> R<ArrayFlow> {
         loop {
             match e {
                 Expr::If(c, body, els) => {
                     step(steps)?;
                     if bool_from_bits(eval(prog, c, env, None)?.0) {
-                        return scoped(prog, body, env, steps, eit, implicit_return);
+                        return scoped(prog, body, env, steps, eit, implicit_return, locals);
                     }
                     let Some(els) = els else { return Ok(ArrayFlow::Next) };
                     e = els;
                 }
-                Expr::Block(None, _, body) => return scoped(prog, body, env, steps, eit, implicit_return),
+                Expr::Block(None, _, body) => return scoped(prog, body, env, steps, eit, implicit_return, locals),
                 _ => return Err("unsupported array constant".to_string()),
             }
         }
@@ -1922,7 +1936,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
     }
     // (tail: the array local the block gives, whose elements are the constant's type et: `let mut t = [0; 1];`'s
     // are u8 for a `[u8; 1]`)
-    fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<(&str, Ty)>, implicit_return: bool) -> R<ArrayFlow> {
+    fn run(prog: &Program, stmts: &[Stmt], env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, tail: Option<(&str, Ty)>, implicit_return: bool, locals: Option<&crate::ast_infer::LetTypes>) -> R<ArrayFlow> {
         let bad = || "unsupported array constant".to_string();
         for (k, st) in stmts.iter().enumerate() {
             step(steps)?;
@@ -1942,9 +1956,15 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     }
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
-                    let tail_ty = tail.filter(|(n, _)| *n == name).map(|(_, ty)| ty);
-                    let mut want = ann(ty).or_else(|| tail_ty.and_then(It::of_ty));
-                    let boolean_elements = || tail_ty == Some(Ty::Bool) || bool_array_ann(prog, ty);
+                    // A returned payload can constrain an unannotated array's width before any write to it.
+                    let inferred = locals.and_then(|types| types.get(&crate::ast_infer::stmt_key(st))).copied();
+                    let inferred_element = match inferred {
+                        Some(Ty::Array(element, _)) => Some(*element),
+                        other => other,
+                    };
+                    let value_ty = inferred_element.or_else(|| tail.filter(|(n, _)| *n == name).map(|(_, ty)| ty));
+                    let mut want = ann(ty).or_else(|| value_ty.and_then(It::of_ty));
+                    let boolean_elements = || value_ty == Some(Ty::Bool) || bool_array_ann(prog, ty);
                     // (the later assignment's destination is declared after this `let` and shows no type: a value
                     // with no type of its own, a `match`'s arm included, is not kept with a guessed one)
                     let mut must = false;
@@ -1995,7 +2015,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             }
                         }
                         // (a bool, by its written type or its form: `let b = true`, `let c = i < n && b`)
-                        x if matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool")
+                        x if inferred == Some(Ty::Bool) || matches!(ty, Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "bool")
                             || crate::program::is_bool_expr(&put(prog, x, env)?) =>
                         {
                             CVal::Bool(bool_from_bits(prog.eval_const(&put(prog, x, env)?, 0)?))
@@ -2007,6 +2027,9 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     };
                     if must && matches!(v, CVal::Int(_, None) | CVal::Arr(_, None, false)) {
                         return Err(bad());
+                    }
+                    if locals.is_some() && matches!(v, CVal::Arr(_, None, false)) {
+                        return Err("cannot determine array element type in a constant call".into());
                     }
                     env.push((name.clone(), v));
                 }
@@ -2023,7 +2046,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         {
                             break;
                         }
-                        match scoped(prog, body, env, steps, eit, false)? {
+                        match scoped(prog, body, env, steps, eit, false, locals)? {
                             ArrayFlow::Break => break,
                             flow @ ArrayFlow::Return(_) => return Ok(flow),
                             ArrayFlow::Next | ArrayFlow::Continue => {}
@@ -2031,7 +2054,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     }
                 }
                 Stmt::Expr(e @ (Expr::If(..) | Expr::Block(None, ..)), semi) => {
-                    let flow = branch(prog, e, env, steps, eit, tail_returns && !semi)?;
+                    let flow = branch(prog, e, env, steps, eit, tail_returns && !semi, locals)?;
                     if !matches!(flow, ArrayFlow::Next) {
                         return Ok(flow);
                     }
@@ -2092,5 +2115,5 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         }
         Ok(ArrayFlow::Next)
     }
-    run(prog, stmts, env, &mut steps, tail.and_then(|(_, ty)| It::of_ty(ty)), tail, tail.is_none())
+    run(prog, stmts, env, &mut steps, tail.and_then(|(_, ty)| It::of_ty(ty)), tail, tail.is_none(), locals)
 }
