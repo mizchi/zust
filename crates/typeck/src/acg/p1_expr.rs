@@ -1512,6 +1512,18 @@ impl Cx<'_> {
                 }
             }
         }
+        // A reference to an existing trait-object reference can reuse its fat pointer.
+        if let Some(want @ Ty::Ref(wm, Ty::Dyn(object))) = expected
+            && matches!(t, Ty::Ref(_, Ty::Ref(..)))
+        {
+            let (data, source) = self.deref_refs(v, t, want);
+            if let (Some(data), Ty::Ref(gm, Ty::Dyn(current))) = (data, source)
+                && (gm || !wm)
+                && let Some(fat) = self.dyn_upcast(data, current, object)
+            {
+                return Ok((Some(fat), want));
+            }
+        }
         // `&T` → `&dyn Trait` (data pointer + vtable)
         if let (Some(want @ Ty::Ref(m2, Ty::Dyn(tr))), Some(v), Ty::Ref(m1, inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) && (m1 || !m2) {
