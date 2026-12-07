@@ -301,8 +301,10 @@ fn elided_callable_inputs(prog: &Program, t: Ty, bound: &str) -> bool {
         })
 }
 
+const REF_WITH_ELIDED_LIFETIMES: u8 = 2;
+
 /// A capture's codes that begin with what its type parameter's callable bound says of a fn pointer given for it
-/// (rg_callable_param_caps): R_FN, the number of the bound's inputs, a byte for each (1: written as a reference),
+/// (rg_callable_param_caps): R_FN, the number of the bound's inputs, a byte for each input's reference kind,
 /// whether a tree follows, and the tree's codes. Without the mark the codes are the tree's.
 fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     match cs {
@@ -316,14 +318,18 @@ fn cap_split(cs: Option<Vec<u8>>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     }
 }
 
-/// Whether the fn pointer type t is one the bound of cap_split's mask binds the inputs' regions of: an input the bound
-/// writes as a reference is one here, of a type with no region; the other inputs and the result have none
-/// (elided_callable_inputs, for any instance)
+/// Whether all reference lifetimes in the instantiated function pointer are
+/// bound by the callable signature. An omitted lifetime on a concrete referent
+/// is bound along with the enclosing reference.
 fn fn_binds_inputs(prog: &Program, t: Ty, mask: &[u8]) -> bool {
     let Ty::Fn(ft) = t else { return false };
     ft.params.len() == mask.len()
         && count(prog, ft.ret, 0) == Some(0)
         && mask.iter().zip(&ft.params).all(|(&m, &t)| match (m, t) {
+            (REF_WITH_ELIDED_LIFETIMES, Ty::Ref(_, Ty::Struct(sid))) => {
+                let base = prog.base_of(*sid);
+                prog.structs[base as usize].generics.is_empty() && lts_of(prog, base) != 0
+            }
             (1, Ty::Ref(_, referent)) => count(prog, *referent, 0) == Some(0),
             _ => count(prog, t, 0) == Some(0),
         })
@@ -6450,7 +6456,20 @@ impl Cx<'_> {
                     return None;
                 }
                 let mut m = vec![R_FN, inputs.len() as u8];
-                m.extend(inputs.iter().map(|t| matches!(t, crate::types::TySyn::Ref(..)) as u8));
+                m.extend(inputs.iter().map(|t| {
+                    use crate::types::TySyn;
+                    let TySyn::Ref(_, referent) = t else { return 0 };
+                    if let TySyn::Named(name) = referent.as_ref()
+                        && !gsig.generics.iter().any(|(parameter, _)| parameter == name)
+                        && !prog.aliases.contains_key(name)
+                        && let Some(&sid) = prog.struct_index.get(name)
+                        && prog.structs[sid as usize].generics.is_empty()
+                        && lts_of(prog, sid) != 0
+                    {
+                        return REF_WITH_ELIDED_LIFETIMES;
+                    }
+                    1
+                }));
                 m.push(0);
                 Some(m)
             })

@@ -6298,7 +6298,18 @@ impl Cx<'_> {
         //  result shares with it, flows on: `Pin::new_unchecked(&mut fut).poll(cx)`'s `Ready(v)`, v of `F::Output`,
         //  outlives `fut`)
         if !kind {
+            // (a named pin local of the receiver's own type, `let mut future = Pin::new_unchecked(&mut fut);
+            // future.as_mut().poll(cx)`: its loan of the future is not what the result holds; what the future it
+            // points to holds is)
+            let pinned = match recv_ty {
+                Ty::Struct(pin) if self.prog.is_prelude_pin(pin) => match self.prog.structs[pin as usize].args.as_slice() {
+                    [Ty::Ref(true, future)] => Some(**future),
+                    _ => None,
+                },
+                _ => None,
+            };
             let mut keep: Vec<borrowck::Src> = vec![];
+            let mut pins: Vec<u32> = vec![];
             for s in &srcs {
                 let l = match *s {
                     borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
@@ -6306,6 +6317,14 @@ impl Cx<'_> {
                 };
                 // (not a temporary of the pin itself, which holds the loan: `unsafe { Pin::new_unchecked(&mut t) }`)
                 let pin_temp = self.bk.locals.get(l as usize).is_some_and(|x| x.name.starts_with('<') && (matches!(x.ty, Ty::Ref(..)) || x.ty == recv_ty));
+                if let Some(future) = pinned.filter(|_| !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.ty == recv_ty)) {
+                    if !pins.contains(&l) {
+                        pins.push(l);
+                        let pointee = self.bk_pinned_contents(l, future);
+                        keep.push(borrowck::Src::Local(pointee));
+                    }
+                    continue;
+                }
                 if !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.refs) && !keep.iter().any(|k| matches!(k, borrowck::Src::Local(m) if *m == l)) {
                     keep.push(borrowck::Src::Local(l));
                 }
@@ -9015,7 +9034,8 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
-                    && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0))));
+                    && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
+                        || self.elided_argument_apart(&sig0, i + skip, pt))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -10636,6 +10656,14 @@ impl Cx<'_> {
             let r = self.prog.sigs[id as usize].ret;
             (self.prog.has_param(r) || holds(self.prog, r, t, 0))
                 && self.prog.opaque_return_bounds.get(&id).is_none_or(|bounds| {
+                    // A top-level opaque result whose body ends in a closure
+                    // has a closure type in every instantiation.
+                    if matches!(t, Ty::Ref(..)) && self.prog.opaque_generic.get(&id).is_some_and(|body| {
+                        matches!(body.1.stmts.last(), Some(Stmt::Expr(tail, false))
+                            if matches!(strip_paren(tail), Expr::Closure(..)))
+                    }) {
+                        return false;
+                    }
                     let exposed = Ty::Struct(self.prog.placeholder(id, OPAQUE as u32, "impl Trait", bounds));
                     !self.prog.tdb.excludes_rigid(self.prog, exposed, method_trait)
                 })
@@ -12027,6 +12055,29 @@ impl Cx<'_> {
             && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+
+    /// A borrow passed inside a concrete aggregate can end at the call when
+    /// every region it holds is elided and the result's regions are explicit.
+    fn elided_argument_apart(&self, sig: &FnSig, index: usize, param: Ty) -> bool {
+        let Some(regions) = &sig.regions else { return false };
+        let Some((output, inputs)) = regions.slots.split_last() else { return false };
+        let Some(input) = inputs.get(index) else { return false };
+        if inputs.len() != sig.params.len() || !matches!(param, Ty::Struct(_))
+            || !input.contains(&crate::types::R_ELIDED) || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || self.prog.has_param(param) || self.prog.has_param(sig.ret)
+        {
+            return false;
+        }
+        let mut state = regionck::RgSt::default();
+        let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
+        let elided = state.var();
+        let instantiate = |state: &mut regionck::RgSt, ty, slots: &[u8]| {
+            state.instantiate(self.prog, ty, Some(slots), &named, &[], &mut |_| elided)
+        };
+        instantiate(&mut state, param, input).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&r| r == elided))
+            && instantiate(&mut state, sig.ret, output)
+                .is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
     }
 
     /// A concrete result whose written references are all independent of local loans.
