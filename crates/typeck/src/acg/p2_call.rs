@@ -9015,7 +9015,8 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip)
-                    && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0))));
+                    && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
+                        || self.elided_argument_apart(&sig0, i + skip, pt))));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -12035,6 +12036,29 @@ impl Cx<'_> {
             && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+
+    /// A borrow passed inside a concrete aggregate can end at the call when
+    /// every region it holds is elided and the result's regions are explicit.
+    fn elided_argument_apart(&self, sig: &FnSig, index: usize, param: Ty) -> bool {
+        let Some(regions) = &sig.regions else { return false };
+        let Some((output, inputs)) = regions.slots.split_last() else { return false };
+        let Some(input) = inputs.get(index) else { return false };
+        if inputs.len() != sig.params.len() || !matches!(param, Ty::Struct(_))
+            || !input.contains(&crate::types::R_ELIDED) || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || self.prog.has_param(param) || self.prog.has_param(sig.ret)
+        {
+            return false;
+        }
+        let mut state = regionck::RgSt::default();
+        let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
+        let elided = state.var();
+        let instantiate = |state: &mut regionck::RgSt, ty, slots: &[u8]| {
+            state.instantiate(self.prog, ty, Some(slots), &named, &[], &mut |_| elided)
+        };
+        instantiate(&mut state, param, input).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&r| r == elided))
+            && instantiate(&mut state, sig.ret, output)
+                .is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
     }
 
     /// A concrete result whose written references are all independent of local loans.
