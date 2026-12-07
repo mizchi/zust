@@ -91,6 +91,9 @@ pub struct Rg {
     /// The call being made is of a closure made where nothing was expected (by its definition): the regions of its
     /// signature are one for all its calls (clo_shared)
     pub shared_clo: Option<(u32, Option<usize>)>,
+    /// An `async fn`'s body, the closure its future runs (async_body): its address. Its result is the fn's written
+    /// output, of the fn's regions (rg_closure_sig)
+    pub async_body: usize,
     /// The state of the check (RgSt), read through Deref: a function that never writes it reads an empty one
     pub st: Option<Box<RgSt>>,
 }
@@ -143,6 +146,9 @@ pub struct RgSt {
     dyn_lifetimes: Vec<(Loc, usize, u32)>,
     /// A closure's body (Rg::closure is set)
     pub in_closure: bool,
+    /// That closure is an `async fn`'s body (CloRg::async_body): the function's placeholders are of the function's
+    /// own regions there, as in its body, not from outside
+    pub async_closure: bool,
     /// Region variables made (0 is `'static`)
     pub n: u32,
     /// The universal regions (not `'static`), with their names
@@ -1478,6 +1484,17 @@ impl RgSt {
                 // which the closure's own placeholders (its signature's binder's) only 'static outlives; 'static
                 // itself where the function bounds the parameter by it (nll/closure-requirements/
                 // thread_scope_incorrect_implied_bound.rs))
+                if self.in_closure && self.async_closure && prog.is_placeholder(sid) {
+                    let v = self.var();
+                    if placeholder_static_bound(prog, sid) {
+                        self.known.push((v, STATIC));
+                    }
+                    self.univ.push((v, prog.structs[sid as usize].name.clone()));
+                    self.outer_univ.push(v);
+                    self.ph.push((sid, v));
+                    out.push(v);
+                    return Some(());
+                }
                 if self.in_closure && prog.is_placeholder(sid) {
                     let v = self.var();
                     for a in self.externals.clone() {
@@ -2871,7 +2888,10 @@ impl Cx<'_> {
         // (or a parameter's type that names a struct of the program's bounding its parameter by a trait whose impls
         // relate regions, given a type with regions: rg_adt_bounds)
         let adt_bounded = || params_adt_bounded(prog, params.iter().map(|p| p.1));
-        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
+        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty()
+            // (or an `async fn`'s with a region: its body's closure is checked against it, rg_closure_sig, and an `async`
+            // block given for a 'static bound there holds what it captures, rg_static_async_block)
+            || (rg.async_body != 0 && nuniv >= 1);
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {
@@ -6168,17 +6188,25 @@ impl Cx<'_> {
     pub(crate) fn rg_closure_sig(&mut self, c: &Expr, cid: u32, params: &[Ty], ret: Ty, bound: Option<(String, Vec<String>, Vec<String>)>) {
         let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
         let prog = self.prog;
+        // (an `async fn`'s body: its result is the fn's output as written, `-> &'a u8` of `async fn f<'a, 'b>(..)`, whose
+        //  regions are the fn's own; rustc checks the body as the fn's)
+        let is_async_body = self.rg.async_body != 0 && self.rg.async_body == c as *const Expr as usize && self.rg.closure.is_none() && self.rg_on();
+        let async_ret = is_async_body
+            .then(|| self.rg.ret.clone())
+            .flatten()
+            .filter(|r| count(prog, ret, 0) == Some(r.len()) && !r.is_empty());
         // (its captures' regions that are universal here: the function's own, related as it knows)
-        let (caps, known, lts, self_tree) = self.rg_capture_codes(cid);
+        let (caps, known, lts, self_tree, async_codes, ph) = self.rg_capture_codes(cid, async_ret.as_ref(), is_async_body);
         let any_cap = caps.iter().any(|cs| cap_split(cs.clone()).1.is_some_and(|tr| tr.iter().any(|&c| c >= CLO_U || c < CAP_BOUND_END)));
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
         // (or one that writes a lifetime the function names, or `'static`, with nothing else that asks: writes_lifetime)
         let ann_static = (!caps.is_empty() && crate::regions::annotates_static(body)) || (bound.is_none() && !inputs.iter().any(|x| x.1.is_some()) && crate::regions::writes_lifetime(body));
-        if !any_cap && !ann_static && params.iter().chain([&ret]).all(|&t| count(prog, t, 0) == Some(0)) {
+        let async_codes = async_codes.filter(|cs| cs.iter().any(|&c| c >= CLO_U && c < CLO_S));
+        if async_codes.is_none() && !any_cap && !ann_static && params.iter().chain([&ret]).all(|&t| count(prog, t, 0) == Some(0)) {
             return;
         }
-        if bound.is_none() && !any_cap && !ann_static && !inputs.iter().any(|x| x.1.is_some()) {
+        if async_codes.is_none() && bound.is_none() && !any_cap && !ann_static && !inputs.iter().any(|x| x.1.is_some()) {
             return;
         }
         let mut codes: Vec<Vec<u8>> = vec![];
@@ -6253,7 +6281,10 @@ impl Cx<'_> {
                 // (the result's: from outside when the closure writes its type; else an expected type it is
                 // coerced to may give its signature (`Box<dyn for<'r> Fn(&'r T) -> &'r U>`): not known)
                 let Some(n) = count(prog, ret, 0) else { return };
-                let v: Vec<u8> = (0..n.min(0x30)).map(|i| if ret_ann.is_some() { cc.e() } else { CLO_S + i as u8 }).collect();
+                let v: Vec<u8> = match async_codes {
+                    Some(cs) => cs,
+                    None => (0..n.min(0x30)).map(|i| if ret_ann.is_some() { cc.e() } else { CLO_S + i as u8 }).collect(),
+                };
                 if v.len() != n {
                     return;
                 }
@@ -6263,7 +6294,8 @@ impl Cx<'_> {
             }
         }
         let mut g = self.insts.lock().unwrap();
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree }));
+        let async_body = is_async_body;
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph }));
         g.fx_log.push(cid);
     }
 
@@ -6420,12 +6452,13 @@ impl Cx<'_> {
     /// The codes of a closure's captures (cid) as trees of this function: its universal regions are CLO_U + i; what
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
-    fn rg_capture_codes(&mut self, cid: u32) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>) {
+    #[allow(clippy::type_complexity)]
+    fn rg_capture_codes(&mut self, cid: u32, ret: Option<&RT>, async_body: bool) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>, Option<Vec<u8>>, Vec<(u32, u8)>) {
         let prog = self.prog;
-        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None) };
+        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None, None, vec![]) };
         let marks = self.rg_callable_param_caps(&cd.captures);
         if !self.rg_on() {
-            return (marks, vec![], vec![], None);
+            return (marks, vec![], vec![], None, None, vec![]);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -6473,6 +6506,11 @@ impl Cx<'_> {
             let cs: Option<Vec<u8>> = tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect();
             cs.map(|cs| (t, cs))
         });
+        // (an `async fn` body's result: the fn's output's regions, each universal here or 'static (else not followed))
+        let ret_codes = ret.and_then(|tr| tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect());
+        // (and the placeholders of its type parameters, whose regions are its own there: `let _: &'static T;` in the
+        //  body asks T: 'static of the fn)
+        let ph: Vec<(u32, u8)> = if async_body { self.rg.ph.clone().into_iter().filter(|&(_, v)| univ.contains(&v)).map(|(sid, v)| (sid, code(&mut us, v))).collect() } else { vec![] };
         // (and what the function knows outlives 'static: a placeholder's region of a parameter it bounds by 'static
         // (`fn remove<S: 'static>(task: &Task<S>) { with(|_| task.id()) }`, with `impl<S: 'static> Task<S>`), which the
         // closure's call of `Task::id` asks of the capture's `S` (tokio's `LocalOwnedTasks::remove`, #743))
@@ -6484,7 +6522,7 @@ impl Cx<'_> {
             .filter(|&&(a, _)| a != STATIC)
             .filter_map(|&(a, b)| Some((code_of(&us, a)?, code_of(&us, b)?)))
             .collect();
-        (caps, known, lts, self_tree)
+        (caps, known, lts, self_tree, ret_codes, ph)
     }
 
     /// A closure's body begins: its parameters' trees and its result's from its region signature; what it
@@ -6602,6 +6640,7 @@ impl Cx<'_> {
         }
         let mut rg = std::mem::take(&mut self.rg);
         rg.in_closure = true;
+        rg.async_closure = clo.async_body;
         let reg = |rg: &mut RgSt, c: u8| -> u32 { rg.clo_reg(c) };
         // (the function's named lifetimes, as a `let` annotation in the closure names them)
         for (n, c) in &clo.lts {
@@ -6611,6 +6650,14 @@ impl Cx<'_> {
             if let Some(u) = rg.univ.iter_mut().find(|u| u.0 == v) {
                 u.1 = n.clone();
             }
+        }
+        // (an `async fn`'s body: the fn's placeholders, of its regions)
+        for &(sid, c) in &clo.ph {
+            let v = reg(&mut rg, c);
+            if let Some(u) = rg.univ.iter_mut().find(|u| u.0 == v) {
+                u.1 = prog.structs[sid as usize].name.clone();
+            }
+            rg.ph.push((sid, v));
         }
         // (the function's impl's self type: `Self { .. }` in the closure is of its regions)
         if let Some((t, cs)) = &clo.self_tree {
@@ -6752,6 +6799,24 @@ impl Cx<'_> {
         }
         if count(prog, t, 0) == Some(tree.len()) {
             self.rg.calls.insert(c as *const Expr as usize, (t, tree));
+        }
+    }
+
+    /// An `async move` block c given for a type parameter the callee bounds by 'static (`require_static(async move {
+    /// &self; })`): its future holds what the block captures, so each region of those outlives 'static (rustc's E0521
+    /// or E0597, async-await/issues/issue-72312.rs). The future's type, `__AsyncFut<T>`, has none of them. (A block
+    /// without `move` borrows what it captures: Cx::check_static_async_block)
+    pub(crate) fn rg_static_async_block(&mut self, c: &Expr, sp: Sp) {
+        if !self.rg_on() {
+            return;
+        }
+        for n in crate::ast_closure::free_vars(c) {
+            let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n };
+            let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+            let Some((_, tr, _)) = self.rt_place(&p) else { continue };
+            for r in tr {
+                self.rg.edge(r, STATIC, sp);
+            }
         }
     }
 

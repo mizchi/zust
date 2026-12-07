@@ -854,7 +854,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         // (the assignment itself is asked too: `*slot = cap` gives the capture away where its type is not `Copy`,
         // which only the typed test knows)
         Expr::Assign(place, value) => return takes(e, caps, None) || moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
-        Expr::MethodCall(..) if takes(e, caps, None) => return true,
+        Expr::MethodCall(..) | Expr::For(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
         Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
@@ -1042,9 +1042,8 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
 
 /// Whether closure c's body gives its capture n away by its name alone, of a type the caller knows is moved so
 /// (Program::moved_by_name): what moves_capture finds (a plain call's argument, a `let`'s value, the body's value),
-/// and three more uses where only the types tell a move from a read: assigned (`*slot = n`), an argument of a
-/// method call (`core.store(n)`), and the receiver of a method that takes `self` by value (`n.run()`; by_value says
-/// so of a method's name). The summary's `moved` leaves the first three out where the closure also assigns a
+/// and uses where only the types tell a move from a read: assignment, method arguments, by-value receivers,
+/// and a `for` loop's iterable. The summary's `moved` leaves syntactic moves out where the closure also assigns a
 /// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
 /// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
 pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
@@ -1055,6 +1054,7 @@ pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
                 && match e {
                     Expr::Assign(_, v) => is_cap(unparen(v), names),
                     Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
+                    Expr::For(_, _, iterable, _) => is_cap(unparen(iterable), names),
                     _ => false,
                 }
         })

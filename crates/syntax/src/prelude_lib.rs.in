@@ -21874,6 +21874,14 @@ impl<T: PartialEq> VecDeque<T> {
     }
 }
 
+pub fn __exr_deque_into_vec<T>(mut deque: VecDeque<T>) -> Vec<T> {
+    let mut vec = Vec::with_capacity(deque.len());
+    while let Some(item) = deque.pop_front() {
+        vec.push(item);
+    }
+    vec
+}
+
 impl<T> Drop for VecDeque<T> {
     fn drop(&mut self) {
         self.clear();

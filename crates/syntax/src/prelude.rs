@@ -2658,6 +2658,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("VecDeque") {
         need.extend(["next", "Drop", "index", "index_mut"]);
+        if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
+            need.insert("__exr_deque_into_vec");
+        }
+    }
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+        need.insert("into_iter");
     }
     if need.contains("BTreeMap") {
         need.insert("index");

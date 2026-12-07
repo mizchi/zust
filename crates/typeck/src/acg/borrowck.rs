@@ -368,6 +368,9 @@ pub struct Bk {
     masks: Vec<(BorrowedContents, Vec<bool>)>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
+    /// `fut.await` lowered as `__exr_await(fut)` of a copy of fut: by the address of the `.await`, the future that
+    /// was lowered (bk_direct follows its loans)
+    pub awaited: HashMap<usize, &'static Expr>,
     /// The capture loans of closures whose result holds no reference, by the loan: the closure's type (its instance).
     /// What such a closure borrows reaches no value but the closure and what holds it: a call's result of a type that
     /// cannot hold it does not hold them (`v.iter().filter(|i| i.starts_with(&prefix)).collect::<Vec<&str>>()`)
@@ -1229,6 +1232,16 @@ fn natural_loops<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<Vec<b
         }
     }
     out.into_iter().map(|x| x.1).collect()
+}
+
+/// The closure of an `async` block's future, `__exr_async(|| ..)` as the parser writes it (parse::async_expr; not a
+/// path the program writes)
+pub(crate) fn async_block_closure(e: &Expr) -> Option<&Expr> {
+    let Expr::Call(f, a) = strip_paren(e) else { return None };
+    match (&**f, a.as_slice()) {
+        (Expr::Path(None, p), [c @ Expr::Closure(..)]) if p.segs.len() == 1 && p.segs[0].name == "__exr_async" && p.segs[0].text.is_empty() => Some(c),
+        _ => None,
+    }
 }
 
 pub(crate) fn path_str(locals: &[Local], p: &BPlace) -> String {
@@ -3323,8 +3336,9 @@ impl Cx<'_> {
         let Some(s) = self.scopes.last() else { return };
         let ids: Vec<(u32, Ty)> = s.iter().rev().filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
-            // (drop check: a value whose `Drop` may see what it borrows is used when it is dropped)
-            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && self.dropck(t, 0) {
+            // (drop check: a value whose `Drop` may see what it borrows is used when it is dropped; also a future that
+            // owns one, which bk_def_named marks)
+            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
                 if !self.bk.dropck_locals.contains(&id) {
                     self.bk.dropck_locals.push(id);
@@ -3353,7 +3367,7 @@ impl Cx<'_> {
         }
         let ids: Vec<(u32, Ty)> = self.scopes[depth..].iter().rev().flat_map(|s| s.iter().rev()).filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
-            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && self.dropck(t, 0) {
+            if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
                 if !self.bk.dropck_locals.contains(&id) {
                     self.bk.dropck_locals.push(id);
@@ -4268,6 +4282,39 @@ impl Cx<'_> {
         }
         let m = if self.prog.edition_of_fn(id) >= 2024 { rf & ((1 << 31) - 1) } else { rf >> 31 & ((1 << 31) - 1) };
         Some(1 << 63 | m)
+    }
+
+    /// The output (of type out) of the future a call of the program's id gives (an `async fn`'s `__AsyncFut<T>`), once
+    /// awaited, borrows from its argument i: as the result of a fn returning T would (ret_from's rules), from the
+    /// region signature, whose result slots are T's after `__AsyncFut`'s own (none). A lifetime the output names is
+    /// the argument's when the argument is a reference of that lifetime; an elided one is `&self`'s, else the one
+    /// argument's that has lifetimes, when it is a reference (`async fn new(_: &'a i32) -> Self` of `impl<'a> Foo<'a>`
+    /// borrows its argument: async-await/feature-self-return-type.rs). Not known: no
+    pub(crate) fn bk_await_from(&self, id: u32, i: usize, out: Ty) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|it| it < self.prog.prelude_from);
+        if !user || !matches!(sig.ret, Ty::Struct(s) if self.prog.is_async_fut(s)) || !matches!(sig.params.get(i), Some(Ty::Ref(..))) || !has_refs(self.prog, out, 0) {
+            return false;
+        }
+        let recv_ref = sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(..)));
+        let Some(r) = sig.regions.as_deref() else {
+            // (no lifetime named: only an elided one, of a reference result)
+            return matches!(out, Ty::Ref(..)) && if recv_ref { i == 0 } else { sig.params.iter().filter(|&&t| has_refs(self.prog, t, 0)).count() == 1 };
+        };
+        let (Some(slots), Some(ret)) = (r.slots.get(i), r.slots.last()) else { return false };
+        if r.slots.len() != sig.params.len() + 1 {
+            return false;
+        }
+        let ret = ret.strip_prefix(&[R_ELIDED_ADT]).unwrap_or(ret);
+        let named = ret.iter().any(|&c| c < R_STATIC && slots.first() == Some(&c));
+        let elided = ret.contains(&R_ELIDED) && if recv_ref {
+            i == 0
+        } else {
+            let with: Vec<usize> = (0..sig.params.len()).filter(|&j| r.slots[j].iter().any(|&c| c < R_STATIC || c == R_ELIDED)).collect();
+            with == [i]
+        };
+        named || elided
     }
 
     /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
@@ -5632,6 +5679,16 @@ impl Cx<'_> {
             if !self.bk.locals[l as usize].refs && self.bk_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
             }
+            // (an `async` block's future that owns a value whose `Drop` may see what it borrows (`let c = async {
+            // drop(x); };` with x: NeedsDrop<'_>): dropping the future drops it, at the local's scope's end as the
+            // value's own drop would be (async-await/drop-live-upvar.rs). Its type, `__AsyncFut<T>`, does not tell: the
+            // locals the block's closure holds by value (Bk::cap_held) do)
+            if self.bk.locals[l as usize].refs && self.bk.level >= 2 && !self.bk.dropck_locals.contains(&l) {
+                let held = async_block_closure(init).and_then(|c| self.bk.cap_held.get(&(c as *const Expr as usize)));
+                if held.is_some_and(|hs| hs.iter().any(|&h| self.dropck(self.bk.locals[h as usize].ty, 0))) {
+                    self.bk.dropck_locals.push(l);
+                }
+            }
             if self.bk.locals[l as usize].refs {
                 // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
                 // not what the closures whose results hold no reference borrow (Bk::confined))
@@ -5969,6 +6026,25 @@ impl Cx<'_> {
                 }
                 if let Some(&ln) = self.bk.deref_loan.get(&(&**x as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
+                }
+            }
+            // (`f(..).await` of the program's `async fn`: what its output borrows, by the signature (bk_await_from); the
+            // future borrows every argument, its output only what the result type names)
+            Expr::Unary(op, x, _) if op == "await" => {
+                let kept = self.bk.awaited.get(&(e as *const Expr as usize)).copied();
+                let x = match kept {
+                    Some(Expr::Call(_, a)) if a.len() == 1 => &a[0],
+                    _ => &**x,
+                };
+                let out_ty = self.peek(e).or_else(|| kept.and_then(|c| self.peek(c)));
+                if let (Expr::Call(f, args), Some(out_ty)) = (strip_paren(x), out_ty) {
+                    if let Some(id) = self.fn_item(f) {
+                        for (i, a) in args.iter().enumerate() {
+                            if self.bk_await_from(id, i, out_ty) {
+                                self.bk_direct(a, out);
+                            }
+                        }
+                    }
                 }
             }
             // (a copy out of an overloaded deref of a local (`*sc` with `Target = Cursor<'c>`): what the local holds, as

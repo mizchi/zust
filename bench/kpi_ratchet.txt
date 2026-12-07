@@ -10,9 +10,15 @@ edit one fn	574.418	0.5	b897c694
 check	3962.004	0.5	4e8c0fd1
 cache	1903.2	0.5	61c00e5b
 LSP session	10.0865	1	61c00e5b
-traits check	1178.213	0.5	ff0ebea1
+traits check	1184.104	0.5	32f97bd8
 traits edit	302.909	0.5	ff0ebea1
 crates no-op	10.048	2	1a41e0b9
 crates edit	322.821	0.5	828abedf
 patterns check	777.51	0.5	a7cfd22cd
 patterns edit	259.05	0.5	caad9ed4
+rw errors no-op	34.592	2	8112109b
+rw errors edit-app	483.472	0.5	8112109b
+rw errors edit-type	625.192	0.5	8112109b
+rw derive no-op	238.677	2	8112109b
+rw derive edit-app	9578.215	0.5	8112109b
+rw derive edit-type	12213.529	0.5	8112109b

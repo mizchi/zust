@@ -349,6 +349,39 @@ pub fn derive_bridge(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_yoke_derive() {
+    let sc = Scratch::new("proc-macro-worker-yoke");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nyoke = { version = \"=0.8.4\", features = [\"derive\"] }\n[workspace]\n"),
+        ("src/main.rs", r#"
+use yoke::Yokeable;
+
+#[derive(Yokeable)]
+struct Entry<'data> {
+    label: &'data str,
+}
+
+fn main() {
+    let entry = Entry { label: "yoke" };
+    println!("{}", entry.transform().label);
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "yoke\n");
+
+    let args = ["run", "--experimental-proc-macro", "yoke-derive", "--build-script-compiler", "zustc", "--time"];
+    let (ok, output, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker yoke_derive built by zustc") && err.contains("expanded Yokeable"), "{err}");
+    assert_eq!(output, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_thiserror() {
     let sc = Scratch::new("proc-macro-worker-thiserror");
     sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nthiserror = \"=2.0.21\"\n[workspace]\n")]);
@@ -361,6 +394,16 @@ fn zustc_proc_macro_worker_runs_thiserror() {
 struct AppError;
 fn main() { println!("{}", AppError); }
 "#, "unavailable\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+#[error("invalid value {0}")]
+struct AppError(u32);
+fn main() { println!("{}", AppError(42)); }
+"#, "invalid value 42\n"),
+        (r#"#[derive(Debug, thiserror::Error)]
+#[error("invalid value {value}")]
+struct AppError { value: u32 }
+fn main() { println!("{}", AppError { value: 42 }); }
+"#, "invalid value 42\n"),
         (r#"#[derive(Debug, thiserror::Error)]
 enum AppError {
     #[error("invalid value {0}")]

@@ -851,6 +851,16 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
     cx.rg.on = bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled();
     cx.rg.base = body_id;
+    // (an `async fn`'s body, `{ __exr_async(move || { .. }) }` (async_body): its closure's result is the fn's output)
+    if cx.rg.on && clo_rg.is_none() && f.sig.quals.iter().any(|q| q == "async") {
+        if let [crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), _)] = f.block.stmts.as_slice() {
+            if let (crate::parse::Expr::Path(None, p), [c @ crate::parse::Expr::Closure(..)]) = (&**callee, args.as_slice()) {
+                if p.segs.len() == 1 && p.segs[0].name == "__exr_async" {
+                    cx.rg.async_body = c as *const crate::parse::Expr as usize;
+                }
+            }
+        }
+    }
     cx.rg.inst_args = if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() };
     cx.rg.closure = clo_rg;
     cx.rg.force = force_rg;
@@ -3274,13 +3284,17 @@ impl Cx<'_> {
                 if path.segs.last().is_some_and(|seg| seg.fn_args.is_some()
                     && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce")))))
             && !self.prog.opaque.contains(&self.rg.base);
+        // (also a result written `impl Future<Output = T>` that captures none, kept as `__AsyncFut<T>`: `async move {
+        // let _s = s; }` holds the parameter's reference, E0700 (impl-trait/nested-return-type4.rs))
+        // (not a trait's method or its impl's, whose `impl Trait` captures every lifetime in scope)
+        let opaque_future = sig.impl_trait.is_none() && sig.trait_of.is_none() && f.sig.quals.iter().any(|q| q == crate::parse::OPAQUE_FUTURE);
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
-            && (self.prog.opaque.contains(&self.rg.base) || callable_opaque)
+            && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
             && self.edition() < 2024
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
-            && matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) && crate::regions::captures_no_lifetime(bs));
+            && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static")) && crate::regions::captures_no_lifetime(bs)));
         if self.bk.ret_no_capture {
             // (a parameter whose regions are all 'static: its slots write `'static`, or lifetimes bounded by it)
             if let Some(r) = sig.regions.as_deref() {
@@ -3333,6 +3347,27 @@ impl Cx<'_> {
                         }
                         continue;
                     }
+                    // (or one that holds no reference, whose trait objects write no lifetime ('static outside a
+                    // reference, `Pin<Box<dyn Future<Output = ()>>>`) and whose fn pointers' regions are their own)
+                    let mut rest = codes.iter().copied();
+                    let mut all_static = true;
+                    while let Some(c) = rest.next() {
+                        match c {
+                            crate::types::R_DYN_DEFAULT | crate::types::R_FN => {}
+                            crate::types::R_DYN_ARGS => {
+                                let k = rest.next().unwrap_or(0) as usize;
+                                all_static &= rest.by_ref().take(k).all(st);
+                            }
+                            c if crate::types::is_bound_code(c) => {}
+                            c => all_static &= st(c),
+                        }
+                    }
+                    if all_static && pt.is_some_and(|t| owned_param(self.prog, t, 0)) {
+                        if let Some(&l) = self.bk.params.get(j) {
+                            self.bk.static_params.push(l);
+                        }
+                        continue;
+                    }
                     let fits = pt.is_some_and(|t| regionck::count(self.prog, t, 0) == Some(codes.len()));
                     if !codes.is_empty() && fits && codes.iter().all(|&c| st(c)) {
                         if let Some(&l) = self.bk.params.get(j) {
@@ -3345,6 +3380,15 @@ impl Cx<'_> {
                     if inner.iter().any(|&c| if c == crate::types::R_ELIDED_ADT { !fits } else { !st(c) }) {
                         if let Some(&l) = self.bk.params.get(j) {
                             self.bk.inner_params.push(l);
+                        }
+                    }
+                }
+            } else if !callable_opaque {
+                // (a signature that names no lifetime: a parameter that holds no reference, `Box<dyn Fn() -> u8>`)
+                for (j, &t) in sig.params.iter().enumerate() {
+                    if owned_param(self.prog, t, 0) {
+                        if let Some(&l) = self.bk.params.get(j) {
+                            self.bk.static_params.push(l);
                         }
                     }
                 }
@@ -3422,7 +3466,9 @@ impl Cx<'_> {
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
             // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
             // regions: rg_adt_bounds)
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied())) {
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
+                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate)
+                && !(n == 1 && self.rg.async_body != 0) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));
@@ -5772,6 +5818,29 @@ fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
         }
     }
     false
+}
+
+/// A parameter's type t holds trait objects and no reference, and its objects write no lifetime but 'static
+/// (`Box<dyn Fn() -> u8>`, `Pin<Box<dyn Future<Output = ()>>>`): each object's is 'static by default, so its value is
+/// 'static too when its signature's other regions are (an `impl Trait` that captures none may hold it, E0700)
+fn owned_param(prog: &Program, t: Ty, depth: u32) -> bool {
+    fn go(prog: &Program, t: Ty, depth: u32) -> bool {
+        match t {
+            Ty::Ref(..) | Ty::Param(_) | Ty::Assoc(_) => false,
+            Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(prog, *i, depth + 1),
+            Ty::Dyn(n) => n.match_indices('\'').all(|(i, _)| n[i..].starts_with("'static")),
+            Ty::Struct(sid) => {
+                let base = prog.base_of(sid);
+                depth < 8
+                    && !prog.closure_of_struct.contains_key(&base)
+                    && !prog.is_async_fut(sid)
+                    && crate::program::adt_region_count(prog, base) == 0
+                    && prog.structs[sid as usize].args.iter().all(|&a| go(prog, a, depth + 1))
+            }
+            _ => true,
+        }
+    }
+    regionck::has_dyn(prog, t, depth) && go(prog, t, depth)
 }
 
 /// The parameters of fn root's body f (`self` first) with the types root's signature gives them, type parameters as

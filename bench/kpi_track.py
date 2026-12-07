@@ -26,12 +26,18 @@ Only deterministic numbers are logged (wall-clock times move by 10-30% between r
   handling with `?`, state machines, trait-object plugins, zero-copy parsing with lifetimes, macro_rules!, nested
   modules, generic containers; 2600 lines): `check` (the least of 3) and a build after editing one function.
   bench/patterns.py measures each pattern alone.
+- realworld (rw-errors, rw-derive, rw-async, rw-service): bench/realworld.py's apps (cratebench/realworld/apps/: thiserror
+  and anyhow; serde's derives; tokio::sync and futures; a service over 26 crates), each a section of its own: the
+  instructions of zago (zustc runs in it; the proc-macro server, rustc and the linker, which it starts, are not counted)
+  in a no-op build (the least of 3), a build after a line added to `fn main` (edit-app), and one after a doc comment on
+  a type with derives, on top of it (edit-type). rw-async and rw-service take 6 and 11 minutes, so they are measured
+  only when --only names them (.github/workflows/kpi-realworld.yml, on every push to main).
 - tests/ui pass counts from out/rust_ui.json, when it is newer than target/release/zustc.
 
 Each run prints the change against the previous row and against the first row (the reference), and rewrites
 bench/kpi_log.md from the log.
 """
-import argparse, datetime, json, os, shutil, subprocess, sys
+import argparse, datetime, json, os, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bench"))
@@ -43,6 +49,9 @@ MD = os.path.join(ROOT, "bench/kpi_log.md")
 WORK = os.environ.get("ZUST_KPI_WORK") or os.path.expanduser("~/.cache/zust-kpi-track")
 COLS = ["date", "commit", "change", "noop_M", "edit_M", "check_M", "cache_KiB", "lsp_G", "run", "check", "build", "cfail",
         "tr_check_M", "tr_edit_M", "cr_noop_M", "cr_edit_M", "pt_check_M", "pt_edit_M"]
+RW_APPS = ("errors", "derive", "async", "service")
+RW_SCENARIOS = (("noop", "no-op"), ("edit", "edit-app"), ("type", "edit-type"))
+COLS += [f"rw_{app}_{k}_M" for app in RW_APPS for k, _ in RW_SCENARIOS]
 # (columns added later: rows before them read as "-")
 
 
@@ -132,6 +141,45 @@ def patterns_kpis(n=4):
     gen_p(3)
     edit = instructions(build)
     return check, edit
+
+
+def realworld_kpis(app):
+    """bench/realworld.py's app (cratebench/realworld/apps/<app>): the instructions of zago in a no-op build (the least
+    of 3), a build after a line added to `fn main` (edit-app) and one after a doc comment on a type with derives, on top
+    of it (edit-type). Every build runs under valgrind: zustc keys its caches by the compiler's identity (the stat of
+    /proc/self/exe), which under valgrind is valgrind's, so a build under valgrind after a native one would compile every
+    crate again. The first builds are not counted: a cold one (its forked workers side by side at -j 4; the children it
+    starts, rustc for the proc-macro crates among them, run natively), then one at -j 1, which the -j 4 one leaves to do"""
+    import realworld as rw
+    # (a fixed place: the paths go into the build, and so into the counts)
+    rw.WORK = os.path.join(WORK, "realworld")
+    d = rw.prepare(app)
+    env = rw.clean_env(VG_ENV)
+    vg = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null"]
+
+    def count(jobs=1):
+        # (mtimes have a granularity: a change within it can look like no change)
+        time.sleep(0.02)
+        p = subprocess.Popen(vg + rw.build_cmd(jobs), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=d, env=env)
+        _, err = p.communicate()
+        if p.returncode != 0:
+            raise RuntimeError(f"zago build in {d} exited with {p.returncode} under valgrind: {err[-800:]}")
+        # (zago's own line, by its pid: a forked worker's comes first)
+        for line in err.splitlines():
+            if line.startswith(f"=={p.pid}==") and "I" in line and "refs:" in line:
+                return int(line.split(":")[1].strip().replace(",", "")) / 1e6
+        raise RuntimeError(f"no cachegrind count for zago build in {d}: {err[-500:]}")
+
+    count(4)
+    count()
+    noop = min(count() for _ in range(3))
+    edits = rw.Edits(d, app)
+    edits.apply("edit-app", 1)
+    edit = count()
+    edits.apply("edit-type", 2, on_top=True)
+    typ = count()
+    edits.revert()
+    return noop, edit, typ
 
 
 REF_COMMIT = "45579fc"
@@ -231,14 +279,18 @@ def write_md(rows):
            "real code, as a lib and its app; the sum over them). Since 2026-11-20, patterns (bench/gen_patterns.py mix 4: "
            "the shapes of application code, check and an edit build). Since 2026-11-29, traits edit is the build after "
            "the edit that the cache makes incremental (~360 M); the rows before have the count of one of the workers of a "
-           "whole build (~58 M), whichever finished first.",
+           "whole build (~58 M), whichever finished first. Since 2026-12-07, the instructions of zago on bench/realworld.py's "
+           "apps (errors: thiserror and anyhow; derive: serde; async: tokio::sync and futures; service: 26 crates): a no-op "
+           "build, an edit in `fn main` and a doc comment on a derived type; rw async and rw service on pushes to main only.",
            "",
-           "| date | commit | change | no-op build (M instr) | edit one fn (M instr) | check (M instr) | cache (KiB) | LSP session (G instr) | traits check (M) | traits edit (M) | crates no-op (M) | crates edit (M) | patterns check (M) | patterns edit (M) | tests/ui run / check / build / compile-fail |",
-           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+           "| date | commit | change | no-op build (M instr) | edit one fn (M instr) | check (M instr) | cache (KiB) | LSP session (G instr) | traits check (M) | traits edit (M) | crates no-op (M) | crates edit (M) | patterns check (M) | patterns edit (M) | "
+           + " | ".join(f"rw {app} {name} (M)" for app in RW_APPS for _, name in RW_SCENARIOS) + " | tests/ui run / check / build / compile-fail |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|" + "---:|" * (len(RW_APPS) * len(RW_SCENARIOS)) + "---|"]
     prev = None
     for r in rows:
         cells = []
-        for k in ("noop_M", "edit_M", "check_M", "cache_KiB", "lsp_G", "tr_check_M", "tr_edit_M", "cr_noop_M", "cr_edit_M", "pt_check_M", "pt_edit_M"):
+        for k in ("noop_M", "edit_M", "check_M", "cache_KiB", "lsp_G", "tr_check_M", "tr_edit_M", "cr_noop_M", "cr_edit_M", "pt_check_M", "pt_edit_M",
+                  *(f"rw_{app}_{k}_M" for app in RW_APPS for k, _ in RW_SCENARIOS)):
             v = num(r, k)
             if v is None:
                 cells.append("-")
@@ -255,7 +307,8 @@ def write_md(rows):
 
 KPIS = (("noop_M", "no-op build"), ("edit_M", "edit one fn"), ("check_M", "check"), ("cache_KiB", "cache"), ("lsp_G", "LSP session"),
         ("tr_check_M", "traits check"), ("tr_edit_M", "traits edit"), ("cr_noop_M", "crates no-op"), ("cr_edit_M", "crates edit"),
-        ("pt_check_M", "patterns check"), ("pt_edit_M", "patterns edit"))
+        ("pt_check_M", "patterns check"), ("pt_edit_M", "patterns edit")) + tuple(
+    (f"rw_{app}_{k}_M", f"rw {app} {name}") for app in RW_APPS for k, name in RW_SCENARIOS)
 
 
 def band_check(rows, row, last=7, floor=0.001):
@@ -276,7 +329,9 @@ def band_check(rows, row, last=7, floor=0.001):
     return out
 
 
-SECTIONS = ("gen5000", "traits", "crates", "patterns", "lsp")
+SECTIONS = ("gen5000", "traits", "crates", "patterns", "lsp") + tuple(f"rw-{app}" for app in RW_APPS)
+# (without --only: rw-async and rw-service take 6 and 11 minutes under valgrind)
+DEFAULT_SECTIONS = tuple(x for x in SECTIONS if x not in ("rw-async", "rw-service"))
 
 
 def main():
@@ -289,16 +344,18 @@ def main():
     ap.add_argument("--jobs", type=int, default=1, help="measure the gen5000, traits, crates and patterns sections side by side")
     # (some of the sections only, as kpi.yml measures them on runners side by side; the KPIs of the others are left
     # out of what is printed. With --dry-run only: a row with some of the KPIs is not logged)
-    ap.add_argument("--only", help=f"comma-separated sections: {','.join(SECTIONS)}")
+    ap.add_argument("--only", help=f"comma-separated sections: {','.join(SECTIONS)} (without it: {','.join(DEFAULT_SECTIONS)})")
     a = ap.parse_args()
-    only = SECTIONS if a.only is None else a.only.split(",")
+    only = DEFAULT_SECTIONS if a.only is None else a.only.split(",")
     unknown = [x for x in only if x not in SECTIONS]
     if unknown or (a.only is not None and not a.dry_run):
         ap.error(f"--only takes {','.join(SECTIONS)}, with --dry-run" if not unknown else f"no section {unknown[0]}")
     os.makedirs(WORK, exist_ok=True)
-    nones = {"gen5000": (None,) * 4, "traits": (None,) * 2, "crates": (None,) * 2, "patterns": (None,) * 2}
+    nones = {"gen5000": (None,) * 4, "traits": (None,) * 2, "crates": (None,) * 2, "patterns": (None,) * 2,
+             **{f"rw-{app}": (None,) * len(RW_SCENARIOS) for app in RW_APPS}}
     sections = [(k, f) for k, f in (("gen5000", build_kpis), ("traits", traits_kpis), ("crates", crates_kpis),
-                                    ("patterns", patterns_kpis)) if k in only]
+                                    ("patterns", patterns_kpis),
+                                    *((f"rw-{app}", lambda app=app: realworld_kpis(app)) for app in RW_APPS)) if k in only]
     if a.jobs > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(a.jobs) as ex:
@@ -319,7 +376,8 @@ def main():
            "lsp_G": f3(lsp, 4), "run": str(ui[0] or "-"), "check": str(ui[1] or "-"),
            "build": str(ui[2] or "-"), "cfail": str(ui[3] or "-"),
            "tr_check_M": f3(tr_check), "tr_edit_M": f3(tr_edit), "cr_noop_M": f3(cr_noop), "cr_edit_M": f3(cr_edit),
-           "pt_check_M": f3(pt_check), "pt_edit_M": f3(pt_edit)}
+           "pt_check_M": f3(pt_check), "pt_edit_M": f3(pt_edit),
+           **{f"rw_{app}_{k}_M": f3(v) for app in RW_APPS for (k, _), v in zip(RW_SCENARIOS, got.get(f"rw-{app}", nones[f"rw-{app}"]))}}
     rows = read_log()
     prev = rows[-1] if rows else None
     first = rows[0] if rows else row
