@@ -5276,9 +5276,9 @@ pub struct Iter<T> {
     i: usize,
 }
 
-impl<'a, T: 'a> Iterator for Iter<'a, T> {
-    type Item = &'a T;
-    fn next(&mut self) -> Option<&'a T> {
+impl<T> Iterator for Iter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
         if self.i < self.len {
             let p = unsafe { &*self.ptr.add(self.i) };
             self.i += 1;
@@ -5289,7 +5289,7 @@ impl<'a, T: 'a> Iterator for Iter<'a, T> {
     }
 }
 
-impl<'a, T: 'a> Iter<'a, T> {
+impl<T> Iter<T> {
     pub fn len(&self) -> usize {
         self.len - self.i
     }
@@ -5297,11 +5297,11 @@ impl<'a, T: 'a> Iter<'a, T> {
     pub fn size_hint(&self) -> (usize, Option<usize>) {
         (self.len - self.i, Some(self.len - self.i))
     }
-    pub fn as_slice(&self) -> &'a [T] {
+    pub fn as_slice(&self) -> &[T] {
         let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr };
         unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
-    pub fn next_back(&mut self) -> Option<&'a T> {
+    pub fn next_back(&mut self) -> Option<&T> {
         if self.i < self.len {
             self.len -= 1;
             Some(unsafe { &*self.ptr.add(self.len) })
@@ -5310,7 +5310,7 @@ impl<'a, T: 'a> Iter<'a, T> {
         }
     }
     // (std's slice::Iter is Clone for any T: `I: Clone` of syn's punctuated.rs `IterTrait` blanket impl)
-    pub fn clone(&self) -> Iter<'a, T> {
+    pub fn clone(&self) -> Iter<T> {
         Iter { ptr: self.ptr, len: self.len, i: self.i }
     }
 }
@@ -5351,7 +5351,7 @@ impl<T> Iterator for IterMut<T> {
     }
 }
 
-fn __exr_slice_iter<'a, T>(s: &'a [T]) -> Iter<'a, T> {
+fn __exr_slice_iter<T>(s: &[T]) -> Iter<T> {
     Iter {
         ptr: s.as_ptr(),
         len: s.len(),
@@ -5610,7 +5610,7 @@ impl<T> Drop for IntoIter<T> {
 }
 
 impl<T> Vec<T> {
-    pub fn iter(&self) -> Iter<'_, T> {
+    pub fn iter(&self) -> Iter<T> {
         Iter {
             ptr: self.ptr as *const T,
             len: self.len,

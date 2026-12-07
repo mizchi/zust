@@ -2972,15 +2972,6 @@ impl Program {
                 p.struct_index.insert(name.clone(), sdefs.len() as u32);
                 if let Some(r) = &sm.adt_regions {
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
-                } else if ii >= user && crate::prelude::unrenamed(name) == "Iter" {
-                    // The prelude's slice iterator uses a raw pointer. Its public type
-                    // carries the slice borrow, so the element must outlive that region.
-                    p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new(crate::types::RAdtSyn {
-                        lts: vec!["'slice".to_owned()],
-                        fields: vec![],
-                        outlives: vec![],
-                        ty_outlives: vec![("T".to_owned(), 0)],
-                    }));
                 }
                 // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
