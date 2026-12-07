@@ -10671,7 +10671,13 @@ impl Cx<'_> {
                     } else if ref_inherent {
                         self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
                     } else {
-                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t))
+                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| {
+                            if self.prog.blanket_traits.contains(tr) {
+                                self.prog.trait_fn_for(tr, method, t)
+                            } else {
+                                None
+                            }
+                        }).or_else(|| self.trait_default(tr, method, t))
                     };
                     id.map(|id| (id, tr.as_str()))
                 }) else {
