@@ -4922,7 +4922,22 @@ impl Cx<'_> {
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
-        if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
+        if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
+            && matches!(t, Ty::Ref(..))
+            && let Ty::Dyn(source) = self.strip_refs(t)
+            && self.dyn_coerces(source, tr)
+        {
+            // The concrete value is the reference itself. The shim loads through it
+            // when called, while the vtable keeps the reference's size and alignment.
+            let (params, result) = self.dyn_fn_sig(tr).or_else(|e| err(span, e))?;
+            let Some(&shim) = self.prog.index.get(&format!("__exr_fnref{}", params.len())) else {
+                return err(span, "references to dyn Fn with more than 3 arguments cannot be used as `dyn Fn`");
+            };
+            let args = std::iter::once(t).chain(params).chain([result]).collect();
+            let iid = self.insts.lock().unwrap().request(self.prog, shim, args).or_else(|e| err(span, e))?;
+            self.requested.push(iid);
+            fns.push(iid);
+        } else if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));

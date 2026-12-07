@@ -3972,7 +3972,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     && need.contains("Iterator"))
                 || (matches!(name.as_deref(), Some(BOX_FREE) | Some(DROP_GLUE))
                     && (need.contains("Box") || need.contains("Drop")))
-                || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr"))
+                || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr") || n.starts_with("__exr_fnref"))
                     && need.contains("dyn"));
             if wanted {
                 chosen[i] = true;

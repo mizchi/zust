@@ -41,6 +41,20 @@ fn __exr_fnptr3<A, B, C, R>(f: &fn(A, B, C) -> R, a: A, b: B, c: C) -> R {
     (*f)(a, b, c)
 }
 
+// Forward a callable trait object whose concrete value is itself a reference.
+fn __exr_fnref0<F, R>(f: &F) -> R {
+    (*f)()
+}
+fn __exr_fnref1<F, A, R>(f: &F, a: A) -> R {
+    (*f)(a)
+}
+fn __exr_fnref2<F, A, B, R>(f: &F, a: A, b: B) -> R {
+    (*f)(a, b)
+}
+fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
+    (*f)(a, b, c)
+}
+
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
 pub fn __core_min<T: Ord + Copy>(a: T, b: T) -> T {
