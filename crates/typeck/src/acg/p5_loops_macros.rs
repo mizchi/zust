@@ -4210,7 +4210,7 @@ impl Cx<'_> {
     /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
     /// the trait arguments are needed to select even a single constant of that name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<&[String]>) -> Option<u32> {
+    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
         if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
             return None;
         }
@@ -4223,10 +4223,10 @@ impl Cx<'_> {
                 let args = (!args.is_empty()).then_some(args.as_slice());
                 return self.prog.const_impl_matches(ci, Some(ty), Some(&segment.name), args).then_some(());
             }
-            if let Some(bounds) = bounds {
+            if let Some((bounds, environment)) = bounds {
                 return bounds.iter().any(|bound| {
                     let Some((trait_name, args)) = crate::ast_summary::bound_args(bound) else { return false };
-                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, &self.env).ok()).collect::<Option<Vec<_>>>() else { return false };
+                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, environment).ok()).collect::<Option<Vec<_>>>() else { return false };
                     let args = (!args.is_empty()).then_some(args.as_slice());
                     self.prog.const_impl_matches(ci, Some(ty), Some(&trait_name), args)
                 }).then_some(());
@@ -4239,10 +4239,8 @@ impl Cx<'_> {
     }
 
     /// The bounds of the associated type that a qualified type alias names.
-    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<&[String]> {
-        let (_, crate::types::TySyn::Assoc(_, projection)) = self.prog.aliases.get(&alias.name)? else { return None };
-        let (member, owner) = crate::ast_types::split_trait_assoc(projection);
-        let owner = owner?;
+    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<(&[String], TyEnv)> {
+        self.prog.aliases.get(&alias.name)?;
         // A concrete alias uses ordinary associated item lookup, including inherent constants.
         // Consult the projection's bounds only when the original signature leaves it abstract.
         let sig = self.prog.sigs.get(self.root as usize)?;
@@ -4257,7 +4255,7 @@ impl Cx<'_> {
         if !self.prog.has_param(resolved) {
             return None;
         }
-        self.prog.assoc_bounds_of(owner, member.trim_start_matches(crate::ast_types::NO_STD_ASSOC)).map(Vec::as_slice)
+        self.prog.alias_projection_bounds(&syntax, &self.env)
     }
 
     /// Different traits can index the same associated constant under separate qualified keys.
@@ -4330,12 +4328,13 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
+            let alias_bounds = self.alias_projection_bounds(&p.segs[0]);
             let bounds = if parameter {
                 self.prog.sigs.get(self.root as usize)
                     .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
-                    .map(|(_, bounds)| bounds.as_slice())
+                    .map(|(_, bounds)| (bounds.as_slice(), &self.env))
             } else {
-                self.alias_projection_bounds(&p.segs[0])
+                alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
             };
             if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
                 && let Some(ci) = self.collection_const(t, &n, None, bounds)
@@ -4349,7 +4348,7 @@ impl Cx<'_> {
                 Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
-            if let Some(bounds) = bounds
+            if let Some((bounds, _)) = bounds
                 && self.prog.const_by_last.get(&n).is_some_and(|items| items.len() > 1)
                 && let Some(ci) = self.const_from_bounds(&base, &n, bounds)
             {
@@ -4473,8 +4472,7 @@ impl Cx<'_> {
             let owner = &p.segs[0].name;
             let bounds = self.prog.sigs.get(self.root as usize)
                 .and_then(|sig| sig.generics.iter().find(|(name, _)| name == owner))
-                .map(|(_, bounds)| bounds.as_slice())
-                .or_else(|| self.alias_projection_bounds(&p.segs[0])).unwrap_or_default();
+                .map(|(_, bounds)| bounds.as_slice()).unwrap_or_default();
             let group = &self.prog.const_groups[self.prog.const_group[&ci] as usize];
             let of_group = |b: &str| {
                 let b = b.split('<').next().unwrap_or(b).trim();
@@ -4485,6 +4483,13 @@ impl Cx<'_> {
                 let (trn, a) = self.dyn_trait_args(&b);
                 tr = Some(trn);
                 args = Some(a);
+            } else if let Some((bounds, environment)) = self.alias_projection_bounds(&p.segs[0])
+                && let Some(bound) = bounds.iter().find(|bound| of_group(bound))
+                && let Some((name, types)) = crate::ast_summary::bound_args(bound)
+                && let Some(types) = types.iter().map(|ty| self.prog.resolve_env(ty, &environment).ok()).collect()
+            {
+                tr = Some(name);
+                args = Some(types);
             }
         }
         self.prog.pick_const(ci, t, tr.as_deref(), args.as_deref(), expected)
