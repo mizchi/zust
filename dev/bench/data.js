@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796666758089,
+  "lastUpdate": 1796666764815,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -348129,6 +348129,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d01076d0310cf4007589671a5e732ee03ddb1ae9"
         },
         "date": 1796666027246,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6032,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26d3e57c3da39a38d6e242809e0054183ea2e85b",
+          "message": "Support token construction and generated proc-macro declarations (#1395)\n\n* Support token construction in self-hosted proc macros\n\n* Expose the worker token iterator and extension APIs\n\n* Collect worker exports after expanding declaration templates",
+          "timestamp": "2026-12-08T02:43:58+09:00",
+          "tree_id": "e3bceb50b519d165466f159c8efa70bc0281ad31",
+          "url": "https://github.com/mizchi/zust/commit/26d3e57c3da39a38d6e242809e0054183ea2e85b"
+        },
+        "date": 1796666763885,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
