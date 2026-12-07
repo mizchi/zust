@@ -7,6 +7,63 @@ pub enum TokenStream {
 
 impl TokenStream {
     pub fn new() -> Self { Self::Input(Vec::new()) }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Input(trees) => trees.is_empty(),
+            Self::Output(source) => source_is_empty(source),
+        }
+    }
+}
+
+/// Generated source can contain whitespace and ordinary comments without any tokens.
+fn source_is_empty(mut source: &str) -> bool {
+    loop {
+        // Rust tokenization uses Unicode Pattern_White_Space.
+        source = source.trim_start_matches(|c: char| matches!(c,
+            '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' |
+            '\u{0085}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+        ));
+        if source.is_empty() {
+            return true;
+        }
+        // Doc comments become attribute tokens.
+        if source.starts_with("//!") || source.starts_with("///") && !source.starts_with("////")
+            || source.starts_with("/*!") || source.starts_with("/**") && !source.starts_with("/***") && !source.starts_with("/**/")
+        {
+            return false;
+        }
+        if source.starts_with("//") {
+            source = source.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        }
+        let Some(comment) = source.strip_prefix("/*") else { return false };
+        let Some(end) = block_comment_end(comment) else { return false };
+        source = &comment[end..];
+    }
+}
+
+fn block_comment_end(comment: &str) -> Option<usize> {
+    let bytes = comment.as_bytes();
+    let mut depth = 1;
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        match (bytes[index], bytes[index + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                index += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -61,15 +118,54 @@ fn render(stream: &TokenStream, text: &mut String) {
     }
 }
 
+pub mod token_stream {
+    pub type IntoIter = std::vec::IntoIter<super::TokenTree>;
+}
+
 impl IntoIterator for TokenStream {
     type Item = TokenTree;
-    type IntoIter = std::vec::IntoIter<TokenTree>;
+    type IntoIter = token_stream::IntoIter;
 
-    fn into_iter(self) -> std::vec::IntoIter<TokenTree> {
+    fn into_iter(self) -> token_stream::IntoIter {
         match self {
             TokenStream::Input(trees) => trees.into_iter(),
             TokenStream::Output(_) => panic!("the experimental worker cannot iterate generated tokens"),
         }
+    }
+}
+
+impl std::iter::FromIterator<TokenTree> for TokenStream {
+    fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> Self {
+        let mut tokens = Vec::new();
+        for tree in trees {
+            tokens.push(tree);
+        }
+        Self::Input(tokens)
+    }
+}
+
+impl Extend<TokenTree> for TokenStream {
+    fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+        match self {
+            Self::Input(existing) => {
+                for tree in trees {
+                    existing.push(tree);
+                }
+            }
+            Self::Output(source) => {
+                let added = Self::from_iter(trees);
+                if !added.is_empty() {
+                    source.push('\n');
+                    render(&added, source);
+                }
+            }
+        }
+    }
+}
+
+impl From<TokenTree> for TokenStream {
+    fn from(tree: TokenTree) -> Self {
+        Self::Input(vec![tree])
     }
 }
 
@@ -79,7 +175,7 @@ pub enum Delimiter { Parenthesis, Brace, Bracket, None }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Spacing { Alone, Joint }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Span;
 
 impl Span {
@@ -91,12 +187,30 @@ pub enum TokenTree { Group(Group), Ident(Ident), Punct(Punct), Literal(Literal) 
 
 impl TokenTree {
     pub fn span(&self) -> Span { Span::call_site() }
+    pub fn set_span(&mut self, _: Span) {}
+}
+
+impl From<Group> for TokenTree {
+    fn from(group: Group) -> Self { Self::Group(group) }
+}
+
+impl From<Ident> for TokenTree {
+    fn from(ident: Ident) -> Self { Self::Ident(ident) }
+}
+
+impl From<Punct> for TokenTree {
+    fn from(punct: Punct) -> Self { Self::Punct(punct) }
+}
+
+impl From<Literal> for TokenTree {
+    fn from(literal: Literal) -> Self { Self::Literal(literal) }
 }
 
 #[derive(Clone)]
 pub struct Ident(pub(crate) String);
 
 impl Ident {
+    pub fn new(text: &str, _: Span) -> Self { Self(text.to_string()) }
     pub fn to_string(&self) -> String { self.0.clone() }
 }
 
@@ -104,7 +218,10 @@ impl Ident {
 pub struct Literal(pub(crate) String);
 
 impl Literal {
+    pub fn string(value: &str) -> Self { Self(format!("{value:?}")) }
     pub fn to_string(&self) -> String { self.0.clone() }
+    pub fn span(&self) -> Span { Span::call_site() }
+    pub fn set_span(&mut self, _: Span) {}
 }
 
 impl std::str::FromStr for Literal {
@@ -119,16 +236,24 @@ impl std::str::FromStr for Literal {
 pub struct Punct(pub(crate) char, pub(crate) Spacing);
 
 impl Punct {
+    pub fn new(ch: char, spacing: Spacing) -> Self {
+        assert!("!#$%&'*+,-./:;<=>?@^|~".contains(ch), "invalid proc-macro punctuation");
+        Self(ch, spacing)
+    }
     pub fn as_char(&self) -> char { self.0 }
     pub fn spacing(&self) -> Spacing { self.1 }
+    pub fn set_span(&mut self, _: Span) {}
 }
 
 #[derive(Clone)]
 pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream);
 
 impl Group {
+    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream) }
     pub fn delimiter(&self) -> Delimiter { self.0 }
     pub fn stream(&self) -> TokenStream { self.1.clone() }
+    pub fn span(&self) -> Span { Span::call_site() }
+    pub fn set_span(&mut self, _: Span) {}
 }
 
 fn __zpm_decode(text: &str) -> String {
@@ -173,25 +298,32 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize) -> TokenStream {
     TokenStream::Input(trees)
 }
 
-pub fn __zpm_run(expand: fn(&str, TokenStream) -> TokenStream) {
+fn __zpm_request_tokens(encoded: &str) -> TokenStream {
+    let parts: Vec<&str> = encoded.split(';').collect();
+    let mut at = 0;
+    __zpm_tokens(&parts, &mut at)
+}
+
+pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut line = String::new();
     loop {
         line.clear();
         if stdin.read_line(&mut line).unwrap() == 0 { break; }
-        let request = line.trim_end().strip_prefix("ZPM2\t").expect("invalid proc-macro worker request");
+        let request = line.strip_suffix("\n").unwrap_or(line.as_str());
+        let request = request.strip_suffix("\r").unwrap_or(request);
+        let request = request.strip_prefix("ZPM2\t").expect("invalid proc-macro worker request");
         let (name, request) = request.split_once('\t').expect("proc-macro worker request missing a name");
-        let parts: Vec<&str> = request.split(';').collect();
-        let mut at = 0;
-        let input = __zpm_tokens(&parts, &mut at);
+        let (input, attr) = request.split_once('\t').unwrap_or((request, ""));
+        let input = __zpm_request_tokens(input);
+        let attr = __zpm_request_tokens(attr);
         let start = std::time::Instant::now();
-        let output = expand(name, input);
+        let output = expand(name, input, attr);
         let nanos = start.elapsed().as_nanos() as u64;
-        let source = match &output {
-            TokenStream::Output(source) => source.as_str(),
-            TokenStream::Input(trees) if trees.is_empty() => "",
-            TokenStream::Input(_) => panic!("the experimental worker requires generated source for non-empty derive output"),
+        let source = match output {
+            TokenStream::Output(source) => source,
+            input @ TokenStream::Input(_) => input.to_string(),
         };
         let hex = b"0123456789abcdef";
         let mut encoded = String::new();

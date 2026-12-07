@@ -854,7 +854,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         // (the assignment itself is asked too: `*slot = cap` gives the capture away where its type is not `Copy`,
         // which only the typed test knows)
         Expr::Assign(place, value) => return takes(e, caps, None) || moves_in_assignee(place, caps, takes) || moves_in(value, caps, takes),
-        Expr::MethodCall(..) if takes(e, caps, None) => return true,
+        Expr::MethodCall(..) | Expr::For(..) if takes(e, caps, None) => return true,
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
         Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
@@ -1042,9 +1042,8 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
 
 /// Whether closure c's body gives its capture n away by its name alone, of a type the caller knows is moved so
 /// (Program::moved_by_name): what moves_capture finds (a plain call's argument, a `let`'s value, the body's value),
-/// and three more uses where only the types tell a move from a read: assigned (`*slot = n`), an argument of a
-/// method call (`core.store(n)`), and the receiver of a method that takes `self` by value (`n.run()`; by_value says
-/// so of a method's name). The summary's `moved` leaves the first three out where the closure also assigns a
+/// and uses where only the types tell a move from a read: assignment, method arguments, by-value receivers,
+/// and a `for` loop's iterable. The summary's `moved` leaves syntactic moves out where the closure also assigns a
 /// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
 /// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
 pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
@@ -1055,6 +1054,7 @@ pub fn gives_away(c: &Expr, n: &str, by_value: &dyn Fn(&str) -> bool) -> bool {
                 && match e {
                     Expr::Assign(_, v) => is_cap(unparen(v), names),
                     Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
+                    Expr::For(_, _, iterable, _) => is_cap(unparen(iterable), names),
                     _ => false,
                 }
         })
@@ -1149,6 +1149,156 @@ fn move_site_in(e: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)>
 /// reference, edition 2021 captures `*n` by reference there (a reborrow of the referent, not a borrow of n), which is
 /// n's value: copying n is the same. rustc reports E0373 for a closure that escapes only where it uses n itself
 /// (`|| n`, `let x = n`, `(n, 1)`, `for _ in n`). Not where the closure binds a name n of its own
+/// Whether closure c's body uses its capture n (a pinned future, `Pin<&mut F>`) only to poll it: `n.as_mut().poll(cx)`.
+/// What the closure's result can hold of n is then only what a poll result holds, what the future holds, not the
+/// loan of n itself (`poll_fn(|cx| { .. future.as_mut().poll(cx) .. })`)
+pub fn pin_poll_uses_only(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    pin_poll_walk(body, n, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn pin_poll_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::MethodCall(r, method, generics, args, _) if method == "poll" && generics.is_empty() && args.len() == 1 => {
+            if let Expr::MethodCall(pin, as_mut, g2, a2, _) = unparen(r)
+                && as_mut == "as_mut" && g2.is_empty() && a2.is_empty() && is_name(pin, n)
+            {
+                *seen = true;
+            } else {
+                pin_poll_walk(r, n, ok, seen, d + 1);
+            }
+            pin_poll_walk(&args[0], n, ok, seen, d + 1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        // (a closure inside that captures n again, `|| budget(|| future.as_mut().poll(&mut cx))`: under the same rule,
+        // its result holds only poll results of n too; one that is itself the result cannot hold the loan unseen,
+        // since its type holds a closure (holds_no_closure))
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                pin_poll_walk(body, n, ok, seen, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| pin_poll_walk(c, n, ok, seen, d + 1)),
+    }
+}
+
+/// Whether closure c's body uses its capture n (a `Context`) only as the argument of polls, `x.poll(&mut n)` /
+/// `x.poll(n)` (in closures inside it too): the caller checks that no `poll` of the program has a result that borrows
+/// its context (a poll result then holds nothing of n)
+pub fn poll_context_uses_only(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    poll_context_walk(body, n, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn poll_context_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::MethodCall(r, method, generics, args, _) if method == "poll" && generics.is_empty() && args.len() == 1 => {
+            let arg = match unparen(&args[0]) {
+                Expr::Ref(true, x) => unparen(x),
+                x => x,
+            };
+            if is_name(arg, n) {
+                *seen = true;
+            } else {
+                poll_context_walk(&args[0], n, ok, seen, d + 1);
+            }
+            poll_context_walk(r, n, ok, seen, d + 1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                poll_context_walk(body, n, ok, seen, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| poll_context_walk(c, n, ok, seen, d + 1)),
+    }
+}
+
+/// Whether closure c's body uses its capture n only as a whole argument of calls of names, `f(core, n)` (in closures
+/// inside it too): those calls as (callee, argument index, number of arguments)
+pub fn call_arg_uses_only(c: &Expr, n: &str) -> Option<Vec<(String, usize, usize)>> {
+    let Expr::Closure(_, ps, _, body, _) = c else { return None };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return None;
+    }
+    let (mut ok, mut calls) = (true, vec![]);
+    call_arg_walk(body, n, &mut ok, &mut calls, 0);
+    (ok && !calls.is_empty()).then_some(calls)
+}
+
+fn call_arg_walk(e: &Expr, n: &str, ok: &mut bool, calls: &mut Vec<(String, usize, usize)>, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::Call(f, args) if matches!(unparen(f), Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()) => {
+            let Expr::Path(None, p) = unparen(f) else { return };
+            let callee = &p.segs[0].name;
+            if callee == n {
+                *ok = false;
+                return;
+            }
+            for (i, a) in args.iter().enumerate() {
+                if is_name(a, n) {
+                    calls.push((callee.clone(), i, args.len()));
+                } else {
+                    call_arg_walk(a, n, ok, calls, d + 1);
+                }
+            }
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                call_arg_walk(body, n, ok, calls, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| call_arg_walk(c, n, ok, calls, d + 1)),
+    }
+}
+
 pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
     deref_uses_only_by(c, n, None)
 }
@@ -1170,8 +1320,14 @@ pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
     capture_uses_only(c, n, fs, true, &|_, _| false)
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptureBorrow {
+    Receiver,
+    Argument(usize),
+}
+
 /// A capture is read by value or shared with a call that cannot retain the borrow.
-pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool) -> bool {
+pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, CaptureBorrow) -> bool) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     let shadowed = |name: &str| ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0);
     if shadowed(n) {
@@ -1257,7 +1413,7 @@ fn is_path(e: &Expr, n: &str, fs: &[String]) -> bool {
     }
 }
 
-fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, CaptureBorrow) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1267,7 +1423,6 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
     }
     match e {
         Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n, fs) => *ok = false,
-        Expr::MethodCall(r, ..) if rooted_at(r, n, fs) => *ok = false,
         Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
         Expr::Match(x, arms) if rooted_at(x, n, fs) && arms.iter().any(|arm| pat_binds_by_ref(&arm.pat)) => *ok = false,
@@ -1292,9 +1447,14 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             }
         }
         Expr::Call(callee, args) | Expr::MethodCall(callee, _, _, args, _) => {
-            value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
+                *ok = is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Receiver);
+                *seen |= *ok;
+            } else {
+                value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            }
             for (i, arg) in args.iter().enumerate() {
-                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, i) {
+                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, CaptureBorrow::Argument(i)) {
                     *seen = true;
                 } else {
                     value_walk(arg, n, fs, by_value, short_borrow, ok, seen, d + 1);

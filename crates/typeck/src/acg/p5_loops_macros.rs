@@ -549,6 +549,11 @@ impl Cx<'_> {
                 let (base, inner) = self.for_temp_base(r)?;
                 Some((base, Expr::MethodCall(Box::new(inner), name.clone(), tf.clone(), vec![], *sp)))
             }
+            // A borrowed result of `?` needs its temporary typed before choosing IntoIterator.
+            Expr::Ref(mutable, inner) if matches!(strip_paren(inner), Expr::Try(_)) => {
+                let (base, inner) = self.for_temp_base(inner)?;
+                Some((base, Expr::Ref(*mutable, Box::new(inner))))
+            }
             // (`for a in addr.to_socket_addrs()?` with a method whose result is not known before the call is made (a
             // trait's method of a slice or a number, `impl ToSocketAddrs for &[SocketAddr]`): the value goes to the
             // local first, and the loop is by what the local then is, an iterator or a sequence)
@@ -860,7 +865,8 @@ impl Cx<'_> {
                 _ => true,
             };
             // (`m.iter_mut()` is judged by the type of the whole expression, not by the peeled m)
-            let has_next = struct_has_next(self, bt) || matches!(strip_paren(fexpr), Expr::MethodCall(..)) && struct_has_next(self, self.peek(fexpr));
+            let has_next = struct_has_next(self, bt) || matches!(strip_paren(fexpr), Expr::MethodCall(..))
+                && struct_has_next(self, self.peek(fexpr).map(|t| self.strip_refs(t)));
             let input = match (strip_paren(fexpr), base_ty) {
                 (Expr::Ref(m, _), Some(t)) => Some(Ty::Ref(*m, intern(t))),
                 (_, t) => t,
@@ -889,6 +895,8 @@ impl Cx<'_> {
                 Some(match strip_paren(fe) {
                     Expr::Ref(true, inner) => mcall(paren(inner), "iter_mut", vec![]),
                     Expr::Ref(false, inner) => mcall(paren(inner), "iter", vec![]),
+                    e if adapters.is_empty() && matches!(input, Some(Ty::Ref(true, _))) => mcall(paren(e), "iter_mut", vec![]),
+                    e if adapters.is_empty() && matches!(input, Some(Ty::Ref(false, _))) => mcall(paren(e), "iter", vec![]),
                     e => mcall(paren(e), "into_iter", vec![]),
                 })
             };
@@ -1693,6 +1701,8 @@ impl Cx<'_> {
         let span = SP;
         let mut elem = match expected {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
+            // When the Vec is borrowed as a slice, its element type is the slice's element type.
+            Some(Ty::Slice(e)) if !has_hole(self.prog, *e) => Some(*e),
             _ => None,
         };
         let body = self.macro_args_of(g).and_then(|args| args.first().copied())
@@ -1767,7 +1777,7 @@ impl Cx<'_> {
             self.b.ins().brif(more, body, &[], done, &[]);
             self.b.switch_to_block(body);
             if let Some(xv) = xv {
-                self.call_named("Vec::push", vec![xt], &[(v, Ty::Ref(true, intern(vt))), (xv, xt)], span)?;
+                self.call_prelude_inherent("Vec::push", vec![xt], &[(v, Ty::Ref(true, intern(vt))), (xv, xt)], span)?;
             }
             let next = self.b.ins().iadd_imm_s(iv, 1);
             self.b.def_var(i, next);
@@ -1842,7 +1852,7 @@ impl Cx<'_> {
                 None if !e.is_agg() && clif_ty(e).is_none() => self.b.ins().iconst(types::I8, 0),
                 None => continue,
             };
-            self.call_named("Vec::push", vec![e], &[(v, Ty::Ref(true, intern(vt))), (x, e)], span)?;
+            self.call_prelude_inherent("Vec::push", vec![e], &[(v, Ty::Ref(true, intern(vt))), (x, e)], span)?;
         }
         Ok((Some(v), vt))
     }
@@ -2510,8 +2520,30 @@ impl Cx<'_> {
         self.b.ins().store(mf(), tv, a, 0);
     }
 
-    /// `e?`: returns None for an Option, Err(e) for a Result, as it is
-    pub(crate) fn try_(&mut self, t: &Expr) -> R<V> {
+    /// Context for a generic function item passed to a call under `?`.
+    fn try_operand_hint(&self, operand: &Expr, output: Ty) -> Option<Ty> {
+        if self.prog.has_param(output) || has_hole(self.prog, output) {
+            return None;
+        }
+        let args = match strip_paren(operand) {
+            Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
+            _ => return None,
+        };
+        if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
+            return None;
+        }
+        let Ty::Struct(ret) = self.ret else { return None };
+        let base = self.prog.base_of(ret);
+        let args = match self.std_struct_name(ret) {
+            "Result" => vec![output, Ty::Param(crate::program::HOLE)],
+            "Option" => vec![output],
+            _ => return None,
+        };
+        self.prog.instantiate(base, args).ok().map(Ty::Struct)
+    }
+
+    /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
+    pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
         let prog = self.prog;
         if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
@@ -2535,7 +2567,8 @@ impl Cx<'_> {
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
             return self.expr(expression, Some(output));
         }
-        let Some(place) = self.scrutinee(texpr)? else {
+        let operand_hint = expected.and_then(|output| self.try_operand_hint(texpr, output));
+        let Some(place) = self.scrutinee_as(texpr, operand_hint)? else {
             return Ok((None, Ty::Never));
         };
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
@@ -3541,6 +3574,7 @@ impl Cx<'_> {
             Ty::Ref(_, Ty::Str) => Expr::Call(Box::new(path_expr("__exr_slice_to_vec")), vec![m(x, "as_bytes")]),
             t if named(t, "String") => m(x, "into_bytes"),
             t if named(t, "Vec") => x,
+            t if named(t, "VecDeque") => Expr::Call(Box::new(path_expr("__exr_deque_into_vec")), vec![x]),
             // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
             t if named(t, "Cow") => m(x, "into_owned"),
             _ => return Ok(None),
@@ -3717,7 +3751,7 @@ impl Cx<'_> {
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (`g(f1)` after `let f1 = f;`: the fn f, its instance from the expected type)
-        if let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
+        if q.is_none() && let Some(&(_, target)) = ident_of(p).and_then(|n| self.fn_aliases.iter().rev().find(|a| a.0 == n)) {
             return self.expr(target, _expected);
         }
         if p.segs.iter().skip(1).any(|s| s.name == "crate") {

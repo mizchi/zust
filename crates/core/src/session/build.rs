@@ -1400,7 +1400,7 @@ pub struct CrateSpec {
     /// the compile-time environment for `env!` / `option_env!` (`env=KEY=VALUE`): cargo's `CARGO_PKG_*`, `OUT_DIR`,
     /// a build script's `rustc-env`
     pub env: Vec<(String, String)>,
-    /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=DERIVES=PATH`).
+    /// The host artifact behind a proc-macro crate's stub library (`pm=PATH` or `pm-worker=EXPORTS=PATH`).
     pub proc_macro: Option<crate::pm::Artifact>,
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
     /// of the dylib's path and time, which name the project
@@ -1486,10 +1486,13 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
         let edition = w[3..].iter().find_map(|s| s.strip_prefix("edition=")).map(parse_edition)
             .transpose().map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
         let proc_macro = if let Some(value) = w[3..].iter().find_map(|s| s.strip_prefix("pm-worker=")) {
-            let (derives, p) = value.split_once('=').filter(|(derives, p)| !derives.is_empty() && !p.is_empty())
-                .ok_or_else(|| format!("{}:{}: expected `pm-worker=DERIVE[,DERIVE...]=PATH`", path.display(), i + 1))?;
-            let derives = ws_unescape(derives).split(',').map(str::to_string).collect();
-            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), derives })
+            let (exports, p) = value.split_once('=').filter(|(exports, p)| !exports.is_empty() && !p.is_empty())
+                .ok_or_else(|| format!("{}:{}: expected `pm-worker=EXPORT[,EXPORT...]=PATH`", path.display(), i + 1))?;
+            let macros = ws_unescape(exports).split(',').map(|export| {
+                let (name, kind) = crate::pm::Kind::parse_worker_export(export);
+                (name.to_string(), kind)
+            }).collect();
+            Some(crate::pm::Artifact::Worker { path: dir.join(ws_unescape(p)), macros })
         } else {
             w[3..].iter().find_map(|s| s.strip_prefix("pm=")).map(|p| crate::pm::Artifact::Dylib(dir.join(ws_unescape(p))))
         };
@@ -1724,9 +1727,9 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
     } else if let Some(artifact) = &c.proc_macro {
-        if let crate::pm::Artifact::Worker { derives, .. } = artifact {
+        if let crate::pm::Artifact::Worker { macros, .. } = artifact {
             h.add("proc-macro worker");
-            h.add(derives);
+            h.add(macros);
         }
         let p = artifact.path();
         h.add(p.as_os_str());

@@ -192,18 +192,18 @@ anything is built:
     counts when the feature is on;
 - a function-like macro (`html!(..)`) expands to a `compile_error!` naming #29.
 
-### Experimental zustc-built derive worker
+### Experimental zustc-built proc-macro worker
 
 The toolchain server is the default. On a Linux x86-64 host,
 `zago build --experimental-proc-macro <package> --time` opts one dependency into the experiment tracked in
-[#1268](https://github.com/mizchi/zust/issues/1268). The package can export multiple
-derives and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
+[#1268](https://github.com/mizchi/zust/issues/1268). The package can export derives, attribute macros, and
+function-like macros, and use ordinary host libraries. zago builds the selected package and its dependency libraries in a
 zustc workspace and starts the worker on the first expansion. Active host features, renamed dependencies, and
 build-script output come from the same resolver and runner as the normal build. `--build-script-compiler`
 chooses how to compile the scripts. A host library that is itself a proc-macro crate is currently unsupported.
 
-The worker accepts input token trees at call-site spans and returns an empty stream or generated source from
-`TokenStream::from_str`.
+The worker accepts input token trees at call-site spans. An attribute macro receives its arguments and item
+as separate streams. The worker renders returned input tokens or generated source from `TokenStream::from_str`.
 Within the worker's host graph, `proc-macro2` uses its fallback parser and formatter over a text bridge. Other
 proc-macro packages use the toolchain server. The timings cover the host build, worker startup, transfer,
 macro execution and output conversion.
@@ -218,13 +218,15 @@ still queries rustc for its own capability probes. [Worker tests](../crates/zago
 The test runs each derive in isolation and compares the executable's output with Cargo. Combining these two derives
 in one module still fails in zago with either backend because the generated helper traits lose their separate scopes.
 
-`thiserror-impl` 2.0.21 builds its worker and expands a unit struct, an enum with a positional field in its
-error message, and an enum with a named field in its error message. With the toolchain server disabled,
-the unit struct prints `unavailable` and both enums print `invalid value 42 / unavailable`, matching Cargo.
-`serde_derive` 1.0.229 gets past `Box<dyn Iterator>::any()`, `String::as_ref` as a function value returning `&str`,
-and `Vec::from_iter`. It stops resolving the `quote!` repetition trait for `BTreeSet<Name>`.
-`yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. Its five survey configurations now
-stop on a type mismatch between `T1` and `&syn::Variant` while building `synstructure`.
+`thiserror-impl` 2.0.21 expands a unit struct, and tuple and named-field patterns in both structs and enums.
+Their output matches Cargo with the toolchain server disabled. The real-world `errors` benchmark also runs in
+that mode with the `thiserror-impl` worker and matches its expected output.
+`serde_derive` 1.0.229 builds with zustc and runs 26 `Serialize` and 26 `Deserialize` expansions in the
+real-world `derive` benchmark. With the toolchain proc-macro server disabled, the executable matches
+the benchmark's expected output, including JSON round trips and rejection of invalid input.
+`yoke-derive` 0.8.4 expands `Yokeable` for a struct with a borrowed field. The fixture matches Cargo with
+the toolchain server disabled. The `icu_normalizer` 2.4.0 survey configuration also builds with the
+`yoke-derive` worker selected and the toolchain server enabled for other macros such as `displaydoc`.
 
 In the first experiment on 2026-12-07, the dependency-free `Describe` test fixture produced these median `zago build --offline --time -j 1`
 wall times over five alternating runs per path in Colima's Linux x86-64 container on Apple Silicon (Rosetta).

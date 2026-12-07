@@ -800,6 +800,13 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A match can unsize a boxed arm to another arm's trait object.
+    fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ar, br) = (self.find(a), self.find(b));
+        let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
+        Some(if self.box_object_target(ap, bp)? == ap { a } else { b })
+    }
+
     /// The variants in a match can select the destination of a concrete `From` conversion.
     fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
         while let Expr::Paren(inner) = scrutinee {
@@ -1722,7 +1729,22 @@ impl Inf<'_> {
             }
             Pat::Tuple(elems) => {
                 let (v, mode) = self.auto_deref(v, mode);
-                let base = self.prog.tuple_base(elems.len());
+                // (with a `..`, `(_, fut, ..)` of tokio's `join!`: the tuple the value is, whose arity the pattern
+                // does not say; one not known yet is left to what the value's own type says later)
+                let base = if elems.iter().any(|p| matches!(p, Pat::Rest)) {
+                    let r = self.find(v);
+                    let sid = match self.shape[r as usize] {
+                        Some(Shape::Adt(sid, ..)) => sid,
+                        Some(Shape::Known(Ty::Struct(sid))) => sid,
+                        _ => return,
+                    };
+                    if !self.prog.is_tuple(sid) {
+                        return;
+                    }
+                    self.prog.base_of(sid)
+                } else {
+                    self.prog.tuple_base(elems.len())
+                };
                 let fts: Vec<u32> = self.pat_fields(v, base, None).into_iter().map(|f| f.1).collect();
                 self.pat_elems(elems, &fts, mode);
             }
@@ -1846,7 +1868,9 @@ impl Inf<'_> {
                             if !self.s.collects.is_empty() && matches!(call, Some(Expr::MethodCall(_, m, _, _, _)) if m == "collect") {
                                 self.s.ready_collects();
                             }
-                            if self.prog.has_param(t) { v } else { k }
+                            // A slice binding keeps the written slice shape even when its element type is inferred
+                            // from an initializer that borrows an array or Vec.
+                            if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
                         }
                         // (and `let v = it.collect::<Vec<_>>();`, whose turbofish writes the type the same way)
                         None => {
@@ -2419,7 +2443,20 @@ impl Inf<'_> {
                     Some(Shape::Known(Ty::Struct(sid))) => self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String",
                     _ => false,
                 };
-                if bytes { self.known(Ty::U8) } else { self.var() }
+                let source = self.find(a);
+                let deque = self.prog.struct_index.get("VecDeque").copied();
+                match self.shape[source as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) if Some(self.prog.base_of(sid)) == deque => {
+                        let item = self.prog.structs[sid as usize].args.first().copied();
+                        match item {
+                            Some(item) => self.known(item),
+                            None => self.var(),
+                        }
+                    }
+                    Some(Shape::Adt(base, start, 1)) if Some(base) == deque => self.adt_args[start as usize],
+                    _ if bytes => self.known(Ty::U8),
+                    _ => self.var(),
+                }
             }
         };
         self.adt(vb, vec![el])
@@ -2743,7 +2780,7 @@ impl Inf<'_> {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
-                let r = self.var();
+                let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 for arm in arms {
@@ -2769,7 +2806,11 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    self.unify(r, next);
+                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                        r = result;
+                    } else {
+                        self.unify(r, next);
+                    }
                     self.scopes.pop();
                 }
                 // The match's common reference is independent of arm order.
@@ -3132,6 +3173,13 @@ impl Inf<'_> {
                 self.pos_record -= 1;
                 // The pattern can constrain the scrutinee, for example
                 // `Some([a, b])` sets the const length of `slice.last_chunk()`.
+                let (referent, borrow) = self.auto_deref(value, None);
+                let referent = self.find(referent);
+                if borrow.is_some() && self.shape[referent as usize].is_none() {
+                    // A borrowed scrutinee may need more dereferences once its
+                    // referent is known, as with `Iterator::filter` on references.
+                    return self.known(Ty::Bool);
+                }
                 self.scopes.push(vec![]);
                 self.no_record += 1;
                 let position_records = std::mem::take(&mut self.pos_record);
@@ -4704,7 +4752,12 @@ impl Inf<'_> {
             Some(Shape::Known(t)) => self.prog.future_output(t).map_or(v, |o| self.known(o)),
             // (a program's future whose arguments are still open (`Timeout<F::IntoFuture>` of a generic body, solved
             // later): its Output is no type known here, not the future itself)
-            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => self.var(),
+            // (one whose arguments are variables, `JoinHandle<?T>` of `spawn(..)`: the impl's Output over them,
+            // `Result<?T, JoinError>`, so that the value's type is the future's, not one a literal's default settles)
+            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => {
+                let name = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
+                self.assoc_var(v, &name).unwrap_or_else(|| self.var())
+            }
             _ => v,
         }
     }
@@ -5277,9 +5330,15 @@ impl Inf<'_> {
             }
             let vec_id = self.prog.struct_index.get("Vec").copied();
             let opt_id = self.prog.struct_index.get("Option").copied();
+            let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
-                Some(Ty::Struct(s)) => Some(self.prog.base_of(s)) == vec_id || Some(self.prog.base_of(s)) == opt_id,
+                Some(Ty::Struct(s)) => {
+                    let id = Some(self.prog.base_of(s));
+                    id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                }
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));

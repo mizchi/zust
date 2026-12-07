@@ -4221,7 +4221,7 @@ fn expand_joined(
                 None => {
                     let (lib, name) = pm_bang.expect("a proc macro's call");
                     pm_done = true;
-                    Some(crate::pm::expand(lib, &name, None, &text[toks[i + 2].2..toks[ge].1], env).map_err(|e| {
+                    Some(crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[toks[i + 2].2..toks[ge].1], env).map_err(|e| {
                         let (line, col) = pos();
                         format!("{line}:{}: {e}", col + 1)
                     })?)
@@ -5652,8 +5652,7 @@ fn include_path(after: &str) -> Option<(String, &str)> {
     Some((path, t.strip_prefix(')')?))
 }
 
-/// `include!("file.rs")`: the file's code in its place, its own includes expanded relative to it. As a statement /
-/// item (`include!(..);`) the code goes in as is, as an expression in parentheses
+/// Expand `include!("file.rs")` in place. Items consume the invocation's semicolon, while expressions keep it.
 fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>) -> Result<Option<String>, String> {
     if !src.contains("include!(") {
         return Ok(None);
@@ -5711,15 +5710,20 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
             _ => code,
         };
         let end = src.len() - tail.len();
-        let stmt = tail.trim_start().starts_with(';');
+        let stmt = tail.trim_start().starts_with(';') && crate::parse::parse_expr(&code).is_err();
         out.push_str(&src[at..i]);
         if stmt {
             out.push_str(&code);
             out.push('\n');
             at = end + tail.find(';').unwrap() + 1;
         } else {
+            let code = code.trim();
             out.push('(');
-            out.push_str(code.trim());
+            out.push_str(code);
+            // A trailing line comment in the included file must end before the closing delimiter.
+            if code.lines().last().is_some_and(|line| line.contains("//")) {
+                out.push('\n');
+            }
             out.push(')');
             at = end;
         }
@@ -5732,6 +5736,22 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
 #[cfg(test)]
 mod env_tests {
     use super::*;
+
+    #[test]
+    fn include_preserves_the_semicolon_of_an_expression() {
+        let source = r#"include!("items.rs");
+const VALUE: V = include!("value.rs");
+"#;
+        let read = |path: &std::path::Path| match path.to_str().unwrap() {
+            "items.rs" => Ok(b"struct V { n: u8 }\n".to_vec()),
+            "value.rs" => Ok(b"V { n: 12 } // generated\n".to_vec()),
+            _ => unreachable!(),
+        };
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read).unwrap().unwrap();
+        assert!(expanded.starts_with("struct V { n: u8 }\n"));
+        assert!(expanded.contains("const VALUE: V = (V { n: 12 } // generated"));
+        assert!(expanded.contains("\n);"));
+    }
 
     #[test]
     fn local_pin_macro_shadows_the_standard_import_from_its_definition() {

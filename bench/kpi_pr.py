@@ -23,7 +23,21 @@ import argparse, json, os, re, subprocess, sys
 MARKER = "<!-- zust-kpi-pr -->"
 # (the names kpi_track.py prints, in its order)
 KPIS = ["no-op build", "edit one fn", "check", "cache", "LSP session", "traits check", "traits edit", "crates no-op", "crates edit",
-        "patterns check", "patterns edit"]
+        "patterns check", "patterns edit"] + [f"rw {app} {s}" for app in ("errors", "derive", "async", "service")
+                                              for s in ("no-op", "edit-app", "edit-type")]
+# (the kpi_track.py section that measures each KPI: a run measures some sections, and has the KPIs of those)
+SECTION = {"no-op build": "gen5000", "edit one fn": "gen5000", "check": "gen5000", "cache": "gen5000", "LSP session": "lsp",
+           "traits check": "traits", "traits edit": "traits", "crates no-op": "crates", "crates edit": "crates",
+           "patterns check": "patterns", "patterns edit": "patterns",
+           **{k: "rw-" + k.split()[1] for k in KPIS if k.startswith("rw ")}}
+# (what the part `all` measures: a base from before kpi_track.py's --only, which had these sections only)
+ALL_SECTIONS = ("gen5000", "traits", "crates", "patterns", "lsp")
+
+
+def expected(parts):
+    """The KPIs that measuring these parts (kpi.yml's: comma-separated sections, or `all`) gives"""
+    sections = {x for p in parts for x in (ALL_SECTIONS if p == "all" else p.split(","))}
+    return [k for k in KPIS if SECTION[k] in sections]
 UNITS = {"cache": "KiB", "LSP session": "G"}
 
 
@@ -120,8 +134,10 @@ def render(hist, threshold, ratchet=None):
         f"of one zust-analyzer session, G = billions; deterministic to about 0.1%). A change past +{threshold:g}% is marked ⚠️. "
         f"The last column is the head against its ceiling in `bench/kpi_ratchet.txt` (with the tolerance): above it, the job fails. This comment is updated on every push.")
     rows = {r["kpi"]: r for r in (ratchet or {}).get("rows", [])}
+    # (the KPIs the head was measured on: rw async and rw service are measured on pushes to main only)
+    shown = [k for k in KPIS if any(r["head"].get(k) is not None for r in hist)]
     lines += ["", "| KPI | base | head | change | ceiling |", "|---|---:|---:|---:|---:|"]
-    for k in KPIS:
+    for k in shown:
         b, h = last["base"].get(k), last["head"].get(k)
         p = pct(h, b)
         mark = " ⚠️" if p is not None and p > threshold else ""
@@ -132,11 +148,11 @@ def render(hist, threshold, ratchet=None):
     if len(hist) > 1:
         lines += ["", "### Every push", "",
                   "Change of the head against its base, and (in parentheses) against the push before.", "",
-                  "| # | head | base | " + " | ".join(KPIS) + " |", "|---|---|---|" + "---:|" * len(KPIS)]
+                  "| # | head | base | " + " | ".join(shown) + " |", "|---|---|---|" + "---:|" * len(shown)]
         prev = None
         for i, r in enumerate(hist):
             cells = []
-            for k in KPIS:
+            for k in shown:
                 p = pct(r["head"].get(k), r["base"].get(k))
                 s = fmt_pct(p)
                 if prev is not None:

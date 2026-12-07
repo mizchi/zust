@@ -27,10 +27,6 @@ impl Cx<'_> {
         r
     }
 
-    pub(crate) fn scrutinee(&mut self, e: &Expr) -> R<Option<Place>> {
-        self.scrutinee_as(e, None)
-    }
-
     /// `let (a, b): (Vec<i32>, Vec<i32>) = ..`: 型注釈を期待型として渡す
     pub(crate) fn scrutinee_as(&mut self, e: &Expr, expected: Option<Ty>) -> R<Option<Place>> {
         self.last_scrut = None;
@@ -2793,6 +2789,25 @@ impl Cx<'_> {
         let Some(&id) = self.prog.index.get(name) else {
             return err(span, format!("internal: `{name}` is missing from the prelude"));
         };
+        self.call_id(id, targs, args, span)
+    }
+
+    // Compiler-generated calls can share a name with an earlier user trait impl.
+    pub(crate) fn call_prelude_inherent(&mut self, name: &str, targs: Vec<Ty>, args: &[(Value, Ty)], span: Sp) -> R<V> {
+        let is_prelude_inherent = |id: u32| {
+            let id = id as usize;
+            self.prog.item_of[id].is_some_and(|item| item >= self.prog.std_items_from)
+                && self.prog.sigs[id].impl_trait.is_none()
+        };
+        let id = self.prog.index.get(name).copied().filter(|&id| is_prelude_inherent(id))
+            .or_else(|| self.prog.overloads.get(name)?.iter().copied().find(|&id| is_prelude_inherent(id)));
+        let Some(id) = id else {
+            return err(span, format!("internal: `{name}` is missing from the prelude"));
+        };
+        self.call_id(id, targs, args, span)
+    }
+
+    fn call_id(&mut self, id: u32, targs: Vec<Ty>, args: &[(Value, Ty)], span: Sp) -> R<V> {
         let iid = if targs.is_empty() {
             id
         } else {

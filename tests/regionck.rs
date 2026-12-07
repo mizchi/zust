@@ -9657,3 +9657,530 @@ fn part114_lifetime_and_generic_argument_syntax() {
     errors_at("struct S<T>(T);\nstruct Foo<'a> {\n    x: S<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(3, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "a struct without lifetimes");
     errors_at("use std::borrow::Cow;\ntrait One<T> { type A; }\ntrait Two<'a, T> { type A; type B; }\nstruct S<'a, T> { a: &'a T }\nstruct W<T, M: One<T, A = ()>>(T, M);\nstruct X<'a, T, M: Two<'a, T, A = (), B = u8>>(&'a T, M);\nstruct Y<'a> { x: S<'a, u8>, y: Cow<'a, str>, z: Box<dyn Fn(&'a u8) + 'a>, w: Vec<Box<S<'a, u8>>> }\nfn f<I: Iterator<Item = u8>>(i: I) -> impl Iterator<Item = u8> { i }\nfn h<'a>(x: &'a u8) -> Vec<S<'a, u8>> {\n    let v: Vec<S<'_, _>> = vec![S { a: x }];\n    v.into_iter().collect::<Vec<S<'a, u8>>>()\n}\nfn main() {}\n", &[], "arguments in order");
 }
+
+#[test]
+fn part115_async_fn_body_against_its_signature() {
+    // (an `async fn`'s body, the closure its future runs, is checked as the fn's: what it returns against the output
+    // as written, of the fn's lifetimes and elision (self/elision/*-async.rs, async-await/issues/issue-63388-1.rs,
+    // async-await/issue-76547.rs), and its type parameters' placeholders as the fn's (`let _: &'static T;`,
+    // async-await/spurious-static-bound-issue-115376.rs). Each as rustc 1.97)
+    errors_at("struct S;\nimpl S {\n    async fn f(self: &S, f: &u32) -> &u32 {\n        f\n    }\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "elided from the receiver");
+    errors_at("async fn g<'a, 'b>(a: &'a u8, b: &'b u8) -> &'a u8 {\n    let _ = a;\n    b\n}\nfn main() {}\n", &[(3, "`'b` must outlive `'a`")], "named lifetimes");
+    errors_at("use std::pin::Pin;\nstruct Foo;\nimpl Foo {\n    async fn a(self: Pin<&Foo>, f: &Foo) -> &Foo { f }\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a pinned receiver");
+    errors_at("trait Foo {}\nstruct X;\nimpl X {\n    async fn d<'a>(&'a self, foo: &dyn Foo) -> &dyn Foo {\n        foo\n    }\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a trait object");
+    errors_at("async fn test<T>(_: &u8) {\n    let _: &'static T;\n}\nfn main() {}\n", &[(2, "the parameter type `T` may not live long enough")], "a placeholder");
+    errors_at(r#"use std::fmt::Debug;
+struct S<'a> { d: &'a u32 }
+impl<'a> S<'a> {
+    async fn get(&self) -> &u32 { self.d }
+    async fn data(&self) -> &'a u32 { self.d }
+    async fn pick<'b>(&'b self, _f: &u32) -> &'b u32 { &self.d }
+    async fn new(d: &'a u32) -> Self { S { d } }
+}
+async fn t1<T: 'static>(_: &u8) { let _: &'static T; }
+async fn t2<'a, T: 'a>(x: &'a T) -> &'a T { x }
+async fn t3<'a, 'b: 'a>(a: &'a u8, b: &'b u8) -> &'a u8 { if *a > 0 { a } else { b } }
+async fn t4<T: Debug>(x: T) -> String { format!("{:?}", x) }
+async fn t5(v: &mut Vec<u8>, x: &u8) -> usize { v.push(*x); v.len() }
+async fn t6<'a>(v: &'a [u8], _w: &[u8]) -> Option<&'a u8> { v.first() }
+async fn t7(x: &str, _y: &str) -> String { x.to_string() }
+async fn t8<'a>(x: &'a str, y: &str) -> Vec<&'a str> { let _ = y; x.split(',').collect() }
+async fn t9<T: Clone>(x: &T, _y: &u8) -> T { x.clone() }
+async fn t10<'a, T>(x: &'a Vec<T>, _: &u8) -> impl Iterator<Item = &'a T> { x.iter() }
+async fn t11(a: &u8, b: &u8) -> u8 { let r = async { *a + *b }.await; r }
+async fn t12<'a>(m: &'a std::collections::HashMap<String, String>, k: &str) -> Option<&'a String> { m.get(k) }
+fn main() {}
+"#, &[], "no error");
+}
+
+#[test]
+fn part115_early_bound_lifetimes_of_captured_results() {
+    // (E0195: a method's own lifetime that no parameter names is early-bound when the result names it, or captures it:
+    // a trait's or its impl's `async fn` future, `impl Future<Output = T>` or `impl Trait`
+    // (async-await/in-trait/lifetime-mismatch.rs); one a parameter names, or none names, is late-bound. Each as rustc 1.97)
+    let e = "lifetime parameters or bounds on method `foo` do not match the trait declaration";
+    errors_at("trait T { async fn foo<'a>(&self); }\nimpl T for i32 { async fn foo(&self) {} }\nfn main() {}\n", &[(2, e)], "an async fn's own lifetime");
+    errors_at("trait T { fn foo<'a>(&self) -> impl Sized; }\nimpl T for i32 { fn foo(&self) -> impl Sized {} }\nfn main() {}\n", &[(2, e)], "captured by impl Trait");
+    errors_at("trait T { fn foo<'a>(&self) -> &'a u8; }\nimpl T for i32 { fn foo(&self) -> &'static u8 { &0 } }\nfn main() {}\n", &[(2, e)], "named by the result only");
+    errors_at("trait T { async fn foo<'a>(&self, x: &'a u8); }\nimpl T for i32 { async fn foo<'a>(&self, x: &u8) {} }\nfn main() {}\n", &[(2, e)], "late-bound in the trait, early-bound in the impl");
+    errors_at("trait T { fn foo<'a>(&self) -> impl std::future::Future<Output = ()>; }\nimpl T for i32 { async fn foo(&self) {} }\nfn main() {}\n", &[(2, e)], "impl Future in the trait");
+    errors_at("struct W<X>(X);\ntrait T { async fn foo<'a>(&self); }\nimpl<X> T for W<X> { async fn foo(&self) {} }\nfn main() {}\n", &[(3, e)], "a generic impl");
+    errors_at(r#"use std::future::Future;
+trait T1 { async fn foo<'a>(&self); }
+impl T1 for i32 { fn foo<'a>(&self) -> impl Future<Output = ()> { async {} } }
+trait T2 { async fn foo<'a>(&self) -> &'a u8; }
+impl T2 for i32 { async fn foo<'b>(&self) -> &'b u8 { &0 } }
+trait T3 { async fn foo<'a, 'b>(&self, x: &'b u8); }
+impl T3 for i32 { async fn foo<'c>(&self, x: &u8) {} }
+trait T4 { async fn foo<'a>(&self) {} }
+impl T4 for i32 {}
+struct S;
+impl S { async fn foo<'a>(&self) {} }
+trait T5 { fn foo<'a>(&self) -> impl Sized; }
+impl T5 for i32 { fn foo<'a>(&self) -> impl Sized {} }
+trait T6 { async fn foo<'a>(&self) where 'a: 'a; }
+impl T6 for i32 { async fn foo<'a>(&self) {} }
+trait T7 { async fn foo<'a>(&self, x: &'a u8); }
+impl T7 for i32 { async fn foo(&self, x: &u8) {} }
+trait T8 { async fn foo<'a>(&self, x: Option<&'a u8>); }
+impl T8 for i32 { async fn foo(&self, x: Option<&u8>) {} }
+trait T9 { fn foo<'a>(); }
+impl T9 for i32 { fn foo() {} }
+trait T10 { async fn foo<'a>(&self, f: impl Fn(&'a u8)); }
+impl T10 for i32 { async fn foo<'a>(&self, f: impl Fn(&'a u8)) {} }
+trait Tr<'x> {}
+trait T11 { async fn foo<'a>(&self, f: &dyn Tr<'a>); }
+impl T11 for i32 { async fn foo(&self, f: &dyn Tr<'_>) {} }
+trait T12 { fn foo<'a, 'b>(&self, x: &'a u8) -> impl Sized; }
+impl T12 for i32 { fn foo<'b>(&self, x: &u8) -> impl Sized {} }
+trait T13 { fn foo<'a>(&self) -> Option<impl Sized>; }
+impl T13 for i32 { fn foo<'a>(&self) -> Option<impl Sized> { None::<u8> } }
+fn main() {}
+"#, &[], "no error");
+}
+
+#[test]
+fn part115_trait_static_nested_opaque() {
+    // (E0310: a trait's method whose result's opaque type (an `async fn`'s future, `impl Trait`) writes `&'static impl
+    // Tr`: the nested `impl Tr` captures Self, which nothing makes 'static where the outer one's bounds are checked
+    // (impl-trait/in-trait/async-and-ret-ref.rs); not where the trait, Tr, a where clause or a parameter `&'static Self`
+    // gives it, nor `&'static impl Tr` that is the whole result, as its implied bounds give it. Each as rustc 1.97)
+    let e = "the associated type `impl T` may not live long enough";
+    errors_at("trait T {}\ntrait MyTrait {\n    async fn foo() -> &'static impl T;\n}\nfn main() {}\n", &[(3, e)], "an async fn");
+    errors_at("trait T {}\ntrait MyTrait {\n    async fn foo(&self, x: u8) -> Option<&'static impl T>;\n}\nfn main() {}\n", &[(3, e)], "in an Option, with a receiver");
+    errors_at("trait T {}\ntrait MyTrait {\n    fn foo() -> impl Iterator<Item = &'static impl T>;\n}\nfn main() {}\n", &[(3, e)], "in an impl Trait's bounds");
+    errors_at("trait T {}\ntrait MyTrait: Sized + Send {\n    async fn foo() -> &'static (impl T + Send);\n}\nfn main() {}\n", &[(3, "the associated type `impl T + Send` may not live long enough")], "plain supertraits");
+    errors_at(r#"use std::future::Future;
+trait T {}
+impl T for u8 {}
+trait Sup: 'static {}
+trait Static: 'static {}
+trait A { fn foo() -> &'static impl T; }
+trait B { async fn foo() -> &'static (impl T + 'static); }
+trait C: 'static { async fn foo() -> &'static impl T; }
+trait D { async fn foo() -> &'static impl Static; }
+trait E { async fn foo() -> &'static impl std::any::Any; }
+trait F { async fn foo(x: &'static Self) -> &'static impl T; }
+trait G { async fn foo() -> &'static impl T where Self: 'static; }
+trait H: Sup { async fn foo() -> &'static impl T; }
+trait I { fn foo() -> Box<dyn Iterator<Item = &'static impl T>>; }
+trait J { fn foo() -> impl Future<Output = &'static u8>; }
+struct S;
+impl S { async fn foo() -> &'static impl T { &0u8 } }
+async fn foo() -> &'static impl T { &0u8 }
+fn main() {}
+"#, &[], "no error");
+}
+
+#[test]
+fn part115_opaque_future_result_captures() {
+    // (E0700: before edition 2024, a result `impl Future<Output = T>` whose bounds name no lifetime (its nested `impl`s'
+    // neither) captures none, so its hidden type may hold no parameter's borrow: an async block that captures one
+    // (impl-trait/nested-return-type4.rs), a future of an `async fn` called with one. Not where the bounds name the
+    // lifetime, nor a trait's method's (which captures every lifetime), nor what holds no borrow. Each as rustc 1.97)
+    let e = "hidden type for `impl Trait` captures lifetime that does not appear in bounds";
+    errors_at("fn test<'s: 's>(s: &'s str) -> impl std::future::Future<Output = impl Sized> {\n    async move { let _s = s; }\n}\nfn main() {}\n", &[(2, e)], "a nested impl in the output");
+    errors_at("use std::future::Future;\nfn a(s: &str) -> impl Future<Output = ()> {\n    let f = async move { let _s = s; };\n    f\n}\nfn main() {}\n", &[(4, e)], "through a local");
+    errors_at("use std::future::Future;\nasync fn g(_x: &str) {}\nfn b(s: &str) -> impl Future<Output = ()> { g(s) }\nfn main() {}\n", &[(3, e)], "an async fn's future");
+    errors_at("use std::future::Future;\nstruct S(u8);\nimpl S {\n    fn c(&self) -> impl Future<Output = u8> + Send { async move { self.0 } }\n}\nfn main() {}\n", &[(4, e)], "a method's receiver");
+    let edition = "use std::future::Future;\nfn a(s: &str) -> impl Future<Output = ()> {\n    async move { let _s = s; }\n}\nfn main() {}\n";
+    let d = check_ed(edition, 2018);
+    assert!(d.len() == 1 && d[0].0 == 3 && d[0].1.contains(e), "edition 2018\n{d:?}");
+    let d = check_ed(edition, 2024);
+    assert!(d.is_empty(), "edition 2024\n{d:?}");
+    errors_at(r#"use std::future::Future;
+struct S(u8);
+trait Tr { fn f(&self) -> impl Future<Output = ()>; }
+impl Tr for S { fn f(&self) -> impl Future<Output = ()> { async move { let _ = self.0; } } }
+fn a<'s>(s: &'s str) -> impl Future<Output = ()> + 's { async move { let _s = s; } }
+fn b(s: &str) -> impl Future<Output = ()> + '_ { async move { let _s = s; } }
+fn c(s: &str) -> impl Future<Output = usize> { let n = s.len(); async move { n } }
+fn d(s: &'static str) -> impl Future<Output = ()> { async move { let _s = s; } }
+fn e(s: String) -> impl Future<Output = usize> { async move { s.len() } }
+fn f(s: &str) -> impl Future<Output = impl Sized> { let n = s.to_string(); async move { n } }
+fn g<'a>(s: &'a str) -> impl Future<Output = &'a str> { async move { s } }
+fn h<'a: 'static>(s: &'a str) -> impl Future<Output = ()> { async move { let _s = s; } }
+fn i(s: &str) -> impl Future<Output = ()> { let _ = s; async {} }
+fn main() {}
+"#, &[], "no error");
+    // (a parameter's trait object that writes no lifetime is 'static outside a reference: what holds it holds no
+    // borrow. One that writes a lifetime, or a struct's elided one, does)
+    errors_at("use std::future::Future;\nuse std::pin::Pin;\nfn f<'a>(fut: Pin<Box<dyn Future<Output = ()> + 'a>>) -> impl Future<Output = ()> { fut }\nfn main() {}\n", &[(3, e)], "an object's lifetime");
+    errors_at("fn f<'a>(b: Box<dyn std::fmt::Debug + 'a>) -> impl std::fmt::Debug { b }\nfn main() {}\n", &[(1, e)], "an object's lifetime in `impl Debug`");
+    errors_at("use std::future::Future;\nstruct S<'a>(&'a u8);\nfn f(b: Box<S>) -> impl Future<Output = u8> { async move { *b.0 } }\nfn main() {}\n", &[(3, e)], "a struct's elided lifetime");
+    errors_at(r#"use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
+fn a(fut: Pin<Box<dyn Future<Output = ()>>>) -> impl Future<Output = ()> { fut }
+fn b(f: Box<dyn Fn() -> u8>) -> impl Future<Output = u8> { async move { f() } }
+fn c(f: Box<dyn Debug>) -> impl Debug { f }
+fn d<'a>(_x: &'a u8, f: Box<dyn Debug>) -> impl Debug { f }
+fn e<'a>(_x: &'a u8, fut: Pin<Box<dyn Future<Output = ()>>>) -> impl Future<Output = ()> { fut }
+fn g(v: Vec<Box<dyn Fn() -> u8>>) -> impl Future<Output = usize> { async move { v.len() } }
+fn h(f: Box<dyn Fn(&u8) -> u8>) -> impl Future<Output = u8> { async move { f(&1) } }
+fn i(f: fn(&u8) -> u8) -> impl Future<Output = u8> { async move { f(&1) } }
+fn j(t: (u8, Box<dyn Send>)) -> impl Future<Output = u8> { async move { t.0 } }
+fn k(_x: &u8, b: Box<dyn Send>) -> impl Future<Output = ()> { async move { let _b = b; } }
+fn l(b: Box<dyn Debug + 'static>) -> impl Debug { b }
+fn main() {}
+"#, &[], "trait objects 'static by default");
+}
+
+#[test]
+fn part115_dropping_an_async_block_uses_what_it_holds() {
+    // (an `async` block that holds a value whose type implements `Drop` (moved in, or by an `async move` block, also in
+    // a `Box`) uses it where the block is dropped at the end of its scope: moving what that value borrows before is
+    // E0505 (async-await/drop-live-upvar). Not what it holds by reference, nor a value without drop glue, nor once the
+    // block is dropped, given away, awaited, never bound (`let _ =`) or out of scope. Each as rustc 1.97)
+    let nd = "struct NeedsDrop<'a>(&'a Vec<i32>);\nimpl Drop for NeedsDrop<'_> { fn drop(&mut self) {} }\n";
+    errors_at(&format!("{nd}{}", r#"fn moved_in() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn async_move() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _c = async move { let _ = &x; };
+    drop(v);
+}
+fn boxed() {
+    let v = vec![1, 2, 3];
+    let x = Box::new(NeedsDrop(&v));
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn main() {}
+"#), &[(7, "cannot move out of `v` because it is borrowed"), (13, "cannot move out of `v` because it is borrowed"), (19, "cannot move out of `v` because it is borrowed")], "a block's drop");
+    errors_at(&format!("{nd}{}", r#"struct NoDrop<'a>(&'a Vec<i32>);
+fn consume<T>(_t: T) {}
+fn by_ref() {
+    let v = vec![1, 2, 3];
+    let _c = async { let _ = &v; };
+    drop(v);
+}
+fn no_drop() {
+    let v = vec![1, 2, 3];
+    let x = NoDrop(&v);
+    let _c = async { drop(x); };
+    drop(v);
+}
+fn dropped_first() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    drop(c);
+    drop(v);
+}
+fn consumed() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    consume(c);
+    drop(v);
+}
+fn underscore() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let _ = async { drop(x); };
+    drop(v);
+}
+fn in_block() {
+    let v = vec![1, 2, 3];
+    {
+        let x = NeedsDrop(&v);
+        let _c = async { drop(x); };
+    }
+    drop(v);
+}
+async fn awaited() {
+    let v = vec![1, 2, 3];
+    let x = NeedsDrop(&v);
+    let c = async { drop(x); };
+    c.await;
+    drop(v);
+}
+fn main() {}
+"#), &[], "no error");
+}
+
+#[test]
+fn part115_async_block_given_for_a_static_bound() {
+    // (an `async` block given for a type parameter bounded by 'static borrows what it uses by reference: a local the
+    // fn owns is E0373 at the block (async-await/issues/issue-78938-async-block): `&room_ref`, a `Copy` value, a
+    // method's `&self`. Not an `async move` block's, a bound without 'static, what a `&'static str` local points to,
+    // a static, nor a value the block uses by value (`for x in v`, `s + ".."`, a call's argument, `if let`, a field
+    // of a struct literal, `into_iter()`), also after a borrow of it. An `async move` block's reference to a local, to
+    // a parameter's or to `self`'s place: the region check (`'_` must outlive `'static`, E0597). Each as rustc 1.97)
+    let sp = "use std::future::Future;\nfn spawn<F: Future + Send + 'static>(_f: F) {}\n";
+    errors_at(&format!("{sp}{}", r#"use std::sync::Arc;
+fn game_loop(_v: Arc<Vec<usize>>) {}
+struct S { v: Vec<u8> }
+impl S { fn len(&self) -> usize { self.v.len() } }
+fn explicit_borrow() {
+    let room_ref = Arc::new(Vec::new());
+    spawn(async {
+        game_loop(Arc::clone(&room_ref))
+    });
+}
+fn copy_value() {
+    let n = 5;
+    spawn(async { n + 1 });
+}
+fn method_receiver() {
+    let s = S { v: vec![] };
+    spawn(async { s.len(); });
+}
+fn main() {}
+"#), &[(9, "async block may outlive the current function, but it borrows `room_ref`"), (15, "async block may outlive the current function, but it borrows `n`"), (19, "async block may outlive the current function, but it borrows `s`")], "a borrow of a local");
+    errors_at(&format!("{sp}{}", r#"fn need<F: Future>(_f: F) {}
+struct S { v: Vec<u8> }
+static G: i32 = 5;
+fn async_move() {
+    let n = 5;
+    spawn(async move { n + 1 });
+}
+fn not_static() {
+    let n = 5;
+    need(async { n + 1 });
+}
+fn static_str() {
+    let s: &'static str = "a";
+    spawn(async { s.len(); });
+}
+fn global() {
+    spawn(async { G + 1 });
+}
+fn by_value() {
+    let v = vec![1u8];
+    spawn(async { for _x in v {} });
+    let s = String::new();
+    spawn(async { let _t = s + "a"; });
+    let r = 0..3;
+    spawn(async { for _i in r {} });
+    let w = vec![1u8];
+    spawn(async { let _ = &w; drop(w); });
+    let o = Some(String::new());
+    spawn(async { if let Some(s) = o { drop(s); } });
+    let x = vec![1u8];
+    spawn(async { let _s = S { v: x }; });
+    let y = vec![1u8];
+    spawn(async { let _ = &y; let _b = Some(y); });
+    let z = vec![1u8];
+    spawn(async { z.into_iter().count(); });
+}
+fn main() {}
+"#), &[], "no error");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct Problem;
+impl Problem {
+    pub fn start(&self) {
+        require_static(async move { &self; });
+    }
+    pub fn ok_static(&'static self) {
+        require_static(async move { &self; });
+    }
+}
+pub fn local() {
+    let x = 5;
+    let r = &x;
+    require_static(async move { r; });
+}
+pub fn ok_owned() {
+    let s = String::new();
+    let t: &'static str = "a";
+    require_static(async move { drop(s); t.len(); });
+}
+pub fn param<'a>(p: &'a u8) {
+    require_static(async move { p; });
+}
+pub fn ok_generic<T: 'static>(t: T) {
+    require_static(async move { t; });
+}
+fn main() {}
+"#, &[(5, "lifetime may not live long enough"), (13, "`x` does not live long enough"), (22, "lifetime may not live long enough")], "an async move block's references");
+}
+
+#[test]
+fn part115_awaited_future_holds_what_its_arguments_borrow() {
+    // (awaiting the program's `async fn`'s future gives a value that borrows what the arguments its result's lifetimes
+    // name borrow: an elided result's (`-> &i32` of one reference, `Self` of `Foo<'a>`), a named one's: a block's
+    // local so borrowed dies before the value (E0597, async-await/feature-self-return-type). Not an argument whose
+    // lifetime the result does not name, a result without references nor a `&'static` one. Each as rustc 1.97)
+    errors_at(r#"pub struct Foo<'a> { pub bar: &'a i32 }
+impl<'a> Foo<'a> {
+    pub async fn new(_bar: &'a i32) -> Self { Foo { bar: &22 } }
+    pub async fn new2(_bar: &'a i32) -> Foo<'a> { Foo { bar: &22 } }
+    pub async fn get(&self) -> &i32 { self.bar }
+    pub async fn get2(&self, _x: &i32) -> &'a i32 { self.bar }
+}
+async fn first<'a, 'b>(x: &'a i32, _y: &'b i32) -> &'a i32 { x }
+async fn one(x: &i32) -> &i32 { x }
+async fn two(_x: &i32, _y: &i32) -> usize { 0 }
+async fn stat(_x: &i32) -> &'static i32 { &1 }
+pub async fn err_self() {
+    let x = {
+        let bar = 22;
+        Foo::new(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_named() {
+    let x = {
+        let bar = 22;
+        Foo::new2(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_one() {
+    let x = {
+        let bar = 22;
+        one(&bar).await
+    };
+    drop(x);
+}
+pub async fn ok_first() {
+    let v = 1;
+    let x = {
+        let bar = 22;
+        first(&v, &bar).await
+    };
+    drop(x);
+}
+pub async fn ok_two() {
+    let x = {
+        let bar = 22;
+        two(&bar, &bar).await
+    };
+    drop(x);
+}
+pub async fn ok_stat() {
+    let x = {
+        let bar = 22;
+        stat(&bar).await
+    };
+    drop(x);
+}
+pub async fn err_first() {
+    let v = 1;
+    let x = {
+        let bar = 22;
+        first(&bar, &v).await
+    };
+    drop(x);
+}
+fn main() {}
+"#, &[(15, "`bar` does not live long enough"), (22, "`bar` does not live long enough"), (29, "`bar` does not live long enough"), (59, "`bar` does not live long enough")], "an awaited future's borrows");
+}
+
+#[test]
+fn part115_closure_result_is_an_async_fns_future_of_its_parameter() {
+    // (a closure given for `F: Fn(&u8) -> T` whose result is the program's `async fn`'s future of the closure's
+    // parameter: the future holds the parameter's region, which `T` cannot name ("lifetime may not live long enough",
+    // async-await/issue-74497-lifetime-in-opaque). Not a future of a copy of what it points to, a bound whose
+    // parameter's lifetime is named (`Fn(&'a u8)`), of another reference, nor an `impl Future` fn's (whose captures
+    // are the signature's). Each as rustc 1.97)
+    errors_at(r#"use std::future::Future;
+pub async fn foo<F, T>(_: F) where F: Fn(&u8) -> T, T: Future<Output = ()> {}
+pub async fn foo_a<'a, F, T>(_: F) where F: Fn(&'a u8) -> T, T: Future<Output = ()> {}
+pub fn foo_s<F, T>(_: F) where F: Fn(&u8) -> T {}
+pub async fn bar(_: &u8) {}
+pub async fn baz(_: u8) {}
+pub async fn qux(_: &'static u8) {}
+pub fn rpit(_: &u8) -> impl Future<Output = ()> { async {} }
+pub fn e1() { let _ = foo(|x| bar(x)); }
+pub fn ok1() { let _ = foo(|x| baz(*x)); }
+pub fn ok2() { let _ = foo_a(|x| bar(x)); }
+pub fn ok3() { let _ = foo(|_x| bar(&1)); }
+pub fn ok4() { let _ = foo(|x| rpit(x)); }
+pub fn e2() { foo_s(|x| bar(x)); }
+pub fn e3() { let _ = foo(|x| { bar(x) }); }
+pub fn ok5() { let y = 5u8; foo_s(|_x| { let _ = &y; }); }
+fn main() {}
+"#, &[(9, "lifetime may not live long enough"), (14, "lifetime may not live long enough"), (15, "lifetime may not live long enough")], "a closure's future");
+}
+
+#[test]
+fn part115_static_async_block_in_an_async_fn() {
+    // (an `async fn` whose signature has one region and writes no lifetime is checked too: its body's closure, where an
+    // `async move` block given for a 'static bound holds the reference it captures (async-await/issues/issue-72312.rs).
+    // Not what it copies out or clones, nor a 'static reference. Each as rustc 1.97)
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+async fn g(x: &u8) { require_static(async move { let _y = x; }); }
+fn main() {}
+"#, &[(2, "lifetime may not live long enough")], "a parameter's reference");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct P;
+impl P { async fn s(&self) { let r = self; require_static(async move { let _y = r; }); } }
+fn main() {}
+"#, &[(3, "lifetime may not live long enough")], "self's, through a local");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct P { v: Vec<u8> }
+impl P {
+    pub async fn a(&self) -> usize { let n = self.v.len(); require_static(async move { n }); n }
+    pub async fn b(&self) { let v = self.v.clone(); require_static(async move { let _ = v.len(); }); }
+    pub async fn c(&self, s: &str) -> String { format!("{}{}", s, self.v.len()) }
+    pub async fn d(&mut self, x: u8) { self.v.push(x); }
+    pub async fn e(&self) -> &[u8] { &self.v }
+    pub async fn f(&self, w: &mut Vec<u8>) { w.extend(self.v.iter().copied()); }
+}
+async fn g(x: &u8) -> u8 { let y = *x; require_static(async move { y }).await }
+async fn h(x: &str) -> Option<&str> { x.split(',').next() }
+async fn i(v: &Vec<String>) -> Vec<&str> { v.iter().map(|s| s.as_str()).collect() }
+async fn j(x: &u8) { let b: Box<dyn Fn() -> u8> = Box::new(move || 1); let _ = b(); let _ = x; }
+async fn k(x: &'static str) { require_static(async move { x.len() }); }
+fn main() {}
+"#, &[], "no error");
+}
+
+#[test]
+fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
+    // (a call of a fn whose `impl Trait` result captures no lifetime holds no region of its arguments, whatever its
+    // hidden type: before edition 2024 a result whose bounds name none, in every edition one written `+ 'static`.
+    // regex-syntax 0.8's hir/translate.rs returns `ascii_class(kind).map(..)` from such a fn, and ascii_class's hidden
+    // type `Copied<slice::Iter<'static, _>>` has the region of the prelude's slice iterator, which elision gave the
+    // argument's. In edition 2024 a result that names none captures the argument's lifetime, and returning it where
+    // 'static is required is an error. Each as rustc 1.97)
+    let e = "lifetime may not live long enough";
+    let class = "fn class(k: &u8) -> impl Iterator<Item = (u8, u8)> {\n    let s: &'static [(u8, u8)] = if *k == 0 { &[(1, 2)] } else { &[(3, 4)] };\n    s.iter().copied()\n}\n";
+    let cases: &[(&str, &str, Option<usize>)] = &[
+        ("regex-syntax's", "fn chars(k: &u8) -> impl Iterator<Item = (char, char)> {\n    class(k).map(|(s, e)| (char::from(s), char::from(e)))\n}\nfn main() { for (a, b) in chars(&0) { println!(\"{a}{b}\"); } }\n", None),
+        ("returned as it is", "fn again(k: &u8) -> impl Iterator<Item = (u8, u8)> { class(k) }\nfn main() { for (a, b) in again(&0) { println!(\"{a}{b}\"); } }\n", None),
+        ("where 'static is written", "fn st(k: &u8) -> impl Iterator<Item = (u8, u8)> + 'static { class(k) }\nfn main() { for (a, b) in st(&0) { println!(\"{a}{b}\"); } }\n", Some(5)),
+        ("a method's receiver", "struct S(u8);\nimpl S {\n    fn it(&self) -> impl Iterator<Item = u8> {\n        let s: &'static [u8] = if self.0 == 0 { &[1] } else { &[2] };\n        s.iter().copied()\n    }\n}\nfn st(s: &S) -> impl Iterator<Item = u8> + 'static { s.it() }\nfn main() { for x in st(&S(0)) { println!(\"{x}\"); } }\n", Some(12)),
+    ];
+    for &(what, rest, err_2024) in cases {
+        let src = format!("{class}{rest}");
+        let d = check_ed(&src, 2021);
+        assert!(d.is_empty(), "{what}, edition 2021\n{d:?}");
+        let d = check_ed(&src, 2024);
+        match err_2024 {
+            None => assert!(d.is_empty(), "{what}, edition 2024\n{d:?}"),
+            Some(line) => assert!(d.len() == 1 && d[0].0 == line && d[0].1.contains(e), "{what}, edition 2024\n{d:?}"),
+        }
+    }
+    // (a method whose result maps a call of class: no error in edition 2021. In edition 2024 rustc rejects `st`, as
+    // the method's result captures the receiver's lifetime through class's; zustc does not see it there yet, on main
+    // as here)
+    let src = format!("{class}struct S(u8);\nimpl S {{\n    fn it(&self) -> impl Iterator<Item = u8> {{ class(&self.0).map(|p| p.0) }}\n}}\nfn st(s: &S) -> impl Iterator<Item = u8> + 'static {{ s.it() }}\nfn main() {{ for x in st(&S(0)) {{ println!(\"{{x}}\"); }} }}\n");
+    let d = check_ed(&src, 2021);
+    assert!(d.is_empty(), "a method mapping class, edition 2021\n{d:?}");
+    // (the regions of a fn pointer's signature in such a result are what its caller gives it, not 'static: `make(x)(x)`
+    // calls it with any reference (review of #1389))
+    for src in [
+        "fn eat(_: &u8) {}\nfn make(_: &u8) -> impl Fn(&u8) + 'static { eat as fn(&u8) }\npub fn run<'a>(x: &'a u8) { make(x)(x); }\nfn main() { run(&1); }\n",
+        "fn eat(_: &u8) {}\nfn make(_: &u8) -> impl Iterator<Item = fn(&u8)> + 'static { let v: Vec<fn(&u8)> = vec![eat]; v.into_iter() }\npub fn run<'a>(x: &'a u8) { for f in make(x) { f(x); } }\nfn main() { run(&1); }\n",
+    ] {
+        for ed in [2021, 2024] {
+            let d = check_ed(src, ed);
+            assert!(d.is_empty(), "fn pointer, edition {ed}\n{src}\n{d:?}");
+        }
+    }
+    // (a result written `+ 'static`: its call holds no region of the argument in edition 2024 too)
+    let src = "fn class(k: &u8) -> impl Iterator<Item = u8> + 'static {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\nfn st(k: &u8) -> impl Iterator<Item = u8> + 'static { class(k).map(|x| x + 1) }\nfn main() { for x in st(&0) { println!(\"{x}\"); } }\n";
+    for ed in [2021, 2024] {
+        let d = check_ed(src, ed);
+        assert!(d.is_empty(), "+ 'static, edition {ed}\n{d:?}");
+    }
+}

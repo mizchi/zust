@@ -1473,6 +1473,13 @@ impl Cx<'_> {
         // `Box<T>` → `Box<dyn Trait>`
         if let (Some(want @ Ty::Box(Ty::Dyn(tr))), Some(v), Ty::Box(inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) {
+                let bound = crate::types::dyn_autos(tr).0;
+                if let Some((projection, wanted, found)) = self.prog.binding_mismatch(*inner, bound, &[], &[]) {
+                    return err(expr_start(e), format!(
+                        "type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
+                        self.prog.tn(wanted), self.prog.tn(found),
+                    ));
+                }
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
             }
@@ -1857,7 +1864,12 @@ impl Cx<'_> {
                 let id = self.fn_item(e).unwrap();
                 self.fn_value(e, id, expected)
             }
-            Expr::Path(Some(owner), _) if matches!(&**owner, crate::parse::Ty::Path(Some(_), _)) => self.path_value(e, expected),
+            Expr::Path(Some(owner), p)
+                if matches!(&**owner, crate::parse::Ty::Path(Some(_), _))
+                    || p.segs.len() == 1 && self.callee(e).is_some_and(|(_, sig)| sig.has_body || sig.is_extern) =>
+            {
+                self.path_value(e, expected)
+            }
             Expr::Path(..) | Expr::Field(..) => {
                 // (reading a union field needs `unsafe`, E0133; writing one does not)
                 if let Expr::Field(b, _, sp) = e {
@@ -2035,6 +2047,9 @@ impl Cx<'_> {
             Expr::Unary(op, future, _) if op == "await" && self.peek(future).is_some_and(|t| self.prog.future_output(t).is_some()) => {
                 let f = if matches!(self.peek(future), Some(Ty::Ref(..))) { "__exr_await_mut" } else { "__exr_await" };
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**future).clone()]));
+                if self.bk_on() {
+                    self.bk.awaited.insert(e as *const Expr as usize, call);
+                }
                 self.expr(call, expected)
             }
             Expr::Unary(op, future, span) if op == "await" => {
@@ -2957,12 +2972,12 @@ impl Cx<'_> {
                         self.try_into_hint = Some(t);
                         // (taken by a builtin integer's try_into; one that is not (a type's own `try_into`) leaves it,
                         // so it is cleared after the `?`, not left for a later try_into)
-                        let r = self.try_(e);
+                        let r = self.try_(e, expected);
                         self.try_into_hint = None;
                         return r;
                     }
                 }
-                self.try_(e)
+                self.try_(e, expected)
             }
             // `const { .. }` (an inline const): its value, computed where it is (the same value as at compile time)
             Expr::Const(b) => {
@@ -4662,6 +4677,33 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
+                        // (a pinned future the body only polls, `future.as_mut().poll(cx)` in `poll_fn(|cx| ..)`: what
+                        // the result holds of it is what a poll result holds, what the future holds, not the pin's
+                        // loan of it)
+                        if fs.is_empty() && let Some(future) = self.pinned_future(lt, true)
+                            && crate::ast_closure::pin_poll_uses_only(c, &name)
+                        {
+                            self.bk_confine_pin(c as *const Expr as usize, Some(ln), local, future, sid);
+                            continue;
+                        }
+                        // (a reference passed only where the fn's callable parameter takes an elided reference,
+                        // `|| f(core, context)` with `F: FnOnce(Box<Core>, &Context) -> (Box<Core>, R)`: the call's
+                        // result holds nothing of it)
+                        if fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
+                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
+                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
+                            }))
+                        {
+                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
+                        // (the `Context` those polls are given, `poll(&mut cx)`: a poll result holds nothing of it)
+                        if fs.is_empty() && matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Context")
+                            && crate::ast_closure::poll_context_uses_only(c, &name) && self.polls_keep_context_apart()
+                        {
+                            self.bk_confine_context(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         let (copy, refs) = self.bk_ty(lt);
                         // Before edition 2021 the whole reference is captured even when
                         // the closure only copies scalar fields through it.
@@ -4705,13 +4747,36 @@ impl Cx<'_> {
                             })),
                             _ => false,
                         };
-                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, i| {
-                            self.bk_short_shared_arg(call, i)
+                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
+                            match mode {
+                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
+                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                            }
                         }) {
                             self.bk.confined.insert(ln, sid);
                             if refs {
                                 self.bk.confined_as.insert(ln, local);
                             }
+                        }
+                    }
+                }
+                // (what it holds by value (a closure the call consumes, `|| f(core, context)`): a pinned future it only
+                // polls, or a reference it only passes where the fn's callable parameter takes an elided reference)
+                if self.bk_ty(rt).1 && let Some(held) = self.bk.cap_held.get(&(c as *const Expr as usize)).cloned() {
+                    for local in held {
+                        let Some(l) = self.bk.locals.get(local as usize) else { continue };
+                        let (name, lt) = (l.name.clone(), l.ty);
+                        if name.starts_with('<') || !cd.captures.contains(&name) {
+                            continue;
+                        }
+                        if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
+                            self.bk_confine_pin(c as *const Expr as usize, None, local, future, sid);
+                        } else if matches!(lt, Ty::Ref(false, _))
+                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
+                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
+                            }))
+                        {
+                            self.bk_confine_context(c as *const Expr as usize, None, local, sid);
                         }
                     }
                 }
@@ -4789,7 +4854,9 @@ impl Cx<'_> {
         }
         // (the region signature its body is checked with: from a bound not the prelude's, else from annotated
         // parameters)
-        if self.user_code && self.bk.level >= 2 && !to_prelude && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
+        // (or an `async fn`'s body, which `__exr_async` of the prelude takes: its result is the fn's output)
+        let async_body = self.rg.async_body != 0 && self.rg.async_body == c as *const Expr as usize && self.rg_on();
+        if self.user_code && self.bk.level >= 2 && (!to_prelude || async_body) && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
             if let Some((ps, r)) = self.closure_sig(Ty::Struct(sid)) {
                 self.rg_closure_sig(c, cid, &ps, r, bound.map(|b| *b));
             }
@@ -4892,7 +4959,9 @@ impl Cx<'_> {
     /// The first assignment to, `&mut` of, or `&mut self` method call of what the capture n itself holds (not through a
     /// reference it holds: `t.0.0 = x` with `t.0: &mut S` mutates no part of t): where, whether an assignment
     fn owned_mutation(&self, e: &Expr, n: &str) -> Option<(Sp, bool)> {
-        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && !matches!(t, Some(Ty::Ref(..))));
+        // (not a place reached through a reference the capture holds, `*r = 1` of r: `&mut i32`; the capture itself
+        // is one, `&mut r` / `r = ..`, E0596 / E0594 as for any binding not declared `mut`)
+        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && (p.proj.is_empty() || !matches!(t, Some(Ty::Ref(..)))));
         match e {
             Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
                 let mut b: &Expr = l;
@@ -6639,6 +6708,96 @@ impl Cx<'_> {
     /// A callee's value down to what is called: through references and Boxes, and, called without arguments, through
     /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Also how many Boxes it went through, and
     /// whether through a reference
+    /// A call of the fn's parameter `f: F` with `F: FnOnce(&X, ..) -> R` (R made of the fn's type parameters): the
+    /// arguments of the bound's elided reference parameters, whose regions are the call's own (higher-ranked), so
+    /// the result cannot hold anything of them (`f(core, context)` of tokio's CoreGuard::enter)
+    /// Whether no `poll` method of the program (std's `Future::poll`, an impl's, an inherent one) has a result that
+    /// borrows its argument, the context: `x.poll(&mut cx)` then holds nothing of cx, whatever x is
+    pub(crate) fn polls_keep_context_apart(&mut self) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC, R_UNKNOWN};
+        if let Some(b) = self.poll_cx_apart {
+            return b;
+        }
+        let prog = self.prog;
+        let b = (0..prog.names.len()).all(|id| {
+            let sig = &prog.sigs[id];
+            // (an overload of another impl is named `Task::poll#1`)
+            let last = prog.names[id].rsplit("::").next().unwrap_or("");
+            let poll = prog.names[id].contains("::") && (last == "poll" || last.strip_prefix("poll#").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())));
+            if !(poll && sig.has_self && sig.params.len() == 2) {
+                return true;
+            }
+            // (std's `Future::poll`, or an impl of it: its output cannot name the context's lifetime)
+            let std_future = |t: &Option<String>| t.as_deref().is_some_and(|t| t.rsplit("::").next() == Some("Future") && !prog.user_traits.contains(t));
+            if std_future(&sig.impl_trait) || std_future(&sig.trait_of) {
+                return true;
+            }
+            // (any other `poll`, by its written regions: the result names no lifetime of the context's
+            // (`fn poll<'a>(self: Pin<&mut Self>, cx: &mut Context<'a>) -> Poll<&'a Waker>` does), nor an elided one
+            // that elision could take from it (no self reference); tokio's `Core::poll(&self, cx: Context<'_>) ->
+            // Poll<T::Output>` does not)
+            let Some(rs) = sig.regions.as_deref() else {
+                // (no written regions (a generic fn): a result of the type parameters only, `Poll<T::Output>`, when
+                // the context's type names none of them, so none can be chosen from it)
+                return !self.bk_ret_from(id as u32, 1) && !prog.has_param(sig.params[1]) && self.of_params(sig.ret);
+            };
+            let [recv, cx, ret] = rs.slots.as_slice() else { return false };
+            let named = |c: &u8| *c < R_STATIC;
+            let elided = |c: &u8| *c == R_ELIDED || *c == R_ELIDED_ADT;
+            !cx.contains(&R_UNKNOWN)
+                && !cx.iter().any(|c| named(c) && (ret.contains(c) || ret.contains(&R_UNKNOWN) || !sig.generics.is_empty()))
+                && (!ret.iter().any(elided) || recv.iter().any(elided) || !cx.iter().any(elided))
+        });
+        self.poll_cx_apart = Some(b);
+        b
+    }
+
+    pub(crate) fn callable_param_independent_inputs(&self, func: &Expr, nargs: usize) -> Vec<usize> {
+        let Expr::Path(None, path) = strip_paren(func) else { return vec![] };
+        let Some(name) = ident_of(path) else { return vec![] };
+        self.callable_param_independent_inputs_of(name, nargs)
+    }
+
+    pub(crate) fn callable_param_independent_inputs_of(&self, name: &str, nargs: usize) -> Vec<usize> {
+        // A result made of the enclosing function's type parameters
+        // cannot name a reference lifetime bound by the callback.
+        fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn) -> bool {
+            use crate::types::TySyn;
+            match ty {
+                TySyn::Prim(_) => true,
+                // (or a struct that has no lifetime and no type parameter: `Box<Core>` of tokio's `CoreGuard::enter`)
+                TySyn::Named(name) => sig.generics.iter().any(|(parameter, _)| parameter == name)
+                    || (!prog.aliases.contains_key(name) && prog.struct_index.get(name).is_some_and(|&id| {
+                        prog.structs[id as usize].generics.is_empty()
+                            && super::regionck::count(prog, Ty::Struct(id), 0) == Some(0)
+                    })),
+                TySyn::App(name, args) if matches!(name.as_str(), "Box" | "__p_Box") && !prog.aliases.contains_key(name) => {
+                    args.iter().all(|ty| independent(prog, sig, ty))
+                }
+                TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty)),
+                TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option") => {
+                    !prog.aliases.contains_key(name)
+                        && prog.struct_index.get(name).is_some_and(|id| {
+                            prog.struct_item.get(*id as usize).is_some_and(|&item| item >= prog.std_items_from)
+                        })
+                        && args.iter().all(|ty| independent(prog, sig, ty))
+                }
+                _ => false,
+            }
+        }
+        (|| {
+            if !self.bk.params.contains(&self.bk_local_of(name)?) {
+                return None;
+            }
+            let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
+            let sig = &self.prog.sigs[self.root as usize];
+            let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
+            let bound = bounds.iter().find(|bound| crate::ast_summary::parse_fn_bound(bound)
+                .is_some_and(|(_, parameters, result)| parameters.len() == nargs && independent(self.prog, sig, &result)))?;
+            crate::ast_summary::fn_bound_elided_inputs(bound)
+        })().unwrap_or_default()
+    }
+
     fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, u32, bool) {
         let (mut boxes, mut refs) = (0, false);
         loop {
@@ -6875,6 +7034,18 @@ impl Cx<'_> {
                         self.bk_flow_into(callee, &srcs);
                     }
                 }
+                // (a closure the fn was given as `f: F` with `F: FnOnce(&X) -> R`: its result holds nothing of the
+                // arguments of the bound's elided reference parameters, `f(core, context)`; what the others borrow)
+                if let Ok((_, rt)) = &r {
+                    if self.bk_on() && self.bk_ty(*rt).1 {
+                        let apart = self.callable_param_independent_inputs(func, args.len());
+                        if !apart.is_empty() {
+                            let from: Vec<usize> = (0..args.len()).filter(|i| !apart.contains(i)).collect();
+                            self.bk_frame_end_call_apart(&args, &from, &apart);
+                            return r;
+                        }
+                    }
+                }
                 // (a result that holds references holds what the arguments its body makes it of borrow: `some(&x)`
                 // with `let some = |a| Some(a);`, or `let some = Some;`)
                 if let Ok((_, rt)) = &r {
@@ -6950,39 +7121,10 @@ impl Cx<'_> {
                     }
                 };
                 if holds && !static_ret {
-                    // A result made of the enclosing function's type parameters
-                    // cannot name a reference lifetime bound by the callback.
-                    fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn) -> bool {
-                        use crate::types::TySyn;
-                        match ty {
-                            TySyn::Named(name) => sig.generics.iter().any(|(parameter, _)| parameter == name),
-                            TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty)),
-                            TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option") => {
-                                !prog.aliases.contains_key(name)
-                                    && prog.struct_index.get(name).is_some_and(|id| {
-                                        prog.struct_item.get(*id as usize).is_some_and(|&item| item >= prog.std_items_from)
-                                    })
-                                    && args.iter().all(|ty| independent(prog, sig, ty))
-                            }
-                            _ => false,
-                        }
-                    }
-                    let independent_inputs = (|| {
-                        let Expr::Path(None, path) = strip_paren(func) else { return None };
-                        let name = ident_of(path)?;
-                        if !self.bk.params.contains(&self.bk_local_of(name)?) {
-                            return None;
-                        }
-                        let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
-                        let sig = &self.prog.sigs[self.root as usize];
-                        let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
-                        let bound = bounds.iter().find(|bound| crate::ast_summary::parse_fn_bound(bound)
-                            .is_some_and(|(_, parameters, result)| parameters.len() == args.len() && independent(self.prog, sig, &result)))?;
-                        crate::ast_summary::fn_bound_elided_inputs(bound)
-                    })().unwrap_or_default();
+                    let independent_inputs = self.callable_param_independent_inputs(func, args.len());
                     let from: Vec<usize> = f.params.iter().enumerate()
                         .filter_map(|(i, &p)| (self.bk_ty(p).1 && !independent_inputs.contains(&i)).then_some(i)).collect();
-                    self.bk_frame_end_call_from(&args, &from);
+                    self.bk_frame_end_call_apart(&args, &from, &independent_inputs);
                     // (and the reborrows of those arguments' places of a `&mut`, without the region check)
                     for (i, ln) in std::mem::take(&mut self.bk.fnptr_reborrows) {
                         if from.contains(&i) {

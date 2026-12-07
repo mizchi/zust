@@ -191,18 +191,19 @@ proc macro を使うと、何もビルドする前にエラーになる:
     は、その feature が有効なら数える;
 - 関数のようなマクロ (`html!(..)`) は、#29 を示す `compile_error!` に展開する。
 
-### zustc でビルドする実験的な derive worker
+### zustc でビルドする実験的な proc-macro worker
 
 既定ではツールチェーンのサーバーを使う。Linux x86-64 ホストで
 `zago build --experimental-proc-macro <package> --time` を指定すると、一つの依存を
-[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは複数の derive を
-公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
+[#1268](https://github.com/mizchi/zust/issues/1268) の実験対象にできる。対象パッケージは derive、属性マクロ、
+関数形式マクロを公開でき、通常のホスト用ライブラリに依存できる。zago は対象とその依存を zustc のワークスペースでビルドし、
 最初の展開時に worker を起動する。ホスト側の feature、依存の別名、ビルドスクリプトの出力は通常経路と
 同じリゾルバと実行処理で扱う。スクリプトをビルドするコンパイラは `--build-script-compiler` で選ぶ。
 ホスト用ライブラリ自体が proc-macro crate である場合は未対応。
 
-worker は呼び出し位置の span を持つトークン木を受け取り、空のストリームか、
-`TokenStream::from_str` で作った生成ソースを返す。worker のホスト依存では `proc-macro2` の
+worker は呼び出し位置の span を持つトークン木を受け取る。属性マクロには引数と対象アイテムを別々の
+ストリームで渡せる。worker は入力から返されたトークンか、`TokenStream::from_str` で作った生成ソースを
+テキストに変換する。worker のホスト依存では `proc-macro2` の
 フォールバックのパーサーとフォーマッターを使い、テキストで受け渡す。ほかの proc-macro パッケージは
 ツールチェーンのサーバーを使う。計測にはホスト側のビルド、worker の起動、転送、マクロの実行、
 出力の変換が含まれる。
@@ -217,14 +218,16 @@ worker は呼び出し位置の span を持つトークン木を受け取り、�
 各 derive は個別に実行し、実行ファイルの出力を Cargo と比較する。両方を同じモジュールに置くと、
 生成した補助トレイトのスコープを分けられず、zago のどちらの経路でも失敗する。
 
-`thiserror-impl` 2.0.21 の worker は、ユニット構造体、位置指定でフィールドをメッセージに差し込む
-enum、名前でフィールドを差し込む enum を展開できる。ツールチェーンのサーバーを無効にしても、
-ユニット構造体は `unavailable`、2 つの enum はどちらも `invalid value 42 / unavailable` を出力し、Cargo と一致する。
-`serde_derive` 1.0.229 は `Box<dyn Iterator>::any()`、`&str` を返す関数値としての
-`String::as_ref`、`Vec::from_iter` まで通る。`BTreeSet<Name>` を `quote!` で反復するための
-トレイト解決で止まる。`yoke-derive` は `synstructure` の `syn::punctuated::Pair` に対する
-`collect()` を通過した。調査対象の 5 構成は、現在 `synstructure` をビルドするときに
-`T1` と `&syn::Variant` の型不一致で止まる。
+`thiserror-impl` 2.0.21 の worker は、ユニット構造体と、フィールドを位置や名前でメッセージに
+差し込む構造体や enum を展開できる。ツールチェーンのサーバーを無効にしても実行結果は Cargo と一致し、
+同じ設定でリアルワールドの `errors` ベンチマークも期待どおりの出力になる。
+zustc でビルドした `serde_derive` 1.0.229 の worker は、リアルワールドの `derive` ベンチマークで
+`Serialize` と `Deserialize` をそれぞれ 26 回展開する。ツールチェーンの proc-macro サーバーを
+無効にしても、JSON の往復変換や不正入力の拒否を含む実行結果が、ベンチマークの期待値と一致する。
+`yoke-derive` 0.8.4 は、借用フィールドを持つ構造体の `Yokeable` を展開できる。
+ツールチェーンのサーバーを無効にしても、実行結果は Cargo と一致する。
+`icu_normalizer` 2.4.0 の調査構成も、`yoke-derive` を worker で実行し、
+`displaydoc` など他の crate にはツールチェーンのサーバーを使う設定でビルドできる。
 
 2026-12-07 の最初の実験では、依存のない `Describe` のテストを Apple Silicon 上の Colima の
 Linux x86-64 コンテナ（Rosetta）で実行した。`zago build --offline --time -j 1` の実時間を、

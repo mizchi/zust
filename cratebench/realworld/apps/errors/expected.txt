@@ -1,0 +1,26 @@
+config 0: ok api 8080 4 false
+config 1: `port` must be between 1 and 65535, got 70000
+config 2: missing required key `workers`
+config 3: missing required key `name`
+config 4: could not parse the configuration <- line 3: invalid number "eighty" <- invalid digit found in string
+config 5: could not parse the configuration <- line 2: expected `key = value`, found "this line has no equals"
+config 6: unknown section [storage]
+handle admin write 4: api:8080 body-4
+handle alice read 5: [http-5xx] http: request 5 failed with status 503 <- request 5 failed with status 503 <- timed out after 1250 ms
+handle bob write 8: [forbidden] user bob is not allowed to write
+handle bot read 6: [http-5xx] http: request 6 failed with status 502 <- request 6 failed with status 502 <- connection refused by 10.0.0.6
+handle bot write 1: [rate-limited] rate limited, retry in 30s
+handle admin2 read 7: [http] http: request 7 failed with status 495 <- request 7 failed with status 495 <- tls: bad certificate
+valid "ada"
+invalid "": name is empty; age 0 is not plausible; email "nobody" has no `@`
+invalid "bartholomew": name "bartholomew" is longer than 8; age 200 is not plausible
+invalid "eve": email "eve" has no `@`
+  step error: step 7 is reserved
+  step error: step 11 gave up
+app total 8110
+  step error: step 7 is reserved
+  step error: step 11 gave up
+app error debug builds stop after 31
+downcast Some(true); chain 2
+io config.toml / true
+done

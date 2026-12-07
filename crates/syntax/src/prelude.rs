@@ -2560,6 +2560,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     if need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
+        || need.contains("__vros") && need.contains("to_str")
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename"]
         .iter()
         .any(|n| sc.has(n))
@@ -2658,6 +2659,12 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     if need.contains("VecDeque") {
         need.extend(["next", "Drop", "index", "index_mut"]);
+        if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
+            need.insert("__exr_deque_into_vec");
+        }
+    }
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+        need.insert("into_iter");
     }
     if need.contains("BTreeMap") {
         need.insert("index");
