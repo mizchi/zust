@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796605455355,
+  "lastUpdate": 1796605460815,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -318118,6 +318118,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 5992,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4fd8c887dd3c584b83981b3d55268645c3cd9f07",
+          "message": "Use a generic NonZero type for the integer aliases (#1220)\n\n* Use a generic NonZero type for the integer aliases\n\n* Handle char in NonZero and preserve C ABI diagnostics\n\n* Use user source for NonZero FFI shadowing",
+          "timestamp": "2026-12-07T09:49:48+09:00",
+          "tree_id": "3d5821f632b51c0f249a49c8e3e26fb63eae6bb9",
+          "url": "https://github.com/mizchi/zust/commit/4fd8c887dd3c584b83981b3d55268645c3cd9f07"
+        },
+        "date": 1796605459874,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
             "unit": "tests"
           }
         ]
