@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796621933291,
+  "lastUpdate": 1796621940144,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -199888,6 +199888,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 237.691,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "64ed8487ef8a45adbc2aa8cc389c569561f6abe2",
+          "message": "Support predicate-based rsplit on shared slices (#1244)\n\n* Support reverse splitting shared slices by a predicate\n\n* Load reverse splitter methods only with their receiver",
+          "timestamp": "2026-12-07T14:27:34+09:00",
+          "tree_id": "70853e31e5bd694486e87517133c53018172b954",
+          "url": "https://github.com/mizchi/zust/commit/64ed8487ef8a45adbc2aa8cc389c569561f6abe2"
+        },
+        "date": 1796621939063,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.03,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.447,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.691,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 55.096,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.368,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.966,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.397,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 462.713,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 227.832,
             "unit": "MiB"
           }
         ]
