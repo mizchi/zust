@@ -41,6 +41,7 @@ enum FragmentOrigin {
 struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
+    lets: std::cell::OnceCell<Vec<String>>,
     edition: u16,
     external: bool,
 }
@@ -1790,19 +1791,24 @@ fn binding_hygiene_depth(binding: &Bind, names: &[String]) -> usize {
     }
 }
 
-fn transcribe_h(body: &[Pt], binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>) -> Result<(), String> {
-    let mut lets = vec![];
-    body_lets(body, &mut lets);
+fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool) -> Result<(), String> {
+    let lets = rule.lets.get_or_init(|| {
+        let mut names = vec![];
+        body_lets(&rule.body, &mut names);
+        names
+    });
     // Recursive macros can forward a local bound by an earlier expansion of the same rule.
-    let captured = if lets.is_empty() { 0 } else {
-        binds.values().map(|b| binding_hygiene_depth(b, &lets)).max().unwrap_or(0)
+    let captured = if input_has_hygiene && !lets.is_empty() {
+        binds.values().map(|b| binding_hygiene_depth(b, lets)).max().unwrap_or(0)
+    } else {
+        0
     };
     let longer;
     let suffix = if captured == 0 { "__mh" } else {
         longer = "__mh".repeat(captured + 1);
         &longer
     };
-    transcribe(body, &Binds::Root(binds), out, (&lets, suffix), editions, true, false)
+    transcribe(&rule.body, &Binds::Root(binds), out, (lets, suffix), editions, true, false)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -2270,7 +2276,7 @@ fn parse_rules(inner: &str, edition: u16, external: bool) -> Result<Vec<Rule>, S
         if dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), edition, external });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), edition, external });
         j += 4;
         if let Some(TokenTree::Punct(p)) = body.get(j) {
             if p.as_char() == ';' {
@@ -4118,7 +4124,7 @@ fn expand_joined(
                                 spans: template_context.map(|template| SpanTranscription { template, input: &input_span }),
                                 marks: Vec::new(),
                             });
-                            transcribe_h(&r.body, &binds, &mut body, editions.as_mut())?;
+                            transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"))?;
                             if let Some(editions) = editions {
                                 definition_editions = editions.marks;
                             }
@@ -4700,7 +4706,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), edition: 2021, external: false });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), edition: 2021, external: false });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -4878,15 +4884,15 @@ fn find_calls(
                             let lc = name.span().start();
                             return Err(format!("{}:{}: recursion limit reached while expanding `{name}!`", lc.line, lc.column + 1));
                         }
-                        let original = text.get(g.span().byte_range()).unwrap_or("");
-                        let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original).into_iter().collect();
+                        let original = text.get(g.span().byte_range());
+                        let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original.unwrap_or("")).into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
                         for r in rules.iter() {
                             let mut binds = HashMap::default();
                             if match_pat(&r.pat, &args, &mut binds, 2021) {
                                 let mut body = String::new();
-                                transcribe_h(&r.body, &binds, &mut body, None)?;
+                                transcribe_h(r, &binds, &mut body, None, original.is_none_or(|args| args.is_empty() || args.contains("__mh")))?;
                                 // 式の位置は `({ .. })`、トップレベルはアイテムとしてそのまま
                                 // (as expand_cfg: a call in statement position in a block puts its statements into the
                                 // block (followed by `;` or the block's end), or its items before the `({ .. })`)

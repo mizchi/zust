@@ -420,7 +420,7 @@ impl Cx<'_> {
         // earlier arm found its variant on that arm's path only); after it, what every arm that goes on knows)
         let kv0 = self.known_var.clone();
         let mut kv_out: Option<Vec<(StackSlot, u32, usize)>> = None;
-        let concrete_pattern = self.is_concrete_pattern_input(scrut);
+        let concrete_pattern = pats.iter().any(|pat| pat_binds_any(pat)) && self.is_concrete_pattern_input(scrut);
         for (ai, (arm, &pat)) in arms.iter().zip(&pats).enumerate() {
             self.known_var.clone_from(&kv0);
             let next = self.b.create_block();
@@ -735,7 +735,7 @@ impl Cx<'_> {
         let mut param: Option<Value> = None;
         let kv0 = self.known_var.clone();
         self.pat_test(lpat, place, else_blk)?;
-        let concrete_pattern = self.is_concrete_pattern_input(lexpr);
+        let concrete_pattern = pat_binds_any(lpat) && self.is_concrete_pattern_input(lexpr);
         self.scopes.push(vec![]);
         let ob = self.owned_binds;
         let pm = self.bk.pat_moves;

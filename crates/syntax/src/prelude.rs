@@ -214,7 +214,10 @@ fn mentions_iterator_object(source: &str, items: &[SrcItem]) -> bool {
     // Items are in source order. Search the text once and inspect only items
     // that contain an iterator trait name or a name containing "Iterator".
     let mut previous = None;
-    for (at, _) in source.match_indices("Iterator") {
+    for (at, _) in source.match_indices('I') {
+        if !source.as_bytes()[at..].starts_with(b"Iterator") {
+            continue;
+        }
         let Some(index) = items.partition_point(|item| item.start <= at).checked_sub(1) else { continue };
         if previous == Some(index) || at >= items[index].end {
             continue;
@@ -1468,6 +1471,7 @@ fn box_fn_value(src: &str) -> bool {
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
 fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
+    let Some(first) = owner.chars().next() else { return false };
     let b = src.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
@@ -1505,7 +1509,11 @@ fn type_function_path(src: &str, owner: &str, function: &str) -> bool {
     };
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let colons = |i: usize| (b.get(i) == Some(&b':') && b.get(i + 1) == Some(&b':')).then_some(i + 2);
-    for (k, _) in src.match_indices(owner) {
+    // Search for the owner's first character so the scan uses the byte search for ASCII names.
+    for (k, _) in src.match_indices(first) {
+        if !b[k..].starts_with(owner.as_bytes()) {
+            continue;
+        }
         let end = k + owner.len();
         if k > 0 && word(b[k - 1]) || b.get(end).is_some_and(|&c| word(c)) {
             continue;
