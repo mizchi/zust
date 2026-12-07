@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 05:38 UTC on `64ed848`: 220 of 273 crates build (83.8% of their downloads); 1046 errors in 57 packages.
+Survey of 2026-12-07 06:02 UTC on `e0e7fb4`: 220 of 273 crates build (83.8% of their downloads); 1042 errors in 57 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -27,12 +27,12 @@ Survey of 2026-12-07 05:38 UTC on `64ed848`: 220 of 273 crates build (83.8% of t
 | 4 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
 | 5 | macro `…` is not supported | none yet | 0.8% | 0 |
 | 6 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.7% | 0 |
-| 7 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
-| 8 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.5% | 0 |
-| 9 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
-| 10 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
-| 11 | const arguments must be a literal or a name | none yet | 0.3% | 1 |
-| 12 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.3% | 0 |
+| 7 | cannot assign to `…` because it is borrowed (at N:N) | none yet | 0.6% | 1 |
+| 8 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.5% | 0 |
+| 10 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 11 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
+| 12 | const arguments must be a literal or a name | none yet | 0.3% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -59,7 +59,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 | T2 | [#258](https://github.com/mizchi/zust/issues/258) | 0.0% | 1 | macro_rules: calls zustc's matcher rejects |
 
-No issue yet, the next to file: macro `…` is not supported (0.8%); closure may outlive the current function, but it borrows `…`… (0.5%); lifetime may not live long enough (`…` must outlive `…`) (0.4%); const arguments must be a literal or a name (0.3%); cannot use `…` because it was mutably borrowed (at N:N) (0.3%).
+No issue yet, the next to file: macro `…` is not supported (0.8%); cannot assign to `…` because it is borrowed (at N:N) (0.6%); closure may outlive the current function, but it borrows `…`… (0.5%); lifetime may not live long enough (`…` must outlive `…`) (0.4%); const arguments must be a literal or a name (0.3%).
 
 <!-- /crate-priorities -->
 
