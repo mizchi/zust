@@ -1290,8 +1290,9 @@ impl Cx<'_> {
                     self.mix(z, v)
                 }
             }
-            Ty::Str => self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(x, u8s)], span)?.0.unwrap(),
-            Ty::Ref(_, Ty::Str) => self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(x, u8s)], span)?.0.unwrap(),
+            Ty::Str | Ty::Ref(_, Ty::Str) | Ty::Box(Ty::Str) => {
+                self.call_named("__exr_hash_bytes", vec![Ty::Unit], &[(x, u8s)], span)?.0.unwrap()
+            }
             Ty::Ref(_, i) | Ty::Box(i) if i.is_dst_struct() => self.hash_at(x, *i)?,
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
                 let p = self.b.ins().load(PTR, mf(), x, 0);
