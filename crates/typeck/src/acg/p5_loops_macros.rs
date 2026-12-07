@@ -43,7 +43,7 @@ fn asm_locked_not(template: &str) -> Option<clif::Type> {
         return None;
     }
     let register = words.next()?.strip_prefix("[{")?.strip_suffix("}]")?;
-    (words.next().is_none() && !register.contains(':')).then_some(ty)
+    (words.next().is_none() && !register.contains(['{', '}', ':'])).then_some(ty)
 }
 
 /// Whether each register operand is mentioned by a template placeholder. Escaped braces are literal text.
