@@ -142,9 +142,9 @@ fn entry_key_use(src: &str) -> bool {
     })
 }
 
-/// Keep the character-set iterator when a `split` argument might be a collection of chars.
-fn split_may_use_char_set(src: &str) -> bool {
-    src.match_indices("split").any(|(i, name)| {
+/// Whether an argument to a text method could be a collection of characters.
+fn may_use_char_set(src: &str, method: &str) -> bool {
+    src.match_indices(method).any(|(i, name)| {
         if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
             return false;
         }
@@ -2534,6 +2534,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    for (method, helper) in [
+        ("starts_with", "__exr_str_starts_with_chars"),
+        ("ends_with", "__exr_str_ends_with_chars"),
+    ] {
+        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set(src, method)) {
+            need.insert(helper);
+        }
+    }
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
     }
@@ -2707,7 +2715,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
-    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
+    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
     // (`s.split_ascii_whitespace().collect()`: Split's next)

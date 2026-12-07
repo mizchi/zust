@@ -964,6 +964,14 @@ impl Cx<'_> {
                 Some(self.b.ins().load(PTR, mf(), fat, 0)),
                 Ty::Ptr(false, intern(Ty::U8)),
             ),
+            "starts_with" | "ends_with"
+                if let [pattern] = mc_args.as_slice()
+                    && self.peek(pattern).is_some_and(crate::program::is_split_chars_pattern)
+                    && let Some(&id) = self.prog.index.get(&format!("__exr_str_{mc_name}_chars")) =>
+            {
+                let text = Ty::Ref(false, intern(Ty::Str));
+                return self.call_fn(id, Some((fat, text)), &[pattern], None, None, SP).map(Some);
+            }
             // split / lines / trim / starts_with / ends_with / contains / find: prelude fns
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
