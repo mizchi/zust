@@ -1,6 +1,12 @@
 
 pub struct PanicInfo {
-    _private: u8,
+    _location: *const u8,
+}
+
+impl PanicInfo {
+    pub fn location(&self) -> Option<&Location<'static>> {
+        if self._location.is_null() { None } else { Some(unsafe { &*(self._location as *const Location<'static>) }) }
+    }
 }
 
 unsafe extern "C" {

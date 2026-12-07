@@ -2759,6 +2759,30 @@ impl Session {
         }
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
+            let mut map = crate::srcmap::SrcMap {
+                files: self.ctx.map.files.clone(),
+                segs: self.ctx.map.segs.clone(),
+                colfix: self.ctx.map.colfix.clone(),
+                ..Default::default()
+            };
+            if self.ctx.standalone_path {
+                for (file, input) in map.files.iter_mut().zip(&self.ctx.map.inputs) {
+                    *file = input.to_string_lossy().into_owned();
+                }
+            }
+            let own_lines = if self.ctx.own_lines == 0 {
+                src0.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1
+            } else {
+                self.ctx.own_lines
+            };
+            let mut hash = KeyHasher::new();
+            hash.add(&map.files);
+            hash.add(&map.segs);
+            hash.add(&map.colfix);
+            hash.add(&own_lines);
+            prog.panic_source = Some(crate::program::PanicSource { map, own_lines, cache_key: hash.finish() as u64 });
+        }
         prog.note_num_trait_methods();
         prog.note_clone_gen(&src, &items[..user]);
         if !prog.variant_shadowed.is_empty() {
@@ -12090,6 +12114,11 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            if let Some(source) = &a.prog.panic_source {
+                h.add(&source.cache_key);
+                h.add(&a.items[ii].line);
+                h.add(&a.item_cols.get(ii));
+            }
             if ii < pf && a.prog.deny_future_prelude_collision {
                 h.add(&a.prog.future_collision_lints);
                 h.add(&a.prog.future_imports);

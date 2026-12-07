@@ -1135,6 +1135,8 @@ pub struct Program {
     pub const_generics: FxMap<u32, GenericConst>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
+    /// Source coordinates for calls to a custom panic handler in the current crate.
+    pub panic_source: Option<PanicSource>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -1208,6 +1210,13 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+#[derive(Clone)]
+pub struct PanicSource {
+    pub map: crate::srcmap::SrcMap,
+    pub own_lines: u32,
+    pub cache_key: u64,
 }
 
 fn declared_const_param(bounds: &[String]) -> Option<&str> {
@@ -2506,6 +2515,7 @@ impl Program {
             traits: FxMap::default(),
             impls: HashSet::default(),
             panic_handler: None,
+            panic_source: None,
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),
