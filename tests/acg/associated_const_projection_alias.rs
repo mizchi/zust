@@ -24,6 +24,8 @@ impl Host {
     fn mark<F: FloatWithTag<u16>, A>() -> u8 { TaggedBits::<F, u16>::MARK }
 }
 
+#[allow(non_snake_case)]
 fn main() {
-    println!("{} {} {}", zero::<f32>(), ConcreteAlias::ZERO.0, Host::mark::<f32, u32>());
+    let ConcreteAlias = 5u8;
+    println!("{} {} {} {}", zero::<f32>(), ConcreteAlias::ZERO.0, Host::mark::<f32, u32>(), ConcreteAlias);
 }
