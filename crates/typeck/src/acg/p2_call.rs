@@ -220,6 +220,17 @@ impl Cx<'_> {
                 }
             }
         }
+        if let Expr::MethodCall(receiver, method, generics, args, span) = e
+            && method == "as_mut_ptr_range"
+            && let Expr::Index(base, range, _) = strip_paren(receiver)
+            && matches!(strip_paren(range), Expr::Range(..))
+            && self.slice_recv(base)
+        {
+            // A range projection is a place rather than a shared slice value.
+            let borrow = paren(Expr::Ref(true, receiver.clone()));
+            let call = self.keep_expr(Expr::MethodCall(Box::new(borrow), method.clone(), generics.clone(), args.clone(), *span));
+            return self.method_call(call, expected);
+        }
         // If inference left an associated constant's type unknown, lower its value first.
         // This covers `S::<4>::ZEROS.len()`, `<U as T>::Z.first()` and `F::Index::SIZE.checked_mul(n)`.
         // The local stays to the end of the scope, like a borrow of a promoted constant.
