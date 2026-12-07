@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796653112532,
+  "lastUpdate": 1796653119331,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -341832,6 +341832,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.41,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6013,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35",
+          "message": "Add opt-in self-hosted derive proc-macro workers (#1313)\n\n* Add opt-in self-hosted derive proc-macro workers\n\n* Update talk notes with proc-macro results and UI trends\n\n* Pair the Japanese talk notes with an English translation\n\n* Keep struct update divergence through typed field temporaries\n\n* Update the talk with the 229-build crate survey\n\n* Add rustc output fixtures for the new compatibility probes\n\n* Avoid repeated inference and allocation in compatibility paths\n\n* Look up exact trait names before scanning associated bounds\n\n* Keep iterator vtable slots out of unrelated trait-object builds\n\n* Find iterator object evidence with one source scan\n\n* Skip redundant macro and pattern work in edit builds\n\nReuse the local names collected from a macro rule, skip looking for renamed captures when its arguments have no hygiene suffix, and infer the scrutinee only for patterns that bind names. Scan for the first ASCII character before comparing source-level path names.\n\n* Reuse the prelude byte index for source path checks\n\nCheck matching offsets in source order through the existing byte index. Keep the ASCII character search for small sources where the index is unavailable.\n\n* Keep the Tekitalk manuscript in its public gist\n\n* Cover named-field thiserror derives in the self-hosted worker",
+          "timestamp": "2026-12-07T23:00:33+09:00",
+          "tree_id": "fc874e8422a0ea743fcb444e3538f80609ead7da",
+          "url": "https://github.com/mizchi/zust/commit/5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35"
+        },
+        "date": 1796653117981,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
             "unit": "tests"
           },
           {
