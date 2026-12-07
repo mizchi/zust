@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796642965269,
+  "lastUpdate": 1796642970866,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -336628,6 +336628,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8fdf62d011355963f34cdb36ddb3476bc2580006"
         },
         "date": 1796642210908,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc5ee7c3873c1058609981775da57ac7903f9d92",
+          "message": "Use impl projection predicates for auto supertraits (#1314)\n\n* Use impl projection predicates for auto supertraits\n\n* Preserve recursively qualified impl predicates\n\n* Normalize parameterized projections in impl predicates",
+          "timestamp": "2026-12-07T20:19:49+09:00",
+          "tree_id": "fd60f59ddf71f9030488892bc0050ed13b6b46c2",
+          "url": "https://github.com/mizchi/zust/commit/cc5ee7c3873c1058609981775da57ac7903f9d92"
+        },
+        "date": 1796642970227,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
