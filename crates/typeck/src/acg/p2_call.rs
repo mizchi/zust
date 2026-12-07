@@ -3698,8 +3698,11 @@ impl Cx<'_> {
                                     t.is_int() || matches!(t, Ty::Struct(s) if this.std_struct_name(s).starts_with("Range"))
                                 })
                         };
+                        // (and only of a receiver that is a place without side effects: the index expression lowers the
+                        // receiver again, `mk().index(1)` would run `mk` twice)
                         if matches!(method, "index" | "index_mut") && margs.len() == 1 && gargs.is_empty()
                             && matches!(elem, Ty::Array(..) | Ty::Slice(_))
+                            && self.pure_place(recv)
                             && integer_or_range(self, &margs[0])
                         {
                             let ix = Expr::Index(Box::new(recv.clone()), Box::new(margs[0].clone()), msp);
@@ -6312,7 +6315,8 @@ impl Cx<'_> {
         {
             let at = at.unwrap();
             let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
-            // (a `&mut self` one's two-phase borrow is taken at the call, which keeps its loans live until then)
+            // (a `&self` receiver's loans are held through the arguments here; a `&mut self` one's are not: its
+            // two-phase borrow, reserved now and activated at the call (bk_late), keeps them live until then)
             if matches!(recv_ty, Ty::Ref(false, _)) {
                 self.bk_call_temp_all(&srcs);
             }
