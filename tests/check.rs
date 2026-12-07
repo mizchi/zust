@@ -11,8 +11,15 @@ unsafe extern "C" {
 }
 fn main() {}
 "#;
-    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
-    assert!(diagnostics.iter().any(|d| d.msg.contains("type `char`, which is not FFI-safe")), "{diagnostics:?}");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let imported = source.replace("use std::num;", "use std::num::NonZero;").replace("num::NonZero<char>", "NonZero<char>");
+    let local = imported.replace("use std::num::NonZero;", "#[repr(transparent)] struct NonZero<T>(*const T);");
+    let reports_char = |diagnostics: Vec<zustc::Diagnostic>| {
+        diagnostics.iter().any(|d| d.msg.contains("type `char`, which is not FFI-safe"))
+    };
+    assert!(reports_char(check(source)));
+    assert!(reports_char(check(&imported)));
+    assert!(!reports_char(check(&local)));
 }
 
 #[test]

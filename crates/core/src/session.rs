@@ -2589,7 +2589,7 @@ impl Session {
         }
         // (improper_ctypes in an `extern "C"` block's or fn's signature)
         if deny_ctypes.0 || deny_ctypes.1 {
-            if let Some(e) = first_unsupported_ffi_type(&src, &items[..user_src], deny_ctypes) {
+            if let Some(e) = first_unsupported_ffi_type(&src[..own_end], &items[..user_src], deny_ctypes) {
                 return Err(e);
             }
         }
