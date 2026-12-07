@@ -9108,6 +9108,16 @@ fn __exr_join_cow_extend<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
 }
 
 impl<T: Clone> Cow<T> {
+    pub fn to_mut(&mut self) -> &mut Vec<T> {
+        if let Cow::Borrowed(s) = self {
+            *self = Cow::Owned((*s).to_vec());
+        }
+        match self {
+            Cow::Owned(v) => v,
+            Cow::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> Vec<T> {
         match self {
             Cow::Borrowed(s) => s.to_vec(),
@@ -9213,6 +9223,16 @@ impl From<Box<str>> for String {
 }
 
 impl __CowStr {
+    pub fn to_mut(&mut self) -> &mut String {
+        if let __CowStr::Borrowed(s) = self {
+            *self = __CowStr::Owned(String::from(*s));
+        }
+        match self {
+            __CowStr::Owned(v) => v,
+            __CowStr::Borrowed(_) => unreachable!(),
+        }
+    }
+
     pub fn into_owned(self) -> String {
         match self {
             __CowStr::Borrowed(s) => String::from(s),
