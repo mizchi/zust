@@ -8985,8 +8985,7 @@ impl Cx<'_> {
                         && self.prog.structs[*ws as usize].name == "String"
                         && self.prog.index.contains_key("String::from")
                     {
-                        let sref = Ty::Ref(false, intern(Ty::Str));
-                        let (sv, st) = self.call_named("String::from", vec![], &[(val, sref)], SP)?;
+                        let (sv, st) = self.string_from_str(val, SP)?;
                         if let Some(sv) = sv {
                             self.own_temp(sv, st);
                             v = Some(sv);
