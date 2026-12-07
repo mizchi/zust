@@ -28715,3 +28715,11 @@ fn __exr_slice_rchunks_exact_mut<'a, T>(slice: &'a mut [T], size: usize) -> RChu
     let (remainder, slice) = slice.split_at_mut(excess);
     RChunksExactMut { chunks: RChunksMut { slice, size }, remainder }
 }
+
+pub fn __exr_const_ptr_ref_eq<T: ?Sized>(left: &*const T, right: &*const T) -> bool {
+    *left == *right
+}
+
+pub fn __exr_mut_ptr_ref_eq<T: ?Sized>(left: &*mut T, right: &*mut T) -> bool {
+    *left == *right
+}
