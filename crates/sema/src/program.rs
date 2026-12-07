@@ -1321,7 +1321,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
     }
     let r = |x: &TySyn| subst_names_syn(x, ns, args, depth + 1);
     match t {
-        TySyn::Named(n) => match ns.iter().position(|x| x == n) {
+        TySyn::Named(n) | TySyn::ConstExpr(n) => match ns.iter().position(|x| x == n) {
             Some(k) => args.get(k).cloned().unwrap_or_else(|| t.clone()),
             None => t.clone(),
         },
@@ -1336,7 +1336,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
             let len = match arg {
                 // Const arguments use a unit array to carry their length.
                 Some(TySyn::Array(unit, len)) if **unit == TySyn::Prim(Ty::Unit) => len.clone(),
-                Some(TySyn::Named(name)) => ArrLen::Const(name.clone()),
+                Some(TySyn::Named(name) | TySyn::ConstExpr(name)) => ArrLen::Const(name.clone()),
                 _ => len.clone(),
             };
             TySyn::Array(Box::new(r(i)), len)
@@ -8193,11 +8193,12 @@ impl Program {
 
     pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
         let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        let scalar = |ty: Ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char);
         if !is_parameter(name)
             && let Some(&constant) = self.const_index.get(name)
-            && let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int())
+            && let Some(expected) = self.const_decl_ty(declared).filter(|&ty| scalar(ty))
             && let actual = self.consts[constant as usize].ty
-            && actual.is_int() && actual != expected
+            && scalar(actual) && actual != expected
         {
             return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(expected), self.tn(actual)));
         }
@@ -15320,7 +15321,7 @@ fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
 fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
     let r = |t: &TySyn| subst_tysyn(t, ps, args);
     match t {
-        TySyn::Named(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
+        TySyn::Named(n) | TySyn::ConstExpr(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
         TySyn::App(n, a) => TySyn::App(n.clone(), a.iter().map(r).collect()),
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
@@ -15331,7 +15332,7 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
             let len = match n {
                 ArrLen::Const(c) => match ps.iter().position(|p| p == c).map(|k| &args[k]) {
                     Some(TySyn::Array(e, l)) if matches!(**e, TySyn::Prim(Ty::Unit)) => l.clone(),
-                    Some(TySyn::Named(x)) => ArrLen::Const(x.clone()),
+                    Some(TySyn::Named(x) | TySyn::ConstExpr(x)) => ArrLen::Const(x.clone()),
                     _ => n.clone(),
                 },
                 ArrLen::Lit(_) => n.clone(),
