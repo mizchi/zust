@@ -220,3 +220,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-07 | [Real-world benchmark apps: where zago is slow on application-shaped code](2026-12-07-02-realworld-bench.md) |
 | 2026-12-07 | [Region (lifetime) checking, part 115: lifetime errors of async fns and async blocks (higher-ranked bounds, 73)](2026-12-07-03-region-check-115.md) |
 | 2026-12-07 | [Region (lifetime) checking, part 116: calls of `impl Trait` results that capture no lifetime (regex-syntax)](2026-12-07-04-region-check-116.md) |
+| 2026-12-07 | [Real-world apps under four build tools: zago, cargo, forge (and blaze)](2026-12-07-05-realworld-tools.md) |

@@ -14,8 +14,8 @@ traits check	1184.104	0.5	32f97bd8
 traits edit	302.909	0.5	ff0ebea1
 crates no-op	10.048	2	1a41e0b9
 crates edit	322.821	0.5	828abedf
-patterns check	777.51	0.5	a7cfd22cd
-patterns edit	259.05	0.5	caad9ed4
+patterns check	782.119	0.5	808cef83
+patterns edit	260.428	0.5	808cef83
 rw errors no-op	34.592	2	8112109b
 rw errors edit-app	483.472	0.5	8112109b
 rw errors edit-type	625.192	0.5	8112109b
@@ -23,8 +23,8 @@ rw derive no-op	238.677	2	8112109b
 rw derive edit-app	9578.215	0.5	8112109b
 rw derive edit-type	12213.529	0.5	8112109b
 rw async no-op	2008.641	2	40773a1c
-rw async edit-app	27454.716	0.5	40773a1c
-rw async edit-type	27454.087	0.5	40773a1c
+rw async edit-app	19306.676	0.5	ccb0a1b0
+rw async edit-type	19306.341	0.5	ccb0a1b0
 rw service no-op	2981.984	2	40773a1c
-rw service edit-app	47911.407	0.5	40773a1c
-rw service edit-type	47942.694	0.5	40773a1c
+rw service edit-app	39607.17	0.5	ccb0a1b0
+rw service edit-type	39636.254	0.5	ccb0a1b0

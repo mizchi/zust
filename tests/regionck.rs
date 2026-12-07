@@ -66,6 +66,24 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn slice_iterator_preserves_the_element_regions() {
+    let source = r#"struct Entry<'key, 'value>(&'key [u8], &'value [u8]);
+fn entries<'a, 'key, 'value>(xs: &'a ARRAY) -> std::slice::Iter<'a, Entry<'key, 'value>> {
+    xs.iter()
+}
+fn main() {}
+"#;
+    for ty in ["[Entry<'key, 'value>; 3]", "[Entry<'key, 'value>]"] {
+        let source = source.replace("ARRAY", ty);
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+
+        let invalid = source.replace("Iter<'a, Entry<'key, 'value>>", "Iter<'a, Entry<'key, 'static>>");
+        errors_at(&invalid, &[(3, "lifetime may not live long enough")], ty);
+    }
+}
+
+#[test]
 fn captured_callable_accepts_borrows_local_to_the_closure() {
     let source = r#"
 struct Counter(u64);
@@ -10132,6 +10150,29 @@ async fn j(x: &u8) { let b: Box<dyn Fn() -> u8> = Box::new(move || 1); let _ = b
 async fn k(x: &'static str) { require_static(async move { x.len() }); }
 fn main() {}
 "#, &[], "no error");
+}
+
+#[test]
+fn nested_iterator_fields_imply_declared_outlives_bounds() {
+    let source = r#"
+struct Entries<'a, T>(std::slice::Iter<'a, T>);
+struct Keys<'a, T>(Entries<'a, T>);
+struct Iter<'a, T>(Keys<'a, T>);
+
+impl<'a, T> Clone for Entries<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Keys<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

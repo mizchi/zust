@@ -2683,19 +2683,39 @@ impl Session {
                         kh.add(&format!("{}:{c}:{a}:{o}", l.name));
                     }
                 }
-                let pkey = key_hex(kh.finish());
-                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
                 let needs_lint_context = !macro_editions.is_empty()
                     && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
                 let track_macro_spans = mixed || needs_lint_context;
-                // The text cache format does not encode macro span provenance.
-                let cache_expansion = !self.opts.no_cache && !track_macro_spans;
+                // (with macro spans, the cache holds them too, and they follow the editions of the macros' definitions)
+                if track_macro_spans {
+                    kh.add("macro spans");
+                    kh.add(&macro_editions);
+                }
+                let pkey = key_hex(kh.finish());
+                let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
+                let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
                 if let Some(old) = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten() {
                     if let Some((k, rest)) = old.split_once('\n') {
                         if k == pkey {
-                            if let Some((own_len, rest)) = rest.split_once('\n')
+                            // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
+                            // none), before the texts)
+                            let (spans_ok, own_spans, stub_spans, rest) = match track_macro_spans {
+                                false => (true, None, None, rest),
+                                true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
+                                    Some((own, (stub, rest))) => {
+                                        let read = |t: &str| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_text(t).map(Some) };
+                                        match (read(own), read(stub)) {
+                                            (Some(o), Some(s)) => (true, o, s, rest),
+                                            _ => (false, None, None, rest),
+                                        }
+                                    }
+                                    None => (false, None, None, rest),
+                                },
+                            };
+                            if spans_ok
+                                && let Some((own_len, rest)) = rest.split_once('\n')
                                 && let Some((exports_len, body)) = rest.split_once('\n')
                                 && let (Ok(own_len), Ok(exports_len)) = (own_len.parse::<usize>(), exports_len.parse::<usize>())
                                 && let Some(exports_start) = body.len().checked_sub(exports_len)
@@ -2706,7 +2726,11 @@ impl Session {
                                 if !pms.is_empty() && body.contains(crate::lexer::PM_MARK) {
                                     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                dep_v[i] = Some((body[own_len..exports_start].to_string(), map.clone()));
+                                let mut map = map;
+                                let mut stub_map = map.clone();
+                                map.macro_spans = own_spans;
+                                stub_map.macro_spans = stub_spans;
+                                dep_v[i] = Some((body[own_len..exports_start].to_string(), stub_map));
                                 own_v[i] = Some((body[..own_len].to_string(), map));
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
@@ -2787,7 +2811,13 @@ impl Session {
                 let mut stub_map = map.clone();
                 let stub = crate::stub::interface_text_with_spans(&exp, stub_map.macro_spans.as_mut());
                 if cache_expansion {
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
+                    let spans = if track_macro_spans {
+                        let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
+                        format!("{}\n{}\n", text(&map), text(&stub_map))
+                    } else {
+                        String::new()
+                    };
+                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 let _ = need_dep[i];

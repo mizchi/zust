@@ -5330,9 +5330,15 @@ impl Inf<'_> {
             }
             let vec_id = self.prog.struct_index.get("Vec").copied();
             let opt_id = self.prog.struct_index.get("Option").copied();
+            let deque_id = self.prog.struct_index.get("VecDeque").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
             let seq = match base {
                 Some(Ty::Ref(_, Ty::Slice(_))) | Some(Ty::Array(..)) => true,
-                Some(Ty::Struct(s)) => Some(self.prog.base_of(s)) == vec_id || Some(self.prog.base_of(s)) == opt_id,
+                Some(Ty::Struct(s)) => {
+                    let id = Some(self.prog.base_of(s));
+                    id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                }
                 _ => false,
             };
             let syntactic_array = matches!(&args[0], Expr::Array(_) | Expr::Repeat(..));
@@ -5548,24 +5554,8 @@ impl Inf<'_> {
                 Some(Ty::Struct(s)) if self.prog.structs[s as usize].name.starts_with("Vec") => self.prog.structs[s as usize].args.first().copied(),
                 _ => None,
             };
-            if let Some(e @ Ty::Struct(es)) = elem {
-                let base = self.prog.base_of(es);
-                if let Some(&vec) = self.prog.struct_index.get("Vec") {
-                    if n == "concat" && base == vec {
-                        return self.known(e);
-                    }
-                    if n == "join" && self.prog.struct_index.get("Cow") == Some(&base)
-                        && let Some(&t) = self.prog.structs[es as usize].args.first()
-                    {
-                        let element = self.known(t);
-                        return self.adt(vec, vec![element]);
-                    }
-                }
-            }
-            if elem.is_some() || t.is_none() {
-                if let Some(&ss) = self.prog.struct_index.get("String") {
-                    return self.known(Ty::Struct(ss));
-                }
+            if (elem.is_some() || t.is_none()) && let Some(result) = self.join_result(n, elem) {
+                return result;
             }
         }
         if callee.is_none() && matches!(n, "cmp" | "partial_cmp") && avs.len() == 1 {
@@ -5830,6 +5820,22 @@ impl Inf<'_> {
         true
     }
 
+    fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
+        if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
+            let base = self.prog.base_of(sid);
+            if method == "concat" && base == vec {
+                return Some(self.known(element));
+            }
+            if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)
+                && let Some(&element) = self.prog.structs[sid as usize].args.first()
+            {
+                let element = self.known(element);
+                return Some(self.adt(vec, vec![element]));
+            }
+        }
+        self.prog.struct_index.get("String").copied().map(|sid| self.known(Ty::Struct(sid)))
+    }
+
     /// 配列 / スライスの受け手の組み込みメソッド
     fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
@@ -5981,6 +5987,13 @@ impl Inf<'_> {
                     Some(t) => self.known(t),
                     None => self.var(),
                 }
+            }
+            "join" | "concat" if avs.len() <= 1 && self.prog.index.contains_key("__exr_join_str") => {
+                let root = self.find(el);
+                if n == "concat" && matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.is_vec(base)) {
+                    return el;
+                }
+                self.resolve(el).and_then(|element| self.join_result(n, Some(element))).unwrap_or_else(|| self.var())
             }
             "as_slice" | "as_mut_slice" => {
                 let sl = self.with(Shape::Slc(el));

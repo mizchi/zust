@@ -6427,13 +6427,16 @@ impl Cx<'_> {
         // (a `&self` / `&mut self` method whose result names no lifetime, tokio oneshot's `inner.poll_recv(cx)` of
         // `fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>>`: the receiver's loans are held
         // until the call; the result holds what the receiver points to, not the loans of the reference it is)
+        // (the frame the receiver's sources went to: later ones, a `&mut self` receiver's that holds references
+        // (into_recv), are the arguments')
+        let at = recv_mark.0.checked_sub(1).filter(|&i| self.bk.frames.get(i).is_some_and(|f| f.len() > recv_mark.1));
         if self.bk_on()
             && matches!(recv_ty, Ty::Ref(..))
-            && self.bk.frames.len() == recv_mark.0
-            && self.bk.frames.last().is_some_and(|f| f.len() > recv_mark.1)
+            && at.is_some()
             && self.bk_ret_names_no_region(id)
         {
-            let srcs: Vec<borrowck::Src> = self.bk.frames.last_mut().map(|f| f.drain(recv_mark.1..).collect()).unwrap_or_default();
+            let at = at.unwrap();
+            let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
             // (a `&self` receiver's loans are held through the arguments here; a `&mut self` one's are not: its
             // two-phase borrow, reserved now and activated at the call (bk_late), keeps them live until then)
             if matches!(recv_ty, Ty::Ref(false, _)) {
@@ -6456,9 +6459,7 @@ impl Cx<'_> {
                 };
                 keep.push(borrowck::Src::Local(held));
             }
-            if let Some(f) = self.bk.frames.last_mut() {
-                f.extend(keep);
-            }
+            self.bk.frames[at].extend(keep);
             return Some(apart_t0);
         }
         let kind = if self.bk_on()
@@ -8750,10 +8751,15 @@ impl Cx<'_> {
                     }
                 }
                 let is_vec = matches!(base, Ty::Struct(sid) if self.vec_fields(sid).is_some());
+                let is_deque = !matches!(t, Ty::Ref(true, _)) && matches!(base, Ty::Struct(sid) if {
+                    let id = self.prog.base_of(sid);
+                    self.prog.struct_index.get("VecDeque") == Some(&id)
+                        && self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+                });
                 // (Option も 0 個か 1 個のイテレータ: `it.chain(Some(x))`)
                 let is_opt = matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Option")
                     && self.prog.index.contains_key("Option::into_iter");
-                let seq = is_vec || is_opt || matches!(base, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)));
+                let seq = is_vec || is_opt || is_deque || matches!(base, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)));
                 if !seq {
                     return None;
                 }
