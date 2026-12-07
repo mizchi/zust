@@ -5112,10 +5112,10 @@ impl Inf<'_> {
             }
             hops += 1;
         }
-        // A struct that dereferences to a sequence can use its iteration and splitting methods.
+        // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
         if callee.is_none() && hops > 0
-            && (matches!(n, "iter" | "iter_mut") && args.is_empty()
-                || matches!(n, "split" | "rsplit" | "split_mut") && args.len() == 1)
+            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut") && args.is_empty()
+                || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
         {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
@@ -5682,14 +5682,19 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
             "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
-                let length = match tf {
-                    [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
-                    [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
-                    _ => None,
-                }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
-                let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                let array = if tf.is_empty() {
+                    let length = self.var();
+                    self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
+                } else {
+                    let length = match tf {
+                        [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
+                        [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
+                        _ => None,
+                    }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
+                    let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                    self.with(Shape::Arr(el, length))
+                };
                 let mutable = n.ends_with("_mut");
-                let array = self.with(Shape::Arr(el, length));
                 let chunks = self.with(Shape::Slc(array));
                 let remainder = self.with(Shape::Slc(el));
                 let chunks = self.with(Shape::Ref(mutable, chunks));
