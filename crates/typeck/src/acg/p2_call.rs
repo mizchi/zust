@@ -3431,9 +3431,11 @@ impl Cx<'_> {
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
                     let mut types = vec![None; sig.generics.len()];
-                    // A default method's Self is the type being probed. It cannot
-                    // change from the Pin wrapper to its pointee to match the call.
-                    if sig.trait_of.is_some() && let Some(receiver) = types.first_mut() {
+                    // A selected default on a concrete owner has that owner as Self.
+                    // A declaration reached through a bound can dispatch to a reference impl.
+                    if sig.has_body && sig.trait_of.is_some() && !prog.is_placeholder(owner)
+                        && let Some(receiver) = types.first_mut()
+                    {
                         *receiver = Some(Ty::Struct(owner));
                     }
                     t == p0_ty || prog.match_ty_exact(t, p0_ty, &mut types)
