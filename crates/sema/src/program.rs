@@ -10265,7 +10265,7 @@ impl Program {
                 && types.is_empty() && let [rhs] = args.as_slice() =>
             {
                 let (left, Some(ty)) = eval(recv, depth, None)? else { return Err("expected an unsigned integer receiver".into()) };
-                if ty.signed || ty == It::BOOL {
+                if ty.signed || ty == It::BOOL || ty == It::CHAR {
                     return Err("expected an unsigned integer receiver".into());
                 }
                 let argument = It { signed: true, ..ty };
@@ -10285,6 +10285,9 @@ impl Program {
             }
             Expr::MethodCall(recv, m, _, args, sp) => {
                 let (v, t) = eval(recv, depth, None)?;
+                if t == Some(It::CHAR) {
+                    return Err(format!("unsupported method `{m}` in constant"));
+                }
                 if t == Some(It::U8) && args.is_empty() {
                     let byte = v as u8;
                     match m.as_str() {
