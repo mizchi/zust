@@ -8715,6 +8715,7 @@ impl Cx<'_> {
                 let actual = strip_paren(a);
                 match if ref_self { tail_only(actual) } else { actual } {
                     Expr::Ref(_, place) => Some(&**place),
+                    Expr::RawRef(_, place) if matches!(pt, Ty::Ptr(..)) => Some(&**place),
                     _ => None,
                 }
             } else {
