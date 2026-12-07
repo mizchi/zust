@@ -3710,13 +3710,10 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         if !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start) {
             continue;
         }
-        // Keep the definitions in the file for its ordinary, workspace-wide
-        // expansion. Only replace this invocation and keep its original lines.
-        let mut isolated = String::new();
-        for &(_, at, end, _, _) in definitions.iter().filter(|(_, at, ..)| *at < start) {
-            isolated.push_str(&src[at..end]);
-            isolated.push('\n');
-        }
+        // Replay the preceding items so invocations that define or shadow macros
+        // establish the same textual scope. Only the selected invocation is replaced.
+        let mut isolated = src[..start].to_owned();
+        isolated.push('\n');
         const MARKER: &str = "const __zust_file_module_marker: () = ();";
         isolated.push_str(MARKER);
         isolated.push('\n');

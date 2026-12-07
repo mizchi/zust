@@ -1312,6 +1312,25 @@ fn main() { println!("{} {}", value!(), COLUMN); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn file_module_macro_sees_preceding_generated_macros() {
+        let main = r#"
+macro_rules! setup { () => { macro_rules! value { () => { 2 }; } }; }
+macro_rules! load { ($name:ident) => { mod $name; const VALUE: u32 = value!(); }; }
+setup!();
+load!(supplied);
+"#;
+        let dir = tmp_crate("file_module_macro_scope", &[
+            ("main.rs", main),
+            ("supplied.rs", "pub const OTHER: u8 = 42;\n"),
+        ]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        let norm = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(norm.contains("const VALUE : u32 = ({ 2 })"), "{norm}");
+        assert!(norm.contains("pub const OTHER: u8 = 42"), "{norm}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A line below `#[macro_use] mod m;` maps back to its own line of the file: the module's body is put in place
     /// of the declaration, and the lines after it go on from the declaration's line (tests/ui
     /// macros/cross-file-errors.rs reports at the invocation, line 5)
