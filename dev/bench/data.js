@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796619925883,
+  "lastUpdate": 1796619931570,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -323643,6 +323643,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/27691be5e3006fca4273c9865b45d1fae1224a53"
         },
         "date": 1796618274903,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2169,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5994,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e8e515f7b6eda4fc9872d2c7b9c17a9dddcd79c6",
+          "message": "Restore pinned trait calls on bound mutable references (#1241)",
+          "timestamp": "2026-12-07T13:56:18+09:00",
+          "tree_id": "7684da419f8e4c7220db694c8fcee37c1952a279",
+          "url": "https://github.com/mizchi/zust/commit/e8e515f7b6eda4fc9872d2c7b9c17a9dddcd79c6"
+        },
+        "date": 1796619930792,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
