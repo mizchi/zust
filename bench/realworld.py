@@ -22,7 +22,9 @@ $ZUST_REALWORLD_WORK, so that paths, which go into the build, do not move the co
 
 Each scenario is timed (the median of --reps builds) and, with valgrind, its instructions are counted (cachegrind,
 -j 1, every process the build starts: zago with zustc's work in it, the toolchain's proc-macro server, the linker),
-split by process. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
+split by process. The counts are taken in builds under valgrind only, after one that is not counted: zustc keys its
+caches by the compiler's identity, which under valgrind is valgrind's, so a build under valgrind after a native one
+compiles every crate again. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
 machine. The phases (ZUSTC_PROF and `zago --time`) of an edit-app build show where its time goes.
 
 The same scenarios are then timed with cargo (rustc's debug profile, incremental) in WORK/<app>-cargo, for comparison
@@ -137,16 +139,20 @@ class Edits:
             self.saved[p] = open(p).read()
         return self.saved[p]
 
-    def apply(self, scenario, n):
+    def apply(self, scenario, n, on_top=False):
+        """The scenario's edit, on the file as it was first (on_top: as it is now, after the edits before it)"""
+        def base(p):
+            text = self.keep(p)
+            return open(p).read() if on_top else text
         if scenario == "edit-app":
             p = os.path.join(self.d, "src/main.rs")
-            text = self.keep(p)
+            text = base(p)
             m = re.search(r"^fn main\(\)[^{]*\{\n", text, re.M)
             open(p, "w").write(text[:m.end()] + f"    let _ = std::hint::black_box({n}u32);\n" + text[m.end():])
         elif scenario == "edit-type":
             rel, anchor = TYPE_EDIT[self.app]
             p = os.path.join(self.d, rel)
-            text = self.keep(p)
+            text = base(p)
             at = text.index("\n" + anchor) + 1
             open(p, "w").write(text[:at] + f"/// (edited by bench/realworld.py: {n})\n" + text[at:])
 
@@ -240,22 +246,30 @@ def measure(app, reps, vg):
                 edits.revert()
                 build(d)
         r["times"][sc] = statistics.median(times)
-        if vg:
-            n += 1
-            if sc == "no-op":
-                # (the least of 3, as the KPIs take it)
-                counts = [instructions(build_cmd(1), d) for _ in range(3)]
-                total, by = min(counts, key=lambda c: c[0])
-            else:
-                edits.apply(sc, n)
-                time.sleep(0.02)
-                total, by = instructions(build_cmd(1), d)
-                edits.revert()
-                build(d)
-            r["instructions"][sc] = total
-            r["by_process"][sc] = by
     r["phases"] = phases(d, app, n + 1)
+    if vg:
+        t = time.perf_counter()
+        r["instructions"], r["by_process"] = counts(d, app, n + 2)
+        r["valgrind_s"] = time.perf_counter() - t
     return r
+
+
+def counts(d, app, n):
+    """The instructions of each scenario, in builds under valgrind only. zustc keys its caches by the compiler's
+    identity, the stat of /proc/self/exe, which under valgrind is valgrind's: a build under valgrind after a native one
+    compiles every crate's functions again (and a native one after it too). So one build under valgrind comes first
+    and is not counted. edit-type is made on top of edit-app (a build to undo edit-app would cost as much as it)"""
+    total, by = {}, {}
+    instructions(build_cmd(1), d)
+    # (the least of 3, as the KPIs take it)
+    total["no-op"], by["no-op"] = min((instructions(build_cmd(1), d) for _ in range(3)), key=lambda c: c[0])
+    edits = Edits(d, app)
+    for sc in ("edit-app", "edit-type"):
+        edits.apply(sc, n, on_top=True)
+        time.sleep(0.02)
+        total[sc], by[sc] = instructions(build_cmd(1), d)
+    edits.revert()
+    return total, by
 
 
 def measure_cargo(app, reps):

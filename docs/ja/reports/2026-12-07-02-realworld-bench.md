@@ -9,7 +9,7 @@ lowering、1 回のビルドで数十の crate) にはあまり届かない。�
 (`bench/realworld.py`) を足し、そこから分かったことをまとめる。
 
 要約: 小さいアプリでは zago は cargo に近い。crate のグラフが大きくなると (tokio、regex、chrono、tracing)、1 行の
-編集が cargo のインクリメンタルビルドの 7-18 倍かかり、そのほとんどは依存のテキストに対する zustc 自身の仕事で
+編集が cargo のインクリメンタルビルドの 7-17 倍かかり、そのほとんどは依存のテキストに対する zustc 自身の仕事で
 ある。proc-macro サーバーとリンカは多くても数パーセントにとどまる。
 
 ## アプリ
@@ -22,7 +22,7 @@ lowering、1 回のビルドで数十の crate) にはあまり届かない。�
 | `derive` | 380 | 8 | serde, serde_json | よく使う属性 (rename、rename_all、default、skip_serializing_if、tag、untagged、alias) を付けた `#[derive(Serialize, Deserialize)]` を 25 ほどの型に | pass |
 | `errors` | 320 | 4 | thiserror, anyhow | `#[error]`、`#[from]`、`#[source]`、`transparent` を使ったエラーの enum、`From` を通す `?`、`context`、`bail!`、`ensure!`、ダウンキャスト | pass |
 | `async` | 321 | 14 | tokio (`sync`), futures | async fn、futures の `LocalPool` に spawn するタスク、チャネル、`Mutex` / `RwLock` / `Semaphore`、select、ストリームのコンビネータ | クラッシュ (mizchi/zust#1338) |
-| `service` | 470 | 26 | 上のすべてと regex, chrono, tracing, indexmap | 5 つのモジュールからなるタスク管理サービス: JSON の API、regex でのルーティング、`#[instrument]`、chrono の日付、手書きの serde の impl | pass |
+| `service` | 471 | 26 | 上のすべてと regex, chrono, tracing, indexmap | 5 つのモジュールからなるタスク管理サービス: JSON の API、regex でのルーティング、`#[instrument]`、chrono の日付、手書きの serde の impl | pass |
 
 よくある書き方を zustc がまだビルドできないところは、アプリの側で別の書き方にしてあり、その箇所のコメントに
 イシューの番号がある (一覧は[下](#見つかったバグ))。tokio のランタイム (`rt`) はまだビルドできないので
@@ -44,9 +44,15 @@ lowering、1 回のビルドで数十の crate) にはあまり届かない。�
 | edit-type | derive の付いた型に doc コメントを足す (derive の入力が変わるので、その展開をやり直す) |
 
 それぞれのシナリオの時間を計る (3 回のビルドの中央値)。valgrind があれば、ビルドが起動するすべてのプロセス
-(zago (zustc はその中で動く)、ツールチェインの proc-macro サーバー、rustc、ビルドスクリプト、リンカ) の命令数を
-cachegrind で -j 1 で数え、プロセスごとに分ける。edit-app のビルドのステージは `ZUSTC_PROF` と `zago --time`
-から取る。続けて同じシナリオを、アプリのコピーで cargo (rustc の debug プロファイル、インクリメンタル) でも計る。
+(zago (zustc はその中で動く)、ツールチェインの proc-macro サーバー、rustc、リンカ) の命令数を cachegrind で
+-j 1 で数え、プロセスごとに分ける。edit-app のビルドのステージは `ZUSTC_PROF` と `zago --time` から取る。
+続けて同じシナリオを、アプリのコピーで cargo (rustc の debug プロファイル、インクリメンタル) でも計る。
+
+命令数は、valgrind の下のビルドだけを続けて、数えない 1 回の後に計る。zustc はキャッシュをコンパイラの同一性
+(`/proc/self/exe` の stat) で引き、valgrind の下ではそれが valgrind のものになる。だから、ネイティブのビルドの後の
+valgrind の下のビルドは、すべての crate の関数をコンパイルし直す (逆の順でも同じ)。(スクリプトの最初の版は、
+編集のビルドをネイティブのビルドの直後に数えていた。その数はここの 3-4 倍で、ほとんどが依存のコンパイルし直しで
+あり、そのビルドではビルドスクリプトも走り直していた)
 
 マシン: 4 コア (Intel Xeon @ 2.30 GHz)。共有マシンなので時間は回ごとに 10-30% 動く。命令数の動きは 1% を十分に
 下回る。zago と zustc は main の `cba676e`。cargo と proc-macro サーバーは rustc 1.100.1。
@@ -57,45 +63,47 @@ cachegrind で -j 1 で数え、プロセスごとに分ける。edit-app のビ
 
 | アプリ | cold (s) | no-op (ms) | edit-app (ms) | edit-type (ms) | cargo cold (s) | cargo no-op (ms) | cargo edit-app (ms) | cargo edit-type (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| async | 9.4 | 317 | 3261 | 3485 | 5.0 | 51 | 213 | 456 |
-| derive | 7.9 | 133 | 1591 | 1877 | 5.1 | 52 | 626 | 1079 |
-| errors | 4.0 | 94 | 226 | 251 | 2.6 | 58 | 222 | 247 |
-| service | 21.8 | 403 | 6685 | 6907 | 7.7 | 59 | 375 | 556 |
+| async | 10.9 | 299 | 3609 | 3588 | 5.3 | 60 | 264 | 543 |
+| derive | 8.6 | 117 | 1376 | 2139 | 5.2 | 48 | 698 | 1123 |
+| errors | 3.9 | 84 | 227 | 263 | 3.2 | 60 | 222 | 264 |
+| service | 21.8 | 421 | 6313 | 6524 | 7.2 | 56 | 368 | 572 |
 
 zago の時間を cargo の時間で割ったもの:
 
 | アプリ | cold | no-op | edit-app | edit-type |
 |---|---:|---:|---:|---:|
-| async | 1.9x | 6.2x | 15.3x | 7.6x |
-| derive | 1.6x | 2.6x | 2.5x | 1.7x |
-| errors | 1.6x | 1.6x | 1.0x | 1.0x |
-| service | 2.8x | 6.8x | 17.8x | 12.4x |
+| async | 2.0x | 5.0x | 13.7x | 6.6x |
+| derive | 1.6x | 2.4x | 2.0x | 1.9x |
+| errors | 1.2x | 1.4x | 1.0x | 1.0x |
+| service | 3.0x | 7.5x | 17.2x | 11.4x |
 
 プロセスごとの命令数 (百万):
 
-| アプリ | シナリオ | zago | rustc | リンク | proc-macro サーバー | ビルドスクリプト |
-|---|---|---:|---:|---:|---:|---:|
-| async | no-op | 2017 | 18 | | | |
-| async | edit-app | 73252 | 105 | 93 | 8 | 2 |
-| derive | no-op | 241 | 18 | | | |
-| derive | edit-app | 36886 | 128 | 266 | 207 | 3 |
-| errors | no-op | 36 | 18 | | | |
-| errors | edit-app | 2379 | 167 | 85 | 24 | 4 |
-| service | no-op | 2997 | 18 | | | |
-| service | edit-app | 142736 | 233 | 372 | 65 | 6 |
+| アプリ | シナリオ | zago | rustc | リンク | proc-macro サーバー |
+|---|---|---:|---:|---:|---:|
+| async | no-op | 2017 | 18 | | |
+| async | edit-app | 27203 | 29 | 52 | 8 |
+| async | edit-type | 27201 | 29 | 52 | 8 |
+| derive | no-op | 241 | 18 | | |
+| derive | edit-app | 9577 | 29 | 58 | 207 |
+| derive | edit-type | 12214 | 29 | 58 | 207 |
+| errors | no-op | 36 | 18 | | |
+| errors | edit-app | 484 | 29 | 44 | 24 |
+| errors | edit-type | 626 | 29 | 44 | 25 |
+| service | no-op | 2997 | 18 | | |
+| service | edit-app | 47561 | 29 | 122 | 65 |
+| service | edit-type | 47590 | 29 | 122 | 66 |
 
-(edit-type の命令数は、どのアプリでも edit-app との差が 0.1% 以内。「rustc」は zago がツールチェインに問い合わせる
-`rustc -vV` と `rustc --print sysroot` で、編集のときはビルドスクリプトが rustc でコンパイルする検査
-(anyhow、thiserror、proc-macro2 の機能の検査) も入る)
+(「rustc」は zago がツールチェインに問い合わせる `rustc -vV` と `rustc --print sysroot` で、編集のときはもう 1 回)
 
 edit-app のビルドの時間の行き先 (ms):
 
 | アプリ | (prepare) | (fp2) | prep | split | prelude | summaries | program | refs | アプリの crate | リンク |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| async | 1311 | 40 | 676 | 56 | 177 | 57 | 202 | 270 | 1778 | 23 |
-| derive | 214 | 24 | 332 | 103 | 61 | 36 | 107 | 100 | 1094 | 23 |
-| errors | 78 | 1 | 10 | 2 | 6 | 7 | 9 | 4 | 55 | 25 |
-| service | 1512 | 68 | 1792 | 277 | 312 | 131 | 405 | 864 | 4498 | 38 |
+| async | 1221 | 34 | 615 | 45 | 148 | 70 | 253 | 308 | 1746 | 20 |
+| derive | 141 | 20 | 348 | 97 | 54 | 32 | 100 | 88 | 986 | 20 |
+| errors | 68 | 1 | 7 | 1 | 4 | 5 | 7 | 3 | 41 | 22 |
+| service | 1447 | 76 | 1749 | 306 | 292 | 113 | 361 | 693 | 4281 | 33 |
 
 `(prepare)`、`(fp2)`、アプリの crate、リンクは zago の `--time` のもの。アプリの crate はアプリの crate に対する
 zustc の仕事の全体で、prep から refs はそのうち時間のかかるステージ (`ZUSTC_PROF`)。
@@ -104,31 +112,34 @@ zustc の仕事の全体で、prep から refs はそのうち時間のかかる
 
 ### 1. 編集のコストは、編集の大きさではなく依存の大きさで決まる
 
-errors (4 crate) は cargo と同じくらい。service (26 crate) は `fn main` の 1 行の編集に 6.7 秒かかり、cargo は
-0.38 秒。アプリの crate は 470 行で、時間は依存のテキストに対する仕事に使われ、それが編集のたびにやり直される:
+errors (4 crate) は cargo と同じくらい。service (26 crate) は `fn main` の 1 行の編集に 6.3 秒かかり (cargo は
+0.37 秒)、zago は 476 億命令を使う。アプリの crate は 471 行で、時間は依存のテキストに対する仕事に使われ、それが
+編集のたびにやり直される:
 
-- `(prepare)` (service で 1.5 秒、async で 1.3 秒): zago が、古くなった crate のために依存の crate のテキストを
+- `(prepare)` (service で 1.4 秒、async で 1.2 秒): zago が、古くなった crate のために依存の crate のテキストを
   準備し直し、展開し直す。
-- zustc の中の `prep` (1.8 秒) と `refs` (0.9 秒) は、依存の分も含めたプログラム全体のテキストに対して走る。
+- zustc の中の `prep` (1.7 秒) と `refs` (0.7 秒) は、依存の分も含めたプログラム全体のテキストに対して走る。
 
-edit-type はどのアプリでも edit-app と同じだけかかる (命令数で 0.1% 以内): derive の付いた型への doc コメントは、
-`fn main` の 1 行より多くも少なくもやり直さない。
+async と service では、edit-type は edit-app と同じだけかかる (命令数で 0.1% 以内): 型への doc コメントは、
+`fn main` の 1 行より多くも少なくもやり直さない。型に proc-macro の derive が付いている derive と errors では、
+edit-type が 25-30% 多くかかる: derive の展開をやり直し、それが生成したコードを検査し直すためである。
 
 依存の crate の準備済みインターフェース (`ZUSTC_RMETA`、mizchi/zust#1264、今日マージ) はここを狙っている。
-これを有効にすると derive の edit-app は 1591 ms から 1200 ms になるが、async の `(prepare)` はほとんど動かず
-(1311 ms から 1248 ms)、service はビルドできない (regex-automata が `unsupported item` で止まる)。どちらも、
-これを既定にすることを追う mizchi/zust#1287 に書いた。
+別の回の計測 (時間は回ごとに動く) では、これを有効にすると derive の edit-app は 1591 ms から 1200 ms になったが、
+async の `(prepare)` はほとんど動かず (1311 ms から 1248 ms)、service はビルドできなかった (regex-automata が
+`unsupported item` で止まる)。どちらも、これを既定にすることを追う mizchi/zust#1287 に書いた。
 
 ### 2. 時間は proc macro には使われていない
 
-proc-macro サーバーの命令数は derive の編集のビルドで 2 億 700 万、ほかでは 800 万-6500 万で、ビルドの 1% に
-満たない。コストになっているのは derive が生成するコードのほうである。derive のアプリの crate は 380 行で、
-zustc で 1.1 秒かかる: 25 ほどの型の serde の展開である。cargo でも derive の edit-type (1079 ms) は 4 つのアプリの
-編集のビルドでいちばん遅いので、これは rustc でも derive のコストであり、そこでの zago は cargo の 1.7 倍。
+proc-macro サーバーの命令数は、derive の編集のビルドで 2 億 700 万 (ビルドの 2%)、errors で 2400 万 (4%)、
+async と service で 800 万-6500 万 (0.2% 未満)。コストになっているのは derive が生成するコードのほうである。
+derive のアプリの crate は 380 行で、zustc で 1.0 秒かかる: 25 ほどの型の serde の展開である。cargo でも derive の
+edit-type (1123 ms) は 4 つのアプリの編集のビルドでいちばん遅いので、これは rustc でも derive のコストであり、
+そこでの zago は cargo の 1.9 倍。
 
-### 3. tokio がグラフにあると、no-op のビルドが cargo の 5-7 倍
+### 3. tokio がグラフにあると、no-op のビルドが cargo の 5-7.5 倍
 
-async と service の no-op は 317-403 ms (20-30 億命令) で、cargo は 51-59 ms。no-op で依存のソースファイルを
+async と service の no-op は 299-421 ms (20-30 億命令) で、cargo は 56-60 ms。no-op で依存のソースファイルを
 950 個開く (うち 491 個が tokio)。crate が新しいかどうかの鍵は、設定を適用したテキストのハッシュなので、zago は
 毎回すべての crate のテキストを読み、モジュールを解決し、`cfg` を適用する。cargo は mtime を比べる。さらに
 約 80 ms が上の 2 つの rustc への問い合わせで、cargo はこれを `target/.rustc_info.json` にキャッシュしている。
@@ -136,15 +147,13 @@ mizchi/zust#1353 に登録した。
 
 ### 4. 編集のたびにかかる小さなコスト
 
-no-op でないビルドは、毎回すべてのビルドスクリプトを走らせ直し (errors で 4 つ)、proc-macro サーバーを起動する。
-ビルドスクリプト自体の実行は 200 万-600 万命令で、それが起動し直す rustc の検査 (anyhow、thiserror、proc-macro2 の
-機能の検査) が 1 億-2 億 3000 万命令。ほかに比べれば小さいが、cargo がビルドスクリプトを走らせ直すのは
-`rerun-if-changed` の入力が変わったときだけである。プログラムのリンクは 23-38 ms。
+編集のビルドは proc-macro サーバーを起動し、rustc に 3 回問い合わせる (ここでは rustup のプロキシを通して 1 回
+約 40 ms)。プログラムのリンクは 20-33 ms。
 
-### 5. cold のビルドは cargo の 1.6-2.8 倍
+### 5. cold のビルドは cargo の 1.2-3 倍
 
 cold のビルドは、proc-macro の crate を (cargo と同じく) rustc で、ほかのすべての crate を zustc でビルドする。
-26 crate の service が cargo からいちばん遠い (21.8 秒に対して 7.7 秒)。
+26 crate の service が cargo からいちばん遠い (21.8 秒に対して 7.2 秒)。
 
 ## 見つかったバグ
 

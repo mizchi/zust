@@ -9,7 +9,7 @@ popular crates (`cratebench/realworld/apps/`) and a script that measures their b
 reports what they show.
 
 In short: on the small apps zago is close to cargo. Once the crate graph grows (tokio, regex, chrono, tracing), an
-edit of one line costs 7-18x what cargo's incremental build costs, and almost all of it is zustc's own work on the
+edit of one line costs 7-17x what cargo's incremental build costs, and almost all of it is zustc's own work on the
 dependencies' text. The proc-macro server and the linker are a few percent at most.
 
 ## The apps
@@ -22,7 +22,7 @@ deterministic output. Its `expected.txt` is the output of rustc's build.
 | `derive` | 380 | 8 | serde, serde_json | `#[derive(Serialize, Deserialize)]` on about 25 types with the common attributes (rename, rename_all, default, skip_serializing_if, tag, untagged, alias) | pass |
 | `errors` | 320 | 4 | thiserror, anyhow | error enums with `#[error]`, `#[from]`, `#[source]`, `transparent`; `?` with `From`; `context`, `bail!`, `ensure!`, downcasting | pass |
 | `async` | 321 | 14 | tokio (`sync`), futures | async fns, spawned tasks on futures' `LocalPool`, channels, `Mutex` / `RwLock` / `Semaphore`, select, stream combinators | crash (mizchi/zust#1338) |
-| `service` | 470 | 26 | the above, plus regex, chrono, tracing, indexmap | a task-tracker service over five modules: JSON API, regex routing, `#[instrument]`, chrono dates, hand-written serde impls | pass |
+| `service` | 471 | 26 | the above, plus regex, chrono, tracing, indexmap | a task-tracker service over five modules: JSON API, regex routing, `#[instrument]`, chrono dates, hand-written serde impls | pass |
 
 Where zustc cannot build a usual way of writing something yet, the app writes it another way, and the comment there
 names the issue (the list is [below](#bugs-found)). tokio's runtime (`rt`) does not build yet
@@ -43,9 +43,15 @@ the repository root after `cargo build --release -p zustc -p zago`. For each app
 | edit-type | a doc comment added to a type with derives (a derive's input changes, so its expansion is redone) |
 
 Each scenario is timed (the median of 3 builds). With valgrind, its instructions are counted with cachegrind, at -j 1,
-for every process the build starts: zago (zustc runs inside it), the toolchain's proc-macro server, rustc, build
-scripts and the linker. The counts are split by process. The stages of an edit-app build come from `ZUSTC_PROF` and
-`zago --time`. The same scenarios are then timed with cargo (rustc's debug profile, incremental) in a copy of the app.
+for every process the build starts: zago (zustc runs inside it), the toolchain's proc-macro server, rustc and the
+linker. The counts are split by process. The stages of an edit-app build come from `ZUSTC_PROF` and `zago --time`.
+The same scenarios are then timed with cargo (rustc's debug profile, incremental) in a copy of the app.
+
+The counts are taken in builds under valgrind only, after one that is not counted. zustc keys its caches by the
+compiler's identity (the stat of `/proc/self/exe`), which under valgrind is valgrind's. So a build under valgrind that
+follows a native one compiles every crate's functions again, and so does a native build after one under valgrind.
+(A first version of the script counted the edit builds right after native ones. Its counts were 3-4x these, mostly
+the dependencies compiled again, and the build scripts ran again in those builds.)
 
 Machine: 4 cores (Intel Xeon @ 2.30 GHz), shared, so times move by 10-30% from run to run; instruction counts move by
 well under 1%. zago and zustc at main `cba676e`; rustc 1.100.1 for cargo and for the proc-macro server.
@@ -56,45 +62,47 @@ Times (zago) and cargo's times on the same apps:
 
 | app | cold (s) | no-op (ms) | edit-app (ms) | edit-type (ms) | cargo cold (s) | cargo no-op (ms) | cargo edit-app (ms) | cargo edit-type (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| async | 9.4 | 317 | 3261 | 3485 | 5.0 | 51 | 213 | 456 |
-| derive | 7.9 | 133 | 1591 | 1877 | 5.1 | 52 | 626 | 1079 |
-| errors | 4.0 | 94 | 226 | 251 | 2.6 | 58 | 222 | 247 |
-| service | 21.8 | 403 | 6685 | 6907 | 7.7 | 59 | 375 | 556 |
+| async | 10.9 | 299 | 3609 | 3588 | 5.3 | 60 | 264 | 543 |
+| derive | 8.6 | 117 | 1376 | 2139 | 5.2 | 48 | 698 | 1123 |
+| errors | 3.9 | 84 | 227 | 263 | 3.2 | 60 | 222 | 264 |
+| service | 21.8 | 421 | 6313 | 6524 | 7.2 | 56 | 368 | 572 |
 
 zago's time over cargo's:
 
 | app | cold | no-op | edit-app | edit-type |
 |---|---:|---:|---:|---:|
-| async | 1.9x | 6.2x | 15.3x | 7.6x |
-| derive | 1.6x | 2.6x | 2.5x | 1.7x |
-| errors | 1.6x | 1.6x | 1.0x | 1.0x |
-| service | 2.8x | 6.8x | 17.8x | 12.4x |
+| async | 2.0x | 5.0x | 13.7x | 6.6x |
+| derive | 1.6x | 2.4x | 2.0x | 1.9x |
+| errors | 1.2x | 1.4x | 1.0x | 1.0x |
+| service | 3.0x | 7.5x | 17.2x | 11.4x |
 
 Instructions (millions) by process:
 
-| app | scenario | zago | rustc | link | proc-macro server | build scripts |
-|---|---|---:|---:|---:|---:|---:|
-| async | no-op | 2017 | 18 | | | |
-| async | edit-app | 73252 | 105 | 93 | 8 | 2 |
-| derive | no-op | 241 | 18 | | | |
-| derive | edit-app | 36886 | 128 | 266 | 207 | 3 |
-| errors | no-op | 36 | 18 | | | |
-| errors | edit-app | 2379 | 167 | 85 | 24 | 4 |
-| service | no-op | 2997 | 18 | | | |
-| service | edit-app | 142736 | 233 | 372 | 65 | 6 |
+| app | scenario | zago | rustc | link | proc-macro server |
+|---|---|---:|---:|---:|---:|
+| async | no-op | 2017 | 18 | | |
+| async | edit-app | 27203 | 29 | 52 | 8 |
+| async | edit-type | 27201 | 29 | 52 | 8 |
+| derive | no-op | 241 | 18 | | |
+| derive | edit-app | 9577 | 29 | 58 | 207 |
+| derive | edit-type | 12214 | 29 | 58 | 207 |
+| errors | no-op | 36 | 18 | | |
+| errors | edit-app | 484 | 29 | 44 | 24 |
+| errors | edit-type | 626 | 29 | 44 | 25 |
+| service | no-op | 2997 | 18 | | |
+| service | edit-app | 47561 | 29 | 122 | 65 |
+| service | edit-type | 47590 | 29 | 122 | 66 |
 
-(edit-type counts are within 0.1% of edit-app's for every app. "rustc" is zago's queries of the toolchain,
-`rustc -vV` and `rustc --print sysroot`, and on an edit also the probes the build scripts compile with rustc:
-anyhow's, thiserror's and proc-macro2's feature checks.)
+("rustc" is zago's queries of the toolchain: `rustc -vV` and `rustc --print sysroot`, and one more on an edit.)
 
 Where an edit-app build's time goes (ms):
 
 | app | (prepare) | (fp2) | prep | split | prelude | summaries | program | refs | app crate | link |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| async | 1311 | 40 | 676 | 56 | 177 | 57 | 202 | 270 | 1778 | 23 |
-| derive | 214 | 24 | 332 | 103 | 61 | 36 | 107 | 100 | 1094 | 23 |
-| errors | 78 | 1 | 10 | 2 | 6 | 7 | 9 | 4 | 55 | 25 |
-| service | 1512 | 68 | 1792 | 277 | 312 | 131 | 405 | 864 | 4498 | 38 |
+| async | 1221 | 34 | 615 | 45 | 148 | 70 | 253 | 308 | 1746 | 20 |
+| derive | 141 | 20 | 348 | 97 | 54 | 32 | 100 | 88 | 986 | 20 |
+| errors | 68 | 1 | 7 | 1 | 4 | 5 | 7 | 3 | 41 | 22 |
+| service | 1447 | 76 | 1749 | 306 | 292 | 113 | 361 | 693 | 4281 | 33 |
 
 `(prepare)`, `(fp2)`, `app crate` and `link` are zago's (`--time`); `app crate` is the whole of zustc's work on the
 app crate, and prep to refs are the stages of it (`ZUSTC_PROF`) that take the most time.
@@ -103,31 +111,33 @@ app crate, and prep to refs are the stages of it (`ZUSTC_PROF`) that take the mo
 
 ### 1. An edit costs what the dependencies cost, not what the edit costs
 
-errors (4 crates) is on par with cargo. service (26 crates) takes 6.7 s for a one-line edit in `fn main`, where cargo
-takes 0.38 s. The app crate is 470 lines; the time goes to work over the dependencies' text, redone on every edit:
+errors (4 crates) is on par with cargo. service (26 crates) takes 6.3 s for a one-line edit in `fn main`, where cargo
+takes 0.37 s, and zago runs 47.6 G instructions for it. The app crate is 471 lines; the time goes to work over the
+dependencies' text, redone on every edit:
 
-- `(prepare)` (1.5 s in service, 1.3 s in async): zago re-prepares and re-expands the dependency crates' text for the
+- `(prepare)` (1.4 s in service, 1.2 s in async): zago re-prepares and re-expands the dependency crates' text for the
   stale crate.
-- `prep` (1.8 s) and `refs` (0.9 s) inside zustc run over the whole program text, the dependencies' included.
+- `prep` (1.7 s) and `refs` (0.7 s) inside zustc run over the whole program text, the dependencies' included.
 
-edit-type costs the same as edit-app in every app (within 0.1% in instructions): a doc comment on a derived type
-redoes no more than a line in `fn main`, and no less.
+In async and service, edit-type costs the same as edit-app (within 0.1% in instructions): a doc comment on a type
+redoes no more than a line in `fn main`, and no less. In derive and errors, where the type has proc-macro derives,
+edit-type costs 25-30% more: the derives' expansion is redone and the code it generates checked again.
 
-Prepared interfaces of the dependency crates (`ZUSTC_RMETA`, mizchi/zust#1264, merged today) aim at this. With it
-set, derive's edit-app goes from 1591 to 1200 ms, but async's `(prepare)` hardly moves (1311 to 1248 ms), and service
-does not build: regex-automata stops with `unsupported item`. Both are on mizchi/zust#1287, which tracks making it
-the default.
+Prepared interfaces of the dependency crates (`ZUSTC_RMETA`, mizchi/zust#1264, merged today) aim at this. In a run
+of its own (times move between runs), derive's edit-app went from 1591 ms without it to 1200 ms with it, async's
+`(prepare)` hardly moved (1311 to 1248 ms), and service did not build: regex-automata stops with `unsupported item`.
+Both are on mizchi/zust#1287, which tracks making it the default.
 
 ### 2. Proc macros are not where the time goes
 
-The proc-macro server runs 207 M instructions in derive's edit build, and 8-65 M in the others: under 1% of the
-build. What costs is the code the derives generate. derive's app crate is 380 lines and takes 1.1 s in zustc: serde's
-expansion of about 25 types. cargo's edit-type in derive (1079 ms) is also its slowest edit build of the four apps,
-so this is the derives' cost in rustc too, and zago is 1.7x it there.
+The proc-macro server runs 207 M instructions in derive's edit build (2% of the build), 24 M in errors' (4%), and
+8-65 M in async's and service's (under 0.2%). What costs is the code the derives generate. derive's app crate is
+380 lines and takes 1.0 s in zustc: serde's expansion of about 25 types. cargo's edit-type in derive (1123 ms) is also
+its slowest edit build of the four apps, so this is the derives' cost in rustc too, and zago is 1.9x it there.
 
-### 3. A no-op build is 5-7x cargo's with tokio in the graph
+### 3. A no-op build is 5-7.5x cargo's with tokio in the graph
 
-The no-op takes 317-403 ms (2-3 G instructions) in async and service, against cargo's 51-59 ms. A no-op opens 950
+The no-op takes 299-421 ms (2-3 G instructions) in async and service, against cargo's 56-60 ms. A no-op opens 950
 source files of the dependencies (491 of them tokio's): a crate's freshness key is the hash of its configured text,
 so zago loads every crate's text, resolves its modules and applies `cfg`, every time, where cargo compares mtimes.
 About 80 ms more are the two rustc queries above, which cargo caches in `target/.rustc_info.json`.
@@ -135,15 +145,13 @@ Filed as mizchi/zust#1353.
 
 ### 4. Smaller costs on every edit
 
-Every build that is not a no-op runs every build script again (4 in errors) and starts the proc-macro server. The
-build scripts' own run is 2-6 M instructions, and the rustc probes they start again (anyhow's, thiserror's and
-proc-macro2's feature checks) are 100-230 M: small next to the rest, but cargo runs a build script again only when
-its `rerun-if-changed` inputs change. The link of the program is 23-38 ms.
+An edit build starts the proc-macro server, and queries rustc three times (about 40 ms each through rustup's proxy
+here). The link of the program is 20-33 ms.
 
-### 5. Cold builds are 1.6-2.8x cargo
+### 5. Cold builds are 1.2-3x cargo
 
 A cold build builds the proc-macro crates with rustc (as cargo does) and every other crate with zustc. service, with
-its 26 crates, is the furthest from cargo (21.8 s against 7.7 s).
+its 26 crates, is the furthest from cargo (21.8 s against 7.2 s).
 
 ## Bugs found
 
