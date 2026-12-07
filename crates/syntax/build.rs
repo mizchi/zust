@@ -171,6 +171,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "copy_from_slice", "clone_from_slice", "clone_from", "into_boxed_bytes", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
             "split_first", "split_last", "split_mut", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
             "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
+            "rchunks", "rchunks_exact", "rchunks_mut", "rchunks_exact_mut",
             "cast_mut", "cast_const", "map_addr",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
             "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
