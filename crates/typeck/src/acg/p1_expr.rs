@@ -6713,8 +6713,23 @@ impl Cx<'_> {
                     }
                 };
                 if holds && !static_ret {
-                    // A generic callable keeps its bound's lifetime relationships
-                    // when monomorphized to a function pointer.
+                    // A result made of the enclosing function's type parameters
+                    // cannot name a reference lifetime bound by the callback.
+                    fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn) -> bool {
+                        use crate::types::TySyn;
+                        match ty {
+                            TySyn::Named(name) => sig.generics.iter().any(|(parameter, _)| parameter == name),
+                            TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty)),
+                            TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option") => {
+                                !prog.aliases.contains_key(name)
+                                    && prog.struct_index.get(name).is_some_and(|id| {
+                                        prog.struct_item.get(*id as usize).is_some_and(|&item| item >= prog.std_items_from)
+                                    })
+                                    && args.iter().all(|ty| independent(prog, sig, ty))
+                            }
+                            _ => false,
+                        }
+                    }
                     let declared = (|| {
                         let Expr::Path(None, path) = strip_paren(func) else { return None };
                         let name = ident_of(path)?;
@@ -6724,9 +6739,9 @@ impl Cx<'_> {
                         let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
                         let sig = &self.prog.sigs[self.root as usize];
                         let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
-                        let bound = bounds.iter().find(|b| crate::ast_summary::parse_fn_bound(b)
-                            .is_some_and(|(_, parameters, _)| parameters.len() == args.len()))?;
-                        Some(crate::ast_summary::fn_bound_ret_from(bound))
+                        let (_, _, result) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)
+                            .filter(|(_, parameters, _)| parameters.len() == args.len()))?;
+                        independent(self.prog, sig, &result).then(Vec::new)
                     })();
                     let from = declared.unwrap_or_else(|| f.params.iter().enumerate()
                         .filter(|(_, p)| self.bk_ty(**p).1).map(|(i, _)| i).collect());
