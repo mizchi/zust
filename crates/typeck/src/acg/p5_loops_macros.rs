@@ -3761,6 +3761,26 @@ impl Cx<'_> {
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
         }
+        if q.is_none() && let [owner, method] = p.segs.as_slice()
+            && owner.name == "Box" && method.name == "from" && method.args.is_empty()
+            && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+            && let Some(Ty::Fn(signature)) = _expected && let [source] = signature.params.as_slice()
+        {
+            let destination = match owner.args.as_slice() {
+                [GArg::Ty(ty)] => Ty::Box(intern(self.parse_ty(ty)?)),
+                _ => signature.ret,
+            };
+            let wrapper = match destination {
+                Ty::Box(_) if *source == destination => Some("__core_identity"),
+                Ty::Box(inner) if *source == *inner => Some("__exr_box_new"),
+                Ty::Box(Ty::Dyn(trait_name)) if trait_name.as_str() == "Error" => Some("__exr_box_from_error"),
+                _ => None,
+            };
+            if let Some(wrapper) = wrapper && let Some(&id) = self.prog.index.get(wrapper) {
+                let expression = self.keep_expr(path_expr(wrapper));
+                return self.fn_value(expression, id, _expected);
+            }
+        }
         // A derived Clone has no declared method item, but its glue has the
         // same signature and can be passed as a function value.
         if q.is_none() && let [owner, member] = p.segs.as_slice()
