@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796621255151,
+  "lastUpdate": 1796621261411,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -199660,6 +199660,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 239.227,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d5b126d61f35c191fbda84a1d9eb8db698e995ea",
+          "message": "Evaluate const generic record methods for ICU4X builds (#1239)\n\n* Evaluate const generic record methods and byte-array conversions\n\n* Evaluate array views and direct const constructor initializers\n\n* Resolve named receivers of owned constant methods\n\n* Record native output for the named constant regression\n\n* Preserve executed initializers and types in const methods",
+          "timestamp": "2026-12-07T14:12:09+09:00",
+          "tree_id": "94a4cd6388a22386992ea0fff77778b3ddc3474e",
+          "url": "https://github.com/mizchi/zust/commit/d5b126d61f35c191fbda84a1d9eb8db698e995ea"
+        },
+        "date": 1796621260372,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.004,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.549,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.252,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 59.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.623,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.018,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.328,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 485.253,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 237.691,
             "unit": "MiB"
           }
         ]
