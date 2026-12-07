@@ -2662,6 +2662,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.insert("__exr_deque_into_vec");
         }
     }
+    if need.contains("BTreeSet") && sc.has("for") && sc.has("in") {
+        need.insert("into_iter");
+    }
     if need.contains("BTreeMap") {
         need.insert("index");
     }
