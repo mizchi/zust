@@ -3636,7 +3636,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 /// metavariable. Module loading needs the concrete declaration before the rest
 /// of the crate is expanded.
 pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
-    if !src.contains("macro_rules")
+    if !src.contains('$') || !src.contains("macro_rules")
         || !src.match_indices("mod").any(|(offset, keyword)| {
             crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
         })
