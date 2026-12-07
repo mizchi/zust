@@ -1,0 +1,3 @@
+Ok(())
+Err("condition")
+Err("equality")

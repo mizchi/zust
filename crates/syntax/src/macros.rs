@@ -2652,6 +2652,18 @@ fn collect_defs(
         Ok(exported_here)
 }
 
+fn scoped_assertion(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"assert" => "assert",
+        b"assert_eq" => "assert_eq",
+        b"assert_ne" => "assert_ne",
+        b"debug_assert" => "debug_assert",
+        b"debug_assert_eq" => "debug_assert_eq",
+        b"debug_assert_ne" => "debug_assert_ne",
+        _ => return None,
+    })
+}
+
 /// Two `macro_rules!` of one name (serde_core's `seq_impl` in de/impls.rs and in ser/impls.rs): textual scope, a call
 /// is the definition last above it. Each definition gets a name of its own (`seq_impl__zm1`) and each call the name of
 /// the definition before it. Not for a `#[macro_export]` one, which a path names anywhere
@@ -2663,7 +2675,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         b"stringify" => Some("stringify"),
         b"file" if track_file => Some("file"),
         b"module_path" if track_module_path => Some("module_path"),
-        _ => None,
+        _ => scoped_assertion(name),
     };
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
     // and need no tokens for it. A definition's text: to the bracket that closes its body, brackets counted)
@@ -3765,6 +3777,8 @@ fn expand_joined(
                 origins.builtin_name("file", ident_start)
             } else if track_module_path && name == "module_path" && !colons(i) {
                 origins.builtin_name("module_path", ident_start)
+            } else if !colons(i) && let Some(assertion) = scoped_assertion(name.as_bytes()) {
+                origins.builtin_name(assertion, ident_start)
             } else {
                 name
             };
@@ -4386,7 +4400,7 @@ struct ExpansionOrigins {
 
 impl ExpansionOrigins {
     fn names_builtin(&self, text: &str) -> bool {
-        text.contains("stringify") || self.track_file && text.contains("file")
+        text.contains("stringify") || text.contains("assert") || self.track_file && text.contains("file")
             || self.track_module_path && text.contains("module_path")
     }
 
@@ -4414,7 +4428,7 @@ impl ExpansionOrigins {
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
         // The transcriber can supply the definition's name through a metavariable.
-        if self.names_builtin(text) {
+        if text.contains("macro_rules") && self.names_builtin(text) {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
         }
@@ -4718,8 +4732,13 @@ fn find_calls(
                 if p.as_char() == '!' {
                     // (as expand_joined: `::core::assert!` is core's, not a `macro_rules! assert`)
                     let name_text = name.to_string();
-                    let bare = name == "stringify" && !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
-                    let key = if bare { origins.builtin_name("stringify", name.span().byte_range().start) } else { &name_text };
+                    let unqualified = !(i >= 2 && pair_at(&toks, i - 2, ':', ':'));
+                    let builtin = if name == "stringify" { Some("stringify") } else { scoped_assertion(name_text.as_bytes()) };
+                    let key = if unqualified && let Some(builtin) = builtin {
+                        origins.builtin_name(builtin, name.span().byte_range().start)
+                    } else {
+                        &name_text
+                    };
                     let imported = || {
                         let (aliases, tokens) = aliases?;
                         if aliases.names.is_empty() { return None; }
