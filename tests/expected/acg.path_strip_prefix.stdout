@@ -1,0 +1,7 @@
+crate//data
+lib/./crate//data
+usr//lib/./crate//data
+file
+/
+prefix not found
+Some("/lib")

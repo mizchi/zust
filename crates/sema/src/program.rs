@@ -740,6 +740,8 @@ pub struct Program {
     /// All fns (user-defined + extern). The index is the u32 fn ID
     pub names: Vec<String>,
     pub index: FxMap<String, u32>,
+    /// The prelude helper for path prefix queries, when selected for this program.
+    pub path_strip_prefix: Option<u32>,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -2352,6 +2354,7 @@ impl Program {
         let mut p = Program {
             names: vec![],
             index: FxMap::default(),
+            path_strip_prefix: None,
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -4875,6 +4878,7 @@ impl Program {
         p.unbounded_blankets = unbounded_blankets.into_iter().map(|(tr, _, _)| tr).collect();
         p.edition = edition;
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
+        p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
         Ok(p)
     }
 
@@ -5307,6 +5311,16 @@ impl Program {
     pub fn std_text_alias(&self, x: &str) -> bool {
         let last = x.rsplit("::").next().unwrap_or(x);
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
+    }
+
+    pub fn std_path_type(&self, ty: &TySyn) -> bool {
+        let mut ty = ty;
+        while let TySyn::Ref(_, inner) = ty {
+            ty = inner;
+        }
+        matches!(ty, TySyn::Named(name) if name == "std::path::Path"
+            || name == "Path" && self.std_text_alias(name)
+                && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
     }
 
     pub fn implements(&self, t: Ty, tr: &str) -> bool {
@@ -16428,7 +16442,7 @@ impl Program {
             // helper stands for it)
             let helper = matches!((ty, name(n - 1)), ("Vec", "from_raw_parts") | ("String", "from_utf8_unchecked"));
             if self.struct_index.contains_key(ty) && !matches!(ty, "Ref" | "RefMut")
-                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("OsStr", "from_encoded_bytes_unchecked"))
+                && !(matches!((ty, name(n - 1)), ("Path" | "OsStr", "new") | ("Path", "strip_prefix") | ("OsStr", "from_encoded_bytes_unchecked"))
                     && qualified_path())
                 && !(helper && !self.index.contains_key(&format!("{ty}::{}", name(n - 1))))
             {
@@ -16469,6 +16483,7 @@ impl Program {
                 }
                 ("process", "id") if !self.index.contains_key("process::id") => Some("__exr_process_id"),
                 ("Path" | "OsStr", "new") if std_path_alias() => Some("__exr_path_new"),
+                ("Path", "strip_prefix") if std_path_alias() => Some("__exr_path_strip_prefix"),
                 // (`Path::to_owned` as a path, `.map(Path::to_owned)`: a PathBuf, where a `str`'s is a String (a Path
                 // is a str here, so only the path's own name tells them apart))
                 ("Path", "to_owned") if std_path_alias() => return self.index.get("str::to_path_buf").copied(),
