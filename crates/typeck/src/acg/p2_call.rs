@@ -8146,19 +8146,6 @@ impl Cx<'_> {
                 }
             }
         }
-        // A later argument of the same type can constrain an earlier unsuffixed literal.
-        // Read its type before evaluating either argument so their evaluation order stays the same.
-        for (i, (arg, &parameter)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
-            if let Ty::Param(p) = parameter
-                && sol.get(p as usize).is_some_and(Option::is_none)
-                && is_unsuffixed_int_lit(arg)
-                && let Some(ty) = args[i + 1..].iter().zip(&sig0.params[skip + i + 1..])
-                    .filter(|(arg, ty)| **ty == parameter && !is_unsuffixed_int_lit(arg))
-                    .find_map(|(arg, _)| self.peek_syn(strip_paren(arg)).filter(|ty| ty.is_int()).or_else(|| self.peek(arg).filter(|ty| ty.is_int())))
-            {
-                sol[p as usize] = Some(ty);
-            }
-        }
         let regular_dyn = |t| matches!(t, Ty::Ref(_, Ty::Dyn(tr)) if crate::ast_summary::parse_fn_bound(tr).is_none());
         // Use independent type information before lowering a trait-object
         // argument, so branches can use the concrete trait object as their
@@ -8281,10 +8268,19 @@ impl Cx<'_> {
             if exp.is_none()
                 && let Ty::Param(param) = pt
                 && is_unsuffixed_int_lit(a)
-                && let Some(ty) = self.int_literal_type_from_bounds(&sig0, &sol, param)
             {
-                exp = Some(ty);
-                sol[param as usize] = Some(ty);
+                // A later argument of the same type can constrain the literal without
+                // changing the order in which arguments are evaluated.
+                let later_type = args[i + 1..].iter().zip(&sig0.params[skip + i + 1..]).find_map(|(arg, &parameter)| {
+                    if parameter != pt || is_unsuffixed_int_lit(arg) {
+                        return None;
+                    }
+                    self.peek_syn(strip_paren(arg)).filter(|ty| ty.is_int()).or_else(|| self.peek(arg).filter(|ty| ty.is_int()))
+                });
+                if let Some(ty) = later_type.or_else(|| self.int_literal_type_from_bounds(&sig0, &sol, param)) {
+                    exp = Some(ty);
+                    sol[param as usize] = Some(ty);
+                }
             }
             // (an integer literal for `T: Foo`: the one integer type that implements every bound, as rustc picks it)
             if exp.is_none() {

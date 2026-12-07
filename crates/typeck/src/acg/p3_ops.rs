@@ -1558,13 +1558,6 @@ impl Cx<'_> {
 
     pub(crate) fn if_(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(cond, then_branch, else_branch) = e else { unreachable!() };
-        let expected = expected.or_else(|| {
-            let [.., Stmt::Expr(tail, false)] = then_branch.stmts.as_slice() else { return None };
-            if !super::p2_call::is_unsuffixed_int_lit(tail) {
-                return None;
-            }
-            self.peek_branch_result(else_branch.as_deref()?).filter(|ty| ty.is_int())
-        });
         // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
         // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
         if let Expr::Binary(op, ..) = &**cond {
