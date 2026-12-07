@@ -59,6 +59,12 @@ impl<Source> Measure<Source> for () {
     const WIDTH: usize = core::mem::size_of::<Source>();
 }
 
+struct Wrap<T>(T);
+
+impl<T> Measure<(T, u8)> for Wrap<T> {
+    const WIDTH: usize = core::mem::size_of::<T>();
+}
+
 struct End;
 struct Step<T>(T);
 
@@ -83,5 +89,6 @@ fn main() {
     let map = Map::<u16, u64>::new();
     println!("{} {} {}", direct.len(), inferred.len(), map.values.len());
     println!("{} {}", <() as Measure<u16>>::WIDTH, <() as Measure<[u8; 5]>>::WIDTH);
+    println!("{} {}", <Wrap<u16> as Measure<_>>::WIDTH, <Wrap<u32> as Measure<(_, u8)>>::WIDTH);
     println!("{}", <() as Depth<Step<Step<End>>>>::VALUE);
 }

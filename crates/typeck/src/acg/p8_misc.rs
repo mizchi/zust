@@ -1105,7 +1105,12 @@ impl Cx<'_> {
             {
                 if formals.len() != arguments.len()
                     || !formals.iter().zip(arguments).all(|(&formal, argument)| {
-                        crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
+                        if argument == Ty::Param(crate::program::HOLE) {
+                            return true;
+                        }
+                        let bound = prog.partial_subst(formal, &sol);
+                        prog.fits_holes(argument, bound, 0)
+                            || crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
                     })
                 {
                     return None;
