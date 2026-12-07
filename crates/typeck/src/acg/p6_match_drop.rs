@@ -27,10 +27,6 @@ impl Cx<'_> {
         r
     }
 
-    pub(crate) fn scrutinee(&mut self, e: &Expr) -> R<Option<Place>> {
-        self.scrutinee_as(e, None)
-    }
-
     /// `let (a, b): (Vec<i32>, Vec<i32>) = ..`: 型注釈を期待型として渡す
     pub(crate) fn scrutinee_as(&mut self, e: &Expr, expected: Option<Ty>) -> R<Option<Place>> {
         self.last_scrut = None;

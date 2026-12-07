@@ -8393,6 +8393,35 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `parse(F) -> Result<F::Output, E>` can determine the type of a generic function item
+    /// when the expected result fixes the output of the trait's callable blanket impl.
+    fn projected_callable_hint(&self, sig: &FnSig, param: Ty, expected: Ty) -> Option<Ty> {
+        let Ty::Param(index) = param else { return None };
+        let (_, bounds) = sig.generics.get(index as usize)?;
+        fn collect(cx: &Cx<'_>, param: Ty, pattern: Ty, expected: Ty, bounds: &[String], inferred: &mut Option<Ty>) -> bool {
+            match (pattern, expected) {
+                (Ty::Assoc(assoc), output) if assoc.base == param && !cx.prog.has_param(output) => {
+                    if let Some(hint) = cx.prog.projected_callable(bounds, &assoc.name, output) {
+                        if inferred.is_some_and(|previous| previous != hint) {
+                            return false;
+                        }
+                        *inferred = Some(hint);
+                    }
+                    true
+                }
+                (Ty::Struct(a), Ty::Struct(b)) if cx.prog.base_of(a) == cx.prog.base_of(b) => {
+                    cx.prog.structs[a as usize].args.iter().zip(&cx.prog.structs[b as usize].args)
+                        .all(|(&a, &b)| collect(cx, param, a, b, bounds, inferred))
+                }
+                (Ty::Ref(m, a), Ty::Ref(n, b)) if m == n => collect(cx, param, *a, *b, bounds, inferred),
+                (Ty::Box(a), Ty::Box(b)) => collect(cx, param, *a, *b, bounds, inferred),
+                _ => true,
+            }
+        }
+        let mut inferred = None;
+        collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
+    }
+
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
@@ -9018,6 +9047,11 @@ impl Cx<'_> {
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
             let fbt = self.fn_bound_with_text(&sig0, pt);
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
+            if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
+                && let Some(item) = self.fn_item(strip_paren(a)) && self.prog.sigs[item as usize].is_generic()
+            {
+                exp = self.projected_callable_hint(&sig0, pt, result);
+            }
             // (an `unsafe fn`, or one an `extern` block declares, passed where a closure trait bounds the parameter
             // (`F: Fn(&isize) -> isize`, by value or behind `&` / `&mut`): it implements none of the closure traits
             // (E0277, unboxed-closures/unboxed-closures-unsafe-extern-fn.rs))

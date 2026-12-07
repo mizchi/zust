@@ -2515,8 +2515,30 @@ impl Cx<'_> {
         self.b.ins().store(mf(), tv, a, 0);
     }
 
-    /// `e?`: returns None for an Option, Err(e) for a Result, as it is
-    pub(crate) fn try_(&mut self, t: &Expr) -> R<V> {
+    /// Context for a generic function item passed to a call under `?`.
+    fn try_operand_hint(&self, operand: &Expr, output: Ty) -> Option<Ty> {
+        if self.prog.has_param(output) || has_hole(self.prog, output) {
+            return None;
+        }
+        let args = match strip_paren(operand) {
+            Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
+            _ => return None,
+        };
+        if !args.iter().any(|arg| self.fn_item(strip_paren(arg)).is_some_and(|item| self.prog.sigs[item as usize].is_generic())) {
+            return None;
+        }
+        let Ty::Struct(ret) = self.ret else { return None };
+        let base = self.prog.base_of(ret);
+        let args = match self.std_struct_name(ret) {
+            "Result" => vec![output, Ty::Param(crate::program::HOLE)],
+            "Option" => vec![output],
+            _ => return None,
+        };
+        self.prog.instantiate(base, args).ok().map(Ty::Struct)
+    }
+
+    /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
+    pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
         let prog = self.prog;
         if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
@@ -2540,7 +2562,8 @@ impl Cx<'_> {
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
             return self.expr(expression, Some(output));
         }
-        let Some(place) = self.scrutinee(texpr)? else {
+        let operand_hint = expected.and_then(|output| self.try_operand_hint(texpr, output));
+        let Some(place) = self.scrutinee_as(texpr, operand_hint)? else {
             return Ok((None, Ty::Never));
         };
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
