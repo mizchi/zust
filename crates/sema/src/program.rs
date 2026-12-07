@@ -8372,9 +8372,14 @@ impl Program {
         })
     }
 
+    pub(crate) fn const_record_initializer(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
+        use crate::parse::Expr;
+        self.const_part(expr, depth, &|expr| matches!(expr, Expr::Struct(_, _, None)).then(|| expr.clone())).map(|(record, _)| record)
+    }
+
     pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
         use crate::parse::Expr;
-        let (mut record, _) = self.const_part(expr, depth, &|expr| matches!(expr, Expr::Struct(_, _, None)).then(|| expr.clone()))?;
+        let mut record = self.const_record_initializer(expr, depth)?;
         let Some(Ty::Struct(sid)) = self.const_ty_of(&record) else { return Err("unsupported constant record".into()) };
         let Expr::Struct(_, fields, None) = &mut record else { unreachable!() };
         for (name, field) in fields {

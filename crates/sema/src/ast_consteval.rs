@@ -1263,7 +1263,7 @@ fn generic_const_function<'a>(prog: &'a Program, path: &Path, result: Ty) -> Opt
     Some((name, function, bindings))
 }
 
-/// Substitute a shared receiver and its const parameters into an inherent method.
+/// Substitute a receiver and its const parameters into an inherent method.
 pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, depth: u32) -> Option<R<(Expr, Ty)>> {
     if depth > 64 {
         return None;
@@ -1310,28 +1310,28 @@ fn run_const_record_method(
     prog: &Program, receiver: &Expr, body: &str, owner: u32, signature: &crate::program::FnSig,
     args: &[Ty], bindings: Vec<(String, Expr)>, depth: u32,
 ) -> R<Expr> {
-    let Expr::Struct(path, fields, None) = strip_parens(receiver) else {
-        return Err("unsupported receiver of constant method".into());
-    };
-    let fields = fields.iter().map(|(field, expr)| {
-        let ty = prog.field(owner, field).ok_or("unknown field of constant receiver")?.0;
+    let receiver_ty = Ty::Struct(owner);
+    let receiver = prog.const_record_initializer(receiver, depth + 1)?;
+    let receiver = const_typed_record(prog, &receiver, receiver_ty).unwrap_or(receiver);
+    let Expr::Struct(path, fields, None) = receiver else { unreachable!() };
+    let fields = fields.into_iter().map(|(field, expr)| {
+        let ty = prog.field(owner, &field).ok_or("unknown field of constant receiver")?.0;
         let value = if matches!(ty, Ty::Array(..)) {
-            match array_view_value(prog, expr, ty, depth + 1)? {
+            match array_view_value(prog, &expr, ty, depth + 1)? {
                 CVal::Record(array) => array,
                 CVal::Arr(items, kind, _) => Expr::Array(items.into_iter().map(|value| crate::program::typed_lit(value, kind, Default::default())).collect()),
                 _ => return Err("unsupported array in constant receiver".into()),
             }
         } else {
-            expr.clone()
+            expr
         };
-        Ok((field.clone(), value))
+        Ok((field, value))
     }).collect::<R<Vec<_>>>()?;
-    let mut env = vec![("self".to_string(), CVal::Record(Expr::Struct(path.clone(), fields, None)))];
+    let mut env = vec![("self".to_string(), CVal::Record(Expr::Struct(path, fields, None)))];
     for (name, value) in bindings {
         let (value, kind) = prog.eval_t(&value, depth + 1, None)?;
         env.push((name, CVal::Int(value, kind)));
     }
-    let receiver_ty = Ty::Struct(owner);
     let type_env = crate::program::TyEnv {
         self_ty: Some(receiver_ty),
         self_sid: Some(owner),

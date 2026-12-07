@@ -69,6 +69,10 @@ const fn input() -> Input {
 
 static PACKED: Packed = Packed::from_input(&[Octet::Upper, Octet::Digit]);
 
+const ORIGINAL: Bytes<2> = Bytes { inner: [Octet::Upper, Octet::Digit] };
+const ALIAS: Bytes<2> = ORIGINAL;
+static CONVERTED: Bytes<2> = ALIAS.convert();
+
 static RESULT: Output = match input() {
     Input::Record(value) if value.has_prefix() && value.as_bytes()[0].is_ascii_alphabetic() => {
         Output::Record(value.convert())
@@ -77,6 +81,7 @@ static RESULT: Output = match input() {
 };
 
 fn main() {
+    println!("{:?}", CONVERTED.as_bytes());
     match &RESULT {
         Output::Record(record) => println!("{:?} {}", record.as_bytes(), PACKED.has_prefix()),
         Output::Empty => println!("empty"),
