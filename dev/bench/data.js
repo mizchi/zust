@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796635428253,
+  "lastUpdate": 1796635439940,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -332547,6 +332547,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/08ade2d1386c5efe4bc9704be717dd056efcc24f"
         },
         "date": 1796634765993,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cba676e2b6a8b2cbc2c983731ca8591da3828d92",
+          "message": "Flatten the successful values of Result iterators (#1283)\n\n* Flatten the successful values of Result iterators\n\n* Infer flatten item types from partially resolved iterators\n\n* Use Result flattening during inline lowering\n\n* Keep rewritten inline inference local to its AST\n\n* Match Result iterator body names without scanning separators",
+          "timestamp": "2026-12-07T18:10:52+09:00",
+          "tree_id": "db374912a28c696028018746a11da7ac65b35f39",
+          "url": "https://github.com/mizchi/zust/commit/cba676e2b6a8b2cbc2c983731ca8591da3828d92"
+        },
+        "date": 1796635433513,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
