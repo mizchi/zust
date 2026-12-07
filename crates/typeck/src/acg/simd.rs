@@ -86,6 +86,18 @@ impl Cx<'_> {
             }
         }
         let one = one.filter(|n| !self.env.params.iter().any(|p| &p.0 == n));
+        let builtin_immediate = |constant| match name {
+            "_mm_prefetch" => prefetch_hint(constant),
+            "_mm_cvtps_ph" | "_mm256_cvtps_ph" => match constant {
+                "_MM_FROUND_TO_NEAREST_INT" => Some(0),
+                "_MM_FROUND_TO_NEG_INF" => Some(1),
+                "_MM_FROUND_TO_POS_INF" => Some(2),
+                "_MM_FROUND_TO_ZERO" => Some(3),
+                "_MM_FROUND_CUR_DIRECTION" => Some(4),
+                _ => None,
+            },
+            _ => None,
+        };
         if let Some(n) = &one {
             if self.prog.const_index.contains_key(n) {
                 // (a constant of the program's: its value, which must fit (not truncated to another lane))
@@ -96,17 +108,16 @@ impl Cx<'_> {
             if let Some(v) = cmp_predicate(n) {
                 return Ok(v);
             }
-            if name == "_mm_prefetch" && self.lookup(n).is_none() && let Some(v) = prefetch_hint(n) {
+            if self.lookup(n).is_none() && let Some(v) = builtin_immediate(n.as_str()) {
                 return Ok(v);
             }
         }
-        if name == "_mm_prefetch"
-            && let Some([root, arch, cpu, hint]) = path.map(|p| p.segs.as_slice())
+        if let Some([root, arch, cpu, hint]) = path.map(|p| p.segs.as_slice())
             && matches!(root.name.as_str(), "std" | "core")
             && arch.name == "arch"
             && matches!(cpu.name.as_str(), "x86" | "x86_64")
             && [root, arch, cpu, hint].iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
-            && let Some(v) = prefetch_hint(&hint.name)
+            && let Some(v) = builtin_immediate(hint.name.as_str())
         {
             return Ok(v);
         }
@@ -209,7 +220,7 @@ impl Cx<'_> {
         }
         let (pre, rest) = split(name);
         let plan = if let Some(x) = x86_split(name) {
-            if x.op == "prefetch" && last.args.len() > 1 {
+            if (x.op == "prefetch" || (x.op == "cvtps" && x.suffix == "ph")) && last.args.len() > 1 {
                 return err(SP, format!("`{name}` takes one const argument"));
             }
             // (the const argument: a predicate, a lane, a shift, a half)
@@ -218,6 +229,7 @@ impl Cx<'_> {
                 "cmp" | "extract" | "insert" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
                     | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch" | "sha1rnds4" | "extracti32x4" | "clmulepi64"
             ) || (x.op == "shuffle" && x.suffix != "epi8")
+                || (x.op == "cvtps" && x.suffix == "ph")
                 || crate::simd_sig::x86_gather(x).is_some()
             {
                 self.simd_const(last, 0, name)?
@@ -228,6 +240,7 @@ impl Cx<'_> {
             // predicate 5 bits; a 128-bit half 1 bit; the other immediates 8 bits)
             let max = match x.op {
                 "cmp" => 31,
+                "cvtps" if x.suffix == "ph" => 4,
                 "sha1rnds4" => 3,
                 "prefetch" => 7,
                 "extractf128" | "extracti128" | "insertf128" | "inserti128" => 1,
@@ -544,6 +557,14 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
     let w = VBits::from_bits(x.bits as u32).unwrap();
     if let Some(g) = crate::simd_sig::x86_gather(x) {
         return Ok(Some(gather(m, g, imm, v)));
+    }
+    let half_conversion = match (x.op, x.suffix) {
+        ("cvtph", "ps") => Some(VOp::X86HalfToFloat),
+        ("cvtps", "ph") => Some(VOp::X86FloatToHalf(imm as u8)),
+        _ => None,
+    };
+    if let Some(conversion) = half_conversion {
+        return Ok(Some(m.simd(Shape::new(Lane::F32, w), conversion, v)));
     }
     // (the scalar forms, `_ss` / `_sd`: lane 0 only. A load reads one element into a vector of zeros, a store writes
     // one; arithmetic and compares put lane 0 of the packed result into a's lanes)
