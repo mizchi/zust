@@ -51,6 +51,29 @@ fn opaque_tag() -> impl Tag { () }
 fn boolean_tag() -> bool { false }
 fn tag_of<T: Tag>(_: T) -> u16 { T::KEY }
 
+trait Measure<Source> {
+    const WIDTH: usize;
+}
+
+impl<Source> Measure<Source> for () {
+    const WIDTH: usize = core::mem::size_of::<Source>();
+}
+
+struct End;
+struct Step<T>(T);
+
+trait Depth<Source> {
+    const VALUE: usize;
+}
+
+impl Depth<End> for () {
+    const VALUE: usize = 0;
+}
+
+impl<T> Depth<Step<T>> for () where (): Depth<T> {
+    const VALUE: usize = <() as Depth<T>>::VALUE + 1;
+}
+
 fn main() {
     assert!(promoted().is_none());
     assert_eq!(tag_of(opaque_tag), 12);
@@ -59,4 +82,6 @@ fn main() {
     let inferred: Vec<(u8, u32)> = Vec::EMPTY;
     let map = Map::<u16, u64>::new();
     println!("{} {} {}", direct.len(), inferred.len(), map.values.len());
+    println!("{} {}", <() as Measure<u16>>::WIDTH, <() as Measure<[u8; 5]>>::WIDTH);
+    println!("{}", <() as Depth<Step<Step<End>>>>::VALUE);
 }

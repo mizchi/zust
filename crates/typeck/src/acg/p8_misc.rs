@@ -1098,6 +1098,19 @@ impl Cx<'_> {
                 }
                 ty
             };
+            if let (Some((trait_name, formals)), Expr::Path(Some(_), path)) = (&decl.trait_args, p)
+                && let Some(qualifier) = path.segs.len().checked_sub(2).and_then(|i| path.segs.get(i))
+                && &qualifier.name == trait_name
+                && let Some(arguments) = self.const_qualifier_args(qualifier)
+            {
+                if formals.len() != arguments.len()
+                    || !formals.iter().zip(arguments).all(|(&formal, argument)| {
+                        crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
+                    })
+                {
+                    return None;
+                }
+            }
             if let (Some((params, ret)), Ty::Fn(f)) = (&decl.fn_bound, self_ty)
                 && params.len() == f.params.len()
             {
@@ -1115,13 +1128,17 @@ impl Cx<'_> {
         });
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {
-            static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>, Vec<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let uses_self = crate::program::names_word(&src, "Self");
         let default_self = c.name.rsplit_once("::")
             .filter(|(owner, _)| uses_self && prog.trait_decls.contains(*owner))
             .and_then(|_| use_ty(self));
-        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self));
+        let key = (
+            ci,
+            inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self),
+            inst.as_ref().map(|(_, _, bounds)| bounds.iter().map(|&(_, ty)| ty).collect()).unwrap_or_default(),
+        );
         EVALUATING.with(|stack| {
             let mut stack = stack.borrow_mut();
             if stack.contains(&key) {

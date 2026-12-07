@@ -398,6 +398,8 @@ pub struct GenericConst {
     pub value_ty: Option<Ty>,
     /// The callable bound on the impl's self parameter, resolved over these parameters.
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
+    /// The implemented trait and its type arguments, over the impl's parameters.
+    pub trait_args: Option<(String, Vec<Ty>)>,
     /// The initializer itself names an impl parameter or `Self`.
     pub init_uses_params: bool,
 }
@@ -3369,7 +3371,13 @@ impl Program {
                         {
                             let params = gn.iter().map(|g| g.to_string()).collect();
                             let fn_bound = impl_self_fn_bound(&p, items, sums, ii, &gn, self_ty);
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, init_uses_params });
+                            let trait_args = if hs.impl_trait.is_some() {
+                                let (name, arguments) = impl_trait_of(&p, items, sums, ii, &gn);
+                                arguments.map(|args| (name, args))
+                            } else {
+                                None
+                            };
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params });
                         }
                     }
                 }
