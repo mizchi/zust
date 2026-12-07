@@ -904,6 +904,24 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
     match kind {
         "ty" => return ty_end(toks, 0, true, edition).map(|n| (n, false)),
         "path" => return path_end(toks, 0, edition).map(|n| (n, false)),
+        "stmt" => {
+            if punct_at(toks, 0, ';') {
+                return Some((1, false));
+            }
+            let mut src = String::new();
+            let mut starts = Vec::with_capacity(toks.len());
+            let mut joint = false;
+            for tok in toks {
+                if !joint && !src.is_empty() {
+                    src.push(' ');
+                }
+                starts.push(src.len());
+                src.push_str(&tok.to_string());
+                joint = matches!(tok, TokenTree::Punct(p) if p.spacing() == Spacing::Joint);
+            }
+            let end = crate::parse::macro_stmt_end(&src)?;
+            return Some((starts.partition_point(|&start| start < end), false));
+        }
         _ => {}
     }
     match kind {
