@@ -841,6 +841,23 @@ impl Cx<'_> {
         }
     }
 
+    /// Copy a str into a standard String via its prelude constructor.
+    pub(crate) fn string_from_str(&mut self, value: Value, at: Sp) -> R<V> {
+        let text = Ty::Ref(false, intern(Ty::Str));
+        let constructor = ["String::from", "__p_String::from"].into_iter().find_map(|name| {
+            let first = self.prog.index.get(name).into_iter().copied();
+            let overloads = self.prog.overloads.get(name).into_iter().flatten().copied();
+            first.chain(overloads).find(|&id| {
+                let signature = &self.prog.sigs[id as usize];
+                self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                    && signature.impl_trait.is_none()
+                    && signature.params.as_slice() == [text]
+            })
+        });
+        let Some(constructor) = constructor else { return err(at, "internal: missing String constructor for str") };
+        self.call_fn_vals(constructor, &[(value, text)], at)
+    }
+
     /// &str: len / is_empty / as_bytes / as_ptr (the representation is the same as &[u8])
     pub(crate) fn str_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
@@ -1035,9 +1052,7 @@ impl Cx<'_> {
             }
             // `"..".to_string()` / `to_owned()` are the prelude's String::from
             "to_string" | "to_owned" => {
-                return self
-                    .call_named("String::from", vec![], &[(fat, Ty::Ref(false, intern(Ty::Str)))], SP)
-                    .map(Some);
+                return self.string_from_str(fat, SP).map(Some);
             }
             m => {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
