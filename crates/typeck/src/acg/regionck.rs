@@ -2888,7 +2888,10 @@ impl Cx<'_> {
         // (or a parameter's type that names a struct of the program's bounding its parameter by a trait whose impls
         // relate regions, given a type with regions: rg_adt_bounds)
         let adt_bounded = || params_adt_bounded(prog, params.iter().map(|p| p.1));
-        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty();
+        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty()
+            // (or an `async fn`'s with a region: its body's closure is checked against it, rg_closure_sig, and an `async`
+            // block given for a 'static bound there holds what it captures, rg_static_async_block)
+            || (rg.async_body != 0 && nuniv >= 1);
         if rg.on {
             for (i, &(loc, t)) in params.iter().enumerate() {
                 if let Some(tr) = trees[i].clone() {

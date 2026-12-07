@@ -10100,3 +10100,36 @@ pub fn ok5() { let y = 5u8; foo_s(|_x| { let _ = &y; }); }
 fn main() {}
 "#, &[(9, "lifetime may not live long enough"), (14, "lifetime may not live long enough"), (15, "lifetime may not live long enough")], "a closure's future");
 }
+
+#[test]
+fn part115_static_async_block_in_an_async_fn() {
+    // (an `async fn` whose signature has one region and writes no lifetime is checked too: its body's closure, where an
+    // `async move` block given for a 'static bound holds the reference it captures (async-await/issues/issue-72312.rs).
+    // Not what it copies out or clones, nor a 'static reference. Each as rustc 1.97)
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+async fn g(x: &u8) { require_static(async move { let _y = x; }); }
+fn main() {}
+"#, &[(2, "lifetime may not live long enough")], "a parameter's reference");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct P;
+impl P { async fn s(&self) { let r = self; require_static(async move { let _y = r; }); } }
+fn main() {}
+"#, &[(3, "lifetime may not live long enough")], "self's, through a local");
+    errors_at(r#"fn require_static<T: 'static>(val: T) -> T { val }
+struct P { v: Vec<u8> }
+impl P {
+    pub async fn a(&self) -> usize { let n = self.v.len(); require_static(async move { n }); n }
+    pub async fn b(&self) { let v = self.v.clone(); require_static(async move { let _ = v.len(); }); }
+    pub async fn c(&self, s: &str) -> String { format!("{}{}", s, self.v.len()) }
+    pub async fn d(&mut self, x: u8) { self.v.push(x); }
+    pub async fn e(&self) -> &[u8] { &self.v }
+    pub async fn f(&self, w: &mut Vec<u8>) { w.extend(self.v.iter().copied()); }
+}
+async fn g(x: &u8) -> u8 { let y = *x; require_static(async move { y }).await }
+async fn h(x: &str) -> Option<&str> { x.split(',').next() }
+async fn i(v: &Vec<String>) -> Vec<&str> { v.iter().map(|s| s.as_str()).collect() }
+async fn j(x: &u8) { let b: Box<dyn Fn() -> u8> = Box::new(move || 1); let _ = b(); let _ = x; }
+async fn k(x: &'static str) { require_static(async move { x.len() }); }
+fn main() {}
+"#, &[], "no error");
+}

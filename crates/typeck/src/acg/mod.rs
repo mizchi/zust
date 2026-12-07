@@ -3460,7 +3460,9 @@ impl Cx<'_> {
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
             // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
             // regions: rg_adt_bounds)
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied())) {
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
+                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate)
+                && !(n == 1 && self.rg.async_body != 0) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
                 self.rg.late = Some((se, f.sig.recv.is_some() && !se));
