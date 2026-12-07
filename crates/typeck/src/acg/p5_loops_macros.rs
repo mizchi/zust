@@ -4661,18 +4661,22 @@ impl Cx<'_> {
             return ci;
         }
         let trait_seg = p.segs.len().checked_sub(2).map(|k| &p.segs[k]);
-        let args: Option<Vec<Ty>> = trait_seg.filter(|s| !s.args.is_empty()).and_then(|s| {
-            s.args
-                .iter()
-                .filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_) | crate::parse::GArg::Bind(..)))
-                .map(|a| match a {
-                    crate::parse::GArg::Ty(x) => self.parse_ty(x).ok(),
-                    _ => None,
-                })
-                .collect()
-        });
+        let args = trait_seg.and_then(|s| self.const_qualifier_args(s));
         let tr = trait_seg.map(|s| s.name.clone());
         self.prog.pick_const(ci, Some(t), tr.as_deref(), args.as_deref(), expected)
+    }
+
+    pub(crate) fn const_qualifier_args(&self, trait_seg: &crate::parse::Seg) -> Option<Vec<Ty>> {
+        if trait_seg.args.is_empty() {
+            return None;
+        }
+        trait_seg.args.iter()
+            .filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_) | crate::parse::GArg::Bind(..)))
+            .map(|a| match a {
+                crate::parse::GArg::Ty(x) => self.parse_ty(x).ok(),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The address of an anonymous data / static symbol

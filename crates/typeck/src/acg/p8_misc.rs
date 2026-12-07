@@ -1056,7 +1056,8 @@ impl Cx<'_> {
         }
         let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         // A literal binding in an initializer can take its type from a later use, such as an array index.
-        let infer_locals = crate::program::names_word(&src, "let");
+        // A match arm can also carry the constant's declared type back into the scrutinee.
+        let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..));
         let ce = match ce {
             Expr::Block(..) => ce,
             ce if infer_locals => Expr::Block(None, false, PBlock {
@@ -1098,6 +1099,27 @@ impl Cx<'_> {
                 }
                 ty
             };
+            if let (Some((trait_name, formals)), Expr::Path(Some(_), path)) = (&decl.trait_args, p)
+                && let Some(qualifier) = path.segs.len().checked_sub(2).and_then(|i| path.segs.get(i))
+                && &qualifier.name == trait_name
+                && let Some(mut arguments) = self.const_qualifier_args(qualifier).or_else(|| qualifier.args.is_empty().then(Vec::new))
+            {
+                let mut formals = formals.clone();
+                prog.fill_trait_type_defaults(trait_name, decl.self_ty, &mut formals).ok()?;
+                prog.fill_trait_type_defaults(trait_name, self_ty, &mut arguments).ok()?;
+                if formals.len() < arguments.len()
+                    || !formals.iter().zip(arguments).all(|(&formal, argument)| {
+                        if argument == Ty::Param(crate::program::HOLE) {
+                            return true;
+                        }
+                        let bound = prog.partial_subst(formal, &sol);
+                        prog.fits_holes(argument, bound, 0)
+                            || crate::traits::mtch(prog, formal, argument, &mut sol, false, 0)
+                    })
+                {
+                    return None;
+                }
+            }
             if let (Some((params, ret)), Ty::Fn(f)) = (&decl.fn_bound, self_ty)
                 && params.len() == f.params.len()
             {
@@ -1115,13 +1137,17 @@ impl Cx<'_> {
         });
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {
-            static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>, Vec<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let uses_self = crate::program::names_word(&src, "Self");
         let default_self = c.name.rsplit_once("::")
             .filter(|(owner, _)| uses_self && prog.trait_decls.contains(*owner))
             .and_then(|_| use_ty(self));
-        let key = (ci, inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self));
+        let key = (
+            ci,
+            inst.as_ref().map(|(self_ty, _, _)| *self_ty).or(default_self),
+            inst.as_ref().map(|(_, _, bounds)| bounds.iter().map(|&(_, ty)| ty).collect()).unwrap_or_default(),
+        );
         EVALUATING.with(|stack| {
             let mut stack = stack.borrow_mut();
             if stack.contains(&key) {
