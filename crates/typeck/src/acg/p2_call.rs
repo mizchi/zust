@@ -7337,6 +7337,13 @@ impl Cx<'_> {
             if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
                 return false;
             }
+            // A collection's type fixes parameters used in the iterator's Item bound.
+            if self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr == "FromIterator")
+                && let Some(target) = expected.filter(|&t| !self.prog.has_param(t))
+                && !self.prog.match_ty_exact(sig.ret, target, &mut sol)
+            {
+                return false;
+            }
             for (&pt, a) in sig.params.iter().skip(1).zip(rest) {
                 if let Some(t) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
                     self.prog.match_ty(pt, t, &mut sol);
