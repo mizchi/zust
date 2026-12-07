@@ -1512,20 +1512,6 @@ impl Cx<'_> {
                 }
             }
         }
-        // Shared references to Fn objects forward calls to the same object. Their own
-        // Send and Sync bounds can differ from the underlying object's bounds.
-        if let Some(want @ Ty::Ref(false, Ty::Dyn(object))) = expected
-            && crate::types::dyn_autos(object).0 == object.as_str()
-            && crate::ast_summary::parse_fn_bound(object).is_some_and(|(kind, _, _)| kind == "Fn")
-            && matches!(t, Ty::Ref(_, Ty::Ref(..)))
-        {
-            let (data, source) = self.deref_refs(v, t, want);
-            if let (Some(data), Ty::Ref(_, Ty::Dyn(current))) = (data, source)
-                && let Some(fat) = self.dyn_upcast(data, current, object)
-            {
-                return Ok((Some(fat), want));
-            }
-        }
         // `&T` → `&dyn Trait` (data pointer + vtable)
         if let (Some(want @ Ty::Ref(m2, Ty::Dyn(tr))), Some(v), Ty::Ref(m1, inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) && (m1 || !m2) {
@@ -4936,7 +4922,22 @@ impl Cx<'_> {
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
-        if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
+        if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
+            && matches!(t, Ty::Ref(..))
+            && let Ty::Dyn(source) = self.strip_refs(t)
+            && self.dyn_coerces(source, tr)
+        {
+            // The concrete value is the reference itself. The shim loads through it
+            // when called, while the vtable keeps the reference's size and alignment.
+            let (params, result) = self.dyn_fn_sig(tr).or_else(|e| err(span, e))?;
+            let Some(&shim) = self.prog.index.get(&format!("__exr_fnref{}", params.len())) else {
+                return err(span, "references to dyn Fn with more than 3 arguments cannot be used as `dyn Fn`");
+            };
+            let args = std::iter::once(t).chain(params).chain([result]).collect();
+            let iid = self.insts.lock().unwrap().request(self.prog, shim, args).or_else(|e| err(span, e))?;
+            self.requested.push(iid);
+            fns.push(iid);
+        } else if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));

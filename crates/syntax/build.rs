@@ -70,7 +70,7 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         };
         let special_name = matches!(name, Some("Option" | "Result" | "__exr_str_cmp" | "Range" | "RangeInclusive" | "__err_mark" | "eq"
             | "__exr_malloc" | "__exr_free" | "__exr_drop_in_place"))
-            || name.is_some_and(|name| name.starts_with("__exr_fnptr"));
+            || name.is_some_and(|name| name.starts_with("__exr_fnptr") || name.starts_with("__exr_fnref"));
         let more_than_name = special_name || header.is_some_and(|item| {
             is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
         });
