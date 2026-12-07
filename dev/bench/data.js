@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796615872922,
+  "lastUpdate": 1796615878355,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -266959,6 +266959,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5bbe4cda89c9860683db9dc81c008381a48d7dcc"
         },
         "date": 1796615307820,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.529,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.555,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7cfd22cd1d3239b8071ee04a73a6aa6b84493d3",
+          "message": "Build Hyper with pinned boxed receivers and owned error conversions (#1234)\n\n* Support pinned boxed receivers and owned error conversions in Hyper\n\n* Preserve Pin inherent method precedence over boxed trait methods\n\n* Keep the evaluated boxed pin across method argument evaluation",
+          "timestamp": "2026-12-07T12:43:10+09:00",
+          "tree_id": "a6a2621420888c433e8ef339c5f3ef03cecd5578",
+          "url": "https://github.com/mizchi/zust/commit/a7cfd22cd1d3239b8071ee04a73a6aa6b84493d3"
+        },
+        "date": 1796615877398,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
