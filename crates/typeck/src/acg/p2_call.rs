@@ -148,7 +148,7 @@ impl Cx<'_> {
         } else if pm == 0 || self.peek(e).is_some() {
             self.peek_m = e as *const Expr as usize;
         }
-        let r = if !self.distinguish_bound_receivers && self.gen_params.is_empty() {
+        let r = if !self.distinguish_bound_receivers && (!self.env_rigid || self.gen_params.is_empty()) {
             self.method_call_in(e, expected)
         } else {
             let saved = std::mem::replace(&mut self.bound_call, e as *const Expr as usize);
@@ -6619,19 +6619,23 @@ impl Cx<'_> {
     /// any forwarding predicates, using already known associated projections.
     #[cold]
     fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
-        let declaration = self.partial_bound_declaration(sig, sol);
-        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let declaration = std::cell::OnceCell::new();
+        let names = std::cell::OnceCell::new();
         for (subject, (_, bounds)) in sig.generics.iter().enumerate() {
             let Some(ty) = sol.get(subject).copied().flatten() else { continue };
-            for bound in bounds {
+            for bound in bounds.iter().filter(|bound| bound.contains('<')) {
                 let Some((tr, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
-                let Some(formals) = arguments.iter().map(|a| self.prog.resolve_g(a, &names).ok()).collect::<Option<Vec<_>>>() else { continue };
+                if arguments.is_empty() {
+                    continue;
+                }
+                let names = names.get_or_init(|| sig.generics.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
+                let Some(formals) = arguments.iter().map(|a| self.prog.resolve_g(a, names).ok()).collect::<Option<Vec<_>>>() else { continue };
                 let partial: Vec<_> = sol.iter().map(|s| s.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.prog.subst(t, &partial)).collect();
                 if !actual.iter().any(|&t| has_hole(self.prog, t)) {
                     continue;
                 }
-                let inferred = declaration.as_ref().and_then(|declared| {
+                let inferred = declaration.get_or_init(|| self.partial_bound_declaration(sig, sol)).as_ref().and_then(|declared| {
                     let arguments: Vec<_> = formals.iter().map(|&t| self.prog.subst(t, declared)).collect();
                     let inferred = self.prog.tdb.infer_bound_args(self.prog, declared[subject], &tr, &arguments)?;
                     let result: Vec<_> = inferred.into_iter().zip(&actual).map(|(t, &original)| {
@@ -7002,25 +7006,25 @@ impl Cx<'_> {
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
             self.args_from_partial_bounds(&sig, &mut sol);
-        }
-        // The receiver of a method from a callable blanket impl can supply
-        // parameters that are only named by the receiver's Fn bound.
-        if sig.has_self
-            && let Some(Ty::Param(index)) = sig.self_ty
-            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
-            && sig.comparable_method_regions()
-            && sol.iter().any(Option::is_none)
-        {
-            self.solve_from_fn_bounds(&sig, &mut sol);
-        }
-        // prelude の helper のダミーの型引数 `G` (呼ばれた分だけインスタンスにするためのもの) は ()
-        for (i, g) in sig.generics.iter().enumerate() {
-            if g.0 == "G" && sol[i].is_none() {
-                sol[i] = Some(Ty::Unit);
+            // The receiver of a method from a callable blanket impl can supply
+            // parameters that are only named by the receiver's Fn bound.
+            if sig.has_self
+                && let Some(Ty::Param(index)) = sig.self_ty
+                && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(receiver))) if *receiver == index)
+                && sig.comparable_method_regions()
+                && sol.iter().any(Option::is_none)
+            {
+                self.solve_from_fn_bounds(&sig, &mut sol);
             }
-        }
-        if let Some(i) = sol.iter().position(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
-            return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[i].0));
+            // prelude の helper のダミーの型引数 `G` (呼ばれた分だけインスタンスにするためのもの) は ()
+            for (i, g) in sig.generics.iter().enumerate() {
+                if g.0 == "G" && sol[i].is_none() {
+                    sol[i] = Some(Ty::Unit);
+                }
+            }
+            if let Some(i) = sol.iter().position(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
+                return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[i].0));
+            }
         }
         let Some(args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
             let i = sol.iter().position(|s| s.is_none()).unwrap();
