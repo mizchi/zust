@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796653104272,
+  "lastUpdate": 1796653112532,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -283285,6 +283285,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 96.26,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35",
+          "message": "Add opt-in self-hosted derive proc-macro workers (#1313)\n\n* Add opt-in self-hosted derive proc-macro workers\n\n* Update talk notes with proc-macro results and UI trends\n\n* Pair the Japanese talk notes with an English translation\n\n* Keep struct update divergence through typed field temporaries\n\n* Update the talk with the 229-build crate survey\n\n* Add rustc output fixtures for the new compatibility probes\n\n* Avoid repeated inference and allocation in compatibility paths\n\n* Look up exact trait names before scanning associated bounds\n\n* Keep iterator vtable slots out of unrelated trait-object builds\n\n* Find iterator object evidence with one source scan\n\n* Skip redundant macro and pattern work in edit builds\n\nReuse the local names collected from a macro rule, skip looking for renamed captures when its arguments have no hygiene suffix, and infer the scrutinee only for patterns that bind names. Scan for the first ASCII character before comparing source-level path names.\n\n* Reuse the prelude byte index for source path checks\n\nCheck matching offsets in source order through the existing byte index. Keep the ASCII character search for small sources where the index is unavailable.\n\n* Keep the Tekitalk manuscript in its public gist\n\n* Cover named-field thiserror derives in the self-hosted worker",
+          "timestamp": "2026-12-07T23:00:33+09:00",
+          "tree_id": "fc874e8422a0ea743fcb444e3538f80609ead7da",
+          "url": "https://github.com/mizchi/zust/commit/5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35"
+        },
+        "date": 1796653110245,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 93.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 96.241,
             "unit": "%"
           }
         ]
