@@ -717,6 +717,13 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// Whether the complete bounds of this placeholder rule out the requested trait.
+    pub fn excludes_rigid(&self, p: &Program, t: Ty, bound: &str) -> bool {
+        let Some(predicate) = pred_of(p, t, bound, &[]) else { return false };
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        cx.solve_pred(FUEL, &predicate) == Ans::No
+    }
+
     /// Check an auto supertrait with the predicates declared by its impl header.
     pub fn holds_auto_with(&self, p: &Program, t: Ty, name: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
@@ -1667,9 +1674,10 @@ fn pred_of(p: &Program, t: Ty, b: &str, gn: &[&str]) -> Option<Pred> {
     if b.is_empty() || b.starts_with('?') || b.starts_with('\'') || b.starts_with(CONST_GENERIC) {
         return None;
     }
-    let head = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
+    let path = b.split('<').next().unwrap_or(b);
+    let head = path.split('(').next().unwrap_or(path).trim();
     let tr = head.rsplit("::").next().unwrap_or(head).to_string();
-    let args = if b.contains('(') {
+    let args = if path.contains('(') {
         None
     } else {
         crate::ast_summary::bound_args(b).and_then(|(_, a)| {
@@ -2192,7 +2200,8 @@ impl Cx<'_> {
     /// `implements` judges, written without arguments or bindings
     fn known(&self, b: &str) -> bool {
         let b = b.trim();
-        !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b) || matches!(b, "Sized" | "Send" | "Sync" | "?Sized"))
+        !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b)
+            || matches!(b, "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" | "?Sized"))
     }
 
     fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
