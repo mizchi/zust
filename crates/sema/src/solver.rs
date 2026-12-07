@@ -2505,8 +2505,44 @@ impl Solver<'_> {
                 }
                 _ => {}
             }
+        } else if let Some(collection) = self.resolve(r) {
+            let Some(element) = self.from_iter_element(collection, item) else { return false };
+            let element = self.known(element);
+            self.unify(item, element);
         }
         true
+    }
+
+    /// Use the item's shape to distinguish the collection's `FromIterator` impls.
+    fn from_iter_element(&mut self, collection: Ty, item: u32) -> Option<Ty> {
+        let prog = self.prog;
+        if prog.has_param(collection) {
+            return None;
+        }
+        let root = self.find(item) as usize;
+        let item_shape = (self.shape[root], self.int_lit[root]);
+        let mut inferred = None;
+        for (target, arguments, generics) in prog.impl_targs.get("FromIterator")? {
+            let mut solution = vec![None; *generics];
+            if !prog.match_ty_exact(*target, collection, &mut solution) {
+                continue;
+            }
+            let [element] = arguments.as_slice() else { return None };
+            let solution = solution.into_iter().collect::<Option<Vec<_>>>()?;
+            let element = prog.subst(*element, &solution);
+            if prog.has_param(element) {
+                return None;
+            }
+            let element_var = self.known(element) as usize;
+            if self.arg_clash(item_shape, (self.shape[element_var], false)) {
+                continue;
+            }
+            if inferred.is_some_and(|previous| previous != element) {
+                return None;
+            }
+            inferred = Some(element);
+        }
+        inferred
     }
 
     fn slice_element_var(&mut self, slice: u32) -> Option<u32> {
