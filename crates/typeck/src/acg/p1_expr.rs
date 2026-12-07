@@ -4735,8 +4735,11 @@ impl Cx<'_> {
                             })),
                             _ => false,
                         };
-                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, i| {
-                            self.bk_short_shared_arg(call, i)
+                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
+                            match mode {
+                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
+                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                            }
                         }) {
                             self.bk.confined.insert(ln, sid);
                             if refs {

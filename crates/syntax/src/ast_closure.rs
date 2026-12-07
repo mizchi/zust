@@ -1320,8 +1320,14 @@ pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
     capture_uses_only(c, n, fs, true, &|_, _| false)
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptureBorrow {
+    Receiver,
+    Argument(usize),
+}
+
 /// A capture is read by value or shared with a call that cannot retain the borrow.
-pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool) -> bool {
+pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, CaptureBorrow) -> bool) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     let shadowed = |name: &str| ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0);
     if shadowed(n) {
@@ -1407,7 +1413,7 @@ fn is_path(e: &Expr, n: &str, fs: &[String]) -> bool {
     }
 }
 
-fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, usize) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, CaptureBorrow) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1417,7 +1423,6 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
     }
     match e {
         Expr::Ref(_, x) | Expr::RawRef(_, x) if rooted_at(x, n, fs) => *ok = false,
-        Expr::MethodCall(r, ..) if rooted_at(r, n, fs) => *ok = false,
         Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
         Expr::Match(x, arms) if rooted_at(x, n, fs) && arms.iter().any(|arm| pat_binds_by_ref(&arm.pat)) => *ok = false,
@@ -1442,9 +1447,14 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             }
         }
         Expr::Call(callee, args) | Expr::MethodCall(callee, _, _, args, _) => {
-            value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
+                *ok = is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Receiver);
+                *seen |= *ok;
+            } else {
+                value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            }
             for (i, arg) in args.iter().enumerate() {
-                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, i) {
+                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, CaptureBorrow::Argument(i)) {
                     *seen = true;
                 } else {
                     value_walk(arg, n, fs, by_value, short_borrow, ok, seen, d + 1);
