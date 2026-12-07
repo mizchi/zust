@@ -852,6 +852,14 @@ impl Solver<'_> {
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
                 let (name, tr) = crate::ast_types::split_trait_assoc(name);
+                let (name, tr) = if name == "__FlatItem" && tr.is_none_or(|tr| tr == "__Flat") {
+                    if prog.is_flat_collection(b) {
+                        return self.adt_vars_of(st, l).first().copied();
+                    }
+                    ("Item", Some("Iterator"))
+                } else {
+                    (name, tr)
+                };
                 let Some(def) = prog.assocs.iter().find(|a| {
                     a.name == name
                         && tr.is_none_or(|tr| a.trait_name.is_empty() || a.trait_name == tr)

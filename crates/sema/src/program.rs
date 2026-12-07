@@ -873,8 +873,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
-    /// The target is AArch64 Linux: C calls follow AAPCS64 (structs by value: acg's c_classes)
-    pub aarch64: bool,
+    /// The compilation target used for calling conventions and target-specific assembly.
+    pub target: crate::target::Target,
     item_editions: Vec<u16>,
     alias_editions: FxMap<String, u16>,
     /// The source writes a lifetime in a path's generic arguments (regions::src_path_lts)
@@ -1197,12 +1197,19 @@ pub struct Program {
     pub aliases: FxMap<String, (Vec<String>, TySyn)>,
     /// The defaults of an alias's type parameters, by place (`type Result<T, E = Error>`: [None, Some(Error)])
     pub alias_defaults: FxMap<String, Vec<Option<TySyn>>>,
+    /// The declared const parameter types of an alias, by parameter index.
+    alias_const_param_tys: FxMap<String, Vec<(usize, String)>>,
     /// Likewise `S::<PartialOrd<R>>::partial_cmp`, looked up when the types of `a < b` differ
     pub pord: Vec<u32>,
     /// The number of the item that writes each struct / enum definition (the low ids)
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+fn declared_const_param(bounds: &[String]) -> Option<&str> {
+    bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'))
+        .or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))
 }
 
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
@@ -1279,10 +1286,12 @@ fn has_ambiguous_bound_projection(ty: &TySyn, ambiguous: &FxSet<String>) -> bool
 }
 
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
-fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>) {
+fn qualify_bound_projections(
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], ambiguous: &FxSet<String>, self_ty: Option<&TySyn>,
+) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, ambiguous);
+            qualify_bound_projections(p, base, generics, ambiguous, self_ty);
             if let TySyn::Named(param) = &**base
                 && param != "Self" && ambiguous.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
@@ -1293,6 +1302,12 @@ fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, V
                 });
                 if let Some((tr, args)) = owners.next() && owners.next().is_none() {
                     if !args.is_empty() && p.targ_traits.contains(&tr) {
+                        let args = if let Some(self_ty) = self_ty {
+                            let name = ["Self".to_string()];
+                            args.iter().map(|argument| subst_names_syn(argument, &name, std::slice::from_ref(self_ty), 0)).collect()
+                        } else {
+                            args
+                        };
                         let parts = std::iter::once((**base).clone()).chain(args).collect();
                         **base = TySyn::Tuple(parts);
                         *name = format!("{}{tr}#{name}", crate::ast_types::TARGS_PREFIX);
@@ -1303,11 +1318,11 @@ fn qualify_bound_projections(p: &Program, ty: &mut TySyn, generics: &[(String, V
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, ambiguous);
+            qualify_bound_projections(p, inner, generics, ambiguous, self_ty);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, ambiguous);
+                qualify_bound_projections(p, ty, generics, ambiguous, self_ty);
             }
         }
         _ => {}
@@ -1321,7 +1336,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
     }
     let r = |x: &TySyn| subst_names_syn(x, ns, args, depth + 1);
     match t {
-        TySyn::Named(n) => match ns.iter().position(|x| x == n) {
+        TySyn::Named(n) | TySyn::ConstExpr(n) => match ns.iter().position(|x| x == n) {
             Some(k) => args.get(k).cloned().unwrap_or_else(|| t.clone()),
             None => t.clone(),
         },
@@ -1336,7 +1351,7 @@ fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySy
             let len = match arg {
                 // Const arguments use a unit array to carry their length.
                 Some(TySyn::Array(unit, len)) if **unit == TySyn::Prim(Ty::Unit) => len.clone(),
-                Some(TySyn::Named(name)) => ArrLen::Const(name.clone()),
+                Some(TySyn::Named(name) | TySyn::ConstExpr(name)) => ArrLen::Const(name.clone()),
                 _ => len.clone(),
             };
             TySyn::Array(Box::new(r(i)), len)
@@ -2422,7 +2437,7 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
-            aarch64: false,
+            target: crate::target::Target::default(),
             item_editions,
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
@@ -2494,6 +2509,7 @@ impl Program {
             const_param_tys: FxMap::default(),
             struct_defaults: FxMap::default(),
             alias_defaults: FxMap::default(),
+            alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
@@ -2637,6 +2653,16 @@ impl Program {
                 // std's (resolve_with))
                 if !adt_names.contains(n.as_str()) || (si < user && n == "Result") {
                     p.aliases.insert(n.clone(), (g.clone(), t.clone()));
+                    if !sm.adt_bounds.is_empty() {
+                        let declarations: Vec<_> = sm.adt_bounds.iter().filter_map(|(param, bounds)| {
+                            let index = g.iter().position(|name| name == param)?;
+                            let declared = declared_const_param(bounds)?;
+                            Some((index, declared.to_string()))
+                        }).collect();
+                        if !declarations.is_empty() {
+                            p.alias_const_param_tys.insert(n.clone(), declarations);
+                        }
+                    }
                     if mixed_editions {
                         p.alias_editions.insert(n.clone(), p.edition_of_item(si, edition));
                     }
@@ -2858,7 +2884,7 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
-                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..))
+                if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
                 {
                     p.early_syn.insert(p.consts.len() as u32, t.clone());
@@ -2873,7 +2899,19 @@ impl Program {
             }
         }
         // 1. Register the struct / enum names
-        p.trait_decls = sums.iter().filter_map(|sm| sm.trait_decl.clone()).collect();
+        for summary in sums.iter() {
+            let Some(trait_name) = &summary.trait_decl else { continue };
+            p.trait_decls.insert(trait_name.clone());
+            if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
+                p.trait_supers.insert(trait_name.clone(), supers.clone());
+            }
+            if let Some((parameters, supers)) = summary.trait_generics.iter()
+                .find(|(name, _)| name == "#supers_args").and_then(|(_, args)| args.split_first())
+            {
+                let parameters = parameters.split(',').filter(|name| !name.is_empty()).map(String::from).collect();
+                p.trait_super_args.insert(trait_name.clone(), (parameters, supers.to_vec()));
+            }
+        }
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -2902,7 +2940,7 @@ impl Program {
                 if let Some(r) = &sm.adt_regions {
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
                 }
-                // (the declared types of its const parameters other than usize, by the parameter's place)
+                // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
                     let decl = bs.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
                     if let (Some(d), Some(k)) = (decl, sm.adt_generics.iter().position(|g| g == pn)) {
@@ -3588,6 +3626,16 @@ impl Program {
                         .collect(),
                     _ => vec![],
                 };
+                if let crate::lexer::ItemKind::ImplMember(header) = it.kind
+                    && let Some(self_ty) = &ss.self_ty
+                    && let Some(summary) = sums.get(header as usize)
+                    && let Some(trait_name) = &summary.impl_trait
+                    && !summary.impl_trait_args.is_empty()
+                    && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
+                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(syn_has_assoc)
+                {
+                    p.note_inherited_assoc_types(trait_name, &summary.impl_trait_args, self_ty, &mut own);
+                }
                 // A bound on Self can supply an inherited associated type,
                 // such as where Self: CallOnce<A> in an impl of CallMut<A>.
                 if let Some(st) = ss.self_ty.as_ref() {
@@ -3646,7 +3694,7 @@ impl Program {
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain(std::iter::once(&mut c.ret)) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections);
+                            qualify_bound_projections(&p, ty, &ss.generics, &ambiguous_projections, ss.self_ty.as_ref());
                         }
                     }
                     ss_own = c;
@@ -3874,19 +3922,12 @@ impl Program {
                 if ii < user {
                     p.user_traits.insert(tr.clone());
                 }
-                if let Some((_, sup)) = sm.trait_generics.iter().find(|g| g.0 == "#supers") {
-                    p.trait_supers.insert(tr.clone(), sup.clone());
-                }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
                 if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_binds").and_then(|g| g.1.split_first()) {
                     let tps: Vec<String> = tps.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
                     p.trait_super_binds.insert(tr.clone(), (tps, sups.to_vec()));
-                }
-                if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_args").and_then(|g| g.1.split_first()) {
-                    let tps: Vec<String> = tps.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
-                    p.trait_super_args.insert(tr.clone(), (tps, sups.to_vec()));
                 }
                 if let Some((_, ls)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::LT_SUPERS) {
                     if let Some((lts, sups)) = ls.split_first() {
@@ -3973,8 +4014,9 @@ impl Program {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
-                normalize_impl_header(p, &mut header);
-                (header, impl_unification_generics(sm))
+                let generics = impl_unification_generics(sm);
+                normalize_impl_header(p, &mut header, &generics);
+                (header, generics)
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
             syn_unify(&x, &gx, &y, &gy, &mut vec![])
@@ -3994,10 +4036,27 @@ impl Program {
         // impls record whether their self type is unsized.
         let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
         let mut other_impls: Vec<(String, usize, bool)> = vec![];
+        let trait_const_types: FxMap<&str, Vec<(usize, &str)>> = sums.iter().filter_map(|summary| {
+            let name = summary.trait_decl.as_deref()?;
+            let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
+                .filter_map(|(index, (_, bounds))| {
+                    let ty = declared_const_param(bounds)?;
+                    Some((index, ty))
+                }).collect();
+            (!parameters.is_empty()).then_some((name, parameters))
+        }).collect();
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let (Some(sn), Some(tr)) = (&sm.impl_self, &sm.impl_trait) else {
                 continue;
             };
+            if let Some(declarations) = trait_const_types.get(tr.as_str()) {
+                for &(index, declared) in declarations {
+                    if let Some(argument) = sm.impl_trait_args.get(index) {
+                        p.check_named_const_argument(argument, declared, &|name| sm.impl_generics.iter().any(|g| g.0 == name))
+                            .map_err(|error| format!("{}:1: {error}", it.line))?;
+                    }
+                }
+            }
             if mixed_editions {
                 p.edition = p.edition_of_item(ii, edition);
             }
@@ -4708,10 +4767,9 @@ impl Program {
                 return Err(format!("{}:1: {why} (E0080)", items[c.item as usize].line));
             }
         }
-        // (a const parameter's default is evaluated where the type is declared, used or not, as rustc's: `struct
-        // S<const N: u8 = { u8::MAX + 1 }>` is an E0080. One with an operation only (a name or a literal has none))
-        if !p.struct_defaults.is_empty() {
-            p.const_default_errs(items, user)?;
+        // Check const defaults at their declaration, even when every use supplies an argument.
+        if !p.struct_defaults.is_empty() || !p.alias_defaults.is_empty() {
+            p.const_default_errs(items, sums, user)?;
         }
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
@@ -5947,8 +6005,8 @@ impl Program {
                             .iter()
                             .all(|f| self.implements(f.1, tr)))
             }
-            // The inside of flat_map / flatten: an iterator also fits
-            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" && self.implements(t, "Iterator") => true,
+            // The prelude flattens either a collection or an iterator.
+            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" => self.flat_collection_item(t).is_some() || self.implements(t, "Iterator"),
             // Tuples: when every element implements it (as core's impls do)
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
@@ -6085,6 +6143,80 @@ impl Program {
             }
             _ => matches!(tr, "Copy" | "Clone" | "Sized") || self.prim_has(t, tr),
         }
+    }
+
+    /// Preserve the supertrait's arguments when an impl's method uses an inherited associated type of Self.
+    fn note_inherited_assoc_types(
+        &self, trait_name: &str, arguments: &[TySyn], self_ty: &TySyn, own: &mut Vec<(String, Vec<String>, TySyn)>,
+    ) {
+        // A repeated supertrait can be inherited with different arguments. Leave that projection
+        // to ordinary resolution instead of choosing the first inheritance path.
+        let mut supertraits: FxMap<&str, bool> = FxMap::default();
+        let mut pending = vec![trait_name];
+        while let Some(name) = pending.pop() {
+            if supertraits.get(name) == Some(&true) {
+                continue;
+            }
+            let repeated = supertraits.contains_key(name);
+            supertraits.insert(name, repeated);
+            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+        let Some(arguments) = arguments.iter().map(|argument| self.inherited_arg_text(argument)).collect::<Option<Vec<_>>>() else { return };
+        let Some(self_text) = self.inherited_arg_text(self_ty) else { return };
+        let mut owners = FxMap::<&str, Option<&str>>::default();
+        for (owner, name) in self.assoc_bounds.keys() {
+            if owner == trait_name || own.iter().any(|(defined, _, _)| defined == name)
+                || self.assoc_bounds.contains_key(&(trait_name.to_string(), name.clone()))
+            {
+                continue;
+            }
+            if let Some(&repeated) = supertraits.get(owner.as_str()) {
+                owners.entry(name).and_modify(|earlier| *earlier = None).or_insert((!repeated).then_some(owner));
+            }
+        }
+        for (name, owner) in owners {
+            let Some(owner) = owner else { continue };
+            let Some(super_arguments) = self.super_args(trait_name, &arguments, owner, 0).filter(|args| !args.is_empty()) else {
+                continue;
+            };
+            let written = format!("{owner}<{}>", super_arguments.join(","));
+            let substituted = crate::parse::rewrite_tokens(&written, &mut |index, tokens| {
+                (tokens[index].text == "Self").then(|| self_text.clone())
+            });
+            let Some((_, super_arguments)) = crate::ast_summary::bound_args(substituted.as_deref().unwrap_or(&written)) else { continue };
+            let parts = std::iter::once(self_ty.clone()).chain(super_arguments).collect();
+            let projection = TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX));
+            own.push((name.to_string(), vec![], projection));
+        }
+    }
+
+    /// Render an impl's argument as written type syntax for substitution into a supertrait path.
+    fn inherited_arg_text(&self, ty: &TySyn) -> Option<String> {
+        let inner = |ty: &TySyn| self.inherited_arg_text(ty);
+        let list = |types: &[TySyn]| types.iter().map(inner).collect::<Option<Vec<_>>>().map(|types| types.join(","));
+        Some(match ty {
+            TySyn::Named(name) => name.clone(),
+            TySyn::Prim(ty) => self.tn(*ty),
+            TySyn::App(name, args) => format!("{name}<{}>", list(args)?),
+            TySyn::Tuple(types) if types.len() == 1 => format!("({},)", inner(&types[0])?),
+            TySyn::Tuple(types) => format!("({})", list(types)?),
+            TySyn::Ref(mutable, ty) => format!("&{}({})", if *mutable { "mut " } else { "" }, inner(ty)?),
+            TySyn::Ptr(mutable, ty) => format!("*{} ({})", if *mutable { "mut" } else { "const" }, inner(ty)?),
+            TySyn::Array(ty, len) => {
+                let len = match len { ArrLen::Lit(len) => len.to_string(), ArrLen::Const(len) => len.clone() };
+                format!("[{}; {len}]", inner(ty)?)
+            }
+            TySyn::ConstExpr(expr) => format!("{{{expr}}}"),
+            TySyn::Slice(ty) => format!("[{}]", inner(ty)?),
+            TySyn::Str => "str".to_string(),
+            TySyn::Dyn(bounds) => format!("dyn {bounds}"),
+            TySyn::FnPtr(types) => {
+                let (result, parameters) = types.split_last()?;
+                format!("fn({}) -> {}", list(parameters)?, inner(result)?)
+            }
+            TySyn::Infer => "_".to_string(),
+            TySyn::Assoc(..) => return None,
+        })
     }
 
     /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super
@@ -6389,24 +6521,36 @@ impl Program {
         self.alias_defaults.get(n).is_some_and(|ds| k < ds.len() && ds[k..].iter().all(Option::is_some))
     }
 
-    /// The first E0080 of a const parameter's default of the program's types, at the type's line (build_in)
+    /// The first invalid named or overflowing const default, at its declaration.
     #[cold]
     #[inline(never)]
-    fn const_default_errs(&self, items: &[SrcItem], user: usize) -> R<()> {
-        let mut ids: Vec<&u32> = self.struct_defaults.keys().collect();
-        ids.sort();
-        for &id in ids {
-            let Some(&ii) = self.struct_item.get(id as usize).filter(|&&ii| (ii as usize) < user) else { continue };
-            for (k, d) in self.struct_defaults[&id].iter().enumerate() {
-                let Some(TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = d else { continue };
+    fn const_default_errs(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
+        for (item, summary) in items.iter().zip(sums).take(user) {
+            if summary.adt_defaults.is_empty() {
+                continue;
+            }
+            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            for (index, default) in summary.adt_defaults.iter().enumerate() {
+                let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
+                let declared = parameters.get(index).and_then(|parameter| {
+                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                        declared_const_param(bounds)
+                    })
+                });
+                if let Some(declared) = declared {
+                    self.check_named_const_argument(default, declared, &|name| {
+                        parameters.iter().take(index).any(|earlier| earlier == name)
+                    }).map_err(|message| format!("{}:1: {message}", item.line))?;
+                }
                 if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
                     continue;
                 }
-                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| self.const_decl_ty(&x.1)).unwrap_or(Ty::Usize);
-                let Ok(e) = crate::parse::parse_expr(text) else { continue };
-                match self.eval_const_as(&e, ty) {
-                    Err(m) if m.ends_with("(E0080)") => return Err(format!("{}:1: {m}", items[ii as usize].line)),
-                    _ => {}
+                let ty = declared.and_then(|name| self.const_decl_ty(name)).unwrap_or(Ty::Usize);
+                let Ok(expression) = crate::parse::parse_expr(text) else { continue };
+                if let Err(message) = self.eval_const_as(&expression, ty)
+                    && message.ends_with("(E0080)")
+                {
+                    return Err(format!("{}:1: {message}", item.line));
                 }
             }
         }
@@ -7341,7 +7485,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
+                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -7409,7 +7553,7 @@ impl Program {
         matches!(
             name,
             "first_mut" | "last_mut" | "split_first_mut" | "split_last_mut" | "get_mut" | "get_unchecked_mut" | "as_mut_ptr" | "swap"
-                | "reverse" | "iter_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
+                | "reverse" | "iter_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
                 | "swap_with_slice"
@@ -7897,7 +8041,10 @@ impl Program {
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
             }
-            TySyn::ConstExpr(text) => Ty::const_argument(self.const_argument_value(text)?),
+            TySyn::ConstExpr(text) => match names(text) {
+                Some(value) => value,
+                None => Ty::const_argument(self.const_argument_value(text)?),
+            },
             TySyn::Named(n) => {
                 if let Some(t) = names(n) {
                     return Ok(t);
@@ -7950,6 +8097,9 @@ impl Program {
             TySyn::App(n, args) if self.aliases.get(n).is_some_and(|a| a.0.len() == args.len() || self.alias_fills(n, args.len())) => {
                 let (g, t) = self.aliases[n].clone();
                 let alias_edition = self.alias_editions.get(n).copied().unwrap_or(edition);
+                if let Some(declarations) = self.alias_const_param_tys.get(n) {
+                    self.check_named_const_arguments(args, declarations, names)?;
+                }
                 let mut vals = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if vals.len() < g.len() {
                     // A default can name the same alias with more arguments supplied. Only another expansion
@@ -7987,6 +8137,9 @@ impl Program {
                 };
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
+                if let Some(declarations) = self.const_param_tys.get(&id) {
+                    self.check_named_const_arguments(args, declarations, names)?;
+                }
                 let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
@@ -8066,9 +8219,9 @@ impl Program {
             ("Flatten", &[i]) => match item(i) {
                 Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
                 Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
-                u => (id, vec![i, u, item(u)]),
+                u => (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             },
-            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
+            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
             ("Split", &[pat]) if is_split_chars_pattern(pat) => (named("SplitChars")?, vec![pat]),
@@ -8160,6 +8313,45 @@ impl Program {
             return Err(format!("constant `{name}` is negative"));
         }
         Ok(v as u64)
+    }
+
+    fn check_named_const_arguments(
+        &self, args: &[TySyn], declarations: &[(usize, String)], names: &dyn Fn(&str) -> Option<Ty>,
+    ) -> R<()> {
+        for (index, declared) in declarations {
+            if let Some(argument) = args.get(*index) {
+                self.check_named_const_argument(argument, declared, &|name| names(name).is_some())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
+        let TySyn::ConstExpr(name) = argument else { return Ok(()) };
+        if is_parameter(name) {
+            return Ok(());
+        }
+        let Some(&constant) = self.const_index.get(name) else { return Ok(()) };
+        let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
+            return Ok(());
+        };
+        let resolved = self.consts[constant as usize].ty;
+        // Layout can resolve a const argument before the constant's declared type is available.
+        // Use the declaration in that case without resolving types that themselves require layout.
+        let actual = match resolved {
+            Ty::Unit => self.early_syn.get(&constant).and_then(|syn| {
+                self.early_prim_ty(syn).or_else(|| match syn {
+                    TySyn::Ref(mutable, inner) => Some(Ty::Ref(*mutable, intern(self.early_prim_ty(inner)?))),
+                    _ => None,
+                })
+            }),
+            Ty::Param(HOLE) => None,
+            ty => Some(ty),
+        };
+        if let Some(actual) = actual.filter(|ty| *ty != expected) {
+            return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(expected), self.tn(actual)));
+        }
+        Ok(())
     }
 
     /// Primitive integer bounds carry all 128 value bits. Array lengths still use `const_usize`.
@@ -11172,6 +11364,16 @@ impl Program {
         }
     }
 
+    pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if !self.is_prelude_ty(Ty::Struct(base)) || self.structs[base as usize].name != "Pin" {
+            return None;
+        }
+        let [Ty::Ref(mutable, target)] = self.structs[id as usize].args.as_slice() else { return None };
+        Some((*mutable, **target))
+    }
+
     /// Whether the method named name, called on a value of type t by its name (`v.run()`), takes `self` by value:
     /// a method of the type's own impls (inherent, or a trait's impl for the type), else a default method of a
     /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
@@ -11189,6 +11391,9 @@ impl Program {
         if let Some(id) = self.self_method_of(sid, name) {
             return by_value(id);
         }
+        if self.pinned_method_takes_self(t, name) {
+            return true;
+        }
         // (an impl for a reference to the type has the method (`impl IntoIterator for &S`): the call borrows)
         if !self.ref_impls.is_empty() && self.method(sid, &format!("__ref_{name}")).is_some() {
             return false;
@@ -11196,6 +11401,22 @@ impl Program {
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+    }
+
+    /// Whether an inherent method on the pointee takes the pin itself by value.
+    pub fn pinned_method_takes_self(&self, t: Ty, name: &str) -> bool {
+        let Some((mutable, pointee @ Ty::Struct(owner))) = self.pinned_reference(t) else { return false };
+        let Some(id) = self.self_method_of(owner, name) else { return false };
+        let signature = &self.sigs[id as usize];
+        if signature.has_self && signature.impl_trait.is_none()
+            && let Some(owner) = signature.self_ty
+            && let Some((receiver_mutable, receiver)) = signature.params.first().and_then(|&ty| self.pinned_reference(ty))
+            && receiver_mutable == mutable
+        {
+            let mut args = vec![None; signature.generics.len()];
+            return self.match_ty_exact(owner, pointee, &mut args) && self.match_ty_exact(receiver, pointee, &mut args);
+        }
+        false
     }
 
     pub fn is_tuple(&self, sid: u32) -> bool {
@@ -12056,6 +12277,15 @@ impl Program {
         // (a projection is taken apart before it is resolved: resolve_g would look `<u8 as Q>::A`, whose base is
         // concrete, up by the name A alone, whatever trait gives it)
         if let crate::types::TySyn::Assoc(bsyn, name) = syn {
+            if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+                let TySyn::Tuple(parts) = bsyn.as_ref() else { return None };
+                let (base, trait_arguments) = parts.split_first()?;
+                let (trait_name, member) = qualified.split_once('#')?;
+                let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                let base = self.pred_subject(base, "", sig, names, args)?;
+                let trait_arguments = trait_arguments.iter().map(|arg| self.pred_subject(arg, "", sig, names, args)).collect::<Option<Vec<_>>>()?;
+                return self.assoc_of_targs(base, trait_name, &trait_arguments, member);
+            }
             // (a qualified path's trait is marked in the name, `#tr:Tr:A` of `<X as Tr>::A` (tysyn): the name without
             // it, and that trait when the caller has none)
             let (name, mtr) = crate::ast_types::split_trait_assoc(name);
@@ -12065,7 +12295,11 @@ impl Program {
             let qtr = if qtr.is_empty() { mtr.unwrap_or("") } else { qtr };
             // (`<i32 as Local>::Output` is marked as not std's: normalize asks the impls of the trait it names anyway)
             let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
-            let bt = self.resolve_g(bsyn, names).ok()?;
+            let bt = if matches!(bsyn.as_ref(), TySyn::Assoc(_, name) if name.starts_with(crate::ast_types::TARGS_PREFIX)) {
+                self.pred_subject(bsyn, "", sig, names, args)?
+            } else {
+                self.resolve_g(bsyn, names).ok()?
+            };
             let a = crate::types::AssocTy { base: bt, name: name.to_string() };
             return self.projection_subject(&a, qtr, sig, args);
         }
@@ -12349,6 +12583,21 @@ impl Program {
         self.assoc_of_with(t, name, true)
     }
 
+    pub(crate) fn is_flat_collection(&self, base: u32) -> bool {
+        let base = base as usize;
+        matches!(self.structs[base].name.as_str(), "Vec" | "Option" | "Result")
+            && self.struct_item.get(base).is_some_and(|&item| item >= self.std_items_from)
+    }
+
+    fn flat_collection_item(&self, t: Ty) -> Option<Ty> {
+        let Ty::Struct(sid) = t else { return None };
+        if self.is_flat_collection(self.base_of(sid)) {
+            self.structs[sid as usize].args.first().copied()
+        } else {
+            None
+        }
+    }
+
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
@@ -12509,7 +12758,13 @@ impl Program {
                 }
             }
         }
-        qualified.or_else(|| self.assoc_of0(t, name, std_impls))
+        qualified.or_else(|| self.assoc_of0(t, name, std_impls)).or_else(|| {
+            if name != "__FlatItem" || tr.is_some_and(|tr| tr != "__Flat") {
+                return None;
+            }
+            self.flat_collection_item(t).or_else(|| self.assoc_of_trait(t, "Item", "Iterator"))
+                .or_else(|| self.assoc_of_with(t, "Item", std_impls))
+        })
     }
 
     fn assoc_of_gat(&self, t: Ty, member: &str, tr: Option<&str>, trait_args: usize) -> Option<Ty> {
@@ -12641,12 +12896,13 @@ impl Program {
             }
             let mut sol = vec![None; a.ngen];
             if if ex { self.match_ty_exact(a.self_ty, t, &mut sol) } else { self.match_ty(a.self_ty, t, &mut sol) } {
-                // (a blanket impl for an Fn-bounded self, `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`, of
-                // a fn type: its other parameters from the fn's parameters and result)
-                if let (Some((bps, bret)), Ty::Fn(f)) = (&a.fn_bound, t) {
-                    if bps.len() == f.params.len() && bps.iter().zip(&f.params).all(|(&b, &x)| self.match_ty(b, x, &mut sol)) {
-                        self.match_ty(*bret, f.ret, &mut sol);
-                    }
+                // A callable blanket impl can infer parameters from a function or closure signature.
+                if let Some((bps, bret)) = &a.fn_bound
+                    && let Some((params, ret)) = self.callable_sig(t)
+                    && bps.len() == params.len()
+                    && bps.iter().zip(params).all(|(&bound, actual)| self.match_ty(bound, actual, &mut sol))
+                {
+                    self.match_ty(*bret, ret, &mut sol);
                 }
                 // (and an impl whose self type names an Fn-bounded parameter, `impl<T: FnOnce() -> R, R> Future for
                 // BlockingTask<T>`: R from the closure or fn that T is)
@@ -14900,22 +15156,22 @@ pub fn char_lit(s: &str) -> Option<char> {
 }
 
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
-fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
+fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
     match ty {
         TySyn::App(_, args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
-            normalize_impl_header(p, inner);
+            normalize_impl_header(p, inner, generics);
         }
-        TySyn::ConstExpr(text) => {
+        TySyn::ConstExpr(text) if !generics.contains(text) => {
             if let Ok(n) = p.const_argument_value(text) {
                 *ty = match Ty::const_argument(n) {
                     Ty::Array(Ty::Unit, length) => TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(u64::from(length))),
@@ -14944,7 +15200,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
-        normalize_impl_header(p, &mut header);
+        normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
     let r = dup && {
@@ -15089,7 +15345,7 @@ fn never_a_closure(mut c: &TySyn, sums: &[Summary], user: usize, vars: &[String]
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
     fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
         match t {
-            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            TySyn::Named(n) | TySyn::ConstExpr(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
             _ => None,
         }
     }
@@ -15160,7 +15416,7 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             return false;
         }
         match t {
-            TySyn::Named(m) if g[st as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m) => {
+            TySyn::Named(m) | TySyn::ConstExpr(m) if param(t, g[st as usize]).is_some() => {
                 if st == sn && m == n {
                     return true;
                 }
@@ -15257,7 +15513,7 @@ fn dyn_marks(s: &str) -> impl Iterator<Item = u8> + '_ {
 fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
     let r = |t: &TySyn| subst_tysyn(t, ps, args);
     match t {
-        TySyn::Named(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
+        TySyn::Named(n) | TySyn::ConstExpr(n) => ps.iter().position(|p| p == n).map_or_else(|| t.clone(), |k| args[k].clone()),
         TySyn::App(n, a) => TySyn::App(n.clone(), a.iter().map(r).collect()),
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
@@ -15268,7 +15524,7 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
             let len = match n {
                 ArrLen::Const(c) => match ps.iter().position(|p| p == c).map(|k| &args[k]) {
                     Some(TySyn::Array(e, l)) if matches!(**e, TySyn::Prim(Ty::Unit)) => l.clone(),
-                    Some(TySyn::Named(x)) => ArrLen::Const(x.clone()),
+                    Some(TySyn::Named(x) | TySyn::ConstExpr(x)) => ArrLen::Const(x.clone()),
                     _ => n.clone(),
                 },
                 ArrLen::Lit(_) => n.clone(),
@@ -17247,6 +17503,19 @@ mod subst_tests {
         let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
         assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+
+    #[test]
+    fn braced_const_parameter_unifies_with_a_concrete_argument() {
+        let header = |source: &str| {
+            let file = crate::parse::parse_file(&format!("type Header = {source};")).unwrap();
+            let crate::parse::ItemKind::Type(_, _, _, Some(ty)) = &file.items[0].kind else { unreachable!() };
+            crate::ast_types::tysyn(ty, None).unwrap()
+        };
+        let generic = header("Number<{ N }, { N }>");
+        let generics = ["N".to_string()];
+        assert!(syn_unify(&generic, &generics, &header("Number<3, 3>"), &[], &mut vec![]));
+        assert!(!syn_unify(&generic, &generics, &header("Number<3, 4>"), &[], &mut vec![]));
     }
 
     #[test]

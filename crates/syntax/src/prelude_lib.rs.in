@@ -1562,7 +1562,7 @@ impl<T> Vec<T> {
     pub fn chunks_mut(&mut self, n: usize) -> ChunksMut<T> {
         __exr_slice_chunks_mut(self.as_mut_slice(), n)
     }
-    pub fn chunks_exact_mut(&mut self, n: usize) -> ChunksMut<T> {
+    pub fn chunks_exact_mut(&mut self, n: usize) -> ChunksExactMut<'_, T> {
         __exr_slice_chunks_exact_mut(self.as_mut_slice(), n)
     }
     pub fn as_ptr(&self) -> *const T {
@@ -2263,7 +2263,6 @@ pub struct ChunksMut<T> {
     len: usize,
     n: usize,
     i: usize,
-    exact: bool,
 }
 
 impl<T> Iterator for ChunksMut<T> {
@@ -2274,7 +2273,7 @@ impl<T> Iterator for ChunksMut<T> {
     }
     fn next(&mut self) -> Option<&mut [T]> {
         let left = self.len - self.i;
-        if left == 0 || (self.exact && left < self.n) {
+        if left == 0 {
             return None;
         }
         let k = if left < self.n { left } else { self.n };
@@ -2288,28 +2287,77 @@ impl<T> ChunksMut<T> {
     pub fn len(&self) -> usize {
         let left = self.len - self.i;
         let whole = left / self.n;
-        whole + usize::from(!self.exact && left % self.n != 0)
-    }
-
-    /// (`chunks_exact_mut(n)`'s elements past the last whole chunk)
-    pub fn into_remainder(self) -> &mut [T] {
-        let k = self.len - self.len % self.n;
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(k), self.len - k) }
+        whole + usize::from(left % self.n != 0)
     }
 }
 
-// (`chunks_mut` / `chunks_exact_mut`: one iterator type, the exact one stops before a short chunk)
+pub struct ChunksExactMut<'a, T> {
+    chunks: &'a mut [T],
+    remainder: &'a mut [T],
+    chunk_size: usize,
+}
+
+impl<'a, T> ChunksExactMut<'a, T> {
+    pub fn len(&self) -> usize {
+        self.chunks.len() / self.chunk_size
+    }
+
+    pub fn into_remainder(self) -> &'a mut [T] {
+        self.remainder
+    }
+}
+
+impl<'a, T> Iterator for ChunksExactMut<'a, T> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        if self.chunks.is_empty() {
+            return None;
+        }
+        let chunks = core::mem::replace(&mut self.chunks, &mut []);
+        let (next, remaining) = chunks.split_at_mut(self.chunk_size);
+        self.chunks = remaining;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for ChunksExactMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let len = self.chunks.len();
+        if len == 0 {
+            return None;
+        }
+        let chunks = core::mem::replace(&mut self.chunks, &mut []);
+        let (remaining, next) = chunks.split_at_mut(len - self.chunk_size);
+        self.chunks = remaining;
+        Some(next)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksExactMut<'a, T> {
+    fn len(&self) -> usize {
+        self.chunks.len() / self.chunk_size
+    }
+}
+
 fn __exr_slice_chunks_mut<T>(s: &mut [T], n: usize) -> ChunksMut<T> {
     if n == 0 {
         panic!("chunk size must be non-zero");
     }
-    ChunksMut { ptr: s.as_mut_ptr(), len: s.len(), n: n, i: 0, exact: false }
+    ChunksMut { ptr: s.as_mut_ptr(), len: s.len(), n: n, i: 0 }
 }
-fn __exr_slice_chunks_exact_mut<T>(s: &mut [T], n: usize) -> ChunksMut<T> {
+fn __exr_slice_chunks_exact_mut<'a, T>(s: &'a mut [T], n: usize) -> ChunksExactMut<'a, T> {
     if n == 0 {
         panic!("chunk size must be non-zero");
     }
-    ChunksMut { ptr: s.as_mut_ptr(), len: s.len(), n: n, i: 0, exact: true }
+    let len = s.len();
+    let (chunks, remainder) = s.split_at_mut(len - len % n);
+    ChunksExactMut { chunks, remainder, chunk_size: n }
 }
 
 fn __exr_slice_chunks<T>(s: &[T], n: usize) -> Chunks<T> {
@@ -3667,14 +3715,14 @@ pub trait Iterator {
     }
     fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
     where
-        U: __Flat<Item = B>,
+        U: __Flat<__FlatItem = B>,
     {
         FlatMap { iter: self, f: f, cur: None }
     }
     fn flatten<U, B>(self) -> Flatten<Self, U, B>
     where
         Self: Iterator<Item = U>,
-        U: __Flat<Item = B>,
+        U: __Flat<__FlatItem = B>,
     {
         Flatten { iter: self, cur: None }
     }
@@ -4483,21 +4531,9 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
     }
 }
 
-// flat_map / flatten: 中身 (Vec / Option / イテレータ) を順に回す。IntoIterator の代わりに __Flat
+// flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
-    type Item;
-    fn __flat_mark(&self) {}
-}
-
-// (impl はメソッドから選ばれるので印のメソッドを持たせる)
-impl<T> __Flat for Vec<T> {
-    type Item = T;
-    fn __flat_mark(&self) {}
-}
-
-impl<T> __Flat for Option<T> {
-    type Item = T;
-    fn __flat_mark(&self) {}
+    type __FlatItem;
 }
 
 pub struct FlatMap<I, F, U, B> {
@@ -9038,6 +9074,12 @@ impl<T: Clone> Cow<T> {
 impl From<&str> for __CowStr {
     fn from(s: &str) -> __CowStr {
         __CowStr::Borrowed(s)
+    }
+}
+
+impl From<&String> for __CowStr {
+    fn from(s: &String) -> __CowStr {
+        __CowStr::Borrowed(s.as_str())
     }
 }
 
@@ -18451,6 +18493,9 @@ impl Debug for __FmtError {
 fn __exr_box<E>(e: E) -> Box<E> {
     Box::new(e)
 }
+fn __exr_box_from_error<E: Error + 'static>(error: E) -> Box<dyn Error> {
+    Box::<dyn Error>::from(error)
+}
 fn __exr_str_error<S: Display>(s: S) -> Box<__StrError> {
     Box::new(__StrError(format!("{}", s)))
 }
@@ -19086,6 +19131,9 @@ impl NonZero<i8> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroI16 = NonZero<i16>;
@@ -19101,6 +19149,9 @@ impl NonZero<i16> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
@@ -19118,6 +19169,9 @@ impl NonZero<i32> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroI64 = NonZero<i64>;
@@ -19133,6 +19187,9 @@ impl NonZero<i64> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
@@ -19150,6 +19207,9 @@ impl NonZero<i128> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
+    }
 }
 
 pub type NonZeroIsize = NonZero<isize>;
@@ -19165,6 +19225,9 @@ impl NonZero<isize> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn wrapping_neg(self) -> Self {
+        NonZero(self.0.wrapping_neg())
     }
 }
 
@@ -28513,4 +28576,159 @@ pub const _XCR_XFEATURE_ENABLED_MASK: u32 = 0;
 
 pub unsafe fn __core__xgetbv(register: u32) -> u64 {
     unsafe { __exr_x86_xgetbv(register) }
+}
+
+pub struct RChunks<'a, T> {
+    slice: &'a [T],
+    size: usize,
+}
+
+impl<'a, T> Iterator for RChunks<'a, T> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let (rest, next) = self.slice.split_at(len.saturating_sub(self.size));
+        self.slice = rest;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let first = (len - 1) % self.size + 1;
+        let (next, rest) = self.slice.split_at(first);
+        self.slice = rest;
+        Some(next)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for RChunks<'a, T> {
+    fn len(&self) -> usize { self.slice.len().div_ceil(self.size) }
+}
+
+pub struct RChunksExact<'a, T> {
+    chunks: RChunks<'a, T>,
+    remainder: &'a [T],
+}
+
+impl<'a, T> RChunksExact<'a, T> {
+    pub fn remainder(&self) -> &'a [T] { self.remainder }
+}
+
+impl<'a, T> Iterator for RChunksExact<'a, T> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> { self.chunks.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.chunks.size_hint() }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksExact<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> { self.chunks.next_back() }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksExact<'a, T> {
+    fn len(&self) -> usize { self.chunks.len() }
+}
+
+pub struct RChunksMut<'a, T> {
+    slice: &'a mut [T],
+    size: usize,
+}
+
+impl<'a, T> Iterator for RChunksMut<'a, T> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let slice = core::mem::replace(&mut self.slice, &mut []);
+        let (rest, next) = slice.split_at_mut(len.saturating_sub(self.size));
+        self.slice = rest;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let len = self.slice.len();
+        if len == 0 { return None; }
+        let first = (len - 1) % self.size + 1;
+        let slice = core::mem::replace(&mut self.slice, &mut []);
+        let (next, rest) = slice.split_at_mut(first);
+        self.slice = rest;
+        Some(next)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksMut<'a, T> {
+    fn len(&self) -> usize { self.slice.len().div_ceil(self.size) }
+}
+
+pub struct RChunksExactMut<'a, T> {
+    chunks: RChunksMut<'a, T>,
+    remainder: &'a mut [T],
+}
+
+impl<'a, T> RChunksExactMut<'a, T> {
+    pub fn into_remainder(self) -> &'a mut [T] { self.remainder }
+}
+
+impl<'a, T> Iterator for RChunksExactMut<'a, T> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> { self.chunks.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.chunks.size_hint() }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunksExactMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> { self.chunks.next_back() }
+}
+
+impl<'a, T> ExactSizeIterator for RChunksExactMut<'a, T> {
+    fn len(&self) -> usize { self.chunks.len() }
+}
+
+fn __exr_slice_rchunks<'a, T>(slice: &'a [T], size: usize) -> RChunks<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    RChunks { slice, size }
+}
+
+fn __exr_slice_rchunks_exact<'a, T>(slice: &'a [T], size: usize) -> RChunksExact<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    let (remainder, slice) = slice.split_at(slice.len() % size);
+    RChunksExact { chunks: RChunks { slice, size }, remainder }
+}
+
+fn __exr_slice_rchunks_mut<'a, T>(slice: &'a mut [T], size: usize) -> RChunksMut<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    RChunksMut { slice, size }
+}
+
+fn __exr_slice_rchunks_exact_mut<'a, T>(slice: &'a mut [T], size: usize) -> RChunksExactMut<'a, T> {
+    assert!(size != 0, "chunk size must be non-zero");
+    let excess = slice.len() % size;
+    let (remainder, slice) = slice.split_at_mut(excess);
+    RChunksExactMut { chunks: RChunksMut { slice, size }, remainder }
+}
+
+pub fn __exr_const_ptr_ref_eq<T: ?Sized>(left: &*const T, right: &*const T) -> bool {
+    *left == *right
+}
+
+pub fn __exr_mut_ptr_ref_eq<T: ?Sized>(left: &*mut T, right: &*mut T) -> bool {
+    *left == *right
 }

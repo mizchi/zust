@@ -15,10 +15,42 @@ pub const NS_VTABLE: u32 = 3;
 pub(crate) use crate::macro_text::lit_macro_text;
 use crate::macro_text::{macro_arg_texts, split_top, strip_delims, tokens_text};
 
-struct AsmOperand {
+pub(super) struct AsmOperand {
     name: Option<String>,
     inout: bool,
-    value: Expr,
+    discard: bool,
+    byte_register: bool,
+    pub(super) value: Expr,
+}
+
+pub(super) enum AsmEffect {
+    Barrier,
+    LockedNot(clif::Type),
+    ConditionalMove {
+        nonzero: bool,
+        comparison_bits: Option<u32>,
+        move_bits: u32,
+    },
+}
+
+/// The type of an x86 `lock not` memory operand addressed by the macro's only register.
+fn asm_locked_not(template: &str) -> Option<clif::Type> {
+    let mut words = template.split_ascii_whitespace();
+    if words.next()? != "lock" || words.next()? != "not" {
+        return None;
+    }
+    let ty = match words.next()? {
+        "byte" => types::I8,
+        "word" => types::I16,
+        "dword" => types::I32,
+        "qword" => types::I64,
+        _ => return None,
+    };
+    if words.next()? != "ptr" {
+        return None;
+    }
+    let register = words.next()?.strip_prefix("[{")?.strip_suffix("}]")?;
+    (words.next().is_none() && !register.contains(['{', '}', ':'])).then_some(ty)
 }
 
 /// Whether each register operand is mentioned by a template placeholder. Escaped braces are literal text.
@@ -61,8 +93,84 @@ fn asm_operands_used(templates: &[String], operands: &[AsmOperand]) -> Option<()
     used.iter().all(|&v| v).then_some(())
 }
 
-/// The grammar for comment-only assembly with `reg` inputs and tied register outputs.
-fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> {
+/// The supported x86 register forms of `test` or `xor` followed by a conditional move.
+fn asm_conditional_move(
+    templates: &[String], operands: &[AsmOperand],
+) -> Option<AsmEffect> {
+    let [compare, move_] = templates else { return None };
+    if operands.iter().any(|operand| operand.name.is_some()) {
+        return None;
+    }
+    let mut words = move_.split_ascii_whitespace();
+    let nonzero = match words.next()? {
+        "cmovnz" | "cmovne" => true,
+        "cmovz" | "cmove" => false,
+        _ => return None,
+    };
+    let dest = words.next()?;
+    let source = words.next()?;
+    if words.next().is_some() {
+        return None;
+    }
+
+    let mut words = compare.split_ascii_whitespace();
+    let comparison_bits = match (words.next()?, words.next()?, words.next()?) {
+        ("test", "{0},", "{0}") => None,
+        ("xor", "{0:x},", "{1:x}") => Some(16),
+        ("xor", "{0:e},", "{1:e}") => Some(32),
+        ("xor", "{0:r},", "{1:r}") => Some(64),
+        _ => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+
+    let input = |operand: &AsmOperand| !operand.inout && !operand.discard && !operand.byte_register;
+    let output = |operand: &AsmOperand| operand.inout && !operand.discard && !operand.byte_register;
+    let move_bits = match (comparison_bits, operands) {
+        (None, [test, target, new]) if test.byte_register && !test.inout && !test.discard
+            && output(target) && input(new) =>
+        {
+            match (dest, source) {
+                ("{1:x},", "{2:x}") => 16,
+                ("{1:e},", "{2:e}") => 32,
+                ("{1:r},", "{2:r}") => 64,
+                _ => return None,
+            }
+        }
+        (Some(_), [lhs, rhs, target, new]) if lhs.discard && !lhs.byte_register
+            && input(rhs) && output(target) && input(new) =>
+        {
+            match (dest, source) {
+                ("{2:x},", "{3:x}") => 16,
+                ("{2:e},", "{3:e}") => 32,
+                ("{2:r},", "{3:r}") => 64,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(AsmEffect::ConditionalMove { nonzero, comparison_bits, move_bits })
+}
+
+fn asm_comment(template: &str) -> bool {
+    let mut rest = template.trim();
+    while !rest.is_empty() {
+        rest = match rest.strip_prefix("/*") {
+            Some(comment) => {
+                let Some(end) = comment.find("*/") else { return false };
+                &comment[end + 2..]
+            }
+            // (zeroize uses "# {}" as a compiler barrier)
+            None if rest.starts_with('#') || rest.starts_with("//") => rest.find('\n').map_or("", |i| &rest[i..]),
+            None => return false,
+        }.trim();
+    }
+    true
+}
+
+/// Parse supported inline assembly with `reg` inputs and tied register outputs.
+pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, Vec<AsmOperand>)> {
     let inner = strip_delims(g)?;
     let parts = split_top(inner, ",")?;
     let mut templates = vec![];
@@ -86,16 +194,6 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
             if template_done {
                 return None;
             }
-            let mut rest = template.trim();
-            while !rest.is_empty() {
-                rest = match rest.strip_prefix("/*") {
-                    Some(comment) => &comment[comment.find("*/")? + 2..],
-                    // (`#` or `//` up to the end of the line: zeroize's `"# {}"`)
-                    None if rest.starts_with('#') || rest.starts_with("//") => rest.find('\n').map_or("", |i| &rest[i..]),
-                    None => return None,
-                }
-                .trim();
-            }
             templates.push(template);
             continue;
         }
@@ -113,7 +211,7 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
             }
             for entry in list.chunks(2) {
                 let option = entry[0].text.as_str();
-                if !matches!(option, "nomem" | "readonly" | "nostack" | "preserves_flags")
+                if !matches!(option, "nomem" | "readonly" | "nostack" | "preserves_flags" | "pure")
                     || entry.get(1).is_some_and(|t| t.text != ",") || options.contains(&option.to_owned())
                 {
                     return None;
@@ -131,22 +229,59 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
         if operands.iter().any(|operand| operand.name.is_some() && (name.is_none() || operand.name == name)) {
             return None;
         }
-        if toks.get(k + 1)?.text != "(" || toks.get(k + 2)?.text != "reg" || toks.get(k + 3)?.text != ")" {
+        if toks.get(k + 1)?.text != "(" || toks.get(k + 3)?.text != ")" {
             return None;
         }
-        let from = toks.get(k + 4)?.lo as usize;
-        if toks[k + 4..].windows(2).any(|pair| pair[0].text == "=" && pair[1].text == ">") {
-            return None;
-        }
+        let byte_register = match toks.get(k + 2)?.text.as_str() {
+            "reg" => false,
+            "reg_byte" => true,
+            _ => return None,
+        };
+        let expression = toks.get(k + 4..)?;
+        let from = expression.first()?.lo as usize;
+        let (end, discard) = match expression.windows(2).position(|pair| pair[0].text == "=" && pair[1].text == ">") {
+            Some(arrow) if dir == "inout" && expression.len() == arrow + 3 && expression[arrow + 2].text == "_" => {
+                (expression[arrow].lo as usize, true)
+            }
+            Some(_) => return None,
+            None => (part.len(), false),
+        };
         let at = crate::parse::pos_at(g, original + from, base);
-        let value = crate::parse::parse_expr_at(&part[from..], at).ok()?;
-        operands.push(AsmOperand { name, inout, value });
+        let value = crate::parse::parse_expr_at(&part[from..end], at).ok()?;
+        operands.push(AsmOperand { name, inout, discard, byte_register, value });
     }
     if templates.is_empty() || options.iter().any(|x| x == "nomem") && options.iter().any(|x| x == "readonly") {
         return None;
     }
     asm_operands_used(&templates, &operands)?;
-    Some(operands)
+
+    let effect = if let Some(effect) = asm_conditional_move(&templates, &operands) {
+        if options.iter().any(|x| x == "preserves_flags")
+            || !options.iter().any(|x| x == "pure") || !options.iter().any(|x| x == "nomem")
+        {
+            return None;
+        }
+        effect
+    } else {
+        if operands.iter().any(|operand| operand.discard || operand.byte_register) || options.iter().any(|x| x == "pure") {
+            return None;
+        }
+        if let [template] = templates.as_slice()
+            && let Some(ty) = asm_locked_not(template)
+        {
+            if !matches!(operands.as_slice(), [operand] if !operand.inout)
+                || options.iter().any(|x| x == "nomem" || x == "readonly")
+            {
+                return None;
+            }
+            AsmEffect::LockedNot(ty)
+        } else if templates.iter().all(|template| asm_comment(template)) {
+            AsmEffect::Barrier
+        } else {
+            return None;
+        }
+    };
+    Some((effect, operands))
 }
 
 /// The text of `stringify!(tokens)` / `concat!("a", 1, 'c', true, stringify!(x))`, unquoted
@@ -2045,7 +2180,7 @@ impl Cx<'_> {
                 Ok((Some(v), Ty::Bool))
             }
             "asm" => {
-                let Some(operands) = asm_of_comments(g, self.mbase) else {
+                let Some((effect, operands)) = parse_asm(g, self.mbase) else {
                     return err(self.mstart, "macro `asm!` is not supported");
                 };
                 if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
@@ -2055,11 +2190,35 @@ impl Cx<'_> {
                     let place = if self.const_fn { "constant functions" } else { "constant initializers" };
                     return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
                 }
+                if let AsmEffect::LockedNot(width) = effect {
+                    if self.prog.target != crate::target::Target::X86_64Linux {
+                        return err(self.mstart, "`lock not` inline assembly requires x86-64");
+                    }
+                    let mut operands = operands.into_iter();
+                    let operand = operands.next().expect("locked not has one input");
+                    let e: &Expr = self.keep_expr(operand.value);
+                    let (address, ty) = self.expr(e, None)?;
+                    if ty == Ty::Never {
+                        return Ok((None, Ty::Never));
+                    }
+                    let address_type = ty.is_int() && ty.bits() == 64
+                        || matches!(ty, Ty::Ptr(_, inner) | Ty::Ref(_, inner) if !inner.is_fat());
+                    let Some(address) = address.filter(|_| address_type) else {
+                        return err(self.mstart, format!("cannot use value of type `{}` as an x86-64 assembly address", self.prog.tn(ty)));
+                    };
+                    self.b.ins().atomic_not(width, address);
+                    return Ok((None, Ty::Unit));
+                }
+                let conditional_move = matches!(effect, AsmEffect::ConditionalMove { .. });
+                if conditional_move && self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "conditional move inline assembly requires x86-64");
+                }
                 let mut outputs = vec![];
+                let mut values = vec![];
                 for operand in operands {
                     let e: &Expr = self.keep_expr(operand.value);
                     let at = expr_start(e);
-                    let (place, value, ty) = if operand.inout {
+                    let (place, value, ty) = if operand.inout && !operand.discard {
                         let constant = self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none());
                         if !is_place_expr(e) || constant {
                             return err(at, "invalid asm output");
@@ -2083,6 +2242,10 @@ impl Cx<'_> {
                     if ty == Ty::Never {
                         return Ok((None, Ty::Never));
                     }
+                    if conditional_move {
+                        values.push((place, value, ty));
+                        continue;
+                    }
                     let legal = ty.is_int() && (16..=64).contains(&ty.bits()) || ty.is_float() || matches!(ty, Ty::Fn(_))
                         || matches!(ty, Ty::Ptr(_, inner) | Ty::Ref(_, inner) if !inner.is_fat());
                     if !legal {
@@ -2093,6 +2256,32 @@ impl Cx<'_> {
                         self.write(saved, value);
                         outputs.push((place, saved));
                     }
+                }
+                if let AsmEffect::ConditionalMove { nonzero, comparison_bits, move_bits } = effect {
+                    let bad_operands = || err(self.mstart, "unsupported operands for conditional move inline assembly");
+                    let cc = if nonzero { IntCC::NotEqual } else { IntCC::Equal };
+                    let condition = match (comparison_bits, values.as_slice()) {
+                        (None, [(None, Some(test), ty), ..]) if ty.is_int() && ty.bits() == 8 => {
+                            self.b.ins().icmp_imm(cc, *test, 0)
+                        }
+                        (Some(width), [(None, Some(lhs), lt), (None, Some(rhs), rt), ..])
+                            if lt.is_int() && rt.is_int() && lt.bits() == width && rt.bits() == width =>
+                        {
+                            self.b.ins().icmp(cc, *lhs, *rhs)
+                        }
+                        _ => return bad_operands(),
+                    };
+                    let [.., (Some(place), Some(current), current_ty), (None, Some(new), new_ty)] = values.as_slice()
+                    else { return bad_operands() };
+                    // Only the low bits of a wider register are read back into a narrow Rust operand.
+                    if !current_ty.is_int() || !new_ty.is_int() || current_ty.bits() != new_ty.bits()
+                        || !(16..=move_bits).contains(&current_ty.bits())
+                    {
+                        return bad_operands();
+                    }
+                    let selected = self.b.ins().select(condition, *new, *current);
+                    self.write(*place, Some(selected));
+                    return Ok((None, Ty::Unit));
                 }
                 // Keep the compiler barrier even when the template contains no machine instructions.
                 self.b.ins().fence();
@@ -3571,6 +3760,26 @@ impl Cx<'_> {
         }
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
+        }
+        if q.is_none() && let [owner, method] = p.segs.as_slice()
+            && owner.name == "Box" && method.name == "from" && method.args.is_empty()
+            && !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+            && let Some(Ty::Fn(signature)) = _expected && let [source] = signature.params.as_slice()
+        {
+            let destination = match owner.args.as_slice() {
+                [GArg::Ty(ty)] => Ty::Box(intern(self.parse_ty(ty)?)),
+                _ => signature.ret,
+            };
+            let wrapper = match destination {
+                Ty::Box(_) if *source == destination => Some("__core_identity"),
+                Ty::Box(inner) if *source == *inner => Some("__exr_box_new"),
+                Ty::Box(Ty::Dyn(trait_name)) if trait_name.as_str() == "Error" => Some("__exr_box_from_error"),
+                _ => None,
+            };
+            if let Some(wrapper) = wrapper && let Some(&id) = self.prog.index.get(wrapper) {
+                let expression = self.keep_expr(path_expr(wrapper));
+                return self.fn_value(expression, id, _expected);
+            }
         }
         // A derived Clone has no declared method item, but its glue has the
         // same signature and can be passed as a function value.

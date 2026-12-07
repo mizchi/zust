@@ -2928,8 +2928,8 @@ impl Session {
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
         // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
-        prog.aarch64 = self.opts.target.is_aarch64();
-        if prog.aarch64 {
+        prog.target = self.opts.target;
+        if prog.target.is_aarch64() {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
@@ -3469,37 +3469,13 @@ impl Session {
                 prog.tdb.close_static_traits();
             }
         }
-        // (the auto traits among the program's traits' supertraits, which the summaries leave out: `trait Foo: Send`,
-        // `trait Foo where Self: Sync`, from the header's text)
+        // Auto traits on Self constrain implementors. Bounds on trait parameters do not.
         if !prog.tdb.user.is_empty() {
-            for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
-                let Some(tr) = sm.trait_decl.as_deref() else { continue };
-                let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-                let head = text.split('{').next().unwrap_or("");
-                // (after the name and its parameters: the supertraits and the where clause)
-                let Some(at) = head.find(tr) else { continue };
-                let rest = &head[at + tr.len()..];
-                let mut depth = 0i32;
-                let mut cut = rest.len();
-                for (i, c) in rest.char_indices() {
-                    match c {
-                        '<' => depth += 1,
-                        '>' => depth -= 1,
-                        ':' if depth == 0 => {
-                            cut = i;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let sup = &rest[cut.min(rest.len())..];
-                let word = |w: &str| sup.match_indices(w).any(|(i, _)| {
-                    let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                    ok(sup[..i].chars().next_back()) && ok(sup[i + w.len()..].chars().next())
-                });
-                let autos: Vec<String> = ["Send", "Sync"].iter().filter(|w| word(w)).map(|w| w.to_string()).collect();
-                if !autos.is_empty() {
-                    prog.tdb.auto_supers.insert(tr.to_string(), autos);
+            for summary in sums.iter().take(user) {
+                if let Some(name) = &summary.trait_decl
+                    && let Some((_, bounds)) = summary.trait_generics.iter().find(|(kind, _)| kind == "#auto_supers")
+                {
+                    prog.tdb.auto_supers.insert(name.clone(), bounds.clone());
                 }
             }
         }
@@ -3600,6 +3576,22 @@ impl Session {
                 let Ok(t) = prog.resolve_g(st, &gn) else { continue };
                 let rigid: Vec<Ty> = sm.impl_generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(u32::MAX - ii as u32, k as u32, n, bs))).collect();
                 let t = prog.subst(t, &rigid);
+                // Keep projection bounds such as `P: Producer<Item: Send>` available when
+                // checking the fields of the implementing type for an auto supertrait.
+                let auto_predicates: Vec<_> = if supers.iter().any(|sup| matches!(sup.as_str(), "Send" | "Sync")) {
+                    crate::ast_summary::hdr_preds_of(sm).into_iter().filter_map(|(subject, owner, bounds)| {
+                        let subject = prog.subst(prog.resolve_g(&subject, &gn).ok()?, &rigid);
+                        if !owner.is_empty() && let Ty::Struct(sid) = subject
+                            && let Some((_, declared, _)) = prog.assoc_placeholder_of(sid)
+                            && declared.split('<').next().map(str::trim) != Some(owner.as_str())
+                        {
+                            return None;
+                        }
+                        Some((subject, bounds))
+                    }).collect()
+                } else {
+                    vec![]
+                };
                 // (a supertrait the impl's own where clause assumes (`impl<T> Child for W<T> where W<T>: Parent`): given)
                 let assumed: Vec<String> = {
                     let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
@@ -3668,7 +3660,12 @@ impl Session {
                     if where_other.contains(&ii) {
                         continue;
                     }
-                    if prog.tdb.holds_rigid(&prog, t, sup) == crate::traits::Ans::No {
+                    let holds = if matches!(sup.as_str(), "Send" | "Sync") && !auto_predicates.is_empty() {
+                        prog.tdb.holds_auto_with(&prog, t, sup, &auto_predicates)
+                    } else {
+                        prog.tdb.holds_rigid(&prog, t, sup)
+                    };
+                    if holds == crate::traits::Ans::No {
                         let n = crate::traits::display_ty(&prog, t);
                         return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, sup)));
                     }

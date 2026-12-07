@@ -458,9 +458,9 @@ fn adt_unsized(g: &Generics) -> Vec<String> {
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
-        // (`struct Flag<const B: bool>`: a const parameter's declared type when it is not usize, `__const:bool`)
+        // Preserve the declared type of each const parameter, including usize.
         if let GParam::Const(n, t, _) = p {
-            if let Some(decl) = const_param_type(t).filter(|&decl| decl != "usize") {
+            if let Some(decl) = const_param_type(t) {
                 v.push((n.clone(), vec![format!("{CONST_GENERIC}:{decl}")]));
             }
         }
@@ -4796,6 +4796,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }).flat_map(|(_, bs)| bs));
     let mut self_outlives = vec![];
     let mut sup = vec![];
+    let mut auto_supers = vec![];
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -4808,6 +4809,11 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 self_outlives.push(i.to_string());
             }
         } else if let Bound::Trait(false, p) = b {
+            if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync"))
+                && !auto_supers.iter().any(|existing| existing == name)
+            {
+                auto_supers.push(name.to_string());
+            }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
                 msup.push(p.segs.last().unwrap().name.clone());
@@ -4884,6 +4890,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !sup.is_empty() {
         sm.trait_generics.push(("#supers".to_string(), sup));
+    }
+    if !auto_supers.is_empty() {
+        sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
@@ -5921,6 +5930,31 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
 /// Header predicates on a type other than a generic parameter.
 /// `owner_of` carries these predicates to the members of the impl or trait.
 fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+    fn parameter_projection(t: &PTy, is_parameter: &impl Fn(&str) -> bool) -> bool {
+        let PTy::Path(base, path) = t else { return false };
+        match base {
+            Some(base) => parameter_projection(base, is_parameter),
+            None => !path.global && matches!(path.segs.as_slice(), [parameter] | [parameter, _] if is_parameter(&parameter.name))
+                && path.segs.iter().all(|segment| segment.args.is_empty() && segment.fn_args.is_none()),
+        }
+    }
+    fn subject_text(t: &PTy) -> String {
+        if let PTy::Path(Some(base), path) = t {
+            let mut owner = path.clone();
+            if let Some(member) = owner.segs.pop() {
+                let mut member_path = path.clone();
+                member_path.segs = vec![member];
+                member_path.global = false;
+                let owner = crate::parse::path_text(&owner);
+                let member = crate::parse::path_text(&member_path);
+                if owner.is_empty() {
+                    return format!("<{}>::{member}", subject_text(base));
+                }
+                return format!("<{} as {owner}>::{member}", subject_text(base));
+            }
+        }
+        crate::parse::ty_text(t)
+    }
     let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
     for (t, bs) in &g.preds {
         // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
@@ -5936,10 +5970,8 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
                 String::new()
             }
             PTy::Path(Some(q), p) => {
-                let PTy::Path(None, qp) = &**q else { continue };
-                // (`<A as Tr>::X`, or of a parameter's associated type, `<A::Item as Tr>::X`)
-                let ([a] | [a, _], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
-                if qp.global || qp.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
+                let [.., tr, x] = p.segs.as_slice() else { continue };
+                if !parameter_projection(q, &param) || !x.args.is_empty() || x.fn_args.is_some() {
                     continue;
                 }
                 tr.name.clone()
@@ -5950,12 +5982,12 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         if names.is_empty() {
             continue;
         }
-        out.push((crate::parse::ty_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
+        out.push((subject_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
     }
 }
 
 /// Owner::preds from a header's summary (hdr_assoc_preds)
-fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, tr, bs) in &hs.assoc_bounds {
         if bs.first().is_none_or(|b| b != "#hdr") {

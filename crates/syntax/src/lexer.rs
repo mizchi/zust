@@ -3438,6 +3438,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         }
         let start = i;
         let mut kind: Option<&[u8]> = None;
+        let mut kind_at = start;
         let mut d = 0i32;
         let mut end = i;
         while end < j {
@@ -3451,6 +3452,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             } else if d == 0 && is_sym(end, b';') {
                 break;
             } else if d == 0 && kind.is_none() && ident(end) {
+                kind_at = end;
                 let w = tok(end);
                 kind = match w {
                     // (`const fn`, `unsafe extern "C" fn`: the fn)
@@ -3468,8 +3470,12 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             }
             (start..h).any(|q| ident(q) && names.contains(&tok(q)))
         };
-        let goes_out = matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
-        outer_impl |= kind == Some(b"impl") && !local_impl;
+        // Derives can put each generated impl in its own anonymous const. Those impls
+        // are lifted on their own pass and can still use marker types from this scope.
+        let nested_impl = kind == Some(b"const") && kind_at + 1 < end && tok(kind_at + 1) == b"_"
+            && (kind_at + 2..end).any(|q| ident(q) && tok(q) == b"impl");
+        let goes_out = nested_impl || matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
+        outer_impl |= nested_impl || kind == Some(b"impl") && !local_impl;
         depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
         if outer_impl && depends_on_local {
             // A trait declaration or import can introduce methods without a reference to the trait name.
@@ -5103,17 +5109,15 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 return true;
             }
-            let b = s[..toks[k].1].trim_ascii_end();
-            if let Some(p) = b.strip_suffix(b"::") {
-                let p = p.trim_ascii_end();
-                let st = p.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |i| i + 1);
+            if k >= 3 && is_sym(k - 1, b":") && is_sym(k - 2, b":") && toks[k - 2].2 == toks[k - 1].1 {
                 return matches!(
-                    &p[st..],
+                    tok(k - 3),
                     b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"f32"
                         | b"f64" | b"bool" | b"char" | b"str" | b"crate"
                 );
             }
-            b.ends_with(b".") && !b.ends_with(b"..")
+            k >= 1 && is_sym(k - 1, b".")
+                && !(k >= 2 && is_sym(k - 2, b".") && toks[k - 2].2 == toks[k - 1].1)
         };
         // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
         // method the `.len()` calls keep their name for)

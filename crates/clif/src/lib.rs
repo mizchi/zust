@@ -754,6 +754,11 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 let r = b.ins().atomic_cas(MemFlagsData::trusted(), _t0, _t1, _t2);
                 set1(&mut vals, r);
             }
+            Op::AtomicNot(t, a) => {
+                let addr = v!(a);
+                let all_bits = b.ins().iconst(ty(*t), -1);
+                b.ins().atomic_rmw(ty(*t), MemFlagsData::new(), ir::AtomicRmwOp::Xor, addr, all_bits);
+            }
             Op::Fence => {
                 b.ins().fence();
             }

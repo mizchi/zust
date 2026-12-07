@@ -4401,6 +4401,34 @@ fn part27_assoc_type_into_dyn() {
 }
 
 #[test]
+fn associated_type_inherits_static_supertrait() {
+    let source = r#"
+trait Owned: 'static {}
+trait Element: Owned {}
+trait Values {
+    type Item: Element;
+}
+struct Stored<N>(N);
+
+impl<N: 'static> Stored<N> {
+    fn get(&self) -> &N { &self.0 }
+}
+
+fn read<T: Values>(x: &Stored<T::Item>) -> &T::Item {
+    x.get()
+}
+fn main() {}
+"#;
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let without_static = source.replace("trait Owned: 'static", "trait Owned");
+    let errors = check(&without_static);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("the associated type `<T as Values>::Item` may not live long enough"), "{errors:?}");
+}
+
+#[test]
 fn part28_generic_dyn_args() {
     // (a trait object's type arguments that name a type parameter: in a generic type's field (`Box<dyn Fn(U) -> U>`,
     // `&dyn A<T>`), a generic fn's parameter and result. They are given as the type's or fn's arguments are; the

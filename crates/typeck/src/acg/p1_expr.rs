@@ -426,27 +426,22 @@ impl Cx<'_> {
         // (`Flag::<1>` with `struct Flag<const B: bool>`: a const argument of another kind than the parameter's type)
         let decls = self.prog.const_param_tys.get(&self.prog.base_of(sid));
         for a in args {
-            if let Some(ds) = decls {
-                let k = ts.len();
-                if let Some((_, decl)) = ds.iter().find(|(i, _)| *i == k) {
-                    let decl = &*self.prog.const_decl(decl);
-                    let kind = match decl {
-                        "bool" | "char" => decl,
-                        _ => "int",
-                    };
-                    if let Some((_, shown)) = self.const_arg_kind(a).filter(|(f, _)| *f != kind) {
-                        return err(SP, format!("mismatched types: expected `{decl}`, found {shown} (const argument)"));
-                    }
+            let declared = decls.and_then(|ds| ds.iter().find(|(index, _)| *index == ts.len())).map(|(_, decl)| decl.as_str());
+            if let Some(declared) = declared {
+                let decl = &*self.prog.const_decl(declared);
+                let kind = match decl {
+                    "bool" | "char" => decl,
+                    _ => "int",
+                };
+                if let Some((_, shown)) = self.const_arg_kind(a).filter(|(f, _)| *f != kind) {
+                    return err(SP, format!("mismatched types: expected `{decl}`, found {shown} (const argument)"));
                 }
             }
             ts.push(match a {
                 GArg::Ty(crate::parse::Ty::Infer) => None,
                 GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => Some(self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|e| err(SP, e))?),
                 GArg::Ty(t) => Some(self.parse_ty(t)?).filter(|&t| !has_hole(self.prog, t)),
-                GArg::Const(e) => {
-                    let syn = crate::ast_types::const_arg_syn(e).or_else(|e| err(SP, e))?;
-                    Some(self.resolve_body_ty(&syn).or_else(|e| err(SP, e))?)
-                }
+                GArg::Const(e) => Some(self.resolve_const_turbofish_arg(e, declared)?),
                 _ => continue,
             });
         }
@@ -4184,6 +4179,74 @@ impl Cx<'_> {
         Ok(r)
     }
 
+    /// A callback whose successful results come only from its own immutable arguments.
+    fn closure_returns_argument_result(&mut self, c: &Expr, ret: Ty) -> bool {
+        let Expr::Closure(_, parameters, _, body, _) = c else { return false };
+        let Ty::Struct(result) = ret else { return false };
+        let base = self.prog.base_of(result);
+        if self.prog.struct_index.get("Result") != Some(&base)
+            || !self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            || ["Ok", "Err"].iter().any(|n| {
+                self.lookup(n).is_some() || self.prog.struct_index.contains_key(*n) || self.prog.index.contains_key(*n)
+                    || parameters.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, n))
+                    || crate::ast_closure::binds_name(body, n, 0)
+            })
+        {
+            return false;
+        }
+        let [_, error] = self.prog.structs[result as usize].args.as_slice() else { return false };
+        if self.bk_ty(*error).1 {
+            return false;
+        }
+        let inputs: Vec<&str> = parameters.iter().filter_map(|(p, _)| match p {
+            Pat::Ident(false, false, name, None) if !crate::ast_closure::binds_name(body, name, 0) => Some(name.as_str()),
+            _ => None,
+        }).collect();
+        fn tail(e: &Expr, inputs: &[&str]) -> bool {
+            match strip_paren(e) {
+                Expr::Block(_, _, b) => match b.stmts.last() {
+                    Some(Stmt::Expr(e, false)) | Some(Stmt::Expr(e @ Expr::Return(..), true)) => tail(e, inputs),
+                    _ => false,
+                },
+                Expr::If(_, b, Some(els)) => {
+                    matches!(b.stmts.last(), Some(Stmt::Expr(e, false)) | Some(Stmt::Expr(e @ Expr::Return(..), true)) if tail(e, inputs))
+                        && tail(els, inputs)
+                }
+                Expr::Match(_, arms) => arms.iter().all(|arm| tail(&arm.body, inputs)),
+                Expr::Return(Some(value), _) => tail(value, inputs),
+                Expr::Call(f, args) => match (strip_paren(f), args.as_slice()) {
+                    (Expr::Path(None, p), [_]) if ident_of(p) == Some("Err") => true,
+                    (Expr::Path(None, p), [value]) if ident_of(p) == Some("Ok") => {
+                        matches!(strip_paren(value), Expr::Path(None, p) if ident_of(p).is_some_and(|n| inputs.contains(&n)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        fn explicit_returns(e: &Expr, inputs: &[&str]) -> bool {
+            match e {
+                Expr::Closure(..) => true,
+                Expr::Macro(..) | Expr::Break(_, Some(_), _) => false,
+                Expr::Return(Some(value), _) if !tail(value, inputs) => false,
+                _ => {
+                    let block = match e {
+                        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b)
+                        | Expr::If(_, b, _) | Expr::While(_, _, b) | Expr::For(_, _, _, b) => Some(b),
+                        _ => None,
+                    };
+                    if block.is_some_and(|b| b.stmts.iter().any(|s| matches!(s, Stmt::Item(..) | Stmt::Let(_, _, _, Some(_), _)))) {
+                        return false;
+                    }
+                    let mut valid = true;
+                    crate::ast_closure::each_child_pub(e, &mut |child| valid = valid && explicit_returns(child, inputs));
+                    valid
+                }
+            }
+        }
+        !inputs.is_empty() && tail(body, &inputs) && explicit_returns(body, &inputs)
+    }
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -4564,7 +4627,18 @@ impl Cx<'_> {
                         // &source.as_ref()[a..b]` with `source: &'a Source` bound by a match): edition 2021 captures
                         // `*source` by reference, a reborrow of what it points to, which is what the local holds (the
                         // summary takes a parameter so, Closure::deref))
-                        let deref_only = fs.is_empty() && matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, &name);
+                        let deref_only = fs.is_empty() && match lt {
+                            Ty::Ref(false, _) => crate::ast_closure::deref_uses_only(c, &name),
+                            Ty::Ref(true, Ty::Struct(target)) if self.rg_on()
+                                && bound.as_deref().and_then(|(text, _, _)| text.split_once("->"))
+                                    .is_some_and(|(_, output)| output.contains('\''))
+                                && self.closure_returns_argument_result(c, rt) => crate::ast_closure::deref_uses_only_by(c, &name, Some(&|method| {
+                                self.prog.self_method(*target, method).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
+                                    && self.prog.user_trait_methods(method).is_empty()
+                                    && self.prog.ref_own_method(lt, method).is_none()
+                            })),
+                            _ => false,
+                        };
                         if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
                             self.bk.confined.insert(ln, sid);
                             if refs {
@@ -4988,16 +5062,6 @@ impl Cx<'_> {
         Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
     }
 
-    pub(crate) fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
-        let Ty::Struct(id) = ty else { return None };
-        let base = self.prog.base_of(id);
-        if !self.prog.is_prelude_ty(Ty::Struct(base)) || self.prog.structs[base as usize].name != "Pin" {
-            return None;
-        }
-        let [Ty::Ref(mutable, target)] = self.prog.structs[id as usize].args.as_slice() else { return None };
-        Some((*mutable, **target))
-    }
-
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
         let fns = self.vtable_entries(t, tr, self.prog.size_align(t), span)?;
         let k = match self.vtables.iter().position(|x| *x == fns) {
@@ -5161,7 +5225,7 @@ impl Cx<'_> {
                     Some(Ty::Ref(m, _)) if ds.has_self => [Ty::Ref(*m, intern(t))],
                     Some(Ty::Box(_)) if ds.has_self => [Ty::Box(intern(t))],
                     Some(&pin @ Ty::Struct(id)) if ds.has_self
-                        && let Some((mutable, Ty::Param(0))) = self.pinned_reference(pin) =>
+                        && let Some((mutable, Ty::Param(0))) = self.prog.pinned_reference(pin) =>
                     {
                         let receiver = self.prog.instantiate(self.prog.base_of(id), vec![Ty::Ref(mutable, intern(t))])
                             .or_else(|error| err(span, error))?;
@@ -5754,13 +5818,13 @@ impl Cx<'_> {
         let ds = &self.prog.sigs[decls[idx] as usize];
         // (a method the vtable has no entry for: `self` by value / no `self` / generics of its own)
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
-        let pin = ds.params.first().and_then(|&ty| self.pinned_reference(ty))
+        let pin = ds.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
         if !ds.has_self || (pin.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_)))) || ds.generics.len() > 1 + targs.len() {
             return err(SP, format!("`{}` cannot be called through `dyn` (it needs `&self`)", self.prog.names[decls[idx] as usize]));
         }
         if let Some((mutable, _)) = pin {
-            if !recv_ty.and_then(|ty| self.pinned_reference(ty))
+            if !recv_ty.and_then(|ty| self.prog.pinned_reference(ty))
                 .is_some_and(|(held, target)| held == mutable && target == Ty::Dyn(crate::types::intern_str(tr_full)))
             {
                 return err(span.at, format!("`{name}` requires a pinned trait object"));
@@ -7226,7 +7290,7 @@ impl Cx<'_> {
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
-                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.pinned_reference(ty))
+                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.prog.pinned_reference(ty))
                     .is_some_and(|(_, target)| target == Ty::Param(0))
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
@@ -7901,7 +7965,7 @@ impl Cx<'_> {
                     if p.segs[0].name == "Borrow" && p.segs[1].name == "borrow" && cargs.len() == 1 && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")) {
                         if let Some((ne, _)) = self.borrow_rewrite(r, expected, true) {
                             let ne = self.keep_expr(ne);
-                            return self.expr(ne, expected);
+                            return self.lower_borrow(ne, c, expected);
                         }
                     }
                 }

@@ -610,7 +610,7 @@ fn owner(h: usize) -> Option<&'static str> {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -2281,6 +2281,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ptr_path && sc.has("ptr::eq") {
         need.insert("__exr_ptr_eq");
     }
+    if need.contains("eq") || need.contains("ne") {
+        need.extend(["__exr_const_ptr_ref_eq", "__exr_mut_ptr_ref_eq"]);
+    }
     // `<*const T>::cast_mut` and `<*mut T>::cast_const` resolve to prelude fn items.
     for (name, helper) in [
         ("cast_mut", "__exr_ptr_cast_mut"),
@@ -2370,6 +2373,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
     if sc.has("Box") && type_from_path(sc.src, "Box") {
+        need.extend(["__exr_box_new", "__core_identity"]);
+        if sc.has("Error") {
+            need.insert("__exr_box_from_error");
+        }
         need.extend(["to_vec", "__exr_slice_to_vec", "Vec", "into_boxed_slice"]);
         // (and of a `&str` / a String, `s.to_string().into_boxed_str()`)
         need.extend(["to_string", "String", "into_boxed_str"]);
@@ -2800,7 +2807,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["from_str", "FromStr"]);
     }
     if need.contains("flat_map") || need.contains("flatten") {
-        need.extend(["__flat_prep", "__flat_next", "__Flat", "__flat_mark", "reverse", "pop", "take"]);
+        need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
     }
     // (flatten over a sequence of references becomes `flat_map(|x| x.iter())`)
     if need.contains("flatten") {
@@ -2895,8 +2902,25 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend([f, "Iterator", "next"]);
         }
     }
+    for (name, iterator, constructor) in [
+        ("rchunks", "RChunks", "__exr_slice_rchunks"),
+        ("rchunks_exact", "RChunksExact", "__exr_slice_rchunks_exact"),
+        ("rchunks_mut", "RChunksMut", "__exr_slice_rchunks_mut"),
+        ("rchunks_exact_mut", "RChunksExactMut", "__exr_slice_rchunks_exact_mut"),
+    ] {
+        if need.contains(name) || need.contains(iterator) {
+            need.extend([iterator, constructor, "Iterator", "next", "DoubleEndedIterator", "next_back",
+                         "ExactSizeIterator", "len", "split_at", "__exr_slice_split_at", "split_at_mut",
+                         "__exr_slice_split_at_mut", "replace", "div_ceil"]);
+        }
+    }
     if need.contains("Split") && sc.has("slice::Split") {
         need.extend(["__SliceSplit", "Iterator", "next"]);
+    }
+    let exact_mut_chunks = need.contains("chunks_exact_mut") || need.contains("ChunksExactMut");
+    if exact_mut_chunks {
+        need.extend(["ChunksExactMut", "Iterator", "next", "DoubleEndedIterator", "next_back",
+                     "ExactSizeIterator", "len", "split_at_mut", "__exr_slice_split_at_mut", "replace"]);
     }
     if (need.contains("split") || need.contains("__SliceSplit"))
         && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator"))
@@ -3785,6 +3809,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // come from another prelude item too: HashMap's own `alloc`)
             if matches!(it.kind, ItemKind::Normal) {
                 let ok = match name.as_deref() {
+                    Some("ChunksExactMut" | "__exr_slice_chunks_exact_mut") => exact_mut_chunks,
                     Some("current" | "park" | "park_timeout") => *thread_text.get_or_insert_with(|| sc.has("thread")),
                     // (std::env's, only where `env` can be in scope: its whole path, or a `use` list that brings the
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
@@ -3940,8 +3965,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // The drop of `impl Drop for Vec<T>` is needed whenever Vec is, even though its name does not appear
             let mut drop_member = false;
             if let ItemKind::ImplMember(h) = it.kind {
+                if !exact_mut_chunks && name.as_deref() == Some("chunks_exact_mut") {
+                    continue;
+                }
                 if let Some(o) = owner(h as usize) {
-                    if !need.contains(o) {
+                    if !need.contains(o) || o == "ChunksExactMut" && !exact_mut_chunks {
                         continue;
                     }
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {

@@ -2722,6 +2722,12 @@ impl Cx<'_> {
                             let r = if d == "'static" { Some(STATIC) } else { d[1..].parse::<usize>().ok().and_then(|i| regs.get(i).copied()) };
                             known.extend(r);
                         }
+                        if !known.contains(&STATIC) && !prog.trait_self_outlives.is_empty()
+                            && decl.iter().filter(|bound| !bound.starts_with("'"))
+                                .any(|bound| bound_self_static(prog, &mut rg.self_static, bound))
+                        {
+                            known.push(STATIC);
+                        }
                         let key = format!("{pname}::{name}");
                         for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
                             if *tp == key {
@@ -6063,7 +6069,7 @@ impl Cx<'_> {
         let Some((rty, mut rtr)) = self.rt_expr(recv) else { return };
         let selft = match rty {
             Ty::Ref(_, i) | Ty::Box(i) => *i,
-            t => self.pinned_reference(t).map_or(t, |(_, target)| target),
+            t => self.prog.pinned_reference(t).map_or(t, |(_, target)| target),
         };
         // (a Box's content or an object place (`(*b).get()`) is borrowed for a `&self` method)
         if let (Ty::Box(_) | Ty::Dyn(_), Some(Ty::Ref(..))) = (rty, self.prog.sigs[decl as usize].params.first()) {

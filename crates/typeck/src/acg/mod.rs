@@ -715,6 +715,42 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
 }
 
+/// A Result yields its Ok value once. Take the whole Result out of the
+/// iterator's current slot so the next call cannot yield it again.
+fn flat_result_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    use crate::parse::{Expr, Stmt};
+
+    let (owner, method) = match prog.names[body_id as usize].as_str() {
+        "FlatMap::next" => ("FlatMap", "next"),
+        "Flatten::next" => ("Flatten", "next"),
+        "FlatMap::drop" => ("FlatMap", "drop"),
+        "Flatten::drop" => ("Flatten", "drop"),
+        _ => return None,
+    };
+    if !prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i >= prog.prelude_from) {
+        return None;
+    }
+    let Some(Ty::Ref(true, Ty::Struct(sid))) = sig.params.first() else { return None };
+    let Some(Ty::Struct(inner)) = prog.structs[*sid as usize].args.iter().rev().nth(1) else { return None };
+    if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
+        return None;
+    }
+    let mut item = f.clone();
+    item.block.stmts.clear();
+    if method == "next" {
+        let update = if owner == "FlatMap" { "(self.f)(item)" } else { "item" };
+        let body = format!("loop {{
+            if let Some(Ok(item)) = self.cur.take() {{ return Some(item); }}
+            match self.iter.next() {{
+                Some(item) => self.cur = Some({update}),
+                None => return None,
+            }}
+        }}");
+        item.block.stmts.push(Stmt::Expr(crate::parse::parse_expr(&body).ok()?, false));
+    }
+    Some(item)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
@@ -746,6 +782,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         f
     };
+    let flat_result = flat_result_body(prog, body_id, &sig, f);
+    let f = flat_result.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
@@ -1149,8 +1187,16 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     out.insert(n);
                 }
             }
-            Expr::Macro(p, g, _) => {
+            Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
+                if name == "asm" {
+                    if let Some((_, operands)) = p5_loops_macros::parse_asm(g, span.at) {
+                        for operand in operands {
+                            visit(&operand.value, out, mm);
+                        }
+                    }
+                    return;
+                }
                 if matches!(name, "addr_of" | "addr_of_mut") {
                     if let Some(es) = crate::ast_closure::macro_args(g) {
                         if let Some(n) = es.first().and_then(root) {

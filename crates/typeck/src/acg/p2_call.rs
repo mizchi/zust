@@ -2135,7 +2135,7 @@ impl Cx<'_> {
         if method == "borrow" && margs.is_empty() {
             if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false) {
                 let ne = self.keep_expr(ne);
-                return self.expr(ne, expected);
+                return self.lower_borrow(ne, e, expected);
             }
         }
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
@@ -3287,7 +3287,7 @@ impl Cx<'_> {
         // Dereferencing through the box would expose T without a pin.
         let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
         if let Place::Mem(address, offset, receiver @ Ty::Struct(pin)) = p
-            && let Some((mutable, boxed @ Ty::Box(_))) = self.pinned_reference(receiver)
+            && let Some((mutable, boxed @ Ty::Box(_))) = self.prog.pinned_reference(receiver)
             // A by-value inherent method is at the same receiver candidate and takes precedence.
             && (forced.is_some() || self.prog.self_method_of(pin, method).is_none_or(|id| {
                 let inherent = &self.prog.sigs[id as usize];
@@ -3308,7 +3308,7 @@ impl Cx<'_> {
                     );
                     signature.has_self && self.self_fits(id, boxed) && self.prog.impl_bounds_hold(id, boxed)
                         && in_scope
-                        && signature.params.first().and_then(|&ty| self.pinned_reference(ty))
+                        && signature.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
                             .is_some_and(|(by_mut, target)| by_mut == mutable && matches!(target, Ty::Box(_)))
                 }).collect::<Vec<_>>();
             let selected = match candidates.as_slice() {
@@ -3351,14 +3351,14 @@ impl Cx<'_> {
             }
         }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
-            && let Some((mutable, Ty::Dyn(object))) = self.pinned_reference(receiver)
+            && let Some((mutable, Ty::Dyn(object))) = self.prog.pinned_reference(receiver)
             && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
         {
             let (principal, _) = self.dyn_trait_args(object);
             let matching = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
                 let declaration = &self.prog.sigs[id as usize];
                 declaration.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method)
-                    && declaration.params.first().and_then(|&ty| self.pinned_reference(ty)) == Some((mutable, Ty::Param(0)))
+                    && declaration.params.first().and_then(|&ty| self.prog.pinned_reference(ty)) == Some((mutable, Ty::Param(0)))
             });
             if let Some(id) = matching {
                 self.check_unsafe_call(id, msp.start)?;
@@ -4457,7 +4457,7 @@ impl Cx<'_> {
             "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" | "sort_by_cached_key"
                 | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right"
                 | "as_mut_ptr" | "as_mut_slice" | "as_mut_str" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut"
-                | "chunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
+                | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
         )
     }
 
@@ -4722,6 +4722,23 @@ impl Cx<'_> {
         })
     }
 
+    pub(crate) fn lower_borrow(&mut self, lowered: &Expr, call: &Expr, expected: Option<Ty>) -> R<V> {
+        let result = self.expr(lowered, expected)?;
+        let key = call as *const Expr as usize;
+        if self.rg_on() {
+            if let Some(tree) = self.rt_expr(lowered) {
+                self.rg.calls.insert(key, tree);
+            }
+        }
+        if let Expr::Ref(_, place) = lowered {
+            let position = &**place as *const Expr as usize;
+            if let Some(&loan) = self.bk.deref_loan.get(&position).or_else(|| self.bk.loan_of.get(&position)) {
+                self.bk.loan_of.insert(key, loan);
+            }
+        }
+        Ok(result)
+    }
+
     /// `recv.borrow()` by std's Borrow impls, and the `&Q` it is: `T: Borrow<T>` and `&T: Borrow<T>` (recv itself, as
     /// a `&Q`), `String: Borrow<str>` (`recv.as_str()`), and arrays and vectors borrowed as slices. Q is what the expected
     /// type `&Q` says, or the bound `K: Borrow<Q>` of the function on the type parameter the receiver is declared with
@@ -4797,7 +4814,10 @@ impl Cx<'_> {
         // (the bound of the type parameter the receiver is declared with, `key: &K` with `K: Borrow<Q>`: not another
         // parameter's that has the same type in this instance)
         let inst = |pn: &str| self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
-        let bound = borrow_bound.as_deref().and_then(|x| inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok()));
+        let resolve_target = |text: &str| {
+            inst(text).or_else(|| self.resolve_body_ty(&crate::ast_summary::ty_of_text(text, None)?).ok())
+        };
+        let bound = borrow_bound.as_deref().and_then(resolve_target);
         let wanted = match expected {
             Some(Ty::Ref(false, q)) => Some(*q),
             _ => None,
@@ -4829,7 +4849,7 @@ impl Cx<'_> {
                         return None;
                     }
                     let x = rest.strip_suffix('>')?;
-                    inst(x).or_else(|| self.prog.resolve_g(&crate::ast_summary::ty_of_text(x, None)?, &[]).ok())
+                    resolve_target(x)
                 })
             })
         });
@@ -4914,6 +4934,17 @@ impl Cx<'_> {
         let slice = |recv| (Expr::Ref(false, Box::new(Expr::Index(Box::new(recv), Box::new(Expr::Range(None, None, false)), Default::default()))), qr);
         if matches!((base, q), (Ty::Array(element, _), Ty::Slice(target)) if element == target) {
             return Some(slice(r));
+        }
+        let owning_pointer_target = match base {
+            Ty::Box(target) => Some(*target),
+            Ty::Struct(sid) if matches!(self.std_struct_name(sid), "Rc" | "Arc") => {
+                self.prog.structs[sid as usize].args.first().copied()
+            }
+            _ => None,
+        };
+        if owning_pointer_target == Some(q) {
+            let deref = Expr::Unary("*".into(), Box::new(x), Default::default());
+            return Some((Expr::Ref(false, Box::new(deref)), qr));
         }
         let Ty::Struct(sid) = base else { return None };
         let b = self.prog.base_of(sid);
@@ -6190,6 +6221,16 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(crate) fn resolve_const_turbofish_arg(&self, expression: &Expr, declared: Option<&str>) -> R<Ty> {
+        let argument = crate::ast_types::const_arg_syn(expression).or_else(|error| err(SP, error))?;
+        if let Some(declared) = declared {
+            self.prog.check_named_const_argument(&argument, declared, &|name| {
+                self.env.params.iter().any(|(parameter, _)| parameter == name)
+            }).or_else(|error| err(SP, error))?;
+        }
+        self.resolve_body_ty(&argument).or_else(|error| err(SP, error))
+    }
+
     /// The lifetime arguments a call's path writes for the fn's own lifetimes (`lt::<'a>()`), as rustc counts them.
     /// When the fn has a late-bound lifetime, a path that writes another number than its early-bound ones is E0794;
     /// one that writes as many, and a method call's (`S.late::<'static>(&0)`), is the late_bound_lifetime_arguments
@@ -6269,8 +6310,12 @@ impl Cx<'_> {
                     GArg::Ty(t) => self.parse_ty(t)?,
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
-                        let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
-                        self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
+                        let declared = sig.generics.get(first + i).map(|(_, bounds)| {
+                            bounds.iter()
+                                .find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))
+                                .unwrap_or("usize")
+                        });
+                        self.resolve_const_turbofish_arg(e, declared)?
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
@@ -9593,7 +9638,7 @@ impl Cx<'_> {
     /// (c_classes_a64)
     fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
         let (size, _) = self.prog.size_align(t);
-        if self.prog.aarch64 {
+        if self.prog.target.is_aarch64() {
             return self.c_classes_a64(t, size);
         }
         if size > 16 {
@@ -9640,7 +9685,7 @@ impl Cx<'_> {
 
     /// Where the k-th register of a struct's c_classes is in it: its eightbyte, or an AAPCS64 HFA's k-th float
     fn c_class_off(&self, k: usize, ct: Type) -> i32 {
-        if self.prog.aarch64 && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
+        if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
     /// A call of a foreign fn with structs by value: a struct of at most 16 bytes is passed as its eightbytes and
@@ -9654,7 +9699,7 @@ impl Cx<'_> {
                 match self.c_classes(sig.ret) {
                     Some(c) => Some(c),
                     // (AAPCS64 passes the result's address in x8, not as the first argument)
-                    None if self.prog.aarch64 => {
+                    None if self.prog.target.is_aarch64() => {
                         return err(span, "returning a struct of more than 16 bytes from an extern fn is not supported on aarch64");
                     }
                     None => {
@@ -9666,10 +9711,10 @@ impl Cx<'_> {
             None => None,
         };
         // (the registers' bytes: 16, or 32 for AAPCS64's HFA of four doubles)
-        let pair = Ty::Array(intern(Ty::U64), if self.prog.aarch64 { 4 } else { 2 });
+        let pair = Ty::Array(intern(Ty::U64), if self.prog.target.is_aarch64() { 4 } else { 2 });
         // (the argument registers taken so far, general and FP: a struct goes whole in registers or whole on the
         // stack, which the struct's scalars, each a Cranelift argument, would not do)
-        let (gprs, fprs) = if self.prog.aarch64 { (8, 8) } else { (6, 8) };
+        let (gprs, fprs) = if self.prog.target.is_aarch64() { (8, 8) } else { (6, 8) };
         let (mut ngrn, mut nsrn) = (args.len(), 0);
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
@@ -9680,7 +9725,7 @@ impl Cx<'_> {
                 match clif_ty(pt) {
                     Some(t) if t.is_float() => nsrn += 1,
                     // (AAPCS64 starts an i128 at an even register)
-                    Some(types::I128) => ngrn = if self.prog.aarch64 { ngrn.next_multiple_of(2) } else { ngrn } + 2,
+                    Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,
                     _ => ngrn += 1,
                 }
                 args.push(v);
@@ -10057,6 +10102,28 @@ impl Cx<'_> {
             // a type parameter, whose bound's method rustc calls whatever type the fn returns (OPAQUE))
             // (a declared result with no type parameter in it is that type, which no opaque type stands for)
             Expr::Call(f, args) => {
+                if let Expr::Path(None, path) = strip_paren(f)
+                    && !path.global
+                    && let [owner, method] = path.segs.as_slice()
+                    && owner.args.is_empty()
+                    && let Some((index, (_, bounds))) = self.prog.sigs.get(self.root as usize)?
+                        .generics.iter().enumerate().find(|(_, (name, _))| name == &owner.name)
+                {
+                    // An associated function returning Self preserves the receiver type's written bound.
+                    let mut declarations = bounds.iter().flat_map(|bound| {
+                        let name = bound.split('<').next().unwrap_or(bound).trim();
+                        self.prog.dyn_methods(name)
+                    }).filter(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    });
+                    if let Some(id) = declarations.next()
+                        && self.prog.sigs[id as usize].ret == Ty::Param(0)
+                        && declarations.all(|other| self.prog.sigs[other as usize].ret == Ty::Param(0))
+                    {
+                        return Some(Ty::Param(index as u8));
+                    }
+                }
                 let (id, sig) = self.callee(f)?;
                 if let Ty::Assoc(projection) = sig.ret
                     && let Ty::Param(owner) = projection.base
@@ -10646,7 +10713,13 @@ impl Cx<'_> {
                     } else if ref_inherent {
                         self.ref_blanket_fn(t, method, Some(tr)).or_else(|| self.trait_default(tr, method, t))
                     } else {
-                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t))
+                        self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| {
+                            if self.prog.blanket_traits.contains(tr) {
+                                self.prog.trait_fn_for(tr, method, t)
+                            } else {
+                                None
+                            }
+                        }).or_else(|| self.trait_default(tr, method, t))
                     };
                     id.map(|id| (id, tr.as_str()))
                 }) else {

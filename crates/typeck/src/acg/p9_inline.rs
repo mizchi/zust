@@ -57,6 +57,13 @@ impl<'p> Cx<'p> {
         if !self.prog.opt || self.inline_depth >= 2 || self.inlined >= MAX_PER_FN || sig.ret == Ty::Never {
             return Ok(None);
         }
+        // A closure's inferred regions belong to its caller. Leave calls that pass
+        // such closures to the callee's own region check.
+        if !self.hr_lost.is_empty() && sig.params.iter().any(|&ty| {
+            matches!(ty, Ty::Struct(id) if self.hr_lost.iter().any(|(closure, _)| *closure == self.prog.base_of(id)))
+        }) {
+            return Ok(None);
+        }
         // The callee's region state resolves the trait lifetimes in its result.
         if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
             regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
@@ -73,6 +80,8 @@ impl<'p> Cx<'p> {
         if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
         }
+        let flat_result = super::flat_result_body(self.prog, body_id, sig, f);
+        let f = flat_result.as_ref().unwrap_or(f);
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
@@ -98,7 +107,8 @@ impl<'p> Cx<'p> {
         let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
-        let cached = self.inl.inferred.lock().unwrap().get(&target).cloned();
+        // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
+        let cached = if flat_result.is_none() { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
@@ -108,8 +118,13 @@ impl<'p> Cx<'p> {
                     // Compile the callee at its own source location.
                     return Ok(None);
                 }
-                // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
-                self.inl.inferred.lock().unwrap().entry(target).or_insert((lets, std::sync::Arc::new(margs), texts)).clone()
+                let inferred = (lets, std::sync::Arc::new(margs), texts);
+                if flat_result.is_some() {
+                    inferred
+                } else {
+                    // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
+                    self.inl.inferred.lock().unwrap().entry(target).or_insert(inferred).clone()
+                }
             }
         };
         self.inlined += 1;
