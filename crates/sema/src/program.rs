@@ -11172,6 +11172,16 @@ impl Program {
         }
     }
 
+    pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if !self.is_prelude_ty(Ty::Struct(base)) || self.structs[base as usize].name != "Pin" {
+            return None;
+        }
+        let [Ty::Ref(mutable, target)] = self.structs[id as usize].args.as_slice() else { return None };
+        Some((*mutable, **target))
+    }
+
     /// Whether the method named name, called on a value of type t by its name (`v.run()`), takes `self` by value:
     /// a method of the type's own impls (inherent, or a trait's impl for the type), else a default method of a
     /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
@@ -11189,6 +11199,9 @@ impl Program {
         if let Some(id) = self.self_method_of(sid, name) {
             return by_value(id);
         }
+        if self.pinned_method_takes_self(t, name) {
+            return true;
+        }
         // (an impl for a reference to the type has the method (`impl IntoIterator for &S`): the call borrows)
         if !self.ref_impls.is_empty() && self.method(sid, &format!("__ref_{name}")).is_some() {
             return false;
@@ -11196,6 +11209,22 @@ impl Program {
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+    }
+
+    /// Whether an inherent method on the pointee takes the pin itself by value.
+    pub fn pinned_method_takes_self(&self, t: Ty, name: &str) -> bool {
+        let Some((mutable, pointee @ Ty::Struct(owner))) = self.pinned_reference(t) else { return false };
+        let Some(id) = self.self_method_of(owner, name) else { return false };
+        let signature = &self.sigs[id as usize];
+        if signature.has_self && signature.impl_trait.is_none()
+            && let Some(owner) = signature.self_ty
+            && let Some((receiver_mutable, receiver)) = signature.params.first().and_then(|&ty| self.pinned_reference(ty))
+            && receiver_mutable == mutable
+        {
+            let mut args = vec![None; signature.generics.len()];
+            return self.match_ty_exact(owner, pointee, &mut args) && self.match_ty_exact(receiver, pointee, &mut args);
+        }
+        false
     }
 
     pub fn is_tuple(&self, sid: u32) -> bool {

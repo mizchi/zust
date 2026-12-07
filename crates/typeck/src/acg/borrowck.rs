@@ -4423,11 +4423,16 @@ impl Cx<'_> {
                 if p.proj.iter().any(|p| !matches!(p, Proj::Field(_))) { return false; }
                 if let Some(m) = method {
                     let Ty::Struct(sid) = pt else { return false };
-                    let id = prog.self_method_of(sid, m).or_else(|| prog.self_default_method(sid, m));
-                    if !id.is_some_and(|id| {
+                    let by_value = |id: u32| {
                         let sig = &prog.sigs[id as usize];
                         sig.has_self && matches!(sig.params.first(), Some(Ty::Struct(_)))
-                    }) { return false; }
+                    };
+                    let moves_receiver = match prog.self_method_of(sid, m) {
+                        Some(id) => by_value(id),
+                        None => prog.pinned_method_takes_self(pt, m)
+                            || prog.self_default_method(sid, m).is_some_and(by_value),
+                    };
+                    if !moves_receiver { return false; }
                 }
                 pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0))
             });

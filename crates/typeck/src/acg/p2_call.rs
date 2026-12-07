@@ -3281,7 +3281,7 @@ impl Cx<'_> {
         // Dereferencing through the box would expose T without a pin.
         let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
         if let Place::Mem(address, offset, receiver @ Ty::Struct(pin)) = p
-            && let Some((mutable, boxed @ Ty::Box(_))) = self.pinned_reference(receiver)
+            && let Some((mutable, boxed @ Ty::Box(_))) = self.prog.pinned_reference(receiver)
             // A by-value inherent method is at the same receiver candidate and takes precedence.
             && (forced.is_some() || self.prog.self_method_of(pin, method).is_none_or(|id| {
                 let inherent = &self.prog.sigs[id as usize];
@@ -3302,7 +3302,7 @@ impl Cx<'_> {
                     );
                     signature.has_self && self.self_fits(id, boxed) && self.prog.impl_bounds_hold(id, boxed)
                         && in_scope
-                        && signature.params.first().and_then(|&ty| self.pinned_reference(ty))
+                        && signature.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
                             .is_some_and(|(by_mut, target)| by_mut == mutable && matches!(target, Ty::Box(_)))
                 }).collect::<Vec<_>>();
             let selected = match candidates.as_slice() {
@@ -3345,14 +3345,14 @@ impl Cx<'_> {
             }
         }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
-            && let Some((mutable, Ty::Dyn(object))) = self.pinned_reference(receiver)
+            && let Some((mutable, Ty::Dyn(object))) = self.prog.pinned_reference(receiver)
             && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
         {
             let (principal, _) = self.dyn_trait_args(object);
             let matching = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
                 let declaration = &self.prog.sigs[id as usize];
                 declaration.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method)
-                    && declaration.params.first().and_then(|&ty| self.pinned_reference(ty)) == Some((mutable, Ty::Param(0)))
+                    && declaration.params.first().and_then(|&ty| self.prog.pinned_reference(ty)) == Some((mutable, Ty::Param(0)))
             });
             if let Some(id) = matching {
                 self.check_unsafe_call(id, msp.start)?;
