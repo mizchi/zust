@@ -385,16 +385,18 @@ impl Cx<'_> {
             },
             _ => None,
         };
-        // Collecting a directly drained range moves out its items and releases
-        // the range's borrow of the source vector. The items can still borrow.
+        // Collecting or partitioning a drain releases its borrow of the source vector.
+        // The resulting items can still hold their own borrows.
         let drained_from = if self.bk_on()
             && let Expr::MethodCall(recv, method, _, args, _) = e
-            && method == "collect" && args.is_empty() && !self.own_collect(recv, method)
+            && matches!((method.as_str(), args.len()), ("collect", 0) | ("partition", 1))
+            && !self.own_collect(recv, method)
             && let Expr::MethodCall(vector, drain, _, _, _) = strip_paren(recv)
             && drain == "drain"
-            && let Some((_, "__VecDrain")) = base_name(self, self.peek(recv))
+            && let Some((drain_type, "__VecDrain")) = base_name(self, self.peek(recv))
+            && self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(drain_type)))
         {
-            self.bk_place(vector).map(|(place, _)| (place, self.bk.loans.len()))
+            self.bk_place(vector).map(|(place, _)| (place, self.bk.loans.len(), self.bk.evs.len()))
         } else {
             None
         };
@@ -410,13 +412,30 @@ impl Cx<'_> {
         self.bk.place_mut = pm;
         // (lowered as another method call (`(&*x).m()`): its tree is this one's)
         self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
-        if let Some((place, first_loan)) = drained_from {
+        if let Some((place, first_loan, first_event)) = drained_from {
+            // The range lowering can bind `&mut vector` to a temporary receiver.
+            let aliases: Vec<u32> = self.bk.evs[first_event..].iter().filter_map(|(_, event)| {
+                let borrowck::Ev::Def(local, sources) = event else { return None };
+                (self.bk.locals[*local as usize].name == "__exr_drain_recv"
+                    && sources.iter().any(|source| matches!(source, borrowck::Src::Loan(loan) if *loan as usize >= first_loan
+                        && self.bk.loans[*loan as usize].mutable && self.bk.loans[*loan as usize].place == place)))
+                    .then_some(*local)
+            }).collect();
             for source in self.bk.frames.pop().unwrap_or_default() {
-                if !matches!(source, borrowck::Src::Loan(loan) if loan as usize >= first_loan
-                    && self.bk.loans[loan as usize].mutable && self.bk.loans[loan as usize].place == place)
-                {
-                    self.bk.src(source);
+                match source {
+                    borrowck::Src::Loan(index) if index as usize >= first_loan => {
+                        let loan = &self.bk.loans[index as usize];
+                        if loan.mutable && (loan.place == place || aliases.contains(&loan.place.local)) {
+                            continue;
+                        }
+                    }
+                    borrowck::Src::Local(local) if aliases.contains(&local) => {
+                        self.bk.src(borrowck::Src::Local(place.local));
+                        continue;
+                    }
+                    _ => {}
                 }
+                self.bk.src(source);
             }
         } else if let Some(u) = copy_out {
             let srcs = self.bk.frames.pop().unwrap_or_default();
@@ -8619,8 +8638,11 @@ impl Cx<'_> {
             // references or values and whose result holds no reference (`eq: impl FnMut(&T) -> bool` of `fn get(&self,
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
-            let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
-                && !self.bk_ret_from(id, i + skip) && self.arg_apart(&sig0, pt, &fb);
+            let partition_predicate = i + skip == 1
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
+            let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
+                && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip) && self.arg_apart(&sig0, pt, &fb)));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -8712,7 +8734,7 @@ impl Cx<'_> {
             match (pt, self.prog.partial_subst(pt, &sol)) {
                 (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) => {
                     if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
-                        if !self.rg.on && self.bk_ret_from(id, i + skip) {
+                        if !apart && !self.rg.on && self.bk_ret_from(id, i + skip) {
                             self.bk.src(borrowck::Src::Loan(ln));
                         }
                     }
@@ -8741,7 +8763,7 @@ impl Cx<'_> {
                 self.drop_move_check(a)?;
                 self.bk_acc(a, borrowck::Acc::Move);
             }
-            if top_ref {
+            if top_ref && !apart {
                 // (the loan of an argument `&x` / `&mut x` lasts until the call: `f(&mut x, &x)` conflicts)
                 let srcs = self.bk_frame_end_quiet();
                 // The borrow used to take a raw pointer's address ends at the call.
