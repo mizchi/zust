@@ -1937,6 +1937,15 @@ fn __exr_slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     unsafe { Some((&*s.as_ptr().add(n - 1), core::slice::from_raw_parts(s.as_ptr(), n - 1))) }
 }
 
+fn __exr_slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let first = s.as_mut_ptr();
+    unsafe { Some((&mut *first.add(len - 1), core::slice::from_raw_parts_mut(first, len - 1))) }
+}
+
 pub struct __SliceSplit<'a, T, F> {
     rest: &'a [T],
     pred: F,

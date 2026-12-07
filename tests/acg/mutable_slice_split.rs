@@ -17,7 +17,12 @@ fn main() {
         println!("{:?}", label);
     }
     for label in items.split_mut(|character| *character == '.') {
-        label[0] = 'x';
+        if let Some((last, prior)) = label.split_last_mut() {
+            *last = 'x';
+            if let Some(first) = prior.get_mut(0) {
+                *first = 'y';
+            }
+        }
     }
     println!("{:?}", items.0);
 
@@ -30,4 +35,5 @@ fn main() {
     println!("{:?}", pieces.next());
     drop(pieces);
     println!("{:?}", parts);
+    println!("{:?}", parts[..0].split_last_mut());
 }
