@@ -217,3 +217,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-06 | [Design notes: a store of per-crate outputs shared by projects (F)](2026-12-06-02-shared-store-design.md) |
 | 2026-12-06 | [Design notes: a prepared interface of a dependency crate (rmeta)](2026-12-06-03-rmeta-design.md) |
 | 2026-12-07 | [Region (lifetime) checking, part 114: lifetime errors of syntax, generic arguments and lints (higher-ranked bounds, 72)](2026-12-07-01-region-check-114.md) |
+| 2026-12-07 | [Region (lifetime) checking, part 115: lifetime errors of async fns and async blocks (higher-ranked bounds, 73)](2026-12-07-02-region-check-115.md) |
