@@ -6127,7 +6127,9 @@ impl Program {
             pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
         }
         // Resolve the supertrait's written arguments, then replace their parameter names with this impl's argument syntax.
-        let parameters: Vec<String> = (0..arguments.len()).map(|index| format!("__zust_super_arg_{index}")).collect();
+        let mut parameters: Vec<String> = (0..arguments.len()).map(|index| format!("__zust_super_arg_{index}")).collect();
+        parameters.push("Self".to_string());
+        let substitutions: Vec<TySyn> = arguments.iter().chain(std::iter::once(self_ty)).cloned().collect();
         let mut inherited = FxMap::<String, Option<TySyn>>::default();
         for (owner, name) in self.assoc_bounds.keys() {
             if owner == trait_name || supertraits.get(owner.as_str()) != Some(&false)
@@ -6136,13 +6138,13 @@ impl Program {
             {
                 continue;
             }
-            let Some(super_arguments) = self.super_args(trait_name, &parameters, owner, 0).filter(|args| !args.is_empty()) else {
+            let Some(super_arguments) = self.super_args(trait_name, &parameters[..arguments.len()], owner, 0).filter(|args| !args.is_empty()) else {
                 continue;
             };
             let written = format!("{owner}<{}>", super_arguments.join(","));
             let Some((_, super_arguments)) = crate::ast_summary::bound_args(&written) else { continue };
             let parts = std::iter::once(self_ty.clone())
-                .chain(super_arguments.iter().map(|argument| subst_names_syn(argument, &parameters, arguments, 0))).collect();
+                .chain(super_arguments.iter().map(|argument| subst_names_syn(argument, &parameters, &substitutions, 0))).collect();
             let projection = TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX));
             inherited.entry(name.clone()).and_modify(|earlier| {
                 if earlier.as_ref() != Some(&projection) {
