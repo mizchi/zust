@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796652126058,
+  "lastUpdate": 1796653096658,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -146597,6 +146597,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 39.017,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35",
+          "message": "Add opt-in self-hosted derive proc-macro workers (#1313)\n\n* Add opt-in self-hosted derive proc-macro workers\n\n* Update talk notes with proc-macro results and UI trends\n\n* Pair the Japanese talk notes with an English translation\n\n* Keep struct update divergence through typed field temporaries\n\n* Update the talk with the 229-build crate survey\n\n* Add rustc output fixtures for the new compatibility probes\n\n* Avoid repeated inference and allocation in compatibility paths\n\n* Look up exact trait names before scanning associated bounds\n\n* Keep iterator vtable slots out of unrelated trait-object builds\n\n* Find iterator object evidence with one source scan\n\n* Skip redundant macro and pattern work in edit builds\n\nReuse the local names collected from a macro rule, skip looking for renamed captures when its arguments have no hygiene suffix, and infer the scrutinee only for patterns that bind names. Scan for the first ASCII character before comparing source-level path names.\n\n* Reuse the prelude byte index for source path checks\n\nCheck matching offsets in source order through the existing byte index. Keep the ASCII character search for small sources where the index is unavailable.\n\n* Keep the Tekitalk manuscript in its public gist\n\n* Cover named-field thiserror derives in the self-hosted worker",
+          "timestamp": "2026-12-07T23:00:33+09:00",
+          "tree_id": "fc874e8422a0ea743fcb444e3538f80609ead7da",
+          "url": "https://github.com/mizchi/zust/commit/5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35"
+        },
+        "date": 1796653092697,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.823,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.114,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 26.841,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 74.179,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 28.668,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 323.82,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 387.387,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 144.672,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 805.466,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 758.191,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.107,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 92.535,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 341.862,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 61,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1558.18,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1903.012,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 625.841,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3974.865,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.669,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 135.109,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 47.032,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 91.522,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.319,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 231.241,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 75.068,
             "unit": "ms"
           }
         ]
