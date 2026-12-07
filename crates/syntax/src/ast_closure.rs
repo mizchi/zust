@@ -1243,7 +1243,8 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], ok: &mut bool, seen: &mut bool, 
         Expr::MethodCall(r, ..) if rooted_at(r, n, fs) => *ok = false,
         Expr::Field(b, _, _) | Expr::Index(b, _, _) if rooted_at(b, n, fs) => *ok = false,
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
-        Expr::Match(x, _) | Expr::Let(_, x) if rooted_at(x, n, fs) => *ok = false,
+        Expr::Match(x, arms) if rooted_at(x, n, fs) && arms.iter().any(|arm| pat_binds_by_ref(&arm.pat)) => *ok = false,
+        Expr::Let(pat, x) if rooted_at(x, n, fs) && pat_binds_by_ref(pat) => *ok = false,
         Expr::Macro(path, args, pos) => {
             if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 if let Some(arguments) = print_value_arguments(path, args, pos.at) {
