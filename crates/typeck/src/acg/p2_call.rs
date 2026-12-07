@@ -1434,10 +1434,14 @@ impl Cx<'_> {
         let indexed = loop {
             match root {
                 Expr::Index(base, key, _) if !matches!(&**key, Expr::Range(..)) && self.user_index_ty(base, key) => break true,
-                // (and a struct's own Index / IndexMut, `items[K].update()` of `impl IndexMut<K> for Items`)
+                // Struct indexing can need a mutable borrow or a fat reference for an unsized output.
                 Expr::Index(base, key, _)
                     if !matches!(&**key, Expr::Range(..))
-                        && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_none() && self.prog.method(sid, "index_mut").is_some()) =>
+                        && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid))
+                            if self.vec_fields(sid).is_none()
+                                && (self.prog.method(sid, "index_mut").is_some()
+                                    || matches!(self.peek(recv), Some(Ty::Slice(_) | Ty::Str))
+                                        && self.prog.method(sid, "index").is_some())) =>
                 {
                     break true
                 }
