@@ -4980,7 +4980,15 @@ impl Cx<'_> {
                 // an owned element from writing through a captured reference.
                 let writes_owned = if matches!(strip_paren(l), Expr::Index(..)) {
                     let capture = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc));
-                    self.bk_place(l).is_some_and(|(p, _)| capture == Some(&p.local) && p.owned_len_pub() == p.proj.len())
+                    let mut indexed = &**l;
+                    loop {
+                        if let Some((p, t)) = self.bk_place(indexed) {
+                            let through_reference = !std::ptr::eq(indexed, &**l) && matches!(t, Some(Ty::Ref(..)));
+                            break capture == Some(&p.local) && p.owned_len_pub() == p.proj.len() && !through_reference;
+                        }
+                        let Expr::Index(base, _, _) = strip_paren(indexed) else { break false };
+                        indexed = base;
+                    }
                 } else {
                     owned(l)
                 };

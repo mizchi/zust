@@ -1638,8 +1638,12 @@ fn move_write_boxed() {
     let buf = Box::new([0u8]);
     (move || { (*buf)[0] = 3; })();
 }
+fn move_write_nested_boxed() {
+    let buf = Box::new([[0u8]]);
+    (move || { buf[0][0] = 4; })();
+}
 fn main() {}
-"#, &[(9, "E0594"), (13, "E0594")], "indexed assignments in closures and async functions");
+"#, &[(9, "E0594"), (13, "E0594"), (17, "E0594")], "indexed assignments in closures and async functions");
 }
 
 /// A type parameter bounded by `Fn` / `FnMut` / `FnOnce` in a generic fn nothing calls: its calls are checked against
