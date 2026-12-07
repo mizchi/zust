@@ -1,0 +1,1 @@
+6:11: cannot return value referencing local variable `value` (E0515)
