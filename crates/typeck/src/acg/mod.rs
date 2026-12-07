@@ -703,6 +703,7 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             promote_fns: vec![],
+            promote_consts: vec![],
             try_into_hint: None,
             bound_call: 0,
             distinguish_bound_receivers: false,
@@ -1830,6 +1831,8 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// The instances of the generic fns the value being promoted names (promoted_fn_instances)
     pub promote_fns: Vec<(usize, u32)>,
+    /// The values of the generic associated constants it names, in this instance (promoted_const_values)
+    pub promote_consts: Vec<(usize, i128)>,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
     /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
@@ -5847,7 +5850,10 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     // (or a bound whose trait bounds an associated type, where a name several traits declare is called on a value of
     // it: `map.end()` of `S::SerializeMap` (assoc_bound_method_call))
     let assoc_receiver = || !prog.multi_trait_methods.is_empty() && rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| prog.has_assoc_bounds(b.split('<').next().unwrap_or(b).trim())));
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() {
+    let user_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
+        prog.user_traits.contains(bound.split('<').next().unwrap_or(bound).trim())
+    }));
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() {
         return vec![];
     }
     let mut out = vec![];

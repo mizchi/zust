@@ -221,10 +221,11 @@ in one module still fails in zago with either backend because the generated help
 `thiserror-impl` 2.0.21 builds its worker and expands a unit struct, an enum with a positional field in its
 error message, and an enum with a named field in its error message. With the toolchain server disabled,
 the unit struct prints `unavailable` and both enums print `invalid value 42 / unavailable`, matching Cargo.
-`serde_derive` 1.0.229 gets past `Box<dyn Iterator>::any()`, `String::as_ref` as a function value returning `&str`,
-and `Vec::from_iter`. It stops resolving the `quote!` repetition trait for `BTreeSet<Name>`.
-`yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. Its five survey configurations now
-stop on a type mismatch between `T1` and `&syn::Variant` while building `synstructure`.
+`serde_derive` 1.0.229 gets past the loop over a borrowed `BTreeSet<Name>`. The next host-build error occurs
+in a `quote!` repetition that uses both a mapped field iterator and a borrowed `TokenStream`.
+`yoke-derive` gets past `synstructure`'s `collect()` over `syn::punctuated::Pair`. In the `icu_normalizer`
+survey configuration, the worker build now reaches a mismatch between `syn::WherePredicate` and
+`&syn::WherePredicate` in code from `synstructure`.
 
 In the first experiment on 2026-12-07, the dependency-free `Describe` test fixture produced these median `zago build --offline --time -j 1`
 wall times over five alternating runs per path in Colima's Linux x86-64 container on Apple Silicon (Rosetta).

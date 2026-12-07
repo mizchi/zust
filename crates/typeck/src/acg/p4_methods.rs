@@ -36,7 +36,7 @@ impl Cx<'_> {
     }
 
     /// The receiver is known to be a slice, an array or a Vec (through references): no str
-    fn slice_recv(&self, recv: &Expr) -> bool {
+    pub(crate) fn slice_recv(&self, recv: &Expr) -> bool {
         match self.peek(recv).map(|t| self.strip_refs(t)) {
             Some(Ty::Slice(_) | Ty::Array(..)) => true,
             Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
@@ -153,6 +153,8 @@ impl Cx<'_> {
             "rchunks_exact" => Some(("__exr_slice_rchunks_exact", false)),
             "rchunks_mut" => Some(("__exr_slice_rchunks_mut", true)),
             "rchunks_exact_mut" => Some(("__exr_slice_rchunks_exact_mut", true)),
+            "as_ptr_range" => Some(("__exr_slice_as_ptr_range", false)),
+            "as_mut_ptr_range" => Some(("__exr_slice_as_mut_ptr_range", true)),
             "split_first_chunk" => Some(("__exr_slice_split_first_chunk", false)),
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "last_chunk" => Some(("__exr_slice_last_chunk", false)),

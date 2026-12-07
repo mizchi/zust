@@ -860,7 +860,8 @@ impl Cx<'_> {
                 _ => true,
             };
             // (`m.iter_mut()` is judged by the type of the whole expression, not by the peeled m)
-            let has_next = struct_has_next(self, bt) || matches!(strip_paren(fexpr), Expr::MethodCall(..)) && struct_has_next(self, self.peek(fexpr));
+            let has_next = struct_has_next(self, bt) || matches!(strip_paren(fexpr), Expr::MethodCall(..))
+                && struct_has_next(self, self.peek(fexpr).map(|t| self.strip_refs(t)));
             let input = match (strip_paren(fexpr), base_ty) {
                 (Expr::Ref(m, _), Some(t)) => Some(Ty::Ref(*m, intern(t))),
                 (_, t) => t,
@@ -889,6 +890,8 @@ impl Cx<'_> {
                 Some(match strip_paren(fe) {
                     Expr::Ref(true, inner) => mcall(paren(inner), "iter_mut", vec![]),
                     Expr::Ref(false, inner) => mcall(paren(inner), "iter", vec![]),
+                    e if adapters.is_empty() && matches!(input, Some(Ty::Ref(true, _))) => mcall(paren(e), "iter_mut", vec![]),
+                    e if adapters.is_empty() && matches!(input, Some(Ty::Ref(false, _))) => mcall(paren(e), "iter", vec![]),
                     e => mcall(paren(e), "into_iter", vec![]),
                 })
             };

@@ -1,0 +1,7 @@
+outer start
+inner start
+pending at 0, waker stored: true
+pending at 1, waker stored: true
+woken: true
+inner got 7
+ready 16 at 2

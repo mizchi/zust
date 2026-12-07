@@ -3040,6 +3040,18 @@ impl Inf<'_> {
             [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
             _ => "",
         };
+        // These macros have the same inference as a raw borrow of the place.
+        let pointer_macro = match p.segs.as_slice() {
+            [name] => name.name.as_str(),
+            [ptr, name] if ptr.name == "ptr" => name.name.as_str(),
+            [root, ptr, name] if matches!(root.name.as_str(), "core" | "std") && ptr.name == "ptr" => name.name.as_str(),
+            _ => "",
+        };
+        if matches!(pointer_macro, "addr_of" | "addr_of_mut") {
+            let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
+            let [place] = arguments.as_slice() else { return self.var() };
+            return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+        }
         // (`(column!(), line!())` beside `(0, 0)`: the literals are u32s too)
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
@@ -5821,7 +5833,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -5937,13 +5949,22 @@ impl Inf<'_> {
             // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
             _ => {
                 let d = self.deref_expr(r);
-                match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
-                    Some(id) => {
-                        self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
-                        self.apply_recv(Some(id), avs, d)
+                let Some(ty) = self.resolve(d) else { return self.var() };
+                let (id, receiver) = if let Some(id) = self.prog.prim_self_method(ty, n) {
+                    (id, d)
+                } else if let Ty::Array(element, _) = ty {
+                    // The method lookup can unsize an array to the slice that implements the trait.
+                    let slice = Ty::Slice(element);
+                    if Program::std_inherent(slice, n) {
+                        return self.var();
                     }
-                    None => self.var(),
-                }
+                    let Some(id) = self.prog.prim_self_method(slice, n) else { return self.var() };
+                    (id, self.with(Shape::Slc(el)))
+                } else {
+                    return self.var();
+                };
+                self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+                self.apply_recv(Some(id), avs, receiver)
             }
         }
     }

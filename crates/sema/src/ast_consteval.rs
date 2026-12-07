@@ -32,13 +32,19 @@ thread_local! {
     /// The instances of generic fns the paths of a promoted value name (by the path expression's address): set by
     /// the lowering of a generic fn's body, which knows the type arguments (`&Vtable { drop: object_drop::<E> }`)
     static FN_INSTANCES: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The values of the generic associated constants the paths of a promoted value name, in the instance being
+    /// lowered (by the path expression's address): `&Vtable { trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`
+    static CONST_INSTANCES: std::cell::RefCell<Vec<(usize, i128)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Evaluates e (eval) with the instances of the generic fns its paths name (FN_INSTANCES)
-pub fn eval_with_instances(prog: &Program, e: &Expr, ty: Ty, instances: Vec<(usize, u32)>) -> R<DataVal> {
+/// Evaluates e (eval) with the instances of the generic fns its paths name (FN_INSTANCES) and the values of the
+/// generic constants they name (CONST_INSTANCES)
+pub fn eval_with_instances(prog: &Program, e: &Expr, ty: Ty, instances: Vec<(usize, u32)>, consts: Vec<(usize, i128)>) -> R<DataVal> {
     FN_INSTANCES.with(|f| *f.borrow_mut() = instances);
+    CONST_INSTANCES.with(|f| *f.borrow_mut() = consts);
     let r = eval(prog, e, ty);
     FN_INSTANCES.with(|f| f.borrow_mut().clear());
+    CONST_INSTANCES.with(|f| f.borrow_mut().clear());
     r
 }
 
@@ -730,6 +736,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     // (and `<Type as Trait>::NAME`: parking_lot's `const_mutex`, `Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT,
     // val)`, of tokio's `static ORPHAN_QUEUE`, #743)
     if let Expr::Path(q, p) = e {
+        if ty.is_int()
+            && let Some(x) = CONST_INSTANCES.with(|c| c.borrow().iter().find(|c| c.0 == e as *const Expr as usize).map(|c| c.1))
+        {
+            put_int(v, off, ty.bits() / 8, x);
+            return Ok(());
+        }
         let declared = match q {
             Some(q) => qualified_assoc_const(prog, q, p),
             None => ident(p).and_then(|id| Some((*prog.const_index.get(id)?, id)))
