@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796632762561,
+  "lastUpdate": 1796632769241,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -203764,6 +203764,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 247.699,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8",
+          "message": "Prepared interfaces for workspace dependency crates (ZUSTC_RMETA) (#1264)\n\nUnder ZUSTC_RMETA=1, a workspace build prepares each stale crate's\ndependency crates once, in their own canonical view (their transitive\ndependencies' stubs, unpruned, with their own cfg and crate names), and\nkeeps the chunk outputs keyed by (chunk hash, enclosing context hash) in\n<out>/<crate>.rmeta. A dependent then preprocesses only its own chunks,\nin a text where the dependency chunks are skeletons, and splices the\nstored outputs in. ZUSTC_RMETA_VERIFY=1 compares every such result with\nthe full preprocessing.\n\nMaking a dependency's prepared text independent of its dependents:\n- qualify_glob_variants: the \"variant shared with another enum\" check\n  looks only at enums in the same top-level crate module\n- stub pruning is off for dependencies that have a prepared interface\n- skeleton: `const`/`static` after `'` (a lifetime) is no initializer\n- column shifts are compared per line (their cross-line order differs,\n  which SrcMap::fix_col does not read)\n\nCrates with macro spans (mixed editions, span lints) are skipped.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T08:25:34Z",
+          "tree_id": "8ce3b65d592f0ee2cbe1b41bc943e8e026f98676",
+          "url": "https://github.com/mizchi/zust/commit/f0ff2ebc2450579dbbcfeb484b7bd8fa3de4cbb8"
+        },
+        "date": 1796632768153,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.489,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.86,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.558,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.693,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.165,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.849,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 24.808,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 487.732,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 239.586,
             "unit": "MiB"
           }
         ]
