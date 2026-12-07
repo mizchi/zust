@@ -178,8 +178,43 @@ workspace tests and in cratebench's CI job, for one release after A lands.
 Recommendation: add the serde application to cratebench (cold, edit, check, against cargo) and a KPI line for the
 edit of its binary crate (instruction counts), so the gain of each step is measured where it was found.
 
+## Decision
+
+Decided on 2026-12-06: **D, then A, then B. C is dropped.**
+
+The decision takes in Alexey Kladov's post on Rust Glancer (2026-08-21; read in TechFeed's summary), where rust-analyzer's
+author takes stock of its design: it runs every dependency through the same fine-grained incremental machinery
+(Salsa) as the code being edited, where it should have read the dependencies' compiled `.rmeta` and switched to full
+analysis only when the user opens a dependency's source. A plan for that ("rmeta-transparent") was written down and
+never finished. What that changes here:
+
+- **Two layers, decided up front.** The crate being compiled (or edited, in zust-analyzer) keeps today's
+  fine-grained pipeline and per-fn cache. Its dependencies are a compact, read-only layer on disk. A is not that
+  layer: a dependent still runs summaries, Program and refs over every dependency's text in every build. B is the
+  target; A is the step that makes and checks the invariant B also needs (a dependency's prepared interface does not
+  depend on the crate that uses it), with `ZUSTC_RMETA_VERIFY`.
+- **No resident process.** C keeps the dependencies' analysis in memory, which is the cost rust-analyzer is paying
+  (and it does not help a cold build or CI).
+- **Made once per version, not once per build.** A registry crate does not change: its interface goes into
+  `ZUST_STORE` under a content key and is shared across projects, as `.o` and `.prep` are today.
+- **Read lazily.** B's format has an index by name, so a dependent decodes the items its names reach and nothing
+  else (today it reads every dependency's text in full, then prunes it).
+- **One layer for build, check and zust-analyzer.** zust-analyzer reads the same interfaces and analyzes a
+  dependency's source in full only when it is opened; the LSP session KPI measures it.
+- **Plain arrays for the text passes.** D makes one token array that prep's passes share, where each pass now
+  tokenizes the text again, and answers `assoc_binding_key` from a table of enclosing brackets.
+- **Finish each step.** `ZUSTC_RMETA` becomes the default in the same series that adds it, once the verify mode
+  passes on the tests and cratebench, and the old path is then removed. Each step adds or moves a KPI line.
+
+Not taken now: running fewer proc macros in check and zust-analyzer (as Sorbet declares the effect of
+metaprogramming in shims instead of running it). It would need a table of each derive's effect and would stop
+reporting errors inside generated code, and it is outside this work.
+
+Questions 2–4 are taken as recommended.
+
 ## Next
 
-Decide 1–4. The first pull request is D (`assoc_binding_key` with a table of enclosing brackets, measured on the
-KPI); the second is A behind `ZUSTC_RMETA=1` with the verify mode, made the default when the verify mode passes
-on the tests and cratebench.
+1. D: one token array for prep's passes and `assoc_binding_key` in constant time, measured on the KPI.
+2. A behind `ZUSTC_RMETA=1` with `ZUSTC_RMETA_VERIFY`; the default once the verify mode passes.
+3. B: the binary, indexed interface in the store, read by build, check and zust-analyzer; the serde application in
+   cratebench and a KPI line for the edit of its binary crate.
