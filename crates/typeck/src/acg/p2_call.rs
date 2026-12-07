@@ -3303,12 +3303,15 @@ impl Cx<'_> {
             };
             if let Some(id) = selected {
                 self.check_unsafe_call(id, msp.start)?;
+                // An argument may immediately reinitialize the place that supplied this pin.
+                let source = self.addr_plus(address, offset);
+                let value = self.temp(receiver);
+                self.copy(value, source, receiver);
                 if recv_is_place && mutable {
                     self.drop_move_check(recv)?;
                     self.mark_moved(recv);
                     self.bk_acc(recv, borrowck::Acc::Move);
                 }
-                let value = self.addr_plus(address, offset);
                 let args = margs.iter().collect::<Vec<_>>();
                 let apart = self.recv_apart_begin(id, receiver, recv_mark, false);
                 let result = self.call_fn(id, Some((value, receiver)), &args, tf, expected, SP);

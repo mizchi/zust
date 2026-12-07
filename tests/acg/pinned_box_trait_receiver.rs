@@ -60,6 +60,16 @@ impl PinNames for Box<u8> {
     }
 }
 
+trait PinArgument {
+    fn select(self: Pin<&mut Self>, argument: ()) -> u8;
+}
+
+impl PinArgument for Box<u8> {
+    fn select(self: Pin<&mut Self>, _: ()) -> u8 {
+        **self.get_mut()
+    }
+}
+
 fn main() {
     use primary::{Work, Worker, Wrapper};
 
@@ -72,4 +82,12 @@ fn main() {
     **slot += 1;
     let selected: u8 = Pin::new(&mut value).as_mut();
     println!("{} {}", *value, selected);
+
+    let mut original = Box::new(11u8);
+    let mut replacement = Box::new(22u8);
+    let mut receiver = Pin::new(&mut original);
+    let result = receiver.select({
+        receiver = Pin::new(&mut replacement);
+    });
+    println!("{} {}", result, **receiver.get_mut());
 }
