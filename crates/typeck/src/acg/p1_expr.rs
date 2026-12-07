@@ -4123,13 +4123,18 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     /// A callback whose successful results come only from its own immutable arguments.
     fn closure_returns_argument_result(&mut self, c: &Expr, ret: Ty) -> bool {
         let Expr::Closure(_, parameters, _, body, _) = c else { return false };
         let Ty::Struct(result) = ret else { return false };
-        if self.prog.struct_index.get("Result") != Some(&self.prog.base_of(result))
-            || ["Ok", "Err"].iter().any(|n| self.lookup(n).is_some() || self.prog.struct_index.contains_key(*n) || self.prog.index.contains_key(*n))
+        let base = self.prog.base_of(result);
+        if self.prog.struct_index.get("Result") != Some(&base)
+            || !self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            || ["Ok", "Err"].iter().any(|n| {
+                self.lookup(n).is_some() || self.prog.struct_index.contains_key(*n) || self.prog.index.contains_key(*n)
+                    || parameters.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, n))
+                    || crate::ast_closure::binds_name(body, n, 0)
+            })
         {
             return false;
         }
@@ -4166,7 +4171,7 @@ impl Cx<'_> {
         fn explicit_returns(e: &Expr, inputs: &[&str]) -> bool {
             match e {
                 Expr::Closure(..) => true,
-                Expr::Macro(..) => false,
+                Expr::Macro(..) | Expr::Break(_, Some(_), _) => false,
                 Expr::Return(Some(value), _) if !tail(value, inputs) => false,
                 _ => {
                     let block = match e {
@@ -4186,6 +4191,7 @@ impl Cx<'_> {
         !inputs.is_empty() && tail(body, &inputs) && explicit_returns(body, &inputs)
     }
 
+    /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
         let prog = self.prog;
@@ -4570,11 +4576,11 @@ impl Cx<'_> {
                             Ty::Ref(true, Ty::Struct(target)) if self.rg_on()
                                 && bound.as_deref().and_then(|(text, _, _)| text.split_once("->"))
                                     .is_some_and(|(_, output)| output.contains('\''))
-                                && self.closure_returns_argument_result(c, rt) => crate::ast_closure::deref_uses_only_by(c, &name, &|method| {
+                                && self.closure_returns_argument_result(c, rt) => crate::ast_closure::deref_uses_only_by(c, &name, Some(&|method| {
                                 self.prog.self_method(*target, method).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
                                     && self.prog.user_trait_methods(method).is_empty()
                                     && self.prog.ref_own_method(lt, method).is_none()
-                            }),
+                            })),
                             _ => false,
                         };
                         if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {

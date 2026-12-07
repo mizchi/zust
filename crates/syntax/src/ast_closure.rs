@@ -1143,10 +1143,10 @@ fn move_site_in(e: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)>
 /// n's value: copying n is the same. rustc reports E0373 for a closure that escapes only where it uses n itself
 /// (`|| n`, `let x = n`, `(n, 1)`, `for _ in n`). Not where the closure binds a name n of its own
 pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
-    deref_uses_only_by(c, n, &|_| true)
+    deref_uses_only_by(c, n, None)
 }
 
-pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: &dyn Fn(&str) -> bool) -> bool {
+pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
         return false;
@@ -1320,7 +1320,7 @@ fn is_name(e: &Expr, n: &str) -> bool {
     }
 }
 
-fn deref_walk(e: &Expr, n: &str, derefs_receiver: &dyn Fn(&str) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1328,28 +1328,36 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: &dyn Fn(&str) -> bool, ok: &mu
         *ok = false;
         return;
     }
-    let mut slot = |x: &Expr, ok: &mut bool, seen: &mut bool| {
+    let slot = |x: &Expr, ok: &mut bool, seen: &mut bool| {
         if is_name(x, n) {
             *seen = true;
         } else {
             deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
         }
     };
+    // A bare mutable reference passed as an argument can be moved into a generic parameter.
+    let call_operand = |x: &Expr, ok: &mut bool, seen: &mut bool| {
+        if derefs_receiver.is_some() {
+            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
+        } else {
+            slot(x, ok, seen);
+        }
+    };
     match e {
         Expr::MethodCall(r, method, _, args, _) => {
-            if is_name(r, n) && !derefs_receiver(method) {
+            if is_name(r, n) && derefs_receiver.is_some_and(|derefs| !derefs(method)) {
                 *ok = false;
                 return;
             }
             slot(r, ok, seen);
             for a in args {
-                slot(a, ok, seen);
+                call_operand(a, ok, seen);
             }
         }
         Expr::Call(f, args) => {
-            slot(f, ok, seen);
+            call_operand(f, ok, seen);
             for a in args {
-                slot(a, ok, seen);
+                call_operand(a, ok, seen);
             }
         }
         Expr::Field(b, _, _) => slot(b, ok, seen),
