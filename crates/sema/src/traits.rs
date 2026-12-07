@@ -717,6 +717,12 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// Check an auto supertrait with the predicates declared by its impl header.
+    pub fn holds_auto_with(&self, p: &Program, t: Ty, name: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
+        let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        cx.auto_goal(t, name, predicates)
+    }
+
     /// A goal of a trait of the program's whose binder binds lifetime arguments (`for<'tcx> F: Foo<'tcx>`; `own`: the
     /// callee's lifetimes, which it does not bind) of a type parameter's placeholder, against its bounds and their
     /// supertraits all the way up: Some(the goal as rustc shows it) where a bound has the trait but none is general
@@ -1716,7 +1722,7 @@ impl Cx<'_> {
             return Ans::Overflow;
         }
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
-            return self.auto_goal(t, tr);
+            return self.auto_goal(t, tr, &[]);
         }
         if !self.db.user.contains(tr) {
             if let Some(bs) = self.rigid_bounds(t) {
@@ -2082,20 +2088,23 @@ impl Cx<'_> {
     /// An auto trait (Send, Sync): coinductive, `csolve` of Coinductive.lean over the structural rules as clauses
     /// (a struct is Send when its fields are; a type that comes back round holds). A placeholder has it only by its
     /// bounds; what the rules here do not cover is `Overflow`
-    fn auto_goal(&self, t: Ty, tr: &str) -> Ans {
+    fn auto_goal(&self, t: Ty, tr: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let mut stack = vec![];
-        self.auto_rec(t, tr == "Sync", &mut stack, 0)
+        self.auto_rec(t, tr == "Sync", predicates, &mut stack, 0)
     }
 
-    fn auto_rec(&self, t: Ty, sync: bool, stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
         let tr = if sync { "Sync" } else { "Send" };
         if depth > 24 {
             return Ans::Overflow;
         }
+        if predicates.iter().any(|(ty, bounds)| *ty == t && bounds.iter().any(|bound| self.db.gives_auto(self.p, bound, tr) == Some(true))) {
+            return Ans::Yes;
+        }
         let all = |cx: &Self, ts: &[(Ty, bool)], stack: &mut Vec<(Ty, bool)>| {
             let mut r = Ans::Yes;
             for &(x, sy) in ts {
-                r = r.and(cx.auto_rec(x, sy, stack, depth + 1));
+                r = r.and(cx.auto_rec(x, sy, predicates, stack, depth + 1));
                 if r == Ans::No {
                     break;
                 }
@@ -2105,8 +2114,8 @@ impl Cx<'_> {
         match t {
             Ty::Ptr(..) => Ans::No,
             // (`&T: Send` needs `T: Sync`; `&mut T: Send` needs `T: Send`; both are Sync when T is)
-            Ty::Ref(m, i) => self.auto_rec(*i, sync || !m, stack, depth + 1),
-            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.auto_rec(*i, sync, stack, depth + 1),
+            Ty::Ref(m, i) => self.auto_rec(*i, sync || !m, predicates, stack, depth + 1),
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.auto_rec(*i, sync, predicates, stack, depth + 1),
             Ty::Param(_) | Ty::Assoc(_) => Ans::Overflow,
             // (an auto trait the object is written with, or one its trait gives: else not, as rustc's (it may hold any
             // type of its trait); a std trait zustc does not know the supertraits of is left open)
