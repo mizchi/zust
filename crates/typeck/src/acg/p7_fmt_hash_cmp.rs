@@ -447,6 +447,7 @@ impl Cx<'_> {
         let sref = Ty::Ref(true, intern(sty));
         let mut owned_string = None;
         let mut writer: Option<(Value, Ty, u32, bool)> = None;
+        let mut dyn_writer = None;
         let f = match &dest {
             Some(d) => {
                 let (v, t) = self.read_no_move(d)?;
@@ -457,6 +458,9 @@ impl Cx<'_> {
                 let mut t = t;
                 let mut v = v;
                 while let Ty::Ref(_, i) = t {
+                    if matches!(i, Ty::Dyn(_)) {
+                        break;
+                    }
                     if matches!(i, Ty::Struct(_)) {
                         t = *i;
                         break;
@@ -477,6 +481,14 @@ impl Cx<'_> {
                     }
                 } else if t == sty {
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
+                } else if let Ty::Ref(_, Ty::Dyn(object)) = t
+                    && self.prog.implements(Ty::Dyn(object), "__FWr")
+                {
+                    dyn_writer = Some((*d, v, t, object));
+                    let (s, _) = self.call_named("String::new", vec![], &[], span)?;
+                    let s = s.unwrap();
+                    owned_string = Some(s);
+                    self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Some((id, takes_arguments)) = match t {
                     Ty::Struct(sid) => self.prog.method(sid, "write_str").map(|id| (id, false)).or_else(|| {
                         self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))
@@ -776,6 +788,16 @@ impl Cx<'_> {
                     self.call_named(g, vec![t], &[(v, Ty::Ref(false, intern(t))), (f, fref)], span)?;
                 }
             }
+        }
+        if let Some((dest, value, ty, object)) = dyn_writer {
+            let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(owned_string.unwrap(), sty)], span)?;
+            self.scopes.push(vec![]);
+            self.bind("__exr_write_args".into(), args_ty, args);
+            let call = self.keep_expr(mcall(dest.clone(), "write_fmt", vec![path_expr("__exr_write_args")]));
+            self.explicit_traits.insert(call as *const Expr as usize, "__FWr".into());
+            let result = self.dyn_method_call_on(value, object, call, Some(ty), None, None);
+            self.scopes.pop();
+            return result;
         }
         if let Some((wv, wt, id, takes_arguments)) = writer {
             let s = owned_string.unwrap();

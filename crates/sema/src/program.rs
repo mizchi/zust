@@ -5958,6 +5958,7 @@ impl Program {
             }
             Ty::Str => {
                 matches!(tr, "Display" | "Debug" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord")
+                    || tr == "ToOwned" && !self.user_traits.contains(tr)
                     || self.prim_has(Ty::Str, tr)
             }
             Ty::Slice(e) => (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr)) || self.slice_impl_fits(t, tr),
@@ -7890,22 +7891,6 @@ impl Program {
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
-                }
-            }
-            // `Cow<'a, [T]>` is the prelude's `Cow<T>` (a borrowed slice or a Vec), `Cow<'a, str>` is `__CowStr`
-            TySyn::App(n, args) if n == "Cow" && args.len() == 1 && matches!(args[0], TySyn::Slice(_) | TySyn::Str) => {
-                match &args[0] {
-                    TySyn::Slice(e) => {
-                        let Some(&id) = self.struct_index.get("Cow") else {
-                            return Err("cannot find type `Cow`".into());
-                        };
-                        let e = r(e)?;
-                        Ty::Struct(self.instantiate(id, vec![e])?)
-                    }
-                    _ => match self.struct_index.get("__CowStr") {
-                        Some(&id) => Ty::Struct(id),
-                        None => return Err("cannot find type `Cow`".into()),
-                    },
                 }
             }
             TySyn::App(n, args) if n == "Box" && args.len() == 1 && !self.struct_index.contains_key(n) => {
@@ -11250,7 +11235,19 @@ impl Program {
         }
     }
 
-    pub fn instantiate(&self, base: u32, args: Vec<Ty>) -> R<u32> {
+    pub fn instantiate(&self, base: u32, mut args: Vec<Ty>) -> R<u32> {
+        // A substituted `Cow<B>` still chooses its representation by the borrowed type.
+        // String Cows use `__CowStr`; slice Cows use the prelude's `Cow<T>` over the element type.
+        if let [borrowed @ (Ty::Str | Ty::Slice(_))] = args.as_slice()
+            && self.struct_index.get("Cow") == Some(&base)
+            && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            match *borrowed {
+                Ty::Str => return self.struct_index.get("__CowStr").copied().ok_or_else(|| "cannot find type `Cow`".into()),
+                Ty::Slice(element) => args[0] = *element,
+                _ => unreachable!(),
+            }
+        }
         if let Some(&id) = self.structs.inst.lock().unwrap().get(&(base, args.clone())) {
             return Ok(id);
         }
