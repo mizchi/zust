@@ -2673,10 +2673,12 @@ impl Cx<'_> {
                     }
                     Some(Ty::Struct(sid)) => {
                         let converted = Ty::Struct(sid);
-                        // The generic body can use the caller's From bound even when
-                        // no concrete implementation applies to the placeholder.
+                        // Check the generic body against its conversion bound
+                        // before selecting a concrete prelude constructor.
                         if let Some(source) = rt
-                            && self.has_structured_bound("From", converted, &[source])
+                            && (self.has_structured_bound("From", converted, &[source])
+                                || self.prog.holds_placeholder(source, 0)
+                                    && self.conversion_bound_target(recv, source, "Into") == Some(converted))
                             && self.insts.lock().unwrap().lenient
                         {
                             let (_, ty) = self.expr(recv, Some(source))?;
@@ -4375,7 +4377,11 @@ impl Cx<'_> {
         if !self.prog.is_placeholder(sid) {
             return None;
         }
-        let bs = self.prog.structs[sid as usize].placeholder.clone()?;
+        let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        self.method_in_bounds(bounds, name)
+    }
+
+    pub(crate) fn method_in_bounds(&self, bounds: &[String], name: &str) -> Option<u32> {
         // (a trait of a module is known by its path: `m::Tr` for a bound written `Tr`)
         let decls = |tr: &str| -> Option<&Vec<u32>> {
             self.prog.traits.get(tr).or_else(|| {
@@ -4386,7 +4392,7 @@ impl Cx<'_> {
         // (`&Trait`: a where clause's on a reference to the parameter, the session's. Its Self is the reference: only
         // a `&self` method is taken so, whose receiver is the parameter's reference either way (a `self` one would
         // move the parameter out of it, a `&mut self` one borrow it mutably))
-        bs.iter().find_map(|b| {
+        bounds.iter().find_map(|b| {
             let tr = b.split('<').next().unwrap_or(b).trim();
             let by_ref = tr.starts_with('&');
             decls(tr.trim_start_matches('&'))?.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name) && (!by_ref || self.prog.recv_code(d) == 1))
@@ -8140,6 +8146,19 @@ impl Cx<'_> {
                 }
             }
         }
+        // A later argument of the same type can constrain an earlier unsuffixed literal.
+        // Read its type before evaluating either argument so their evaluation order stays the same.
+        for (i, (arg, &parameter)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+            if let Ty::Param(p) = parameter
+                && sol.get(p as usize).is_some_and(Option::is_none)
+                && is_unsuffixed_int_lit(arg)
+                && let Some(ty) = args[i + 1..].iter().zip(&sig0.params[skip + i + 1..])
+                    .filter(|(arg, ty)| **ty == parameter && !is_unsuffixed_int_lit(arg))
+                    .find_map(|(arg, _)| self.peek_syn(strip_paren(arg)).filter(|ty| ty.is_int()).or_else(|| self.peek(arg).filter(|ty| ty.is_int())))
+            {
+                sol[p as usize] = Some(ty);
+            }
+        }
         let regular_dyn = |t| matches!(t, Ty::Ref(_, Ty::Dyn(tr)) if crate::ast_summary::parse_fn_bound(tr).is_none());
         // Use independent type information before lowering a trait-object
         // argument, so branches can use the concrete trait object as their
@@ -10405,8 +10424,8 @@ impl Cx<'_> {
         // (and a struct behind it that has no method of the name of its own (`Q = String`): the blanket impl's, Self
         // the String, not the `&String` the lookup would take, whose `K: Borrow<&String>` does not hold)
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
-        // A bound can be implemented for the reference itself, such as `BufMut for &mut [u8]`.
-        let bound_on_reference = matches!(t, Ty::Ref(true, Ty::Slice(_) | Ty::Array(..)))
+        // A bound can be implemented for the reference itself, such as `Buf for &[u8]`.
+        let bound_on_reference = matches!(t, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)))
             || matches!(t, Ty::Ref(..)) && self.strip_refs(t) == Ty::Unit;
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent

@@ -850,6 +850,29 @@ fn main() { hidden::check(); }
 }
 
 #[test]
+fn conditional_integer_literals_follow_callable_bounds() {
+    let source = r#"
+use std::collections::HashMap;
+fn encoded_length<K, V, KL, VL>(values: &HashMap<K, V>, key_len: KL, value_len: VL, default: &V)
+where
+    K: Eq + Default + std::hash::Hash,
+    V: PartialEq,
+    KL: Fn(u32, &K) -> usize,
+    VL: Fn(u32, &V) -> usize,
+{
+    for (key, value) in values.iter() {
+        let length = (if key == &K::default() { 0 } else { key_len(1, key) })
+            + (if value == default { 0 } else { value_len(2, value) });
+        let _ = length as u64;
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"

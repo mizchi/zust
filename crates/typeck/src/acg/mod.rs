@@ -4873,6 +4873,23 @@ impl Cx<'_> {
         self.peek_syn(e)
     }
 
+    /// A callable's declared return type is more precise than an
+    /// integer fallback that inference recorded for this branch.
+    pub(crate) fn peek_branch_result(&self, e: &Expr) -> Option<Ty> {
+        let mut tail = strip_paren(e);
+        while let Expr::Block(_, _, body) = tail {
+            let [.., Stmt::Expr(value, false)] = body.stmts.as_slice() else { return None };
+            tail = strip_paren(value);
+        }
+        if crate::acg::p2_call::is_unsuffixed_int_lit(tail) {
+            return None;
+        }
+        if matches!(tail, Expr::Call(..)) {
+            return self.peek_syn(tail).or_else(|| self.peek(tail));
+        }
+        self.peek(tail)
+    }
+
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
         match e {
             // (`(&raw mut s).drop_in_place()`: a raw pointer to what the place is)
@@ -4964,7 +4981,14 @@ impl Cx<'_> {
                     while let Ty::Ref(_, i) = t {
                         t = *i;
                     }
-                    self.closure_sig(t).map(|(_, r)| r).filter(|&t| !self.prog.has_param(t))
+                    self.closure_sig(t).map(|(_, ret)| ret).or_else(|| {
+                        let Ty::Struct(sid) = t else { return None };
+                        let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+                        bounds.iter().find_map(|bound| {
+                            let (_, _, ret) = crate::ast_summary::parse_fn_bound(bound)?;
+                            self.resolve_body_ty(&ret).ok()
+                        })
+                    }).filter(|&t| !self.prog.has_param(t))
                 }
             },
             // (`s as *const [_]`: the slice of the source's elements, as the cast itself reads it; a `*const _`
@@ -5077,7 +5101,22 @@ impl Cx<'_> {
                         });
                     }
                 }
-                let Ty::Struct(sid) = t else { return None };
+                let Ty::Struct(sid) = t else {
+                    // A reference to a slice can be an instance of a generic receiver.
+                    // The method's result is still the one given by the receiver's bound.
+                    if !matches!(t, Ty::Slice(_) | Ty::Array(..)) {
+                        return None;
+                    }
+                    let Expr::Path(None, path) = strip_paren(recv) else { return None };
+                    let receiver = ident_of(path)?;
+                    let (_, parameter) = self.generic_args.iter().find(|(n, _)| n == receiver)?;
+                    if self.scopes.iter().rposition(|scope| scope.iter().any(|v| v.0 == receiver)) != Some(0) {
+                        return None;
+                    }
+                    let (_, bounds) = self.prog.sigs[self.root as usize].generics.iter().find(|(n, _)| n == parameter)?;
+                    let id = self.method_in_bounds(bounds, name)?;
+                    return Some(self.prog.sigs[id as usize].ret).filter(|&ret| ret.is_int());
+                };
                 let id = self.prog.self_method(sid, name).or_else(|| self.prog.self_default_method(sid, name))?;
                 let sig = &self.prog.sigs[id as usize];
                 let mut sol = vec![None; sig.generics.len()];
@@ -5161,7 +5200,10 @@ impl Cx<'_> {
                 self.prog.struct_by_p(&pp, self.self_sid).or_else(|| self.prog.variant_by_p(&pp, self.self_sid).map(|v| v.0)).map(Ty::Struct)
             }
             Expr::Binary(op, _, _, _) if is_cmp(op) || op == "&&" || op == "||" => Some(Ty::Bool),
-            Expr::If(_, then, _) => match then.stmts.last() {
+            Expr::If(_, then, otherwise) => match then.stmts.last() {
+                Some(Stmt::Expr(e, false)) if crate::acg::p2_call::is_unsuffixed_int_lit(e) => {
+                    otherwise.as_deref().and_then(|branch| self.peek_branch_result(branch)).filter(|ty| ty.is_int()).or_else(|| self.peek(e))
+                }
                 Some(Stmt::Expr(e, false)) => self.peek(e),
                 _ => None,
             },

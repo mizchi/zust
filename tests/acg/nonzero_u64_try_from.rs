@@ -15,6 +15,7 @@ fn convert(input: u64) -> Result<NonZeroU64, Conversion> {
 }
 
 const SIGNED: NonZero<i16> = unsafe { NonZero::new_unchecked(-32i16) };
+const MAX_LOG: u32 = NonZeroU64::MAX.ilog2();
 
 fn main() {
     let direct: Result<_, TryFromIntError> = NonZeroU64::try_from(41u64);
@@ -22,7 +23,7 @@ fn main() {
     let as_alias: NonZeroI16 = SIGNED;
     let as_generic: NonZero<u64> = NonZeroU64::new(255).unwrap();
     println!("{} {:x} {}", as_alias.get(), as_generic, NonZero::<u64>::new(0).is_none());
-    println!("{} {:?}", NonZeroU64::MAX, NonZero::new(9u32));
+    println!("{} {:?} {}", NonZeroU64::MAX, NonZero::new(9u32), MAX_LOG);
     println!("{} {} {}", PERMISSION_DENIED.get(), BitMask::new(65530u16).unwrap().get(),
         ErrorCode::new(0).is_none());
 }

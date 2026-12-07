@@ -20,8 +20,13 @@ impl Ready {
     }
 }
 fn same<T: Into<T>>(t: T) -> T { t.into() }
+
+fn into_cow(value: impl Into<std::borrow::Cow<'static, str>>) -> std::borrow::Cow<'static, str> {
+    value.into()
+}
 fn main() {
     let r = Ready(3);
     println!("{} {} {}", r.is_readable(), r.contains(Interest(4)), r.contains(Ready(2)));
     println!("{}", same(5u8));
+    println!("{} {}", into_cow("borrowed"), into_cow(String::from("owned")));
 }
