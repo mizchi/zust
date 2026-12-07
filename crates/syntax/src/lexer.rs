@@ -4216,10 +4216,10 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
 }
 
 /// Enum variant declarations are members of the enum. Their names stay put when a block or module item is renamed.
-fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
+fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize)> {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
-    let mut variant_toks: Vec<usize> = vec![];
+    let mut variant_toks = vec![];
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
@@ -4245,7 +4245,7 @@ fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
                         } else if is_sym(m, b'#') {
                             // 属性はそのまま
                         } else if expect && toks[m].0 == 0 {
-                            variant_toks.push(m);
+                            variant_toks.push((k + 1, m));
                             expect = false;
                         }
                     }
@@ -4915,8 +4915,11 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (not an attribute's tokens or a macro's name: `#[derive(Debug)]` / `write!(..)` beside a nested `struct Debug` /
         // `fn write`)
         let mut no_item = macro_ns_toks(&toks, s);
+        let mut variants = None;
         if !lifted_anons.is_empty() {
-            for k in enum_variant_decls(s, &toks) { no_item[k] = true; }
+            for &(_, variant) in variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter() {
+                no_item[variant] = true;
+            }
         }
         // (nor a primitive type's associated item or a method / field: `$i::MIN` beside a nested `const MIN`
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
@@ -5044,6 +5047,22 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 && toks[k - 3].0 == 0
                 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
         };
+        let mut variant_ref = |k: usize| {
+            if k < 3 || tok(k - 1) != b":" || tok(k - 2) != b":" {
+                return false;
+            }
+            let mut owner = k - 3;
+            if tok(owner) == b">" {
+                let Some(open) = (3..owner).rev().take_while(|&i| tok(i) != b";")
+                    .find(|&i| tok(i) == b"<" && tok(i - 1) == b":" && tok(i - 2) == b":"
+                        && turbofish_end(&toks, s, i) == Some(owner)) else { return false };
+                owner = open - 3;
+            }
+            let name = tok(owner);
+            name == b"Self" || (toks[owner].0 == 0 && type_name(name)
+                && variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
+                    .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k)))
+        };
         for (ri, r) in renames.iter().enumerate() {
             let anon_local = lifted_anons.contains(&r.0);
             let mut k = r.0 + 1;
@@ -5053,7 +5072,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 // Labels and lifetime parameters have their own namespace, including raw labels.
                 let before = &s[..toks[k].1];
                 if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
-                    && !number_suffix(s, toks[k].1) && !after_path(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
+                    && !number_suffix(s, toks[k].1) && !after_path(k) && !variant_ref(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
                     at.push((k, ri));
                 }
                 k += 1;

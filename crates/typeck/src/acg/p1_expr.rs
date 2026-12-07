@@ -3603,14 +3603,14 @@ impl Cx<'_> {
         }
         // (`&[][..]` where a `&[T]` is expected, form_urlencoded's `split.next().unwrap_or(&[][..])`: the empty array
         // takes the slice's element type, as `&[]` there does)
-        if let (Expr::Index(b, ix, _), Some(Ty::Ref(_, Ty::Slice(_)))) = (&**rexpr, expected) {
+        if let (Expr::Index(b, ix, _), Some(Ty::Ref(_, Ty::Slice(_)))) = (strip_paren(rexpr), expected) {
             if matches!(strip_paren(b), Expr::Array(xs) if xs.is_empty()) && matches!(&**ix, Expr::Range(None, None, false)) {
                 let ne: &Expr = self.keep_expr(Expr::Ref(m, b.clone()));
                 return self.expr(ne, expected);
             }
         }
         // `&a[lo..hi]` → slice (fat pointer)
-        if let Expr::Index(b, ix, _) = &**rexpr {
+        if let Expr::Index(b, ix, _) = strip_paren(rexpr) {
             // (not of a struct with an `Index` of its own for the range, `impl Index<RangeFrom<usize>> for W` or
             // smallvec's `impl<A: Array, I: SliceIndex<[A::Item]>> Index<I> for SmallVec<A>`: the place below, its
             // `index` / `index_mut`)
