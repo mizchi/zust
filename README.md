@@ -254,7 +254,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-07, fee9af4<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-07, 27691be<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -290,10 +290,10 @@ table, with instruction counts, cache and binary sizes and memory, is in [PERFOR
 <!-- auto:kpi-summary -->
 | | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 137 ms | 608 ms |
+| cold build | 129 ms | 667 ms |
 | no-op build | 0.7 ms | 0.7 ms |
-| build after editing one function | 16.1 ms | 67.3 ms |
-| `check` | 42 ms | 194 ms |
+| build after editing one function | 18.1 ms | 68.4 ms |
+| `check` | 42 ms | 189 ms |
 <!-- /auto:kpi-summary -->
 
 Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an
