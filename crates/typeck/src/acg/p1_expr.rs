@@ -7249,7 +7249,12 @@ impl Cx<'_> {
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {
-            if let Some(ne) = self.bound_path_call(func, cargs) {
+            let parameterized = match strip_paren(func) {
+                Expr::Path(None, path) if !self.env.params.is_empty() => self.parameterized_fn_path(path, Some(cargs))
+                    .map(|qualified| Expr::Call(Box::new(qualified), cargs.clone())),
+                _ => None,
+            };
+            if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);
