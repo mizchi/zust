@@ -4727,10 +4727,9 @@ impl Program {
                 return Err(format!("{}:1: {why} (E0080)", items[c.item as usize].line));
             }
         }
-        // (a const parameter's default is evaluated where the type is declared, used or not, as rustc's: `struct
-        // S<const N: u8 = { u8::MAX + 1 }>` is an E0080. One with an operation only (a name or a literal has none))
-        if !p.struct_defaults.is_empty() {
-            p.const_default_errs(items, user)?;
+        // Check const defaults at their declaration, even when every use supplies an argument.
+        if !p.struct_defaults.is_empty() || !p.alias_defaults.is_empty() {
+            p.const_default_errs(items, sums, user)?;
         }
         p.tdb = crate::traits::TraitDb::build(&p, sums, user, &header);
         // (a static's type is well-formed: the bounds of its struct's parameters hold, `static S: W<u8>` with
@@ -6408,24 +6407,36 @@ impl Program {
         self.alias_defaults.get(n).is_some_and(|ds| k < ds.len() && ds[k..].iter().all(Option::is_some))
     }
 
-    /// The first E0080 of a const parameter's default of the program's types, at the type's line (build_in)
+    /// The first invalid named or overflowing const default, at its declaration.
     #[cold]
     #[inline(never)]
-    fn const_default_errs(&self, items: &[SrcItem], user: usize) -> R<()> {
-        let mut ids: Vec<&u32> = self.struct_defaults.keys().collect();
-        ids.sort();
-        for &id in ids {
-            let Some(&ii) = self.struct_item.get(id as usize).filter(|&&ii| (ii as usize) < user) else { continue };
-            for (k, d) in self.struct_defaults[&id].iter().enumerate() {
-                let Some(TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = d else { continue };
+    fn const_default_errs(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
+        for (item, summary) in items.iter().zip(sums).take(user) {
+            if summary.adt_defaults.is_empty() {
+                continue;
+            }
+            let parameters = summary.aliases.first().map_or(&summary.adt_generics, |(_, generics, _)| generics);
+            for (index, default) in summary.adt_defaults.iter().enumerate() {
+                let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
+                let declared = parameters.get(index).and_then(|parameter| {
+                    summary.adt_bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
+                        bounds.iter().find_map(|bound| bound.strip_prefix(CONST_GENERIC)?.strip_prefix(':'))
+                    })
+                });
+                if let Some(declared) = declared {
+                    self.check_named_const_argument(default, declared, &|name| {
+                        parameters.iter().take(index).any(|earlier| earlier == name)
+                    }).map_err(|message| format!("{}:1: {message}", item.line))?;
+                }
                 if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
                     continue;
                 }
-                let ty = self.const_param_tys.get(&id).and_then(|v| v.iter().find(|x| x.0 == k)).and_then(|x| self.const_decl_ty(&x.1)).unwrap_or(Ty::Usize);
-                let Ok(e) = crate::parse::parse_expr(text) else { continue };
-                match self.eval_const_as(&e, ty) {
-                    Err(m) if m.ends_with("(E0080)") => return Err(format!("{}:1: {m}", items[ii as usize].line)),
-                    _ => {}
+                let ty = declared.and_then(|name| self.const_decl_ty(name)).unwrap_or(Ty::Usize);
+                let Ok(expression) = crate::parse::parse_expr(text) else { continue };
+                if let Err(message) = self.eval_const_as(&expression, ty)
+                    && message.ends_with("(E0080)")
+                {
+                    return Err(format!("{}:1: {message}", item.line));
                 }
             }
         }

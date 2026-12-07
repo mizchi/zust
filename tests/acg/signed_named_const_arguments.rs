@@ -19,6 +19,18 @@ fn id<const N: i128>() -> i128 {
     N
 }
 
+struct SignedDefault<const N: i128 = { BELOW }>;
+
+impl<const N: i128> SignedDefault<N> {
+    fn value(self) -> i128 {
+        N
+    }
+}
+
+fn read_default(value: SignedDefault) -> i128 {
+    value.value()
+}
+
 fn main() {
-    println!("{} {}", take(Value::<{ WIDE }>), id::<{ BELOW }>());
+    println!("{} {} {}", take(Value::<{ WIDE }>), id::<{ BELOW }>(), read_default(SignedDefault));
 }
