@@ -16,5 +16,6 @@ impl<const FLAG: bool> Choice<FLAG> { fn get(self) -> bool { FLAG } }
 fn main() {
     let named = Count::<{ id::<usize>(CHARACTER as usize) }>.get();
     let compound = Count::<{ id::<usize>((if true { 'B' } else { 'C' }) as usize) }>.get();
-    println!("{} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound);
+    let selected = Count::<{ id::<usize>(if true { 7 } else { 1usize / 0 }) }>.get();
+    println!("{} {} {} {} {} {} {}", Signed::<{ id::<i16>(-9) }>.get(), Count::<{ pick(13, 3usize) }>.get(), Choice::<{ identity_bool(true) }>.get(), Count::<{ width(1u64) }>.get(), named, compound, selected);
 }

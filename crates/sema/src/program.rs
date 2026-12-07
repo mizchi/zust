@@ -9545,11 +9545,34 @@ impl Program {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
                     _ => None,
                 };
-                // (of this text: eval_t, which keeps an E0080's place, not eval_const)
-                let c = eval(c, depth, None)?.0;
                 let x = tail(t).ok_or("unsupported expression in constant")?;
-                // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 let want = want.or_else(|| self.static_ty(&x)).or_else(|| self.static_ty(els));
+                if let Some(env) = env {
+                    // Infer each arm independently. Evaluating the untaken arm could report an
+                    // overflow or division by zero that Rust never evaluates.
+                    let branch_type = |expr: &Expr| {
+                        // Keep written types before the inference hint is applied.
+                        if let Some(ty) = self.static_ty(expr).and_then(|kind| Ty::prim(kind.name())) {
+                            return Some(ty);
+                        }
+                        let block = crate::parse::Block {
+                            stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)],
+                            spos: Default::default(),
+                        };
+                        let target = want.and_then(|kind| Ty::prim(kind.name()));
+                        let ((_, ty, _), _, _) = crate::ast_infer::infer_const(self, env, &block, target);
+                        ty
+                    };
+                    if let (Some(yes), Some(no)) = (branch_type(&x), branch_type(els)) && yes != no {
+                        return Err(placed_at("incompatible branches in constant argument".into(), crate::parse::expr_pos(els)));
+                    }
+                }
+                // (of this text: eval_t, which keeps an E0080's place, not eval_const)
+                let (c, condition) = eval(c, depth, None)?;
+                if env.is_some() && condition != Some(It::BOOL) {
+                    return Err("condition in a constant argument must be bool".into());
+                }
+                // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 if c != 0 { eval(&x, depth, want) } else { eval(els, depth, want) }
             }
             Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
