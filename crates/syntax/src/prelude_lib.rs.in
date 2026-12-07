@@ -22412,6 +22412,16 @@ fn __exr_str_trim_matches_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> &str {
     __exr_str_trim_end_matches_fn(t, |c| f(c))
 }
 
+fn __exr_str_starts_with_chars<P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {
+    let chars = pattern.__split_chars();
+    __exr_str_starts_with_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_ends_with_chars<P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {
+    let chars = pattern.__split_chars();
+    __exr_str_ends_with_fn(s, |c| chars.contains(&c))
+}
+
 fn __exr_str_starts_with_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> bool {
     let mut f = f;
     if s.is_empty() {
