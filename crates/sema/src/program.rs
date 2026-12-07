@@ -984,6 +984,8 @@ pub struct Program {
     pub repr_c: HashSet<String>,
     /// `const fn` bodies a constant may call: name -> (parameter names, body text)
     pub const_fns: HashMap<String, (Vec<String>, String)>,
+    /// Functions whose const parameters can be inferred from the result before evaluation.
+    pub const_generic_fns: HashMap<String, (Vec<String>, String)>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
     pub const_fn_tys: HashMap<String, (Vec<String>, String)>,
     /// Associated const functions defined for specific instances of a generic type.
@@ -2464,6 +2466,7 @@ impl Program {
             min_align: Default::default(),
             repr_c: Default::default(),
             const_fns: Default::default(),
+            const_generic_fns: Default::default(),
             const_fn_tys: Default::default(),
             const_fn_specializations: Default::default(),
             const_constructors: Default::default(),
@@ -2553,6 +2556,14 @@ impl Program {
         for (si, sm) in sums.iter().enumerate() {
             p.unions.extend(sm.unions.iter().cloned());
             for (n, ps, b) in &sm.const_fns {
+                if let Some(name) = n.strip_suffix("#const-generic") {
+                    let body = name.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
+                    p.const_generic_fns.insert(name.to_string(), (ps.clone(), body));
+                    if let Some((_, parameters, result)) = sm.const_fn_tys.iter().find(|(function, _, _)| function == n) {
+                        p.const_fn_tys.insert(name.to_string(), (parameters.clone(), result.clone()));
+                    }
+                    continue;
+                }
                 // (an associated const fn's `Self::f(..)` / `Self::C` / `Self { .. }`: its type's, by name, as the
                 // evaluator reads paths (zmij's `const fn splat32(x: u32) -> u128 { Self::splat64(..) }`))
                 let body = n.rsplit_once("::").and_then(|(owner, _)| self_paths_as(b, owner)).unwrap_or_else(|| b.clone());
