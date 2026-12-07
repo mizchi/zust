@@ -502,7 +502,14 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                return self.call_fn(id, Some((fat, st)), &args, tf, None, SP).map(Some);
+                let result = if tf.is_none()
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
+                {
+                    self.lets.get(&(mc as *const Expr as usize)).copied()
+                } else {
+                    None
+                };
+                return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }
         }
         let elem = match rt {

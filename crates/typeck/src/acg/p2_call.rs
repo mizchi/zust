@@ -1613,6 +1613,9 @@ impl Cx<'_> {
                     }
                 }
             }
+            if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(ne as *const Expr as usize, ty);
+            }
             return self.expr(ne, expected);
         }
         // The blanket `Into` on the receiver can use `From<Receiver>` for an array.
