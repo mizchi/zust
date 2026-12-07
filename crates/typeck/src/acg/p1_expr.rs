@@ -1161,12 +1161,6 @@ impl Cx<'_> {
     }
 
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
-        // (E0261: a method call's lifetime arguments are the function's)
-        if let Expr::MethodCall(_, _, targs, ..) = e
-            && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
-        {
-            self.turbofish_lifetimes(targs, super::borrowck::pos(e))?;
-        }
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
             let p = match e {

@@ -3864,7 +3864,7 @@ impl Session {
             }
         }
         // (and a std marker trait's, which takes none: `T: Copy<U>`)
-        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user]) {
+        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user], &sums[..user]) {
             return Err(e);
         }
         // (a derive whose field has not the trait: `#[derive(Hash)] struct S { x: Error }`)
@@ -5326,7 +5326,7 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
 /// Copy<dyn Send>`, `T: ?Sized<i32>`, lifetimes first (`T: Copy<'a, U>`: "takes 0 lifetime arguments";
 /// typeck-builtin-bound-type-parameters). Only where the source writes one right before a `<`, and not when the
 /// program declares or imports a name of it
-fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
     const MARKERS: [(&str, &str); 5] = [("Copy", "Copy<"), ("Send", "Send<"), ("Sync", "Sync<"), ("Sized", "Sized<"), ("Unpin", "Unpin<")];
     let own = &src[..items.last().map_or(0, |it| it.end)];
     // (a name of the program's: `trait Send<T>`, `struct Copy`, `as Unpin`, `use m::Sync;`, `use m::{Sync, ..}`)
@@ -5341,13 +5341,55 @@ fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> O
                 || (before.ends_with(['{', ',']) || before.ends_with("::")) && after.starts_with([';', ',', '}'])
         })
     };
-    let names: Vec<&str> = MARKERS.iter().filter(|(n, p)| own.contains(p) && !declared(n)).map(|(n, _)| *n).collect();
+    // (where a bound is written: a fn's signature, not its body, which is most of a program's text; any other item
+    // whole. One pass over its bytes, which also finds the markers written right before a `<`: their names end in
+    // `y`, `d`, `c` or `n`)
+    let scan = |k: usize, written: &mut [bool; 5]| -> &str {
+        let (it, sm) = (&items[k], &sums[k]);
+        let text = &src[it.start..it.end];
+        let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
+        // (a fn without generics whose types write no `<` (`fn f(x: u64) -> u64`), the most common, has no bound to read)
+        fn plain(t: &crate::types::TySyn) -> bool {
+            use crate::types::TySyn;
+            match t {
+                TySyn::Prim(_) | TySyn::Str | TySyn::Infer => true,
+                TySyn::Named(n) => !n.contains(['<', ' ']),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => plain(i),
+                TySyn::Tuple(ts) => ts.iter().all(plain),
+                _ => false,
+            }
+        }
+        if in_fn && sm.fns.iter().all(|(_, sig)| sig.generics.is_empty() && sig.params.iter().all(plain) && plain(&sig.ret)) {
+            return "";
+        }
+        let b = text.as_bytes();
+        for i in 1..b.len() {
+            match b[i] {
+                b'{' if in_fn => return &text[..i],
+                b'<' if matches!(b[i - 1], b'y' | b'd' | b'c' | b'n') => {
+                    for (m, (n, _)) in MARKERS.iter().enumerate() {
+                        written[m] |= b[..i].ends_with(n.as_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        text
+    };
+    let mut written = [false; 5];
+    for k in 0..items.len().min(sums.len()) {
+        scan(k, &mut written);
+    }
+    if !written.contains(&true) {
+        return None;
+    }
+    let names: Vec<&str> = MARKERS.iter().zip(written).filter(|&((n, _), w)| w && !declared(n)).map(|((n, _), _)| *n).collect();
     if names.is_empty() {
         return None;
     }
     let plural = |n: usize, what: &str| format!("{n} {what} argument{}", if n == 1 { "" } else { "s" });
-    for it in items {
-        let text = &src[it.start..it.end];
+    for (k, it) in items.iter().enumerate().take(sums.len()) {
+        let text = scan(k, &mut [false; 5]);
         // (not a macro's definition, whose fragments may never be expanded)
         if !MARKERS.iter().any(|(n, p)| names.contains(n) && text.contains(p)) || text.contains("macro_rules") {
             continue;
