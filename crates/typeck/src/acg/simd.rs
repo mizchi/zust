@@ -126,6 +126,9 @@ impl Cx<'_> {
                     Ty::ConstArg(n) if self.const_param(&p.segs[0].name) => {
                         return u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1));
                     }
+                    Ty::WideConstArg(_) if self.const_param(&p.segs[0].name) => {
+                        return err(SP, format!("`{name}`: const argument {} is too large", k + 1));
+                    }
                     _ => return err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
                 }
             }
@@ -147,6 +150,7 @@ impl Cx<'_> {
         match self.resolve_body_ty(&ts).or_else(|er| err(SP, er))? {
             Ty::Array(_, n) => Ok(n),
             Ty::ConstArg(n) => u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1)),
+            Ty::WideConstArg(_) => err(SP, format!("`{name}`: const argument {} is too large", k + 1)),
             _ => err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
         }
     }
