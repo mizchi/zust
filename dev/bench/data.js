@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796661146357,
+  "lastUpdate": 1796661152412,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -346274,6 +346274,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f9a7a931f73589d08c09583c5dde64e4c808f06b"
         },
         "date": 1796660210234,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.43,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2173,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6032,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b45ccd9d4250bbc611ef57a225a0a4aad208bab1",
+          "message": "Advance the self-hosted serde_derive worker build (#1384)\n\n* Exclude known opaque closures from reference dispatch speculation\n\n* Flatten borrowed BTreeSet values without consuming them\n\n* Preserve slice bindings when borrowing an inferred Vec\n\n* Record the next serde derive worker build blocker\n\n* Check blanket impl bounds on trait objects",
+          "timestamp": "2026-12-08T01:22:08+09:00",
+          "tree_id": "4213ae5bee911972e16da94e7acd6b54009dc0fe",
+          "url": "https://github.com/mizchi/zust/commit/b45ccd9d4250bbc611ef57a225a0a4aad208bab1"
+        },
+        "date": 1796661151495,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
