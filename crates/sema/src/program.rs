@@ -12964,6 +12964,16 @@ impl Program {
             }
             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
                 let (sa, sb) = (&self.structs[a as usize], &self.structs[b as usize]);
+                // A solved borrowed type can change the representation of a symbolic Cow.
+                if let [Ty::Param(param)] = sa.args.as_slice()
+                    && matches!(sol.get(*param as usize), Some(Some(Ty::Str | Ty::Slice(_))))
+                    && let Some(base) = sa.base
+                    && self.struct_index.get("Cow") == Some(&base)
+                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && self.partial_subst(pt, sol) == at
+                {
+                    return true;
+                }
                 match (sa.base, sb.base) {
                     (Some(x), Some(y)) if x == y => sa
                         .args
