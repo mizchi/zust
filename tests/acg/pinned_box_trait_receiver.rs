@@ -45,10 +45,31 @@ mod secondary {
     }
 }
 
+trait PinNames {
+    fn get_mut(self: Pin<&mut Self>) -> u8;
+    fn as_mut(self: Pin<&mut Self>) -> u8;
+}
+
+impl PinNames for Box<u8> {
+    fn get_mut(self: Pin<&mut Self>) -> u8 {
+        99
+    }
+
+    fn as_mut(self: Pin<&mut Self>) -> u8 {
+        17
+    }
+}
+
 fn main() {
     use primary::{Work, Worker, Wrapper};
 
     let worker: Box<dyn Worker> = Box::new(7u8);
     let mut wrapper = Wrapper(worker);
     println!("{}", Pin::new(&mut wrapper).work());
+
+    let mut value = Box::new(7u8);
+    let slot: &mut Box<u8> = Pin::new(&mut value).get_mut();
+    **slot += 1;
+    let selected: u8 = Pin::new(&mut value).as_mut();
+    println!("{} {}", *value, selected);
 }

@@ -3256,12 +3256,17 @@ impl Cx<'_> {
         };
         // A method of Box<T> taking its pin uses the original Pin<&mut Box<T>>.
         // Dereferencing through the box would expose T without a pin.
-        if let Place::Mem(address, offset, receiver) = p
+        let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
+        if let Place::Mem(address, offset, receiver @ Ty::Struct(pin)) = p
             && let Some((mutable, boxed @ Ty::Box(_))) = self.pinned_reference(receiver)
+            // A by-value inherent method is at the same receiver candidate and takes precedence.
+            && (forced.is_some() || self.prog.self_method_of(pin, method).is_none_or(|id| {
+                let inherent = &self.prog.sigs[id as usize];
+                inherent.impl_trait.is_some() || !matches!(inherent.params.first(), Some(Ty::Struct(_))) || !self.self_fits(id, receiver)
+            }))
         {
             let key = format!("Box::{method}");
             let first = self.prog.index.get(&key).copied();
-            let forced = self.explicit_trait.as_ref().filter(|(member, _)| member == method).map(|(_, trait_name)| trait_name);
             let visible = self.traits_in_scope();
             let owner_trait = self.prog.sigs[self.root as usize].impl_trait.as_deref().map(|name| name.split('<').next().unwrap_or(name));
             let candidates = first.into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied().filter(|&id| Some(id) != first))
