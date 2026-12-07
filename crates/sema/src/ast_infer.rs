@@ -5751,7 +5751,7 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &[GArg], args: &[Expr]) -> u32 {
+    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
@@ -5764,7 +5764,7 @@ impl Inf<'_> {
                     let length = self.var();
                     self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
                 } else {
-                    let length = match tf {
+                    let length = match tf.as_slice() {
                         [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
                         [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
                         _ => None,
@@ -5919,7 +5919,10 @@ impl Inf<'_> {
             _ => {
                 let d = self.deref_expr(r);
                 match self.resolve(d).and_then(|t| self.prog.prim_self_method(t, n)) {
-                    Some(id) => self.apply_recv(Some(id), avs, d),
+                    Some(id) => {
+                        self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+                        self.apply_recv(Some(id), avs, d)
+                    }
                     None => self.var(),
                 }
             }
