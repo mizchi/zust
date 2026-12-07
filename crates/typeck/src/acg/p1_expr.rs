@@ -3142,6 +3142,10 @@ impl Cx<'_> {
                         _ => true,
                     }
             }
+            // (a generic constant whose value in this instance is known (promoted_const_values): an integer of its type)
+            (Expr::Path(..), t) if self.promote_consts.iter().any(|c| c.0 == e as *const Expr as usize) => {
+                self.const_of(e).is_none_or(|ci| self.prog.consts[ci as usize].ty != t)
+            }
             (Expr::Path(_, p), _) => match self.const_of(e).map(|ci| &self.prog.consts[ci as usize]) {
                 // (a named constant: of the type expected (its declared one), and what its value builds)
                 Some(c) if c.stat.is_none() => {
@@ -3372,6 +3376,40 @@ impl Cx<'_> {
         out
     }
 
+    /// The integer constants generic over an impl's parameters that a constant value names (in a field of a struct
+    /// literal, an element of a tuple or an array, an operand): their values in this instance, evaluated with the
+    /// parameters bound as the path binds them, by the path expression's address (promote_val)
+    fn promoted_const_values(&self, e: &Expr) -> Vec<(usize, i128)> {
+        let mut out = vec![];
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(x) = stack.pop() {
+            match strip_paren(x) {
+                Expr::Struct(_, fs, None) => stack.extend(fs.iter().map(|f| &f.1)),
+                Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter()),
+                Expr::Call(_, xs) => stack.extend(xs.iter()),
+                Expr::Ref(false, y) | Expr::Cast(y, _) | Expr::Unary(_, y, _) => stack.push(y),
+                Expr::Binary(_, a, b, _) => stack.extend([&**a, &**b]),
+                p @ Expr::Path(..) => {
+                    let Some(ci) = self.const_of(p) else { continue };
+                    let c = &self.prog.consts[ci as usize];
+                    if c.stat.is_some() || !c.ty.is_int() || !self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params) {
+                        continue;
+                    }
+                    let Some((_, _, bound)) = self.generic_const_inst(p, ci, None) else { continue };
+                    let n = self.prog.const_generics[&ci].params.len();
+                    if bound.len() != n || bound.iter().any(|b| self.prog.has_param(b.1)) {
+                        continue;
+                    }
+                    if let Ok(v) = self.prog.const_int_with_params(&c.name, bound) {
+                        out.push((p as *const Expr as usize, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -3391,10 +3429,10 @@ impl Cx<'_> {
             _ => None,
         });
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
-        let dv = if self.promote_fns.is_empty() {
+        let dv = if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
             crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
         } else {
-            crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone()).ok()?
+            crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
         };
         // (what it points to is static data too: a string's bytes, the elements of a `&[..]` in it, the fns, statics
         // and vtables it names (Cx::data_addr_val))
@@ -3863,6 +3901,9 @@ impl Cx<'_> {
         // (the instances of the generic fns it names by a turbofish, for the promoted data: `&Vtable { drop:
         // object_drop::<E> }` in a generic fn, anyhow's ErrorVTable)
         let promote_fns = if mark.is_some() { self.promoted_fn_instances(rexpr) } else { vec![] };
+        // (and the values of the generic constants it names, as this instance binds their parameters: `&Vtable {
+        // trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`, tokio's task vtable)
+        let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
             return Ok((None, Ty::Never));
@@ -3873,8 +3914,10 @@ impl Cx<'_> {
         // type the lowering gave it. What was lowered is then forgotten (lower_rollback)
         if let Some(mark) = mark {
             self.promote_fns = promote_fns;
+            self.promote_consts = promote_consts;
             let promoted = self.promote_val(rexpr, Some(t));
             self.promote_fns.clear();
+            self.promote_consts.clear();
             if let Some((dv, pt)) = promoted {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;

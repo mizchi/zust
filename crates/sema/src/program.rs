@@ -244,6 +244,11 @@ type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
 thread_local! {
+    // (the type parameters bound while a generic constant's instance is evaluated (const_int_with_params), and the
+    // owner of the constants they are bound for: `OffsetHelper` of `OffsetHelper::TRAILER_OFFSET`)
+    static CONST_TY_PARAMS: std::cell::RefCell<(String, Vec<(String, Ty)>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
+}
+thread_local! {
     // Active only while recovering the source declaration of a failed scalar initializer.
     static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
@@ -8505,6 +8510,26 @@ impl Program {
         ok.then(|| base.to_string())
     }
 
+    /// A type a constant names (`size_of::<Core<T, S>>()`), with the type parameters of a generic constant's instance
+    /// bound (const_int_with_params)
+    fn resolve_const_ty(&self, t: &TySyn) -> Option<Ty> {
+        let bound = CONST_TY_PARAMS.with(|b| b.borrow().1.clone());
+        if bound.is_empty() {
+            return self.resolve_g(t, &[]).ok();
+        }
+        self.resolve_with(t, &|n| bound.iter().find(|(name, _)| name == n).map(|b| b.1)).ok().filter(|&ty| !self.has_param(ty))
+    }
+
+    /// const_int of a generic associated constant's instance: its impl's type parameters bound as the use binds them
+    /// (`OffsetHelper::<T, S>::TRAILER_OFFSET` in an instance of a generic fn, tokio's task vtable)
+    pub fn const_int_with_params(&self, name: &str, bound: Vec<(String, Ty)>) -> R<i128> {
+        let owner = name.rsplit_once("::").map_or("", |x| x.0).to_string();
+        let saved = CONST_TY_PARAMS.with(|b| b.replace((owner, bound)));
+        let r = self.const_int(name, 0);
+        CONST_TY_PARAMS.with(|b| b.replace(saved));
+        r
+    }
+
     /// Evaluates an integer const (literals, arithmetic, bit operations, shifts, casts, other consts)
     pub fn const_int(&self, name: &str, depth: u32) -> R<i128> {
         Ok(self.const_int_t(name, depth)?.0)
@@ -9025,7 +9050,7 @@ impl Program {
                         self.eval_const_statement_block(body, env, depth + 1)?;
                     }
                 }
-                Stmt::Expr(Expr::If(condition, yes, no), _) if statement_block => {
+                Stmt::Expr(Expr::If(condition, yes, no), _) => {
                     if self.const_statement_condition(condition, env, depth + 1)? {
                         self.eval_const_statement_block(yes, env, depth + 1)?;
                     } else if let Some(no) = no {
@@ -9285,6 +9310,18 @@ impl Program {
     fn const_int_t(&self, name: &str, depth: u32) -> R<(i128, Option<It>)> {
         if depth > 64 {
             return Err(format!("cycle while evaluating constant `{name}`"));
+        }
+        // (another owner's constant, under the bindings of a generic constant's instance: evaluated without them, as
+        // its own type parameters are not the ones bound (`Inner::<u8>::X` named by `OffsetHelper<T>`'s))
+        let other = CONST_TY_PARAMS.with(|b| {
+            let b = b.borrow();
+            !b.1.is_empty() && name.rsplit_once("::").map_or("", |x| x.0) != b.0
+        });
+        if other {
+            let saved = CONST_TY_PARAMS.with(|b| b.replace((String::new(), Vec::new())));
+            let r = self.const_int_t(name, depth);
+            CONST_TY_PARAMS.with(|b| b.replace(saved));
+            return r;
         }
         let Some(&ci) = self.const_index.get(name) else {
             return Err(format!("cannot find constant `{name}`"));
@@ -9744,7 +9781,7 @@ impl Program {
                     matches!(i, crate::parse::Ty::Slice(_) | crate::parse::Ty::Dyn(_))
                         || matches!(i, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "str")
                         || (matches!(i, crate::parse::Ty::Path(None, _))
-                            && crate::ast_types::tysyn(i, None).ok().and_then(|syn| self.resolve_g(&syn, &[]).ok()).is_some_and(|t| t.is_unsized()))
+                            && crate::ast_types::tysyn(i, None).ok().and_then(|syn| self.resolve_const_ty(&syn)).is_some_and(|t| t.is_unsized()))
                 };
                 let size = match t {
                     crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { 8 } else { 16 }),
@@ -9775,7 +9812,7 @@ impl Program {
                     Some(n) => n,
                     // (another type, once its layout is known: a struct or enum of the program's or the prelude's,
                     //  `NonNull<u8>`, an array of one (#373))
-                    None => match crate::ast_types::tysyn(t, None).ok().and_then(|syn| self.resolve_g(&syn, &[]).ok()).and_then(|ty| self.known_size_align(ty, 0)) {
+                    None => match crate::ast_types::tysyn(t, None).ok().and_then(|syn| self.resolve_const_ty(&syn)).and_then(|ty| self.known_size_align(ty, 0)) {
                         Some((sz, al)) => (if seg.name == "align_of" { al.max(1) } else { sz }) as i128,
                         None => return Err(format!("cannot evaluate `{}::<{}>()` in a constant", seg.name, crate::parse::ty_text(t))),
                     },
