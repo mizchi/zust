@@ -2881,7 +2881,19 @@ impl Program {
             }
         }
         // 1. Register the struct / enum names
-        p.trait_decls = sums.iter().filter_map(|sm| sm.trait_decl.clone()).collect();
+        for summary in sums.iter() {
+            let Some(trait_name) = &summary.trait_decl else { continue };
+            p.trait_decls.insert(trait_name.clone());
+            if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
+                p.trait_supers.insert(trait_name.clone(), supers.clone());
+            }
+            if let Some((parameters, supers)) = summary.trait_generics.iter()
+                .find(|(name, _)| name == "#supers_args").and_then(|(_, args)| args.split_first())
+            {
+                let parameters = parameters.split(',').filter(|name| !name.is_empty()).map(String::from).collect();
+                p.trait_super_args.insert(trait_name.clone(), (parameters, supers.to_vec()));
+            }
+        }
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -3596,6 +3608,16 @@ impl Program {
                         .collect(),
                     _ => vec![],
                 };
+                if let crate::lexer::ItemKind::ImplMember(header) = it.kind
+                    && let Some(self_ty) = &ss.self_ty
+                    && let Some(summary) = sums.get(header as usize)
+                    && let Some(trait_name) = &summary.impl_trait
+                    && !summary.impl_trait_args.is_empty()
+                    && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
+                    && ss.params.iter().chain(std::iter::once(&ss.ret)).any(syn_has_assoc)
+                {
+                    p.note_inherited_assoc_types(trait_name, &summary.impl_trait_args, self_ty, &mut own);
+                }
                 // A bound on Self can supply an inherited associated type,
                 // such as where Self: CallOnce<A> in an impl of CallMut<A>.
                 if let Some(st) = ss.self_ty.as_ref() {
@@ -3882,19 +3904,12 @@ impl Program {
                 if ii < user {
                     p.user_traits.insert(tr.clone());
                 }
-                if let Some((_, sup)) = sm.trait_generics.iter().find(|g| g.0 == "#supers") {
-                    p.trait_supers.insert(tr.clone(), sup.clone());
-                }
                 if let Some((_, ms)) = sm.trait_generics.iter().find(|g| g.0 == "#marker_supers") {
                     p.trait_marker_supers.insert(tr.clone(), ms.clone());
                 }
                 if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_binds").and_then(|g| g.1.split_first()) {
                     let tps: Vec<String> = tps.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
                     p.trait_super_binds.insert(tr.clone(), (tps, sups.to_vec()));
-                }
-                if let Some((tps, sups)) = sm.trait_generics.iter().find(|g| g.0 == "#supers_args").and_then(|g| g.1.split_first()) {
-                    let tps: Vec<String> = tps.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
-                    p.trait_super_args.insert(tr.clone(), (tps, sups.to_vec()));
                 }
                 if let Some((_, ls)) = sm.trait_generics.iter().find(|g| g.0 == crate::types::LT_SUPERS) {
                     if let Some((lts, sups)) = ls.split_first() {
@@ -6093,6 +6108,49 @@ impl Program {
             }
             _ => matches!(tr, "Copy" | "Clone" | "Sized") || self.prim_has(t, tr),
         }
+    }
+
+    /// Preserve the supertrait's arguments when an impl's method uses an inherited associated type of Self.
+    fn note_inherited_assoc_types(
+        &self, trait_name: &str, arguments: &[TySyn], self_ty: &TySyn, own: &mut Vec<(String, Vec<String>, TySyn)>,
+    ) {
+        // A repeated supertrait can be inherited with different arguments. Leave that projection
+        // to ordinary resolution instead of choosing the first inheritance path.
+        let mut supertraits: FxMap<&str, bool> = FxMap::default();
+        let mut pending = vec![trait_name];
+        while let Some(name) = pending.pop() {
+            if supertraits.get(name) == Some(&true) {
+                continue;
+            }
+            let repeated = supertraits.contains_key(name);
+            supertraits.insert(name, repeated);
+            pending.extend(self.trait_supers.get(name).into_iter().flatten().map(String::as_str));
+        }
+        // Resolve the supertrait's written arguments, then replace their parameter names with this impl's argument syntax.
+        let parameters: Vec<String> = (0..arguments.len()).map(|index| format!("__zust_super_arg_{index}")).collect();
+        let mut inherited = FxMap::<String, Option<TySyn>>::default();
+        for (owner, name) in self.assoc_bounds.keys() {
+            if owner == trait_name || supertraits.get(owner.as_str()) != Some(&false)
+                || own.iter().any(|(defined, _, _)| defined == name)
+                || self.assoc_bounds.contains_key(&(trait_name.to_string(), name.clone()))
+            {
+                continue;
+            }
+            let Some(super_arguments) = self.super_args(trait_name, &parameters, owner, 0).filter(|args| !args.is_empty()) else {
+                continue;
+            };
+            let written = format!("{owner}<{}>", super_arguments.join(","));
+            let Some((_, super_arguments)) = crate::ast_summary::bound_args(&written) else { continue };
+            let parts = std::iter::once(self_ty.clone())
+                .chain(super_arguments.iter().map(|argument| subst_names_syn(argument, &parameters, arguments, 0))).collect();
+            let projection = TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX));
+            inherited.entry(name.clone()).and_modify(|earlier| {
+                if earlier.as_ref() != Some(&projection) {
+                    *earlier = None;
+                }
+            }).or_insert(Some(projection));
+        }
+        own.extend(inherited.into_iter().filter_map(|(name, projection)| Some((name, vec![], projection?))));
     }
 
     /// The bounds trait tr declares on its associated type name, or the supertrait that declares it (`trait X: Super
