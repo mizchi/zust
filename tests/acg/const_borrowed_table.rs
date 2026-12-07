@@ -146,6 +146,12 @@ impl Factory {
 const FACTORY_CHOICE: &Choice = &Factory::Value(7);
 const DIRECT_CHOICE: &Choice = &Choice::Value(11);
 
+struct Pointer {
+    bytes: *const u8,
+}
+
+const POINTER: &Pointer = &Pointer { bytes: &0x1234u16 as *const u16 as *const u8 };
+
 fn main() {
     let first = get::<Marker>();
     let octets = octets();
@@ -163,4 +169,6 @@ fn main() {
     if let Choice::Value(value) = DIRECT_CHOICE {
         println!("{}", value);
     }
+    let bytes = unsafe { core::slice::from_raw_parts(POINTER.bytes, 2) };
+    println!("{bytes:?}");
 }

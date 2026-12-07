@@ -1127,6 +1127,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             // (`&mut 1isize as *mut _`: a pointer to anonymous data)
             if let (Some(y), Ty::Ptr(_, inner)) = (target, ty) {
                 if !inner.is_fat() {
+                    if PROMOTING_REFERENCE.get() && matches!(e, Expr::Cast(..)) {
+                        // The result's pointee type does not describe the original allocation.
+                        return Err("unsupported cast of an anonymous allocation in constant promotion".into());
+                    }
                     let d = eval(prog, y, *inner)?;
                     v.relocs.push((off, DRef::Anon(d)));
                     return Ok(());
