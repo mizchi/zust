@@ -5961,7 +5961,11 @@ impl Program {
                     || tr == "ToOwned" && !self.user_traits.contains(tr)
                     || self.prim_has(Ty::Str, tr)
             }
-            Ty::Slice(e) => (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr)) || self.slice_impl_fits(t, tr),
+            Ty::Slice(e) => {
+                (matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash") && self.implements(*e, tr))
+                    || tr == "ToOwned" && !self.user_traits.contains(tr) && self.implements(*e, "Clone")
+                    || self.slice_impl_fits(t, tr)
+            }
             // (`dyn Tr` implements Tr, and the other traits written in it: `dyn Tr + Send`; the bindings of
             // `dyn Tr<Y = T>` must meet the bounds of `type Y: B;`)
             Ty::Dyn(d) => d.split('+').any(|p| {
@@ -12176,10 +12180,17 @@ impl Program {
 
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
-    /// since the built-in `str: ToOwned` need not appear in the impl list.
+    /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
-        if t == Ty::Str && name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
-            return self.struct_index.get("String").copied().map(Ty::Struct);
+        if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
+            match t {
+                Ty::Str => return self.struct_index.get("String").copied().map(Ty::Struct),
+                Ty::Slice(element) => {
+                    let &base = self.struct_index.get("Vec")?;
+                    return self.instantiate(base, vec![*element]).ok().map(Ty::Struct);
+                }
+                _ => {}
+            }
         }
         let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
         if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {

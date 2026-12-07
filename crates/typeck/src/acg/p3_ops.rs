@@ -1765,6 +1765,7 @@ impl Cx<'_> {
         };
         let bdef = &self.prog.structs[base as usize];
         let n_gen = bdef.generics.len();
+        let gen_fields = fields_of(self, self.prog.base_of(base));
         let mut inst = if n_gen == 0 {
             Some(base)
         } else {
@@ -1782,15 +1783,19 @@ impl Cx<'_> {
                         // NoDrop<T: ?Sized>(ManuallyDrop<T>)` (syn): the fields decide, and the value is coerced. Not
                         // behind a pointer, `Foo<[Bar]>` of `struct Foo<'a, B: ?Sized>(&'a B)`, which is sized)
                         && !(vi.is_none()
+                            && gen_fields.last().is_some_and(|f| self.prog.has_param(f.1))
                             && self.prog.structs[e as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))
-                            && fields_of(self, e).last().is_some_and(|f| matches!(f.1, Ty::Struct(_) | Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))) =>
+                            && fields_of(self, e).last().is_some_and(|f| match f.1 {
+                                Ty::Struct(sid) => !self.prog.structs[sid as usize].is_enum,
+                                Ty::Dyn(_) | Ty::Slice(_) | Ty::Str => true,
+                                _ => false,
+                            })) =>
                 {
                     Some(e)
                 }
                 _ => None,
             }
         };
-        let gen_fields = fields_of(self, self.prog.base_of(base));
         let mut sol: Vec<Option<Ty>> = vec![None; n_gen];
         if let Some(ta) = self.adt_targs.take().filter(|t| t.len() == n_gen) {
             sol = ta;

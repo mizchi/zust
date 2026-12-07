@@ -20,6 +20,10 @@ fn write_line(writer: &mut dyn Write) -> fmt::Result {
     writeln!(writer, "!")
 }
 
+fn write_bytes(writer: &mut dyn std::io::Write) -> std::io::Result<()> {
+    writeln!(writer, "bytes={}", 9)
+}
+
 fn main() {
     let mut plain = String::new();
     write_line(&mut plain).unwrap();
@@ -28,4 +32,8 @@ fn main() {
     let mut custom = Writer(String::new());
     write_line(&mut custom).unwrap();
     print!("{}", custom.0);
+
+    let mut bytes = Vec::new();
+    write_bytes(&mut bytes).unwrap();
+    print!("{}", std::str::from_utf8(&bytes).unwrap());
 }

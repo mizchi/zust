@@ -482,9 +482,9 @@ impl Cx<'_> {
                 } else if t == sty {
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
                 } else if let Ty::Ref(_, Ty::Dyn(object)) = t
-                    && self.prog.implements(Ty::Dyn(object), "__FWr")
+                    && let Some(trait_name) = ["__FWr", "Write"].into_iter().find(|name| self.prog.implements(Ty::Dyn(object), name))
                 {
-                    dyn_writer = Some((*d, v, t, object));
+                    dyn_writer = Some((*d, v, t, object, trait_name));
                     let (s, _) = self.call_named("String::new", vec![], &[], span)?;
                     let s = s.unwrap();
                     owned_string = Some(s);
@@ -789,12 +789,12 @@ impl Cx<'_> {
                 }
             }
         }
-        if let Some((dest, value, ty, object)) = dyn_writer {
+        if let Some((dest, value, ty, object, trait_name)) = dyn_writer {
             let (args, args_ty) = self.call_named("__exr_fmt_arguments", vec![Ty::Unit], &[(owned_string.unwrap(), sty)], span)?;
             self.scopes.push(vec![]);
             self.bind("__exr_write_args".into(), args_ty, args);
             let call = self.keep_expr(mcall(dest.clone(), "write_fmt", vec![path_expr("__exr_write_args")]));
-            self.explicit_traits.insert(call as *const Expr as usize, "__FWr".into());
+            self.explicit_traits.insert(call as *const Expr as usize, trait_name.into());
             let result = self.dyn_method_call_on(value, object, call, Some(ty), None, None);
             self.scopes.pop();
             return result;
