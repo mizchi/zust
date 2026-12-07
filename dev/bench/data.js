@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796609721970,
+  "lastUpdate": 1796609727152,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -319562,6 +319562,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4e8c0fd1ee0850f8be57b9f0a64e30585dc2b7e9"
         },
         "date": 1796607246717,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d3b3aa95b6ef2d4ff6f86686fee20c77748d70d",
+          "message": "Support generic conversions and integer inference used by Prost (#1228)\n\n* Support generic conversions and integer inference used by Prost\n\n* Infer integer arguments during the existing lowering pass\n\n* Record the current main check KPI and complete the range fixture",
+          "timestamp": "2026-12-07T11:05:49+09:00",
+          "tree_id": "04371f5c3c008750876dc25866eea368bfb318c5",
+          "url": "https://github.com/mizchi/zust/commit/6d3b3aa95b6ef2d4ff6f86686fee20c77748d70d"
+        },
+        "date": 1796609726327,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
