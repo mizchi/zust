@@ -3579,16 +3579,7 @@ impl Session {
                 // Keep projection bounds such as `P: Producer<Item: Send>` available when
                 // checking the fields of the implementing type for an auto supertrait.
                 let auto_predicates: Vec<_> = if supers.iter().any(|sup| matches!(sup.as_str(), "Send" | "Sync")) {
-                    crate::ast_summary::hdr_preds_of(sm).into_iter().filter_map(|(subject, owner, bounds)| {
-                        let subject = prog.subst(prog.resolve_g(&subject, &gn).ok()?, &rigid);
-                        if !owner.is_empty() && let Ty::Struct(sid) = subject
-                            && let Some((_, declared, _)) = prog.assoc_placeholder_of(sid)
-                            && declared.split('<').next().map(str::trim) != Some(owner.as_str())
-                        {
-                            return None;
-                        }
-                        Some((subject, bounds))
-                    }).collect()
+                    impl_auto_predicates(&prog, sm, &gn, &rigid)
                 } else {
                     vec![]
                 };
@@ -3824,7 +3815,17 @@ impl Session {
                         .find(|&jj| matches!(items[jj].kind, ItemKind::ImplMember(h) if h as usize == ii) && sums[jj].assocs.iter().any(|a| a.name == n))
                         .map_or(items[ii].line, |jj| items[jj].line)
                 };
+                let auto_predicates = if bounds.iter().any(|bound| matches!(bound.as_str(), "Send" | "Sync")) {
+                    impl_auto_predicates(&prog, sm, &gn, &rigid)
+                } else {
+                    vec![]
+                };
                 for b in &bounds {
+                    if matches!(b.as_str(), "Send" | "Sync") && !auto_predicates.is_empty()
+                        && prog.tdb.holds_auto_with(&prog, v, b, &auto_predicates) == crate::traits::Ans::Yes
+                    {
+                        continue;
+                    }
                     match prog.tdb.assoc_bound(&prog, v, b, st) {
                         (_, Some((proj, got, want))) => {
                             return Err(format!("{}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", line(), prog.tn(want).replace('#', ""), prog.tn(got).replace('#', "")));
@@ -3953,6 +3954,20 @@ impl Session {
 
 /// `-> impl Iterator<..>` の戻り値を本体の型推論で決める (front.rs の resolve_opaque と同じ)
 /// a `_` left in a type (inference did not decide it)
+/// Resolve the impl header's auto-trait assumptions against the same rigid parameters as its obligations.
+fn impl_auto_predicates(prog: &Program, summary: &Summary, names: &[&str], rigid: &[Ty]) -> Vec<(Ty, Vec<String>)> {
+    crate::ast_summary::hdr_preds_of(summary).into_iter().filter_map(|(subject, owner, bounds)| {
+        let subject = prog.subst(prog.resolve_g(&subject, names).ok()?, rigid);
+        if !owner.is_empty() && let Ty::Struct(sid) = subject
+            && let Some((_, declared, _)) = prog.assoc_placeholder_of(sid)
+            && declared.split('<').next().map(str::trim) != Some(owner.as_str())
+        {
+            return None;
+        }
+        Some((subject, bounds))
+    }).collect()
+}
+
 fn has_hole_ty(t: Ty) -> bool {
     match t {
         Ty::Param(i) => i == crate::program::HOLE,

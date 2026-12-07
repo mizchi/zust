@@ -1,0 +1,5 @@
+Ok(4) Err("no 0") drops 1
+Some("4!") None
+Ok(50) Err("no 0") drops 2
+Ok(106) Err("no 0") drops 3
+Some(28) None drops 5

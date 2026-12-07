@@ -1754,6 +1754,7 @@ impl Cx<'_> {
                     Ty::I16 => Ty::U16,
                     Ty::I32 => Ty::U32,
                     Ty::I64 => Ty::U64,
+                    Ty::I128 => Ty::U128,
                     Ty::Isize => Ty::Usize,
                     t => t,
                 };

@@ -635,6 +635,7 @@ impl<'p> Cx<'p> {
             edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
+            closure_body: false,
             gen_lets: vec![],
             gen_pending: None,
             closure_ix: Default::default(),
@@ -877,6 +878,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.closure_body = root != body_id;
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
@@ -1685,6 +1687,8 @@ pub struct Cx<'p> {
     pub once_env: bool,
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
+    /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
+    pub closure_body: bool,
     pub root: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
@@ -4921,7 +4925,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // Use the concrete local binding when generic inference left a different scalar hint.
         if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+            if let Expr::Path(None, path) = e
+                && let Some((_, actual)) = ident_of(path).and_then(|name| self.lookup(name))
+                && (actual.is_int() || actual.is_float() || matches!(actual, Ty::Bool | Ty::Char))
+            {
+                return Some(actual);
+            }
             return Some(t);
         }
         // (書き換えで複製した式は、同じ形の式の型で引く。形が同じで型の違う式があれば使わない)

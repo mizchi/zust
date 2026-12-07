@@ -3500,7 +3500,7 @@ fn read_bound_args(s: &str, lt: usize) -> Option<(String, Vec<TySyn>)> {
     let mut args = Vec::new();
     for a in &last.args {
         match a {
-            crate::parse::GArg::Ty(t) => args.push(tysyn(t, None).ok()?),
+            crate::parse::GArg::Ty(t) => args.push(tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?),
             // (a const argument as impl headers keep it (`Tr<2>`): not left out, or `Tr<1>`'s impl would answer)
             crate::parse::GArg::Const(e) => args.push(crate::ast_types::const_arg_syn(e).ok()?),
             _ => {}

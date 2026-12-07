@@ -6961,8 +6961,28 @@ impl Cx<'_> {
         let assoc = |a: &str| -> Option<Vec<String>> { self.prog.assoc_bounds.get(&(sig.trait_of.clone()?, a.to_string())).cloned() };
         let param = |t: &str| -> Option<Vec<String>> { sig.generics.iter().find(|g| g.0 == t).map(|g| g.1.clone()) };
         let plain = |s: &crate::parse::Seg| s.args.is_empty() && s.fn_args.is_none();
+        let projected_alias = q.is_none() && !p.global
+            && matches!(p.segs.as_slice(), [alias, _] if param(&alias.name).is_none() && self.prog.aliases.contains_key(&alias.name));
         let (qty, m, bounds): (String, &crate::parse::Seg, Vec<String>) = match (q, p.segs.as_slice()) {
-            (None, [t, m]) if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
+            (None, [t, m]) if plain(t) && t.name != "Self" && param(&t.name).is_some() => (t.name.clone(), m, param(&t.name)?),
+            (None, [alias, m]) if projected_alias && cargs.len() == 1 => {
+                let (_, crate::types::TySyn::Assoc(_, projection)) = self.prog.aliases.get(&alias.name)? else { return None };
+                let (member, owner) = crate::ast_types::split_trait_assoc(projection);
+                let bounds = self.prog.assoc_bounds_of(owner?, member.trim_start_matches(crate::ast_types::NO_STD_ASSOC))?;
+                let path = Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: p.pos };
+                let ty = PTy::Path(None, path);
+                let environment = TyEnv {
+                    self_sid: self.self_sid,
+                    self_ty: sig.self_ty,
+                    params: sig.generics.iter().enumerate().map(|(i, (name, _))| (name.clone(), Ty::Param(i as u8))).collect(),
+                };
+                let syntax = crate::ast_types::tysyn(&ty, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+                let target = self.prog.resolve_env(&syntax, &environment).ok()?;
+                if !self.prog.has_param(target) {
+                    return None;
+                }
+                (crate::parse::ty_text(&ty), m, bounds.clone())
+            }
             (None, [s, a, m]) if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
             // (`F::Sig::m(..)`, F a parameter one of whose bounds, a trait of the program's written with no arguments,
             // declares `Sig`)
@@ -6973,7 +6993,20 @@ impl Cx<'_> {
                 if hits.next().is_some() {
                     return None;
                 }
-                (format!("{}::{}", t.name, a.name), m, bs)
+                let projection = crate::types::TySyn::Assoc(
+                    Box::new(crate::types::TySyn::Named(t.name.clone())), a.name.clone(),
+                );
+                let mut bounds = bs;
+                for (subject, owner, predicates) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+                    if *subject == projection && owner.is_empty() {
+                        for bound in predicates {
+                            if !bounds.contains(bound) {
+                                bounds.push(bound.clone());
+                            }
+                        }
+                    }
+                }
+                (format!("{}::{}", t.name, a.name), m, bounds)
             }
             (Some(qt), [m]) => match &**qt {
                 PTy::Path(None, qp) => match qp.segs.as_slice() {
@@ -7008,15 +7041,27 @@ impl Cx<'_> {
         let declares = |b: &&String| {
             let head = b.split('<').next().unwrap_or(b).trim();
             let tr = head.rsplit("::").next().unwrap_or(head);
-            !self.prog.tdb.user.contains(tr) && std_trait(&m.name).contains(&tr)
+            if !self.prog.tdb.user.contains(tr) {
+                return std_trait(&m.name).contains(&tr);
+            }
+            projected_alias && self.prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id| {
+                let signature = &self.prog.sigs[id as usize];
+                !signature.has_self && signature.params == [Ty::Param(1)] && signature.ret == Ty::Param(0)
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(m.name.as_str())
+            }))
         };
         // (and the supertraits of the program's traits among them, `T: UInt` with `trait UInt: From<u8> + From<bool>`
         // (zmij's `Self::SigType::from(0)`): of a trait with no parameters, whose supertraits name none)
         let mut bounds = bounds;
         let mut k = 0;
         while k < bounds.len() && bounds.len() < 64 {
-            let b = bounds[k].trim();
-            if !b.contains('<') {
+            let bound = bounds[k].trim();
+            let head = bound.split('<').next()?.trim();
+            if !bound.contains('<') || self.prog.trait_ngen.get(head) == Some(&1)
+                && crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| args.is_empty())
+            {
+                // Bindings such as `Int<OtherSign = Self::SignedInt>` do not supply trait parameters.
+                let b = head;
                 // (as written where they take arguments (`From < u8 >`, which trait_supers keeps as `From`))
                 let head = |s: &str| s.split('<').next().unwrap_or(s).trim().to_string();
                 let written: Vec<String> = match self.prog.trait_super_args.get(b) {
@@ -7075,6 +7120,13 @@ impl Cx<'_> {
                 b
             }
         };
+        if projected_alias && !crate::ast_summary::bound_args(b).is_some_and(|(_, types)| {
+            matches!(types.as_slice(), [crate::types::TySyn::Prim(ty)] if ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char))
+        }) {
+            // A bare alias only supplies the conversion's source when the bound names
+            // a scalar directly. Owner-dependent arguments need the declaration's bindings.
+            return None;
+        }
         let turbofish = if m.args.is_empty() { String::new() } else { format!("::<{}>", m.args.iter().map(|a| match a {
             crate::parse::GArg::Ty(t) => crate::parse::ty_text(t),
             crate::parse::GArg::Lifetime(l) => l.clone(),
@@ -7310,7 +7362,12 @@ impl Cx<'_> {
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {
-            if let Some(ne) = self.bound_path_call(func, cargs) {
+            let parameterized = match strip_paren(func) {
+                Expr::Path(None, path) if !self.env.params.is_empty() => self.parameterized_fn_path(path, Some(cargs))
+                    .map(|qualified| Expr::Call(Box::new(qualified), cargs.clone())),
+                _ => None,
+            };
+            if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);

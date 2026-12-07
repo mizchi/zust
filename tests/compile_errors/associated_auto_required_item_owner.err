@@ -1,0 +1,1 @@
+5:1: `<I as Iterator>::Item` cannot be sent between threads safely (E0277)

@@ -994,7 +994,7 @@ pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             let bs = &prog.structs[base as usize];
             let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
             let name = bs.name.strip_prefix("__p_").unwrap_or(&bs.name);
-            let container = name.starts_with("#tuple")
+            let container = crate::program::is_tuple_name(name)
                 || (prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"));
             if container {
                 return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));

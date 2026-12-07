@@ -7304,3 +7304,53 @@ fn fnonce_parameter_rebound_only_by_an_earlier_top_level_let() {
     let errors = check(src);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// `LocalKey::try_with`'s Err is std's `AccessError`, which `?` converts with the caller's `From<AccessError>` (tokio's
+/// `self.inner.try_with(..)??` in `task_local`'s `LocalKey::scope_inner`, #743). The prelude's gave `()`: "mismatched
+/// types: expected `ScopeInnerErr`, found `()`"
+#[test]
+fn local_key_try_with_fails_with_an_access_error() {
+    let source = r#"
+use std::cell::RefCell;
+use std::thread::{AccessError, LocalKey};
+enum ScopeInnerErr { BorrowError, AccessError }
+impl From<std::cell::BorrowMutError> for ScopeInnerErr { fn from(_: std::cell::BorrowMutError) -> Self { Self::BorrowError } }
+impl From<AccessError> for ScopeInnerErr { fn from(_: AccessError) -> Self { Self::AccessError } }
+struct Key<T: 'static> { inner: &'static LocalKey<RefCell<Option<T>>> }
+impl<T: 'static> Key<T> {
+    fn scope_inner(&'static self, slot: &mut Option<T>) -> Result<(), ScopeInnerErr> {
+        self.inner.try_with(|inner| inner.try_borrow_mut().map(|mut r| std::mem::swap(slot, &mut *r)))??;
+        Ok(())
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A generic function that bounds its parameter by 'static (`S: 'static`) knows that in its closures too: a method of
+/// `impl<S: 'static> Task<S>` called on a capture there asks it of the capture's `S` (tokio's
+/// `LocalOwnedTasks::remove`, `self.with_inner(|inner| inner.list.remove(task.header_ptr()))`, #743). The closure's
+/// regions from outside lost what the function knew outlives 'static: "lifetime may not live long enough (`'_` must
+/// outlive `'static`)". Without the function's bound it is E0310, as rustc says
+#[test]
+fn a_closure_knows_its_function_bounds_a_parameter_by_static() {
+    let source = r#"
+use std::marker::PhantomData;
+struct Task<S> { h: u32, _p: PhantomData<S> }
+impl<S: 'static> Task<S> {
+    fn id(&self) -> u32 { self.h }
+}
+fn with<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(1) }
+fn remove<S: 'static>(task: &Task<S>) -> u32 {
+    with(|x| x + task.id())
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let unbounded = source.replace("fn remove<S: 'static>", "fn remove<S>");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&unbounded);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0310")), "{diagnostics:?}");
+}

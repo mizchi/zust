@@ -62,7 +62,7 @@ fn acg_like_rustc() {
         let o = dir.join(format!("{name}.o"));
         std::fs::write(&o, &obj).unwrap();
         let exe = dir.join(&name);
-        let st = std::process::Command::new("cc").arg(&o).arg("-o").arg(&exe).status().unwrap();
+        let st = std::process::Command::new("cc").arg(&o).arg("-o").arg(&exe).arg("-lm").status().unwrap();
         if !st.success() {
             return Err(format!("{name}: link failed"));
         }
