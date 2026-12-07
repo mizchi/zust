@@ -924,11 +924,7 @@ fn instance_const_locals(prog: &Program, function: &str, result: Ty, at: crate::
     }
     sig.generics.iter().zip(arguments).filter_map(|((name, bounds), argument)| {
         if bounds.as_slice() != [crate::types::CONST_GENERIC] { return None; }
-        let value = match argument? {
-            Ty::Array(Ty::Unit, n) if n < crate::types::CONST_LEN_BASE => u64::from(n),
-            Ty::ConstArg(n) => n,
-            _ => return None,
-        };
+        let value = u64::try_from(argument?.const_argument_bits()?).ok()?;
         Some(Stmt::Let(Pat::Ident(false, false, name.clone(), None), None,
             Some(Expr::Lit(format!("{value}usize"), at)), None, at))
     }).collect()

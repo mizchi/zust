@@ -2355,7 +2355,7 @@ impl Cx<'_> {
         {
             return Ok(None);
         }
-        let count = self.const_generic(length).or_else(|| {
+        let count = self.const_generic(length).map(u64::try_from).transpose().map_err(|_| "array length exceeds the target size")?.or_else(|| {
             self.prog.eval_const_as(length, Ty::Usize).ok().and_then(|n| u64::try_from(n).ok())
         });
         let Some(count) = count else { return Ok(None) };
@@ -3750,7 +3750,7 @@ impl Cx<'_> {
 
     /// If a one-segment path is a const (not a local variable), its index
     /// The value of `N` (const generics). A local variable of the same name is the variable
-    pub(crate) fn const_generic(&self, e: &Expr) -> Option<u64> {
+    pub(crate) fn const_generic(&self, e: &Expr) -> Option<u128> {
         let Expr::Path(_, p) = e else { return None };
         let id = ident_of(p)?;
         if self.lookup(id).is_some() {

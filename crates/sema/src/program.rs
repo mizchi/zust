@@ -7812,7 +7812,7 @@ impl Program {
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
             }
-            TySyn::ConstExpr(text) => encode_const_argument(self.const_usize(text)?),
+            TySyn::ConstExpr(text) => Ty::const_argument(self.const_argument_value(text)?),
             TySyn::Named(n) => {
                 if let Some(t) = names(n) {
                     return Ok(t);
@@ -7851,7 +7851,7 @@ impl Program {
                 }
                 // (`zeros::<K>()` / `Buf<K>`: a const's name is a const generic argument)
                 if self.const_index.contains_key(n) {
-                    encode_const_argument(self.const_usize(n)?)
+                    Ty::const_argument(u128::from(self.const_usize(n)?))
                 } else {
                     // (core::arch's vector types, when the program has no type of the name: `v128`, `__m256`)
                     crate::simd_sig::vector_name(n).ok_or_else(|| format!("cannot find type `{n}`"))?
@@ -8088,6 +8088,19 @@ impl Program {
             return Err(format!("constant `{name}` is negative"));
         }
         Ok(v as u64)
+    }
+
+    /// Primitive integer bounds carry all 128 value bits. Array lengths still use `const_usize`.
+    fn const_argument_value(&self, text: &str) -> R<u128> {
+        if let Some((owner, member)) = text.split_once("::")
+            && let Some(ty) = Ty::prim(owner).filter(|ty| ty.is_int())
+            && !self.struct_index.contains_key(owner)
+            && !self.aliases.contains_key(owner)
+            && let Ok((value, _)) = self.prim_const_t(ty, member)
+        {
+            return Ok(value as u128);
+        }
+        self.const_usize(text).map(u128::from)
     }
 
     /// The type an associated const's `Self` is, when it is one without parameters: `Group::WIDTH` (or `Group as
@@ -14281,7 +14294,10 @@ impl Program {
                 }
             }
             Ty::Vec(b) => h.add(&(112u8, b)),
-            Ty::ConstArg(n) => h.add(&(113u8, n)),
+            Ty::ConstArg(n) => match u64::try_from(*n) {
+                Ok(n) => h.add(&(113u8, n)),
+                Err(_) => h.add(&(114u8, *n)),
+            },
             t => h.add(&ty_code(t)),
         }
     }
@@ -14643,11 +14659,10 @@ fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
             normalize_impl_header(p, inner);
         }
         TySyn::ConstExpr(text) => {
-            if let Ok(n) = p.const_usize(text) {
-                *ty = if n < u64::from(CONST_LEN_BASE) {
-                    TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n))
-                } else {
-                    TySyn::Prim(Ty::ConstArg(n))
+            if let Ok(n) = p.const_argument_value(text) {
+                *ty = match Ty::const_argument(n) {
+                    Ty::Array(Ty::Unit, length) => TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(u64::from(length))),
+                    argument => TySyn::Prim(argument),
                 };
             }
         }
@@ -16534,6 +16549,13 @@ impl Program {
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
                 ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),
                 ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
+                ("hint", "assert_unchecked")
+                    if n == 3 && matches!(name(0), "std" | "core")
+                        || n == 2 && !self.index.contains_key("hint::assert_unchecked")
+                            && !self.index.contains_key("hint__assert_unchecked") =>
+                {
+                    Some("__core_assert_unchecked")
+                }
                 // (RefCell's guards: associated functions of the prelude's Ref / RefMut, unless the program has its own)
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),
@@ -16620,20 +16642,8 @@ impl Program {
 }
 
 /// When name is a const generic argument (`[(); n]`) in the type environment, its value
-pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u64> {
-    env.params.iter().find(|(n, _)| n == name).and_then(|(_, t)| match t {
-        Ty::Array(Ty::Unit, n) if *n < CONST_LEN_BASE => Some(u64::from(*n)),
-        Ty::ConstArg(n) => Some(*n),
-        _ => None,
-    })
-}
-
-fn encode_const_argument(value: u64) -> Ty {
-    if value < u64::from(CONST_LEN_BASE) {
-        Ty::Array(intern(Ty::Unit), value as u32)
-    } else {
-        Ty::ConstArg(value)
-    }
+pub fn const_generic_value(env: &TyEnv, name: &str) -> Option<u128> {
+    env.params.iter().find(|(n, _)| n == name).and_then(|(_, t)| t.const_argument_bits())
 }
 
 /// e is a bool by its form: `true` / `false`, a comparison, `&&` / `||`, or `!` of one

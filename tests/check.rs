@@ -761,6 +761,28 @@ fn traits_and_trait_impls_reject_explicit_const_methods() {
 }
 
 #[test]
+fn imported_assert_unchecked_preserves_const_and_unsafe_checks() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let good = r#"
+use core::hint::assert_unchecked as guaranteed;
+const fn valid(flag: bool) -> bool {
+    unsafe { guaranteed(flag) };
+    flag
+}
+const OK: bool = valid(true);
+fn main() { unsafe { guaranteed(OK) }; }
+"#;
+    let diagnostics = check(good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let diagnostics = check(&good.replace("unsafe { guaranteed(OK) }", "guaranteed(OK)"));
+    assert!(diagnostics.iter().any(|d| d.msg.ends_with("(E0133)")), "{diagnostics:?}");
+
+    let diagnostics = check(&good.replace("valid(true)", "valid(false)"));
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`assume` called with `false` (E0080)")), "{diagnostics:?}");
+}
+
+#[test]
 fn const_parameter_types_follow_aliases() {
     let src = r#"
 mod widths { pub type Register = core::ffi::c_uint; }

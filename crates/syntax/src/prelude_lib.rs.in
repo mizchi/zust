@@ -7476,6 +7476,12 @@ impl<T> MaybeUninit<T> {
     }
 }
 
+pub const unsafe fn __core_assert_unchecked(condition: bool) {
+    if !condition {
+        panic!("assert_unchecked condition was false");
+    }
+}
+
 pub unsafe fn __core_unreachable_unchecked() -> ! {
     panic!("internal error: entered unreachable code")
 }

@@ -45,8 +45,8 @@ pub enum Ty {
     Param(u8),
     /// `[T; N]` (an aggregate type handled as a value)
     Array(&'static Ty, u32),
-    /// A const generic argument that does not fit in the array-length encoding.
-    ConstArg(u64),
+    /// A const generic argument beyond the array-length encoding, interned to keep `Ty` compact.
+    ConstArg(&'static u128),
     /// `[T]` (unsized; appears only as the pointee of `&[T]`)
     Slice(&'static Ty),
     /// `str` (unsized; appears only as the pointee of `&str`)
@@ -81,7 +81,35 @@ pub fn intern_assoc(a: AssocTy) -> &'static AssocTy {
     r
 }
 
+#[cold]
+fn intern_const_argument(value: u128) -> &'static u128 {
+    static TABLE: OnceLock<Mutex<HashSet<&'static u128>>> = OnceLock::new();
+    let mut table = TABLE.get_or_init(|| Mutex::new(HashSet::default())).lock().unwrap();
+    if let Some(&value) = table.get(&value) {
+        return value;
+    }
+    let value: &'static u128 = Box::leak(Box::new(value));
+    table.insert(value);
+    value
+}
+
 impl Ty {
+    pub fn const_argument(value: u128) -> Self {
+        if value < u128::from(CONST_LEN_BASE) {
+            Self::Array(intern(Self::Unit), value as u32)
+        } else {
+            Self::ConstArg(intern_const_argument(value))
+        }
+    }
+
+    pub fn const_argument_bits(self) -> Option<u128> {
+        match self {
+            Self::Array(Self::Unit, value) if value < CONST_LEN_BASE => Some(u128::from(value)),
+            Self::ConstArg(value) => Some(*value),
+            _ => None,
+        }
+    }
+
     /// A type that is placed in memory and handled by its address as a value (struct / enum / array / the fat pointers `&[T]` and `&str`)
     pub fn is_agg(self) -> bool {
         matches!(self, Ty::Struct(_) | Ty::Array(..)) || self.is_fat()

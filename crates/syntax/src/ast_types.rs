@@ -26,6 +26,10 @@ pub fn ffi_alias(s: &str) -> Option<Ty> {
 }
 
 fn lit_u64(t: &str) -> Option<u64> {
+    u64::try_from(lit_u128(t)?).ok()
+}
+
+fn lit_u128(t: &str) -> Option<u128> {
     // (drop `_`, take the radix from the prefix, read while digits follow: a suffix such as `usize` is dropped)
     let t: String = t.chars().filter(|&c| c != '_').collect();
     let (radix, body) = if let Some(h) = t.strip_prefix("0x") {
@@ -38,7 +42,7 @@ fn lit_u64(t: &str) -> Option<u64> {
         (10, t.as_str())
     };
     let digits: String = body.chars().take_while(|c| c.is_digit(radix)).collect();
-    u64::from_str_radix(&digits, radix).ok()
+    u128::from_str_radix(&digits, radix).ok()
 }
 
 /// A const generic argument (`Buf<4>` / `Buf<N>` / `Buf<{ 4 }>`): an array type `[(); n]` carrying the length
@@ -57,9 +61,9 @@ pub fn bool_arg(t: &PTy) -> Option<TySyn> {
 pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
     match e {
         Expr::Lit(t, _) if t == "true" || t == "false" => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit((t == "true") as u64))),
-        Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u64(t) {
-            Some(n) if n >= u64::from(crate::types::CONST_LEN_BASE) => Ok(TySyn::Prim(Ty::ConstArg(n))),
-            Some(n) => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n))),
+        Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u128(t) {
+            Some(n) if n >= u128::from(crate::types::CONST_LEN_BASE) => Ok(TySyn::Prim(Ty::const_argument(n))),
+            Some(n) => Ok(TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(n as u64))),
             None => Err("bad const argument".to_string()),
         },
         Expr::Block(None, false, b) if b.stmts.len() == 1 => match &b.stmts[0] {
