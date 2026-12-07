@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796647539184,
+  "lastUpdate": 1796647545780,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -339225,6 +339225,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/43e42e6f479aee97565ed233cb9f967d07eed4b3"
         },
         "date": 1796647027431,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.62,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1661,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5996,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "456655e6fe8d7c4267ebe5e67cc1be244664dfcc",
+          "message": "Resolve unit methods within their trait implementation (#1330)\n\n* Resolve unit methods within their trait implementation\n\n* Preserve unit method receiver precedence inside impls",
+          "timestamp": "2026-12-07T21:37:02+09:00",
+          "tree_id": "066dc6ab637362e9ce31013b3a328578742b6476",
+          "url": "https://github.com/mizchi/zust/commit/456655e6fe8d7c4267ebe5e67cc1be244664dfcc"
+        },
+        "date": 1796647544725,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
