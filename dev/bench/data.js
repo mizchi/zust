@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796652108721,
+  "lastUpdate": 1796652114812,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -210148,6 +210148,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 240.441,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "af87a8fc764d475690c4b1cd1334ce7c54bd6d5d",
+          "message": "Resolve type aliases in the return type of main (#1352)\n\n* Resolve main return aliases before selecting the entry point\n\n* Limit deferred main validation to return aliases\n\n* Select main error reporting only for standard Result programs\n\n* Distinguish Rust and extern main entry points",
+          "timestamp": "2026-12-07T22:49:04+09:00",
+          "tree_id": "6a2de9cb89d9c0b4ee765f4c2937f7dd192c0589",
+          "url": "https://github.com/mizchi/zust/commit/af87a8fc764d475690c4b1cd1334ce7c54bd6d5d"
+        },
+        "date": 1796652114197,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.932,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.542,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.515,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.338,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 17.135,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.963,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.049,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 417.488,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 246.691,
             "unit": "MiB"
           }
         ]
