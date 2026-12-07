@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796615878355,
+  "lastUpdate": 1796615883530,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -322159,6 +322159,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5bbe4cda89c9860683db9dc81c008381a48d7dcc"
         },
         "date": 1796615312865,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7cfd22cd1d3239b8071ee04a73a6aa6b84493d3",
+          "message": "Build Hyper with pinned boxed receivers and owned error conversions (#1234)\n\n* Support pinned boxed receivers and owned error conversions in Hyper\n\n* Preserve Pin inherent method precedence over boxed trait methods\n\n* Keep the evaluated boxed pin across method argument evaluation",
+          "timestamp": "2026-12-07T12:43:10+09:00",
+          "tree_id": "a6a2621420888c433e8ef339c5f3ef03cecd5578",
+          "url": "https://github.com/mizchi/zust/commit/a7cfd22cd1d3239b8071ee04a73a6aa6b84493d3"
+        },
+        "date": 1796615882592,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
