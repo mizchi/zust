@@ -211,24 +211,32 @@ pub const ITERATOR_VTABLE_METHODS: &[(&str, &[&str])] = &[
 ];
 
 fn mentions_iterator_object(source: &str, items: &[SrcItem]) -> bool {
-    items.iter().any(|item| {
-        if !source[item.start..item.end].contains("Iterator") {
-            return false;
+    // Items are in source order. Search the text once and inspect only items
+    // that contain an iterator trait name or a name containing "Iterator".
+    let mut previous = None;
+    for (at, _) in source.match_indices("Iterator") {
+        let Some(index) = items.partition_point(|item| item.start <= at).checked_sub(1) else { continue };
+        if previous == Some(index) || at >= items[index].end {
+            continue;
         }
+        previous = Some(index);
+        let item = &items[index];
         let mut iterator = false;
         let mut object = matches!(item.kind, ItemKind::TraitHeader);
         for &(start, end) in &item.idents {
             let name = &source[start as usize..end as usize];
-            let name = name.strip_prefix("__p_").unwrap_or(name);
-            iterator |= ITERATOR_VTABLE_METHODS.iter().any(|&(trait_name, _)| trait_name == name);
+            if !iterator && name.ends_with("Iterator") {
+                let name = name.strip_prefix("__p_").unwrap_or(name);
+                iterator = ITERATOR_VTABLE_METHODS.iter().any(|&(trait_name, _)| trait_name == name);
+            }
             // A supertrait, alias, or import can name the trait separately from `dyn`.
             object |= matches!(name, "dyn" | "type" | "use");
             if iterator && object {
                 return true;
             }
         }
-        false
-    })
+    }
+    false
 }
 
 /// Deprecated str trims are aliases of the directional string methods.
@@ -3408,7 +3416,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("into_iter");
     }
     // An iterator trait used only by a concrete adapter does not need object slots.
-    if need.contains("dyn") && sc.has("Iterator") && mentions_iterator_object(user_src, user_items) {
+    if need.contains("dyn") && mentions_iterator_object(user_src, user_items) {
         for &(tr, _) in ITERATOR_VTABLE_METHODS {
             if sc.has(tr) {
                 need.extend([tr, "Iterator"]);
