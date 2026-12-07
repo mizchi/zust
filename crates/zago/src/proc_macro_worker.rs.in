@@ -118,11 +118,15 @@ fn render(stream: &TokenStream, text: &mut String) {
     }
 }
 
+pub mod token_stream {
+    pub type IntoIter = std::vec::IntoIter<super::TokenTree>;
+}
+
 impl IntoIterator for TokenStream {
     type Item = TokenTree;
-    type IntoIter = std::vec::IntoIter<TokenTree>;
+    type IntoIter = token_stream::IntoIter;
 
-    fn into_iter(self) -> std::vec::IntoIter<TokenTree> {
+    fn into_iter(self) -> token_stream::IntoIter {
         match self {
             TokenStream::Input(trees) => trees.into_iter(),
             TokenStream::Output(_) => panic!("the experimental worker cannot iterate generated tokens"),
@@ -133,6 +137,21 @@ impl IntoIterator for TokenStream {
 impl std::iter::FromIterator<TokenTree> for TokenStream {
     fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> Self {
         Self::Input(Vec::from_iter(trees))
+    }
+}
+
+impl Extend<TokenTree> for TokenStream {
+    fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+        match self {
+            Self::Input(existing) => existing.extend(trees),
+            Self::Output(source) => {
+                let added: Self = trees.into_iter().collect();
+                if !added.is_empty() {
+                    source.push('\n');
+                    render(&added, source);
+                }
+            }
+        }
     }
 }
 
@@ -225,6 +244,7 @@ impl Group {
     pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream) }
     pub fn delimiter(&self) -> Delimiter { self.0 }
     pub fn stream(&self) -> TokenStream { self.1.clone() }
+    pub fn span(&self) -> Span { Span::call_site() }
     pub fn set_span(&mut self, _: Span) {}
 }
 

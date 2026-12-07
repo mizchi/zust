@@ -293,7 +293,7 @@ fn main() {
         ("macro/Cargo.toml", "[package]\nname = \"worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
         ("macro/src/lib.rs", r#"
 extern crate proc_macro;
-use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
+use proc_macro::{token_stream, Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
 #[proc_macro]
 pub fn twice(input: TokenStream) -> TokenStream {
@@ -314,11 +314,16 @@ pub fn constant(input: TokenStream) -> TokenStream {
     assert_eq!(Ident::new("base", span).to_string(), "base");
     let mut plus = Punct::new('+', Spacing::Alone);
     plus.set_span(span);
-    [
+    let mut tokens = TokenStream::new();
+    tokens.extend([
         TokenTree::from("3".parse::<Literal>().unwrap()),
         TokenTree::from(plus),
         TokenTree::from("1".parse::<Literal>().unwrap()),
-    ].into_iter().collect()
+    ]);
+    let iter: token_stream::IntoIter = tokens.into_iter();
+    let mut output: TokenStream = "0 +".parse().unwrap();
+    output.extend(iter);
+    output
 }
 
 #[proc_macro]
@@ -329,7 +334,8 @@ pub fn text(_: TokenStream) -> TokenStream {
     let mut tree = TokenTree::from(literal);
     tree.set_span(span);
     let mut group = Group::new(Delimiter::Parenthesis, tree.into());
-    group.set_span(span);
+    let group_span = group.span();
+    group.set_span(group_span);
     [TokenTree::from(group)].into_iter().collect()
 }
 
