@@ -7,6 +7,10 @@ fn boxed_opaque() -> Box<impl std::fmt::Debug + ?Sized> {
     value
 }
 
+fn boxed_opaque_iter() -> Box<impl Iterator<Item = u8> + ?Sized> {
+    boxed(17)
+}
+
 fn main() {
     let first: Vec<u8> = [true, false]
         .into_iter()
@@ -24,4 +28,5 @@ fn main() {
         .collect();
     println!("{first:?} {second:?}");
     println!("{:?}", boxed_opaque());
+    println!("{}", boxed_opaque_iter().next().unwrap());
 }

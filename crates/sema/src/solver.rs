@@ -57,6 +57,8 @@ pub struct Solver<'p> {
     pub int_lit: Vec<bool>,
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
     pub float_lit: Vec<bool>,
+    /// Explicit pointee holes, including the hidden type in `Box<impl Trait>`.
+    boxed_holes: Vec<u32>,
     pub scopes: Vec<Vec<(String, u32)>>,
     pub lets: Vec<(usize, u32)>,
     pub ret: u32,
@@ -124,6 +126,7 @@ impl<'p> Solver<'p> {
             shape: vec![],
             int_lit: vec![],
             float_lit: vec![],
+            boxed_holes: Default::default(),
             scopes: vec![vec![]],
             lets: vec![],
             ret: 0,
@@ -175,6 +178,9 @@ impl Solver<'_> {
             }
             Ty::Box(inner) => {
                 let i = self.known(*inner);
+                if *inner == Ty::Param(crate::program::HOLE) {
+                    self.boxed_holes.push(i);
+                }
                 self.with(Shape::Bx(i))
             }
             // 関連型 (まだ決まっていない) は分からないものとして扱う
@@ -387,10 +393,12 @@ impl Solver<'_> {
             (_, Some(Shape::Known(Ty::Dyn(bound)))) => (y, xr, bound),
             _ => return None,
         };
-        // A bare inference variable, such as the pointee of Box<impl Trait>,
-        // can itself be the trait object. Let unification fill that hole.
+        // An explicitly unknown pointee can itself be the trait object. A
+        // deferred expression, such as an async block, still needs its own type.
         let source_index = source as usize;
-        if self.shape[source_index].is_none() && !self.int_lit[source_index] && !self.float_lit[source_index] {
+        if self.shape[source_index].is_none() && !self.int_lit[source_index] && !self.float_lit[source_index]
+            && (0..self.boxed_holes.len()).any(|i| self.find(self.boxed_holes[i]) == source)
+        {
             return None;
         }
         if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
@@ -1721,6 +1729,7 @@ impl Solver<'_> {
                 let i = self.known_g(*inner, pv);
                 self.with(Shape::Ref(m, i))
             }
+            Ty::Box(Ty::Param(crate::program::HOLE)) => self.known(t),
             Ty::Box(inner) => {
                 let i = self.known_g(*inner, pv);
                 self.with(Shape::Bx(i))
