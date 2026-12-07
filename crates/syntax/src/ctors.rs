@@ -175,6 +175,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     }
     let mut repl: Vec<(usize, usize, String)> = vec![];
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
+    let mut tuple_variants = None;
     let mut k = 1;
     while k < toks.len() {
         if toks[k].0 != 0 || skip[k] {
@@ -264,6 +265,14 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // Resolve `Self::Variant` and the bare tuple struct constructor `Self` against their enclosing impl.
         let self_variant = ty == "Self";
         let self_struct = ty.is_empty() && name == "Self";
+        if self_variant && !tuple_variants.get_or_insert_with(|| {
+            ar.iter().filter(|(owner, _, count)| !owner.is_empty() && *count != 0)
+                .map(|(_, variant, _)| variant.as_str())
+                .collect::<crate::fxhash::FxSet<_>>()
+        }).contains(name.as_str()) {
+            k += 1;
+            continue;
+        }
         let (ty, name) = if self_variant || self_struct {
             let arg = is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce");
             if self_struct && !arg {
