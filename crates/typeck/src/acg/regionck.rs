@@ -6973,7 +6973,17 @@ impl Cx<'_> {
                 v
             }
         };
-        let tree = if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, args, _)) = (t, e)
+        let tree = if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, _, _)) = (t, e)
+            && name == "iter" && self.std_struct_name(sid) == "Iter"
+            && matches!(lt, Ty::Slice(_) | Ty::Array(..))
+            && rtr.len() - k + 1 == n
+        {
+            // The iterator's own lifetime is the borrow of the slice. Its element
+            // type keeps the regions stored in the slice, in their original order.
+            let mut tree = vec![r];
+            tree.extend_from_slice(&rtr[k..]);
+            tree
+        } else if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, args, _)) = (t, e)
             && name == "split" && prog.structs[prog.base_of(sid) as usize].name == "SplitChars"
         {
             // `Split<'text, &[char]>` borrows the separator for its own lifetime.

@@ -66,6 +66,24 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn slice_iterator_preserves_the_element_regions() {
+    let source = r#"struct Entry<'key, 'value>(&'key [u8], &'value [u8]);
+fn entries<'a, 'key, 'value>(xs: &'a ARRAY) -> std::slice::Iter<'a, Entry<'key, 'value>> {
+    xs.iter()
+}
+fn main() {}
+"#;
+    for ty in ["[Entry<'key, 'value>; 3]", "[Entry<'key, 'value>]"] {
+        let source = source.replace("ARRAY", ty);
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+
+        let invalid = source.replace("Iter<'a, Entry<'key, 'value>>", "Iter<'a, Entry<'key, 'static>>");
+        errors_at(&invalid, &[(3, "lifetime may not live long enough")], ty);
+    }
+}
+
+#[test]
 fn captured_callable_accepts_borrows_local_to_the_closure() {
     let source = r#"
 struct Counter(u64);
