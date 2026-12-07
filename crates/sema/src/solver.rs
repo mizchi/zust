@@ -1041,9 +1041,20 @@ impl Solver<'_> {
                 }
                 // (and `F: Future<Output = R>`, an `async` block's `__AsyncFut<?T>` given: R is its T)
                 let future = is_future_bound(b);
-                if !(b.contains("Item") || future) || !b.contains('=') {
+                if !b.contains('=') {
                     continue;
                 }
+                let tuple_trait = if b.contains("Item") || future {
+                    None
+                } else {
+                    let root = self.find(v);
+                    let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { continue };
+                    let Some((tr, arguments)) = crate::ast_summary::bound_args(b) else { continue };
+                    if !self.prog.is_tuple(base) || !arguments.is_empty() || self.prog.trait_ngen.get(&tr) != Some(&1) {
+                        continue;
+                    }
+                    Some(tr)
+                };
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {
                     let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
                     let w = self.known_g(want, pv);
@@ -1056,6 +1067,8 @@ impl Solver<'_> {
                         self.elem_of(v)
                     } else if future && an == "Output" {
                         self.future_output_var(v)
+                    } else if let Some(tr) = &tuple_trait {
+                        self.tuple_assoc_variable(v, tr, &an)
                     } else {
                         self.assoc_var(v, &an)
                     } {
@@ -1078,6 +1091,37 @@ impl Solver<'_> {
                 }
             }
         }
+    }
+
+    /// A blanket tuple impl can expose an open tuple element through an
+    /// associated type. Use its variable so an equality can fill the element.
+    fn tuple_assoc_variable(&mut self, tuple: u32, trait_name: &str, name: &str) -> Option<u32> {
+        let root = self.find(tuple);
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return None };
+        let prog = self.prog;
+        let mut defs = prog.assocs.iter().filter(|def| {
+            def.name == name && def.trait_name == trait_name && def.ngat == 0
+                && matches!(def.self_ty, Ty::Struct(sid) if prog.base_of(sid) == base)
+        });
+        let def = defs.next()?;
+        if defs.next().is_some() {
+            return None;
+        }
+        let Ty::Struct(sid) = def.self_ty else { return None };
+        let args = &prog.structs[sid as usize].args;
+        let variables = self.adt_vars_of(start, len);
+        if args.len() != variables.len() || args.len() != def.ngen {
+            return None;
+        }
+        let mut bindings = vec![None; def.ngen];
+        for (&arg, variable) in args.iter().zip(variables) {
+            let Ty::Param(parameter) = arg else { return None };
+            let value = bindings.get_mut(parameter as usize)?;
+            if value.replace(variable).is_some() {
+                return None;
+            }
+        }
+        Some(self.known_g(def.value, &mut bindings))
     }
 
     /// 型パラメータに `Fn(A) -> B` の境界があり、渡したのがクロージャなら A / B と単一化する
