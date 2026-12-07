@@ -1408,6 +1408,13 @@ impl Solver<'_> {
                 }
             }
         }
+        let base = self.prog.base_of(sid);
+        if self.is_vec(base)
+            && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+            && let [element] = self.adt_view(v, base).as_slice()
+        {
+            return self.with(Shape::Slc(*element));
+        }
         // (a type with a Deref impl, `*b` of a `Ref<T>`: its target, as field_at takes it (`let p; p = &*b;`))
         let d = self.prog.method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {

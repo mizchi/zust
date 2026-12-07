@@ -1651,6 +1651,7 @@ impl Cx<'_> {
         if let Some(receiver_ty) = self.peek(recv)
             && let Ty::Struct(sid) = self.strip_refs(receiver_ty)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            && self.vec_fields(sid).is_none()
         {
             let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {

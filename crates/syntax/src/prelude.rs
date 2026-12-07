@@ -3574,6 +3574,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     let mut dur_ops = false;
     let mut nonnull_from = false;
+    let mut vec_deref = false;
     let mut wrap_ops = false;
     let mut wrap_xor = false;
     let mut fmt_write = false;
@@ -3600,6 +3601,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
+        if !vec_deref && need.contains("Vec")
+            && (need.contains("Deref") || need.contains("DerefMut") || sc.has("Deref") || sc.has("DerefMut"))
+        {
+            vec_deref = true;
+            changed = true;
+            op_impls.push("Deref");
+            need.extend(["Deref", "deref"]);
+        }
         if need.contains("Box") && need.contains("Iterator") {
             changed |= need.insert("__boxed_iterator");
         }
