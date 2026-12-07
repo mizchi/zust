@@ -127,7 +127,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node) -> R<Ar
     cfg.edition = spec.edition.unwrap_or(opts.edition);
     cfg.crate_name = Some(spec.name.clone());
     let (src, _) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
-    let (mut text, entries) = proc_macro_stub::worker_input(&src)?;
+    let (mut text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
     text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
     for entry in &entries {
         let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
