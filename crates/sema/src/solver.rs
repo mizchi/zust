@@ -1408,6 +1408,13 @@ impl Solver<'_> {
                 }
             }
         }
+        let base = self.prog.base_of(sid);
+        if self.is_vec(base)
+            && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+            && let [element] = self.adt_view(v, base).as_slice()
+        {
+            return self.with(Shape::Slc(*element));
+        }
         // (a type with a Deref impl, `*b` of a `Ref<T>`: its target, as field_at takes it (`let p; p = &*b;`))
         let d = self.prog.method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
@@ -2498,8 +2505,43 @@ impl Solver<'_> {
                 }
                 _ => {}
             }
+        } else if let Some(collection) = self.resolve(r) {
+            let Some(element) = self.from_iter_element(collection, item) else { return false };
+            let element = self.known(element);
+            self.unify(item, element);
         }
         true
+    }
+
+    /// Use the item's shape to distinguish the collection's `FromIterator` impls.
+    fn from_iter_element(&mut self, collection: Ty, item: u32) -> Option<Ty> {
+        let prog = self.prog;
+        if prog.has_param(collection) {
+            return None;
+        }
+        let root = self.find(item) as usize;
+        let item_shape = (self.shape[root], self.int_lit[root]);
+        let mut inferred = None;
+        for (target, arguments, generics) in prog.impl_targs.get("FromIterator")? {
+            let mut solution = vec![None; *generics];
+            if !prog.match_ty_exact(*target, collection, &mut solution) {
+                continue;
+            }
+            let [element] = arguments.as_slice() else { return None };
+            let element = prog.partial_subst(*element, &solution);
+            let element_var = self.known(element) as usize;
+            if self.arg_clash(item_shape, (self.shape[element_var], false)) {
+                continue;
+            }
+            if prog.has_param(element) {
+                return None;
+            }
+            if inferred.is_some_and(|previous| previous != element) {
+                return None;
+            }
+            inferred = Some(element);
+        }
+        inferred
     }
 
     fn slice_element_var(&mut self, slice: u32) -> Option<u32> {

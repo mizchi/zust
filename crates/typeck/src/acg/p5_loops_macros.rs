@@ -640,7 +640,8 @@ impl Cx<'_> {
         };
         let mut bt = base_ty;
         while let Some(Ty::Ref(_, i)) = bt {
-            if bt.is_some_and(|t| t.is_fat()) {
+            // A record with an unsized tail still supplies its own iterator.
+            if bt.is_some_and(|t| t.is_fat()) && !matches!(*i, Ty::Struct(_)) {
                 break;
             }
             bt = Some(*i);
@@ -3570,6 +3571,26 @@ impl Cx<'_> {
         }
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
+        }
+        // A derived Clone has no declared method item, but its glue has the
+        // same signature and can be passed as a function value.
+        if q.is_none() && let [owner, member] = p.segs.as_slice()
+            && member.name == "clone" && member.args.is_empty()
+            && !self.prog.user_traits.contains("Clone")
+            && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+            && let Some(ty @ Ty::Struct(sid)) = self.path_self_ty(p)
+            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+            && self.prog.implements(ty, "Clone")
+            && let Some(&id) = self.prog.index.get("__exr_clone")
+        {
+            let mut glue = p.clone();
+            glue.global = false;
+            let owner = crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() });
+            glue.segs = vec![crate::parse::Seg {
+                name: "__exr_clone".to_string(), args: vec![GArg::Ty(owner)], fn_args: None, text: "__exr_clone".to_string(),
+            }];
+            let glue = self.keep_expr(Expr::Path(None, glue));
+            return self.fn_value(glue, id, _expected);
         }
         // (`std::u32::MAX` / `core::f64::MANTISSA_DIGITS`: the deprecated modules of the primitive types, the type's
         // own constant)

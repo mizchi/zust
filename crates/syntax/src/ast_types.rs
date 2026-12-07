@@ -196,9 +196,9 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         Expr::Unary(op, x, _) if op == "*" => format!("(*{})", const_expr_text(x)?),
         Expr::Index(b, i, _) => format!("{}[{}]", const_expr_text(b)?, const_expr_text(i)?),
         // A free or associated const function used in an array length or const argument.
-        Expr::Call(f, args) if matches!(&**f, Expr::Path(None, _)) => {
-            let a: Option<Vec<String>> = args.iter().map(const_expr_text).collect();
-            format!("{}({})", const_expr_text(f)?, a?.join(", "))
+        Expr::Call(f, args) if let Expr::Path(None, path) = f.as_ref() => {
+            let arguments = args.iter().map(const_expr_text).collect::<Option<Vec<_>>>()?;
+            format!("{}({})", const_path_text(path, 0, true)?, arguments.join(", "))
         }
         Expr::Field(b, f, _) => format!("{}.{f}", const_expr_text(b)?),
         Expr::If(c, t, Some(e)) => {
@@ -219,25 +219,7 @@ fn const_ty_text(t: &PTy, depth: u32) -> Option<String> {
         return None;
     }
     Some(match t {
-        PTy::Path(None, p) => {
-            let mut segs = vec![];
-            for s in &p.segs {
-                if s.fn_args.is_some() {
-                    return None;
-                }
-                let mut args = vec![];
-                for a in &s.args {
-                    match a {
-                        GArg::Ty(t) => args.push(const_ty_text(t, depth + 1)?),
-                        GArg::Lifetime(_) => {}
-                        GArg::Const(e) => args.push(format!("{{ {} }}", const_expr_text(e)?)),
-                        GArg::Bind(..) => return None,
-                    }
-                }
-                segs.push(if args.is_empty() { s.name.clone() } else { format!("{}<{}>", s.name, args.join(", ")) });
-            }
-            format!("{}{}", if p.global { "::" } else { "" }, segs.join("::"))
-        }
+        PTy::Path(None, p) => const_path_text(p, depth, false)?,
         PTy::Ref(_, m, i) => format!("&{}{}", if *m { "mut " } else { "" }, const_ty_text(i, depth + 1)?),
         PTy::Ptr(m, i) => format!("*{} {}", if *m { "mut" } else { "const" }, const_ty_text(i, depth + 1)?),
         PTy::Slice(i) => format!("[{}]", const_ty_text(i, depth + 1)?),
@@ -250,6 +232,27 @@ fn const_ty_text(t: &PTy, depth: u32) -> Option<String> {
         PTy::Never => "!".to_string(),
         _ => return None,
     })
+}
+
+fn const_path_text(p: &Path, depth: u32, turbofish: bool) -> Option<String> {
+    let separator = if turbofish { "::" } else { "" };
+    let mut segs = vec![];
+    for s in &p.segs {
+        if s.fn_args.is_some() {
+            return None;
+        }
+        let mut args = vec![];
+        for a in &s.args {
+            match a {
+                GArg::Ty(t) => args.push(const_ty_text(t, depth + 1)?),
+                GArg::Lifetime(_) => {}
+                GArg::Const(e) => args.push(format!("{{ {} }}", const_expr_text(e)?)),
+                GArg::Bind(..) => return None,
+            }
+        }
+        segs.push(if args.is_empty() { s.name.clone() } else { format!("{}{separator}<{}>", s.name, args.join(", ")) });
+    }
+    Some(format!("{}{}", if p.global { "::" } else { "" }, segs.join("::")))
 }
 
 /// An inferred const expression in an array length, possibly parenthesized.

@@ -4434,6 +4434,13 @@ impl Cx<'_> {
                         }
                     }
                 } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                    let predicate = match (c, pslots.as_slice()) {
+                        (Expr::Closure(_, inputs, _, body, _), [(0, slot)]) => match inputs.as_slice() {
+                            [(Pat::Ident(false, _, name, None), _)] => self.closure_borrowed_predicate(body, name, args[*slot]),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     // (a result that may hold a reference: not one to a capture of a type that holds none, which the
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
                     for ln in ls {
@@ -4449,6 +4456,10 @@ impl Cx<'_> {
                         }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        if fs.is_empty() && predicate == Some(name.as_str()) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
@@ -4811,6 +4822,38 @@ impl Cx<'_> {
         gc == wc && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
     }
 
+    /// A captured predicate used only as a method argument cannot be borrowed by the
+    /// result when the signature keeps the predicate apart from the returned data.
+    fn closure_borrowed_predicate<'a>(&self, body: &'a Expr, parameter: &str, ty: Ty) -> Option<&'a str> {
+        let Expr::MethodCall(receiver, method, generics, arguments, _) = strip_paren(body) else { return None };
+        let Expr::Path(None, receiver) = strip_paren(receiver) else { return None };
+        if ident_of(receiver) != Some(parameter) || !generics.is_empty() {
+            return None;
+        }
+        let [argument] = arguments.as_slice() else { return None };
+        let Expr::Ref(_, captured) = strip_paren(argument) else { return None };
+        let Expr::Path(None, captured) = strip_paren(captured) else { return None };
+        let Ty::Ref(mutable, Ty::Struct(owner)) = ty else { return None };
+        let id = self.prog.self_method_at(*owner, method, Some(mutable))?;
+        let sig = &self.prog.sigs[id as usize];
+        let [Ty::Ref(..), Ty::Param(0)] = sig.params.as_slice() else { return None };
+        // The method returns the receiver's concrete type. A placeholder lifetime
+        // inside `FnMut(&Item<'_>)` belongs to the input of the predicate.
+        if sig.ret != Ty::Struct(*owner)
+            || sig.impl_trait.is_some()
+            || self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || self.bk_ret_from(id, 1)
+            || self.prog.fn_preds.get(&id).is_some_and(|predicates| !predicates.is_empty())
+        {
+            return None;
+        }
+        let [(_, bounds)] = sig.generics.as_slice() else { return None };
+        let [bound] = bounds.as_slice() else { return None };
+        let (_, _, crate::types::TySyn::Prim(Ty::Bool)) = crate::ast_summary::parse_fn_bound(bound)? else { return None };
+        ident_of(captured)
+    }
+
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
     fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
         if self.dyn_coerces(got, want) {
@@ -4922,7 +4965,22 @@ impl Cx<'_> {
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
-        if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
+        if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
+            && matches!(t, Ty::Ref(..))
+            && let Ty::Dyn(source) = self.strip_refs(t)
+            && self.dyn_coerces(source, tr)
+        {
+            // The concrete value is the reference itself. The shim loads through it
+            // when called, while the vtable keeps the reference's size and alignment.
+            let (params, result) = self.dyn_fn_sig(tr).or_else(|e| err(span, e))?;
+            let Some(&shim) = self.prog.index.get(&format!("__exr_fnref{}", params.len())) else {
+                return err(span, "references to dyn Fn with more than 3 arguments cannot be used as `dyn Fn`");
+            };
+            let args = std::iter::once(t).chain(params).chain([result]).collect();
+            let iid = self.insts.lock().unwrap().request(self.prog, shim, args).or_else(|e| err(span, e))?;
+            self.requested.push(iid);
+            fns.push(iid);
+        } else if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));
@@ -7290,25 +7348,33 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
-        // A type's other From implementations leave the reflexive std impl
-        // available when the argument has the destination type.
+        // The standard reflexive conversion is available even when the type has
+        // no explicit From implementation.
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice())
-            && let [owner, method] = p.segs.as_slice()
+            && let [owner @ .., method] = p.segs.as_slice()
+            && let Some(last) = owner.last()
             && method.name == "from" && method.args.is_empty()
-            && owner.fn_args.is_none()
+            && last.fn_args.is_none()
             && !self.prog.user_traits.contains("From")
-            && let Some((id, sig)) = self.callee(func)
-            && (sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
-                || (sig.impl_trait.is_none()
-                    && owner.name == "String"
-                    && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)))
             && let Some(ty) = self.peek(x)
         {
             let owner = crate::parse::Ty::Path(None, crate::parse::Path {
-                segs: vec![owner.clone()], call_origin: None, global: p.global, pos: p.pos,
+                segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
             if self.parse_ty(&owner).ok() == Some(ty) {
-                return self.expr_with_fixed_type(x, ty);
+                let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
+                    Ty::Struct(sid) => self.prog.method(sid, "from"),
+                    _ => None,
+                });
+                if candidate.is_none_or(|id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.impl_trait.as_deref().is_some_and(|name| name.split('<').next() == Some("From"))
+                        || (sig.impl_trait.is_none()
+                            && last.name == "String"
+                            && self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from))
+                }) {
+                    return self.expr_with_fixed_type(x, ty);
+                }
             }
         }
         // (`T::A::m(..)` / `<T as Tr>::A::m(..)` / `<u16 as From<u8>>::from(..)` that no fn of the program answers: the

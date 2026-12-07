@@ -2497,9 +2497,14 @@ impl Session {
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
             let mut location_exports = vec![None; crates.len()];
             let mut macro_aliases = vec![None; crates.len()];
-            let mut defs: Vec<String> = (0..crates.len())
-                .map(|i| if need[i] { crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0) } else { String::new() })
-                .collect();
+            let mut defs: Vec<String> = (0..crates.len()).map(|i| {
+                let mut qualified = String::new();
+                if need[i] {
+                    let exported = crate::macros::macro_defs(&loaded[i].as_ref().unwrap().0);
+                    crate::macros::append_dependency_macros(&mut qualified, &exported, &crates[i].name);
+                }
+                qualified
+            }).collect();
             for &i in &order {
                 if !need[i] || (checking && (prep_err[i].is_some() || all_deps(i).iter().any(|&j| prep_err[j].is_some()))) {
                     continue;
@@ -2515,15 +2520,8 @@ impl Session {
                 let mut pms: Vec<crate::pm::Lib> = vec![];
                 let mut pm_err = None;
                 for &j in &dependencies {
-                    // (a dependency's `$crate` is that crate, by its own name: `$crate::Local::new()` expanded here
-                    // names `::outer::Local`, which the flattening of modules finds, not this crate's root, as `crate`
-                    // would)
                     let start = dd.len();
-                    if defs[j].contains("$crate") {
-                        dd.push_str(&defs[j].replace("$crate", &format!("::{}", crates[j].name)));
-                    } else {
-                        dd.push_str(&defs[j]);
-                    }
+                    dd.push_str(&defs[j]);
                     let dep_edition = crates[j].edition.unwrap_or(self.opts.edition);
                     if dd.len() > start {
                         macro_editions.push((start, dd.len(), dep_edition));
@@ -2694,7 +2692,7 @@ impl Session {
                                 }
                                 dep_v[i] = Some((body[own_len..exports_start].to_string(), map.clone()));
                                 own_v[i] = Some((body[..own_len].to_string(), map));
-                                defs[i].push_str(&body[exports_start..]);
+                                crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
                             }
                         }
@@ -2775,7 +2773,7 @@ impl Session {
                 if cache_expansion {
                     let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{}\n{}\n{exp}{stub}{generated_exports}", exp.len(), generated_exports.len()));
                 }
-                defs[i].push_str(&generated_exports);
+                crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 let _ = need_dep[i];
                 dep_v[i] = Some((stub, stub_map));
                 own_v[i] = Some((exp, map));

@@ -385,16 +385,18 @@ impl Cx<'_> {
             },
             _ => None,
         };
-        // Collecting a directly drained range moves out its items and releases
-        // the range's borrow of the source vector. The items can still borrow.
+        // Collecting or partitioning a drain releases its borrow of the source vector.
+        // The resulting items can still hold their own borrows.
         let drained_from = if self.bk_on()
             && let Expr::MethodCall(recv, method, _, args, _) = e
-            && method == "collect" && args.is_empty() && !self.own_collect(recv, method)
+            && matches!((method.as_str(), args.len()), ("collect", 0) | ("partition", 1))
+            && !self.own_collect(recv, method)
             && let Expr::MethodCall(vector, drain, _, _, _) = strip_paren(recv)
             && drain == "drain"
-            && let Some((_, "__VecDrain")) = base_name(self, self.peek(recv))
+            && let Some((drain_type, "__VecDrain")) = base_name(self, self.peek(recv))
+            && self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(drain_type)))
         {
-            self.bk_place(vector).map(|(place, _)| (place, self.bk.loans.len()))
+            self.bk_place(vector).map(|(place, _)| (place, self.bk.loans.len(), self.bk.evs.len()))
         } else {
             None
         };
@@ -410,13 +412,30 @@ impl Cx<'_> {
         self.bk.place_mut = pm;
         // (lowered as another method call (`(&*x).m()`): its tree is this one's)
         self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
-        if let Some((place, first_loan)) = drained_from {
+        if let Some((place, first_loan, first_event)) = drained_from {
+            // The range lowering can bind `&mut vector` to a temporary receiver.
+            let aliases: Vec<u32> = self.bk.evs[first_event..].iter().filter_map(|(_, event)| {
+                let borrowck::Ev::Def(local, sources) = event else { return None };
+                (self.bk.locals[*local as usize].name == "__exr_drain_recv"
+                    && sources.iter().any(|source| matches!(source, borrowck::Src::Loan(loan) if *loan as usize >= first_loan
+                        && self.bk.loans[*loan as usize].mutable && self.bk.loans[*loan as usize].place == place)))
+                    .then_some(*local)
+            }).collect();
             for source in self.bk.frames.pop().unwrap_or_default() {
-                if !matches!(source, borrowck::Src::Loan(loan) if loan as usize >= first_loan
-                    && self.bk.loans[loan as usize].mutable && self.bk.loans[loan as usize].place == place)
-                {
-                    self.bk.src(source);
+                match source {
+                    borrowck::Src::Loan(index) if index as usize >= first_loan => {
+                        let loan = &self.bk.loans[index as usize];
+                        if loan.mutable && (loan.place == place || aliases.contains(&loan.place.local)) {
+                            continue;
+                        }
+                    }
+                    borrowck::Src::Local(local) if aliases.contains(&local) => {
+                        self.bk.src(borrowck::Src::Local(place.local));
+                        continue;
+                    }
+                    _ => {}
                 }
+                self.bk.src(source);
             }
         } else if let Some(u) = copy_out {
             let srcs = self.bk.frames.pop().unwrap_or_default();
@@ -1613,6 +1632,9 @@ impl Cx<'_> {
                     }
                 }
             }
+            if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(ne as *const Expr as usize, ty);
+            }
             return self.expr(ne, expected);
         }
         // The blanket `Into` on the receiver can use `From<Receiver>` for an array.
@@ -1651,6 +1673,7 @@ impl Cx<'_> {
         if let Some(receiver_ty) = self.peek(recv)
             && let Ty::Struct(sid) = self.strip_refs(receiver_ty)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            && self.vec_fields(sid).is_none()
         {
             let derived_clone = method == "clone" && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone"));
             if !derived_clone && self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
@@ -4042,6 +4065,11 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            if flows && let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev
+                && self.bk_separate_tuple_receiver(id)
+            {
+                self.bk.tuple_call_receiver = Some((e as *const Expr as usize, *loan));
+            }
             // (a receiver written as a borrow (`(&mut x).with(|v| x = ..)`): its loan lasts while the arguments are
             // evaluated, when they name x)
             if ev.is_none() {
@@ -4423,7 +4451,7 @@ impl Cx<'_> {
             "sort" | "sort_unstable" | "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" | "sort_by_cached_key"
                 | "reverse" | "swap" | "fill" | "iter_mut" | "copy_from_slice" | "clone_from_slice" | "rotate_left" | "rotate_right"
                 | "as_mut_ptr" | "as_mut_slice" | "as_mut_str" | "first_mut" | "last_mut" | "get_mut" | "split_at_mut" | "chunks_mut"
-                | "chunks_exact_mut" | "as_chunks_mut" | "split_first_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
+                | "chunks_exact_mut" | "as_chunks_mut" | "as_rchunks_mut" | "split_first_mut" | "split_last_mut" | "split_mut" | "make_ascii_uppercase" | "make_ascii_lowercase"
         )
     }
 
@@ -7309,6 +7337,13 @@ impl Cx<'_> {
             if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
                 return false;
             }
+            // A collection's type fixes parameters used in the iterator's Item bound.
+            if self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr == "FromIterator")
+                && let Some(target) = expected.filter(|&t| !self.prog.has_param(t))
+                && !self.prog.match_ty_exact(sig.ret, target, &mut sol)
+            {
+                return false;
+            }
             for (&pt, a) in sig.params.iter().skip(1).zip(rest) {
                 if let Some(t) = self.peek(a).filter(|&t| !self.prog.has_param(t)) {
                     self.prog.match_ty(pt, t, &mut sol);
@@ -8563,7 +8598,20 @@ impl Cx<'_> {
                 }
             }
             if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
-                let ps = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
+                let ps: Vec<_> = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
+                // A speculative result can supply a closure instance before the
+                // receiver fixes the bound's argument types. Infer it again if they differ.
+                if turbofish.is_none()
+                    && let (Ty::Param(parameter), Some(ty @ Ty::Struct(sid))) = (pt, exp)
+                    && self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
+                    && let Some((input, _)) = self.closure_sig(ty)
+                    && ps.iter().zip(input).any(|(&want, got)| {
+                        !self.prog.has_param(want) && !self.prog.names_placeholder(want, 0) && want != got
+                    })
+                {
+                    exp = None;
+                    sol[parameter as usize] = None;
+                }
                 let r = Some(self.prog.partial_subst(*bret, &sol));
                 self.closure_hint = Some((ps, r));
                 // (the bound for the closure's region check: not one of the prelude's, which writes no lifetimes
@@ -8613,7 +8661,11 @@ impl Cx<'_> {
             // references or values and whose result holds no reference (`eq: impl FnMut(&T) -> bool` of `fn get(&self,
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
-            let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip)) && self.arg_apart(&sig0, pt, &fb);
+            let partition_predicate = i + skip == 1
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
+            let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
+                && (partition_predicate || (!top_ref && !self.bk_ret_from(id, i + skip) && self.arg_apart(&sig0, pt, &fb)));
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -8705,7 +8757,7 @@ impl Cx<'_> {
             match (pt, self.prog.partial_subst(pt, &sol)) {
                 (Ty::Ref(m, _), _) | (_, Ty::Ref(m, _)) => {
                     if let Some(ln) = self.bk_reborrow_arg(a, m, true) {
-                        if !self.rg.on && self.bk_ret_from(id, i + skip) {
+                        if !apart && !self.rg.on && self.bk_ret_from(id, i + skip) {
                             self.bk.src(borrowck::Src::Loan(ln));
                         }
                     }
@@ -8734,7 +8786,7 @@ impl Cx<'_> {
                 self.drop_move_check(a)?;
                 self.bk_acc(a, borrowck::Acc::Move);
             }
-            if top_ref {
+            if top_ref && !apart {
                 // (the loan of an argument `&x` / `&mut x` lasts until the call: `f(&mut x, &x)` conflicts)
                 let srcs = self.bk_frame_end_quiet();
                 // The borrow used to take a raw pointer's address ends at the call.
@@ -8980,8 +9032,7 @@ impl Cx<'_> {
                         && self.prog.structs[*ws as usize].name == "String"
                         && self.prog.index.contains_key("String::from")
                     {
-                        let sref = Ty::Ref(false, intern(Ty::Str));
-                        let (sv, st) = self.call_named("String::from", vec![], &[(val, sref)], SP)?;
+                        let (sv, st) = self.string_from_str(val, SP)?;
                         if let Some(sv) = sv {
                             self.own_temp(sv, st);
                             v = Some(sv);
@@ -11462,7 +11513,7 @@ impl Cx<'_> {
         let shared = |t: Ty| matches!(t, Ty::Ref(false, _)) || plain(t);
         // A hidden result can contain the callback, even if its bounds only mention the callback's output.
         sig.ret_from & crate::types::OPAQUE_FROM == 0
-            && plain(*bret)
+            && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
     }

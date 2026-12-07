@@ -70,7 +70,7 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
         };
         let special_name = matches!(name, Some("Option" | "Result" | "__exr_str_cmp" | "Range" | "RangeInclusive" | "__err_mark" | "eq"
             | "__exr_malloc" | "__exr_free" | "__exr_drop_in_place"))
-            || name.is_some_and(|name| name.starts_with("__exr_fnptr"));
+            || name.is_some_and(|name| name.starts_with("__exr_fnptr") || name.starts_with("__exr_fnref"));
         let more_than_name = special_name || header.is_some_and(|item| {
             is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
         });
@@ -169,8 +169,8 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "split", "split_whitespace", "lines", "trim", "starts_with", "ends_with", "contains",
             "clamp", "from_u32", "char", "join", "concat", "drain", "default", "f64", "f32", "i128", "u128", "Iterator", "into", "split_at_mut",
             "copy_from_slice", "clone_from_slice", "clone_from", "into_boxed_bytes", "BufRead", "Read", "Seek", "SeekFrom", "Write", "__FWr", "Cursor", "ExactSizeIterator", "BuildHasher", "split_first_chunk", "first_chunk", "chunks_exact", "chunks_mut", "chunks_exact_mut", "is_sorted", "is_sorted_by", "is_sorted_by_key",
-            "split_first", "split_last", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
-            "as_chunks", "as_chunks_mut", "split_first_mut",
+            "split_first", "split_last", "split_mut", "splitn", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked",
+            "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
             "cast_mut", "cast_const", "map_addr",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
             "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
@@ -240,7 +240,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-            | "SplitNStr" | "SliceSplitN" | "__SliceSplit" | "PoisonError"
+            | "SplitNStr" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitMut" | "PoisonError"
             | "File" | "OpenOptions" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
@@ -303,6 +303,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
+        ["impl", "T", trait_name @ ("Deref" | "DerefMut"), "for", "Vec", "T"] => Some(*trait_name),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
         // String by From / into, not for every `String::from("..")`)

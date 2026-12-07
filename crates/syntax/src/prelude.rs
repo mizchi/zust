@@ -142,9 +142,9 @@ fn entry_key_use(src: &str) -> bool {
     })
 }
 
-/// Keep the character-set iterator when a `split` argument might be a collection of chars.
-fn split_may_use_char_set(src: &str) -> bool {
-    src.match_indices("split").any(|(i, name)| {
+/// Whether an argument to a text method could be a collection of characters.
+fn may_use_char_set(src: &str, method: &str) -> bool {
+    src.match_indices(method).any(|(i, name)| {
         if i > 0 && (src.as_bytes()[i - 1].is_ascii_alphanumeric() || src.as_bytes()[i - 1] == b'_') {
             return false;
         }
@@ -155,16 +155,34 @@ fn split_may_use_char_set(src: &str) -> bool {
         if arg.starts_with('|') {
             return false;
         }
-        for quote in ['\'', '"'] {
-            if let Some((lit, after)) = arg.strip_prefix(quote).and_then(|s| s.split_once(quote)) {
-                let after = after.trim_start();
-                if !lit.contains('\\') && after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')') {
-                    return false;
+        if let Some(&quote @ (b'\'' | b'"')) = arg.as_bytes().first() {
+            let mut end = 1;
+            while let Some(&byte) = arg.as_bytes().get(end) {
+                if byte == quote {
+                    let after = arg[end + 1..].trim_start();
+                    return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
                 }
+                end += if byte == b'\\' { 2 } else { 1 };
             }
         }
         true
     })
+}
+
+#[cfg(test)]
+#[test]
+fn escaped_pattern_literals_skip_character_collection_helpers() {
+    let literals = r#"fn f(s: &str) { s.starts_with('\n'); s.ends_with("a\"b"); }"#;
+    let items = crate::lexer::split(literals).unwrap();
+    let selected = select(literals, &items);
+    assert!(!selected.contains("fn __exr_str_starts_with_chars"));
+    assert!(!selected.contains("fn __exr_str_ends_with_chars"));
+
+    let collection = r#"fn f(s: &str) { s.starts_with(['\'']); s.ends_with(&['\n']); }"#;
+    let items = crate::lexer::split(collection).unwrap();
+    let selected = select(collection, &items);
+    assert!(selected.contains("fn __exr_str_starts_with_chars"));
+    assert!(selected.contains("fn __exr_str_ends_with_chars"));
 }
 
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
@@ -2534,6 +2552,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
+    for (method, helper) in [
+        ("starts_with", "__exr_str_starts_with_chars"),
+        ("ends_with", "__exr_str_ends_with_chars"),
+    ] {
+        if need.contains(method) && sc.any_pre(helper, &[method], &|src| may_use_char_set(src, method)) {
+            need.insert(helper);
+        }
+    }
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
     }
@@ -2707,7 +2733,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
-    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &split_may_use_char_set) {
+    if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
     // (`s.split_ascii_whitespace().collect()`: Split's next)
@@ -2857,6 +2883,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at", "__exr_slice_split_at"),
         ("split_at_mut", "__exr_slice_split_at_mut"),
         ("split", "__exr_slice_split"),
+        ("rsplit", "__exr_slice_rsplit"),
+        ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
@@ -2880,8 +2908,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_first", "__exr_slice_split_first"),
         ("split_first_mut", "__exr_slice_split_first_mut"),
         ("split_last", "__exr_slice_split_last"),
+        ("split_last_mut", "__exr_slice_split_last_mut"),
         ("as_chunks", "__exr_slice_as_chunks"),
         ("as_chunks_mut", "__exr_slice_as_chunks_mut"),
+        ("as_rchunks", "__exr_slice_as_rchunks"),
+        ("as_rchunks_mut", "__exr_slice_as_rchunks_mut"),
         ("split_at_checked", "__exr_slice_split_at_checked"),
         ("split_at_mut_checked", "__exr_slice_split_at_mut_checked"),
         ("split_at_unchecked", "__exr_slice_split_at_unchecked"),
@@ -3571,6 +3602,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     let mut dur_ops = false;
     let mut nonnull_from = false;
+    let mut vec_deref = false;
     let mut wrap_ops = false;
     let mut wrap_xor = false;
     let mut fmt_write = false;
@@ -3597,6 +3629,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
+        if !vec_deref && need.contains("Vec")
+            && (need.contains("Deref") || need.contains("DerefMut") || sc.has("Deref") || sc.has("DerefMut"))
+        {
+            vec_deref = true;
+            changed = true;
+            op_impls.push("Deref");
+            need.extend(["Deref", "deref"]);
+        }
         if need.contains("Box") && need.contains("Iterator") {
             changed |= need.insert("__boxed_iterator");
         }
@@ -3958,7 +3998,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                     && need.contains("Iterator"))
                 || (matches!(name.as_deref(), Some(BOX_FREE) | Some(DROP_GLUE))
                     && (need.contains("Box") || need.contains("Drop")))
-                || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr"))
+                || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr") || n.starts_with("__exr_fnref"))
                     && need.contains("dyn"));
             if wanted {
                 chosen[i] = true;

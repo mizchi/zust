@@ -41,6 +41,20 @@ fn __exr_fnptr3<A, B, C, R>(f: &fn(A, B, C) -> R, a: A, b: B, c: C) -> R {
     (*f)(a, b, c)
 }
 
+// Forward a callable trait object whose concrete value is itself a reference.
+fn __exr_fnref0<F, R>(f: &F) -> R {
+    (*f)()
+}
+fn __exr_fnref1<F, A, R>(f: &F, a: A) -> R {
+    (*f)(a)
+}
+fn __exr_fnref2<F, A, B, R>(f: &F, a: A, b: B) -> R {
+    (*f)(a, b)
+}
+fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
+    (*f)(a, b, c)
+}
+
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
 pub fn __core_min<T: Ord + Copy>(a: T, b: T) -> T {
@@ -1577,6 +1591,20 @@ impl<T> Vec<T> {
     }
 }
 
+impl<T> Deref for Vec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for Vec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
 // (the bytes of `Copy` elements, appended: what the prelude's own code calls, so that a program that names no
 // `extend_from_slice` selects nothing of `clone`)
 impl<T: Copy> Vec<T> {
@@ -1937,6 +1965,15 @@ fn __exr_slice_split_last<T>(s: &[T]) -> Option<(&T, &[T])> {
     unsafe { Some((&*s.as_ptr().add(n - 1), core::slice::from_raw_parts(s.as_ptr(), n - 1))) }
 }
 
+fn __exr_slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let first = s.as_mut_ptr();
+    unsafe { Some((&mut *first.add(len - 1), core::slice::from_raw_parts_mut(first, len - 1))) }
+}
+
 pub struct __SliceSplit<'a, T, F> {
     rest: &'a [T],
     pred: F,
@@ -1991,6 +2028,88 @@ impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplit<'a, T, F> {}
 
 fn __exr_slice_split<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceSplit<'a, T, F> {
     __SliceSplit { rest: s, pred, done: false }
+}
+
+pub struct __SliceRSplit<'a, T, F> {
+    split: __SliceSplit<'a, T, F>,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceRSplit<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        self.split.next_back()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.split.size_hint()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceRSplit<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        self.split.next()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceRSplit<'a, T, F> {}
+
+fn __exr_slice_rsplit<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __SliceRSplit<'a, T, F> {
+    __SliceRSplit { split: __exr_slice_split(s, pred) }
+}
+
+pub struct __SliceSplitMut<'a, T, F> {
+    rest: Option<&'a mut [T]>,
+    pred: F,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceSplitMut<'a, T, F> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let rest = self.rest.as_ref()?;
+        let mut index = 0;
+        while index < rest.len() {
+            if (self.pred)(&rest[index]) {
+                let (head, tail) = __exr_slice_split_at_mut(self.rest.take()?, index);
+                let (_, tail) = __exr_slice_split_first_mut(tail)?;
+                self.rest = Some(tail);
+                return Some(head);
+            }
+            index += 1;
+        }
+        self.rest.take()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.rest {
+            Some(rest) => (1, rest.len().checked_add(1)),
+            None => (0, Some(0)),
+        }
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceSplitMut<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let rest = self.rest.as_ref()?;
+        let mut index = rest.len();
+        while index != 0 {
+            index -= 1;
+            if (self.pred)(&rest[index]) {
+                let (head, tail) = __exr_slice_split_at_mut(self.rest.take()?, index + 1);
+                let (head, _) = __exr_slice_split_at_mut(head, index);
+                self.rest = Some(head);
+                return Some(tail);
+            }
+        }
+        self.rest.take()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplitMut<'a, T, F> {}
+
+fn __exr_slice_split_mut<'a, T, F: FnMut(&T) -> bool>(s: &'a mut [T], pred: F) -> __SliceSplitMut<'a, T, F> {
+    __SliceSplitMut { rest: Some(s), pred }
 }
 
 // `s.splitn(n, |x| ..)`: at most n pieces between the elements pred takes, the last one the rest
@@ -2112,6 +2231,30 @@ fn __exr_slice_as_chunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [[T; N]], 
     let ptr = s.as_mut_ptr();
     unsafe {
         (core::slice::from_raw_parts_mut(ptr as *mut [T; N], chunks), core::slice::from_raw_parts_mut(ptr.add(split), len - split))
+    }
+}
+
+fn __exr_slice_as_rchunks<const N: usize, T>(s: &[T]) -> (&[T], &[[T; N]]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let remainder = len % N;
+    let ptr = s.as_ptr();
+    unsafe {
+        (core::slice::from_raw_parts(ptr, remainder), core::slice::from_raw_parts(ptr.add(remainder) as *const [T; N], len / N))
+    }
+}
+
+fn __exr_slice_as_rchunks_mut<const N: usize, T>(s: &mut [T]) -> (&mut [T], &mut [[T; N]]) {
+    if N == 0 {
+        panic!("chunk size must be non-zero");
+    }
+    let len = s.len();
+    let remainder = len % N;
+    let ptr = s.as_mut_ptr();
+    unsafe {
+        (core::slice::from_raw_parts_mut(ptr, remainder), core::slice::from_raw_parts_mut(ptr.add(remainder) as *mut [T; N], len / N))
     }
 }
 
@@ -3219,6 +3362,12 @@ impl String {
     }
     pub fn reserve_exact(&mut self, extra: usize) {
         self.vec.reserve_exact(extra);
+    }
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), TryReserveError> {
+        self.vec.try_reserve(extra)
+    }
+    pub fn try_reserve_exact(&mut self, extra: usize) -> Result<(), TryReserveError> {
+        self.vec.try_reserve_exact(extra)
     }
     pub fn shrink_to_fit(&mut self) {}
     pub fn clear(&mut self) {
@@ -10152,13 +10301,27 @@ fn __exr_path_mode<G>(p: &str) -> u32 {
 
 // Path (= str) のメソッド
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Prefix<'a> {
+    Verbatim(&'a str),
+    VerbatimUNC(&'a str, &'a str),
+    VerbatimDisk(u8),
+    DeviceNS(&'a str),
+    UNC(&'a str, &'a str),
+    Disk(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixComponent<'a> {
     text: &'a str,
+    kind: Prefix<'a>,
 }
 
 impl<'a> PrefixComponent<'a> {
     pub fn as_os_str(&self) -> &'a str {
         self.text
+    }
+    pub fn kind(&self) -> Prefix<'a> {
+        self.kind
     }
 }
 
@@ -22247,6 +22410,16 @@ fn __exr_str_trim_matches_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> &str {
     let mut f = f;
     let t = __exr_str_trim_start_matches_fn(s, |c| f(c));
     __exr_str_trim_end_matches_fn(t, |c| f(c))
+}
+
+fn __exr_str_starts_with_chars<P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {
+    let chars = pattern.__split_chars();
+    __exr_str_starts_with_fn(s, |c| chars.contains(&c))
+}
+
+fn __exr_str_ends_with_chars<P: __SplitCharsPattern>(s: &str, pattern: P) -> bool {
+    let chars = pattern.__split_chars();
+    __exr_str_ends_with_fn(s, |c| chars.contains(&c))
 }
 
 fn __exr_str_starts_with_fn<F: FnMut(char) -> bool>(s: &str, f: F) -> bool {

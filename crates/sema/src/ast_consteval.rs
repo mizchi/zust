@@ -145,6 +145,20 @@ pub fn eval_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
     eval(prog, &e, ty)
 }
 
+thread_local! {
+    pub(crate) static PROMOTING_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A promotion can fall back to lowering if a constructor lacks a constant implementation.
+pub fn eval_promoted_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
+    PROMOTING_REFERENCE.with(|promoting| {
+        let previous = promoting.replace(true);
+        let result = eval_src(prog, src, ty);
+        promoting.set(previous);
+        result
+    })
+}
+
 pub fn eval(prog: &Program, e: &Expr, ty: Ty) -> R<DataVal> {
     eval_at(prog, e, ty, 0)
 }
@@ -432,6 +446,85 @@ fn needs_drop_type(prog: &Program, e: &Expr) -> Option<Ty> {
     prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
 }
 
+/// A static slice made from a byte buffer can carry the buffer's address and the requested element count.
+fn const_slice_from_byte_parts(prog: &Program, e: &Expr, element: Ty, depth: u32) -> Option<R<(Vec<u8>, usize)>> {
+    let Expr::Call(function, args) = strip_parens(e) else { return None };
+    let Expr::Path(None, path) = strip_parens(function) else { return None };
+    let [root, module, method] = path.segs.as_slice() else { return None };
+    if !matches!(root.name.as_str(), "core" | "std") || module.name != "slice" || method.name != "from_raw_parts"
+        || path.segs.iter().any(|part| !part.args.is_empty())
+        || prog.fn_by_p(&crate::program::PPath::of(path), None).is_some_and(|id| {
+            prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+        })
+    {
+        return None;
+    }
+    let [pointer, length] = args.as_slice() else { return None };
+    let (pointer, cast) = match strip_parens(pointer) {
+        Expr::Cast(pointer, target) => (strip_parens(pointer), Some(target.as_ref())),
+        pointer => (pointer, None),
+    };
+    let Expr::MethodCall(source, method, types, arguments, _) = pointer else { return None };
+    if method != "as_ptr" || !types.is_empty() || !arguments.is_empty() {
+        return None;
+    }
+    let (kind, bytes) = const_string_bytes(prog, source, depth + 1)?;
+    if kind == ConstStringKind::Str {
+        return None;
+    }
+    let (width, alignment) = prog.size_align(element);
+    let plain_bytes = match element {
+        Ty::U8 | Ty::I8 | Ty::Array(Ty::U8, _) => true,
+        Ty::Struct(id) => {
+            let record = &prog.structs[id as usize];
+            !record.is_enum && prog.implements(element, "Copy") && match record.fields.as_slice() {
+                [(_, Ty::U8 | Ty::I8, 0)] => width == 1,
+                [(_, Ty::Array(Ty::U8, size), 0)] => *size == width,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    Some((|| {
+        if alignment != 1 || width == 0 || !plain_bytes {
+            return Err("unsupported element layout for a slice of constant bytes".into());
+        }
+        let len = match prog.eval_const(length, depth + 1) {
+            Ok(len) => usize::try_from(len).map_err(|_| "invalid constant slice length")?,
+            Err(original) => {
+                let Expr::Binary(divide, length, size, _) = strip_parens(length) else { return Err(original) };
+                let Expr::MethodCall(len_source, len, len_types, len_args, _) = strip_parens(length) else { return Err(original) };
+                let Expr::Call(size_of, size_args) = strip_parens(size) else { return Err(original) };
+                let Expr::Path(None, size_path) = strip_parens(size_of) else { return Err(original) };
+                let Some(crate::parse::Ty::Ptr(false, pointee)) = cast else { return Err(original) };
+                let Some(method) = size_path.segs.last() else { return Err(original) };
+                let [crate::parse::GArg::Ty(written)] = method.args.as_slice() else { return Err(original) };
+                let prefix = &size_path.segs[..size_path.segs.len() - 1];
+                let standard_size = match prefix {
+                    [] => !size_path.global,
+                    [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "mem",
+                    _ => false,
+                };
+                if divide != "/" || len != "len" || !len_types.is_empty() || !len_args.is_empty() || !size_args.is_empty()
+                    || !standard_size || method.name != "size_of"
+                    || prog.fn_by_p(&crate::program::PPath::of(size_path), None).is_some_and(|id| {
+                        prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from)
+                    })
+                    || crate::ast_types::tysyn(pointee, None)? != crate::ast_types::tysyn(written, None)?
+                {
+                    return Err(original);
+                }
+                let (_, length) = const_string_bytes(prog, len_source, depth + 1).ok_or(original)?;
+                length.len() / width as usize
+            }
+        };
+        if len.checked_mul(width as usize).is_none_or(|size| size > bytes.len()) {
+            return Err("constant slice exceeds its backing byte buffer".into());
+        }
+        Ok((bytes, len))
+    })())
+}
+
 /// Read a byte array through a cast to equally sized, explicitly represented enum elements.
 fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> Option<R<Vec<u8>>> {
     use crate::parse::Ty as PTy;
@@ -465,6 +558,16 @@ fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> 
         }
         Ok(value.bytes)
     })())
+}
+
+fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
+    if PROMOTING_REFERENCE.get() {
+        let normalized = crate::program::PPath::of(path);
+        let (owner, variant) = prog.variant_by_p(&normalized, None)?;
+        return (prog.base_of(owner) == prog.base_of(sid) && prog.fn_by_p(&normalized, None).is_none()).then_some(variant);
+    }
+    let name = &path.segs.last()?.name;
+    prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
 }
 
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
@@ -546,20 +649,34 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             {
                 return write(prog, &initializer?, ty, v, off, depth + 1);
             }
-            let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum
-                && p.segs.last().is_some_and(|name| prog.structs[sid as usize].variants.iter().any(|v| v.name == name.name)));
-            if let Some(name) = (!variant).then(|| prog.const_fn_name(p)).flatten() {
+            let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum && const_variant(prog, sid, p).is_some());
+            let name = (!variant).then(|| prog.const_fn_name(p).or_else(|| {
+                // The standard NonNull constructor stores the pointer unchanged.
+                if !PROMOTING_REFERENCE.get() || !p.segs.last().is_some_and(|item| item.name == "new_unchecked")
+                    || !matches!(ty, Ty::Struct(id) if prog.struct_index.get("NonNull") == Some(&prog.base_of(id)))
+                {
+                    return None;
+                }
+                let id = prog.fn_by_p(&crate::program::PPath::of(p), None)?;
+                let name = prog.names[id as usize].as_str();
+                (name == "NonNull::new_unchecked"
+                    && prog.item_of[id as usize].is_some_and(|item| item >= prog.prelude_from)
+                    && prog.const_fns.contains_key(name)).then_some(name)
+            })).flatten();
+            if let Some(name) = name {
                 if !ty.is_int() && !matches!(ty, Ty::Bool | Ty::Char) {
                     let (ps, body) = &prog.const_fns[name];
                     let associated = p.segs.len() >= 2;
                     let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
-                    let args_typed = (associated || array).then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
+                    let args_typed = (associated || array || PROMOTING_REFERENCE.get())
+                        .then(|| static_const_args(prog, name, args, depth + 1)).transpose()?;
                     let args = args_typed.as_deref().unwrap_or(args);
                     let error = match inline_const_fn(prog, ps, body, args) {
                         Ok(tail) => match write(prog, &tail, ty, v, off, depth + 1) {
                             Err(error) if array => error,
                             result => return result,
                         },
+                        Err(error) if PROMOTING_REFERENCE.get() => return Err(error),
                         Err(error) => error,
                     };
                     if let Ty::Struct(sid) = ty
@@ -694,6 +811,24 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
         }
         Ty::Ref(mutable, inner) => {
+            if !mutable && let Ty::Slice(element) = *inner
+                && let Some(parts) = const_slice_from_byte_parts(prog, e, *element, depth + 1)
+            {
+                let (bytes, len) = parts?;
+                v.relocs.push((off, DRef::Anon(DataVal { bytes, align: 1, relocs: vec![] })));
+                put_int(v, off + 8, 8, len as i128);
+                return Ok(());
+            }
+            // A borrow of a named reference can coerce back to that reference.
+            if !mutable && let Expr::Ref(false, value) = e
+                && let Expr::Path(None, path) = strip_parens(value)
+                && let Some(id) = ident(path).and_then(|name| prog.const_index.get(name).copied())
+                    .or_else(|| assoc_const(prog, path).map(|(id, _)| id))
+                && prog.consts[id as usize].stat.is_none()
+                && prog.consts[id as usize].ty == ty
+            {
+                return write(prog, value, ty, v, off, depth + 1);
+            }
             // A reference: make the pointee anonymous data. &[T] / &str are (pointer, length)
             let lit = match e {
                 Expr::Lit(t, _) => str_lit(t),
@@ -774,7 +909,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             let sd = &prog.structs[sid as usize];
             let vi_of = |p: &Path| -> R<usize> {
                 let n = &p.segs.last().ok_or("empty path")?.name;
-                sd.variants.iter().position(|x| &x.name == n).ok_or_else(|| format!("no variant `{n}`"))
+                const_variant(prog, sid, p).ok_or_else(|| format!("no variant `{n}`"))
             };
             let fields_of = |vi: Option<usize>| -> Vec<(String, Ty, u32)> {
                 match vi {
@@ -784,7 +919,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             };
             let tag_bytes = sd.tag.bits() / 8;
             match e {
-                Expr::Struct(p, fvs, _) => {
+                Expr::Struct(p, fvs, rest) => {
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if let Some(vi) = vi {
                         put_int(v, off, tag_bytes, sd.variants[vi].discr as i128);
@@ -795,6 +930,30 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             return Err(format!("no field `{name}`"));
                         };
                         write(prog, x, *ft, v, off + fo, depth + 1)?;
+                    }
+                    if let Some(base) = rest {
+                        let base_ty = prog.const_ty_of(base).unwrap_or(ty);
+                        let Ty::Struct(base_id) = base_ty else { return Err("invalid constant struct update base".into()) };
+                        if sd.is_enum || prog.base_of(base_id) != prog.base_of(sid) {
+                            return Err("invalid constant struct update base".into());
+                        }
+                        let mut data = eval_at(prog, base, base_ty, depth + 1)?;
+                        for (name, field_ty, field_offset) in &fs {
+                            if fvs.iter().any(|(written, _)| written == name) {
+                                continue;
+                            }
+                            let (source_ty, source) = prog.field(base_id, name).ok_or("missing constant struct update field")?;
+                            if source_ty != *field_ty {
+                                return Err("incompatible constant struct update field".into());
+                            }
+                            let size = prog.size_align(*field_ty).0;
+                            let destination = off + field_offset;
+                            v.bytes[destination as usize..(destination + size) as usize]
+                                .copy_from_slice(&data.bytes[source as usize..(source + size) as usize]);
+                            for (at, target) in data.relocs.extract_if(.., |(at, _)| (source..source + size).contains(at)) {
+                                v.relocs.push((destination + (at - source), target));
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -854,10 +1013,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
                     if vi.is_none() {
                         let base = prog.base_of(sid);
-                        let constructor = if matches!(&**f, Expr::Paren(_)) {
-                            // Parentheses can wrap any callable, including an unsupported const fn.
-                            let path = crate::program::PPath::of(p);
-                            prog.struct_by_p(&path, Some(base)) == Some(base) && prog.fn_by_p(&path, Some(base)).is_none()
+                        let constructor = if matches!(&**f, Expr::Paren(_)) || PROMOTING_REFERENCE.get() {
+                            // A promotion must establish that the call constructs this tuple struct.
+                            let mut path = crate::program::PPath::of(p);
+                            if let Some(item) = path.segs.last_mut() {
+                                item.args = false;
+                            }
+                            prog.struct_by_p(&path, Some(base)) == Some(base)
+                                && prog.fn_by_p(&path, Some(base)).is_none()
+                                && args.len() == sd.fields.len()
                         } else {
                             // The prelude uses qualified constructor shims with no recorded const body.
                             let name = prog.structs[base as usize].name.split('<').next().unwrap_or("");
@@ -893,6 +1057,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             v.relocs.push((off, target));
             Ok(())
         }
+        Ty::F32 | Ty::F64 if PROMOTING_REFERENCE.get() => {
+            // Leave typed floating-point evaluation to the ordinary initializer path.
+            Err("unsupported floating-point value in a promoted reference".into())
+        }
         Ty::F64 => {
             let x = eval_float(prog, e, depth)?;
             v.bytes[off as usize..off as usize + 8].copy_from_slice(&x.to_le_bytes());
@@ -925,6 +1093,21 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             while let Expr::Cast(y, _) | Expr::Paren(y) = x {
                 x = y;
             }
+            if matches!(*inner, Ty::Slice(_) | Ty::Str) && matches!(e, Expr::Cast(..)) {
+                // Same-pointee pointer casts retain both parts of a borrowed slice or string.
+                let mut cast = e;
+                while let Expr::Cast(source, written) = strip_parens(cast) {
+                    let target = crate::ast_types::tysyn(written, None).and_then(|ty| prog.resolve(&ty));
+                    if !matches!(target, Ok(Ty::Ptr(_, pointee)) if pointee == inner || prog.fits_holes(*pointee, *inner, 0)) {
+                        return Err(format!("constants of type `{}` are not supported", prog.tn(ty)));
+                    }
+                    cast = source;
+                }
+                if !matches!(x, Expr::Lit(..) | Expr::Ref(false, _) | Expr::Call(..)) {
+                    return Err(format!("constants of type `{}` are not supported", prog.tn(ty)));
+                }
+                return write(prog, x, Ty::Ref(false, inner), v, off, depth + 1);
+            }
             let target = match x {
                 Expr::Ref(_, y) | Expr::RawRef(_, y) => Some(&**y),
                 Expr::Macro(p, args, _) if p.segs.last().is_some_and(|s| s.name == "addr_of" || s.name == "addr_of_mut") => {
@@ -944,6 +1127,10 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             // (`&mut 1isize as *mut _`: a pointer to anonymous data)
             if let (Some(y), Ty::Ptr(_, inner)) = (target, ty) {
                 if !inner.is_fat() {
+                    if PROMOTING_REFERENCE.get() && matches!(e, Expr::Cast(..)) {
+                        // The result's pointee type does not describe the original allocation.
+                        return Err("unsupported cast of an anonymous allocation in constant promotion".into());
+                    }
                     let d = eval(prog, y, *inner)?;
                     v.relocs.push((off, DRef::Anon(d)));
                     return Ok(());
@@ -1584,8 +1771,19 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
     let n = stmts.len();
     for (i, st) in stmts.iter().enumerate() {
         match st {
-            Stmt::Let(Pat::Ident(false, _, name, None), _, Some(init), None, _) if i + 1 < n => {
-                let x = subst(prog, init, &env)?;
+            Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
+                let mut x = subst(prog, init, &env)?;
+                if PROMOTING_REFERENCE.get() {
+                    if let Some(annotation) = annotation {
+                        let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
+                        let kind = It::of_ty(ty).ok_or("unsupported local type in a promoted constant")?;
+                        let (bits, _) = prog.eval_t(&x, 0, Some(kind))?;
+                        x = crate::program::typed_lit(kind.wrap(bits), Some(kind), crate::parse::expr_pos(&x));
+                    } else if matches!(prog.eval_t(&x, 0, None), Ok((_, None))) {
+                        // An integer's width can be supplied by a later use of the binding.
+                        return Err("unsupported inferred integer local in a promoted constant".into());
+                    }
+                }
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
             Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {

@@ -927,6 +927,36 @@ fn dependency_macro_crate_paths_and_foreign_trait_impls() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn dependency_macro_paths_allow_whitespace_after_dollar() {
+    let (got, want) = zustc_and_rustc(
+        "spaced_macro_crate_path",
+        &[
+            ("dep.rs", r#"
+pub mod hidden {
+    pub fn value() -> u8 { 17 }
+}
+#[macro_export]
+macro_rules! make {
+    () => { ($ /* separated tokens */ crate::hidden::value(), "$crate") };
+}
+"#),
+            ("app.rs", r#"
+mod hidden {
+    pub fn value() -> u8 { 99 }
+}
+fn main() {
+    let (value, text) = dep::make!();
+    println!("{} {} {}", value, text, hidden::value());
+}
+"#),
+            ("ws.txt", "lib dep dep.rs\nbin app app.rs dep\n"),
+        ],
+    );
+    assert_eq!(want, "17 $crate 99\n");
+    assert_eq!(got, want);
+}
+
 /// An exported macro can be invoked through either spelling of a dependency. Its
 /// `$crate` must reach the defining module even when both callers define their own `m`.
 #[test]

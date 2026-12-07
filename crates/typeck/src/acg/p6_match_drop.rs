@@ -2485,12 +2485,25 @@ impl Cx<'_> {
                 self.rg_pat_align(p.ty());
                 let fields = self.tuple_pat_fields(p, elems, SP)?;
                 let deref = matches!(mode, BindMode::Ref(_));
+                let first_receiver = self.bk.tuple_first_receiver.take();
                 for (fi, sub) in Self::tuple_fields(elems.iter(), fields.len(), SP)? {
                     let (fname, fty, off) = fields[fi].clone();
                     let saved = self.bk_pat_field(deref, None, &fname);
                     let rs = self.rg_pat_field(p.ty(), None, fi);
                     let fp = self.field_place(p, fty, off)?;
+                    let saved_sources = if fi == 0 && !deref && matches!(sub, Pat::Ident(false, _, _, None))
+                        && let (Some(loan), Some(sources)) = (first_receiver, &mut self.bk.bind_srcs)
+                    {
+                        let saved = sources.clone();
+                        sources.retain(|source| *source != borrowck::Src::Loan(loan));
+                        Some(saved)
+                    } else {
+                        None
+                    };
                     let r = self.pat_bind(sub, fp, mode);
+                    if let Some(sources) = saved_sources {
+                        self.bk.bind_srcs = Some(sources);
+                    }
                     self.rg.pat = rs.0;
                     self.rg.pat_ref = rs.1;
                     self.bk.pat_path = saved;

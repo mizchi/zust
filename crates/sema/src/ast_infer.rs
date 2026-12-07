@@ -368,6 +368,8 @@ struct Inf<'p> {
     /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
     ordered_arguments: bool,
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
+    /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
+    cow_collects: Vec<(u32, u32, usize)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -562,6 +564,7 @@ fn infer_block(
         ambiguous_numeric: None,
         ordered_arguments,
         aggregate_expected: None,
+        cow_collects: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -647,6 +650,7 @@ fn infer_block(
     s.finish_unsize();
     s.finish_late_bounds();
     s.finish_bound_hints();
+    s.finish_cow_collects();
     s.finish_collects();
     s.finish_assocs();
     s.finish_int_into_conversions();
@@ -763,6 +767,22 @@ fn item_like_name(n: &str) -> bool {
 }
 
 impl Inf<'_> {
+    fn finish_cow_collects(&mut self) {
+        for (result, collection, variant) in std::mem::take(&mut self.cow_collects) {
+            let cow = self.prog.struct_index["Cow"];
+            let string_cow = self.prog.struct_index["__CowStr"];
+            let string = self.prog.struct_index.get("String").copied().map(Ty::Struct);
+            let base = match self.resolve(result) {
+                Some(Ty::Struct(id)) if id == string_cow => string_cow,
+                Some(Ty::Struct(id)) if self.prog.base_of(id) == cow => cow,
+                _ if self.resolve(collection).is_some_and(|ty| Some(ty) == string) => string_cow,
+                _ => cow,
+            };
+            let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), collection)]);
+            self.unify(result, inferred);
+        }
+    }
+
     /// 書かれた型 (`Self` は env から)
     fn parse_ty(&self, t: &PTy) -> Option<Ty> {
         let ts = crate::ast_types::tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?;
@@ -778,6 +798,67 @@ impl Inf<'_> {
 
     fn variant_by(&self, p: &Path) -> Option<(u32, usize)> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
+    }
+
+    /// The variants in a match can select the destination of a concrete `From` conversion.
+    fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
+        while let Expr::Paren(inner) = scrutinee {
+            scrutinee = inner;
+        }
+        let Expr::MethodCall(receiver, method, generics, args, _) = scrutinee else { return None };
+        if method != "into" || !generics.is_empty() || !args.is_empty()
+            || self.prog.user_traits.contains("Into") || self.prog.user_traits.contains("From")
+            || !self.prog.user_trait_methods(method).is_empty()
+        {
+            return None;
+        }
+        let receiver_id = receiver.as_ref() as *const Expr as usize;
+        let source_var = self.lets[mark..].iter().rev().find(|&&(expr, _)| expr == receiver_id)?.1;
+        let source = self.resolve(source_var)?;
+        let receiver_base = Self::strip_refs_ty(source);
+        // Leave ordinary method lookup in charge of receivers that can reach another `into`.
+        if matches!(receiver_base, Ty::Box(_))
+            || matches!(receiver_base, Ty::Struct(sid) if self.prog.self_method(sid, method).is_some() || self.prog.has_deref(sid))
+            || self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, _, n)| {
+                self.prog.match_ty_exact(*input, source, &mut vec![None; *n])
+            })
+        {
+            return None;
+        }
+        let prog = self.prog;
+        let family = |sid| {
+            let base = prog.base_of(sid);
+            if prog.struct_index.get("__CowStr") == Some(&base) {
+                prog.struct_index.get("Cow").copied().unwrap_or(base)
+            } else {
+                base
+            }
+        };
+        let enum_id = arms.iter().find_map(|arm| match &arm.pat {
+            Pat::TupleStruct(path, _) | Pat::Struct(path, ..) | Pat::Path(path) => self.variant_by(path).map(|(sid, _)| family(sid)),
+            _ => None,
+        })?;
+        if matches!(source, Ty::Struct(sid) if family(sid) == enum_id) {
+            return None;
+        }
+        let mut found = None;
+        for &id in prog.fns_named("from")? {
+            let sig = &prog.sigs[id as usize];
+            let (Ty::Struct(sid), [input]) = (sig.ret, sig.params.as_slice()) else { continue };
+            if sig.impl_trait.as_deref() != Some("From") || sig.self_ty != Some(sig.ret) || family(sid) != enum_id {
+                continue;
+            }
+            if sig.is_generic() && prog.match_ty_exact(*input, source, &mut vec![None; sig.generics.len()]) {
+                return None;
+            }
+            if *input == source {
+                if found.is_some_and(|other| other != sig.ret) {
+                    return None;
+                }
+                found = Some(sig.ret);
+            }
+        }
+        found
     }
 
     /// A variant of the value's enum that a fn's `use E::*` brings in over a type of that name the module imports
@@ -957,7 +1038,8 @@ impl Inf<'_> {
 
     /// prelude の helper `f(recv, args..)` の戻り値 (turbofish は型引数の前から)
     fn apply_helper(&mut self, id: u32, tf: &[GArg], args: Vec<u32>) -> u32 {
-        let sig = &self.prog.sigs[id as usize];
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
         let (params, ret, ng) = (sig.params[1.min(sig.params.len())..].to_vec(), sig.ret, sig.generics.len());
         let mut pv: Vec<Option<u32>> = vec![None; ng];
         for (i, a) in tf.iter().enumerate().take(ng) {
@@ -974,6 +1056,7 @@ impl Inf<'_> {
             let k = self.known_g(p, &mut pv);
             self.unify(a, k);
         }
+        self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
         self.known_g(ret, &mut pv)
     }
 
@@ -1671,6 +1754,15 @@ impl Inf<'_> {
                     t = Some(*i);
                 }
                 let root = self.find(v);
+                if let Some(length) = self.len_vars.get(&root).copied()
+                    && !elems.iter().any(|pattern| {
+                        matches!(pattern, Pat::Rest)
+                            || matches!(pattern, Pat::Ident(_, _, _, Some(rest)) if matches!(&**rest, Pat::Rest))
+                    })
+                {
+                    let fixed = self.known(Ty::Array(intern(Ty::Unit), elems.len() as u32));
+                    self.unify(length, fixed);
+                }
                 let elem = match (t, self.shape[root as usize]) {
                     (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     (_, Some(Shape::Slc(e)) | Some(Shape::Arr(e, _))) => e,
@@ -2644,7 +2736,13 @@ impl Inf<'_> {
             }
             Expr::Match(x, arms) => {
                 let expected = self.aggregate_var(e);
+                let mark = self.lets.len();
                 let sv = self.expr(x);
+                let root = self.find(sv);
+                if self.shape[root as usize].is_none() && let Some(ty) = self.match_into_type(x, arms, mark) {
+                    let known = self.known(ty);
+                    self.unify(sv, known);
+                }
                 let r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
@@ -3857,6 +3955,24 @@ impl Inf<'_> {
                     return self.known(if segs[0].name == "f64" { Ty::F64 } else { Ty::F32 });
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
+                    // An unannotated collect can produce String or Vec. The Cow's uses decide which field it is.
+                    if let [argument] = args
+                        && let Expr::MethodCall(_, method, types, values, _) = crate::program::strip_parens(argument)
+                        && method == "collect" && types.is_empty() && values.is_empty()
+                        && p.segs.iter().all(|seg| seg.args.is_empty())
+                        && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid))
+                        && self.prog.struct_index.contains_key("__CowStr")
+                        && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+                        && self.prog.structs[sid as usize].variants[vi].name == "Owned"
+                    {
+                        let collection = self.expr(argument);
+                        let result = self.var();
+                        if let Some(expected) = expected {
+                            self.unify(result, expected);
+                        }
+                        self.cow_collects.push((result, collection, vi));
+                        return result;
+                    }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
                     // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
                     // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
@@ -5047,6 +5163,13 @@ impl Inf<'_> {
         let mut hops = 0;
         while callee.is_none() && hops < 4 {
             let Some(s0) = sid else { break };
+            // Vec's built-in methods and slice coercions are resolved from the vector below.
+            let base = self.prog.base_of(s0);
+            if self.is_vec(base)
+                && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+            {
+                break;
+            }
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
@@ -5065,9 +5188,11 @@ impl Inf<'_> {
             }
             hops += 1;
         }
-        // (`w.iter()` of a struct that derefs to a slice or an array, `impl<T> Deref for W<T> { type Target = [T]; }`
-        // (smallvec): the slice's, its `Iter<T>`, as a slice receiver's above)
-        if callee.is_none() && hops > 0 && matches!(n, "iter" | "iter_mut") && args.is_empty() {
+        // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
+        if callee.is_none() && hops > 0
+            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut") && args.is_empty()
+                || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
+        {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
                 return self.seq_method(rv, el, n, tf, args);
@@ -5497,7 +5622,11 @@ impl Inf<'_> {
         }
         if callee.is_none() {
             if let Some(b) = sid {
-                if self.prog.structs[self.prog.base_of(b) as usize].name == "String" {
+                let base = self.prog.base_of(b) as usize;
+                let text = self.prog.structs[base].name.as_str();
+                if text == "String"
+                    || text == "__CowStr" && self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from)
+                {
                     let n = zust_syntax::prelude::str_method_name(n);
                     // (splitn's pattern is its second argument)
                     let k = (n == "splitn") as usize;
@@ -5566,7 +5695,9 @@ impl Inf<'_> {
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
-        if n == "collect" {
+        if n == "collect"
+            && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
+        {
             self.collects.push((rv, r));
         }
         // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
@@ -5628,21 +5759,27 @@ impl Inf<'_> {
         match n {
             "len" => self.known(Ty::Usize),
             "is_empty" | "contains" => self.known(Ty::Bool),
-            "as_chunks" | "as_chunks_mut" if avs.is_empty() => {
-                let length = match tf {
-                    [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
-                    [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
-                    _ => None,
-                }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
-                let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
-                let mutable = n == "as_chunks_mut";
-                let array = self.with(Shape::Arr(el, length));
+            "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
+                let array = if tf.is_empty() {
+                    let length = self.var();
+                    self.array_with_len_var(el, crate::types::CONST_LEN_BASE, length)
+                } else {
+                    let length = match tf {
+                        [GArg::Const(expr)] => crate::ast_types::const_arg_syn(expr).ok(),
+                        [GArg::Ty(PTy::Path(None, path))] => crate::ast_types::const_arg_syn(&Expr::Path(None, path.clone())).ok(),
+                        _ => None,
+                    }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
+                    let Some(Ty::Array(Ty::Unit, length)) = length else { return self.var() };
+                    self.with(Shape::Arr(el, length))
+                };
+                let mutable = n.ends_with("_mut");
                 let chunks = self.with(Shape::Slc(array));
                 let remainder = self.with(Shape::Slc(el));
                 let chunks = self.with(Shape::Ref(mutable, chunks));
                 let remainder = self.with(Shape::Ref(mutable, remainder));
                 let tuple = self.prog.tuple_base(2);
-                self.adt(tuple, vec![chunks, remainder])
+                let fields = if n.starts_with("as_rchunks") { vec![remainder, chunks] } else { vec![chunks, remainder] };
+                self.adt(tuple, fields)
             }
             "partition_point" => match self.prog.index.get("__exr_slice_partition_point").copied() {
                 Some(id) => self.apply_seq_helper(id, el, avs),
@@ -5665,7 +5802,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_first_mut" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

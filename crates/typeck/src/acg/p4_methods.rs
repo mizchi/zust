@@ -153,6 +153,8 @@ impl Cx<'_> {
             "first_chunk" => Some(("__exr_slice_first_chunk", false)),
             "as_chunks" => Some(("__exr_slice_as_chunks", false)),
             "as_chunks_mut" => Some(("__exr_slice_as_chunks_mut", true)),
+            "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
+            "as_rchunks_mut" => Some(("__exr_slice_as_rchunks_mut", true)),
             "to_vec" => Some(("__exr_slice_to_vec", false)),
             "copy_from_slice" => Some(("__exr_slice_copy_from", true)),
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
@@ -165,7 +167,10 @@ impl Cx<'_> {
             "split_first" => Some(("__exr_slice_split_first", false)),
             "split_first_mut" => Some(("__exr_slice_split_first_mut", true)),
             "split_last" => Some(("__exr_slice_split_last", false)),
+            "split_last_mut" => Some(("__exr_slice_split_last_mut", true)),
             "split" if self.slice_recv(mc_recv) => Some(("__exr_slice_split", false)),
+            "rsplit" if self.slice_recv(mc_recv) => Some(("__exr_slice_rsplit", false)),
+            "split_mut" if self.slice_recv(mc_recv) => Some(("__exr_slice_split_mut", true)),
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
             "splitn" if self.slice_splitn(mc_recv, mc_args) => Some(("__exr_slice_splitn", false)),
@@ -480,12 +485,13 @@ impl Cx<'_> {
                 }
                 // Chunk and split views borrow the backing storage from any slice receiver.
                 if !matches!(rt, Ty::Array(..))
-                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_split_first_mut")
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
+                        | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
                 // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
-                if vec_slice && f == "__exr_slice_split" {
+                if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit") {
                     self.bk_builtin_recv(mc, mc_recv, false, true);
                     if self.bk_on() {
                         self.bk_builtin_temp_borrow(mc, mc_recv, rt);
@@ -496,7 +502,14 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
                 let tf: Option<&[crate::parse::GArg]> = (!mc_tf.is_empty()).then_some(&mc_tf[..]);
-                return self.call_fn(id, Some((fat, st)), &args, tf, None, SP).map(Some);
+                let result = if tf.is_none()
+                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
+                {
+                    self.lets.get(&(mc as *const Expr as usize)).copied()
+                } else {
+                    None
+                };
+                return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }
         }
         let elem = match rt {
@@ -838,6 +851,23 @@ impl Cx<'_> {
         }
     }
 
+    /// Copy a str into a standard String via its prelude constructor.
+    pub(crate) fn string_from_str(&mut self, value: Value, at: Sp) -> R<V> {
+        let text = Ty::Ref(false, intern(Ty::Str));
+        let constructor = ["String::from", "__p_String::from"].into_iter().find_map(|name| {
+            let first = self.prog.index.get(name).into_iter().copied();
+            let overloads = self.prog.overloads.get(name).into_iter().flatten().copied();
+            first.chain(overloads).find(|&id| {
+                let signature = &self.prog.sigs[id as usize];
+                self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                    && signature.impl_trait.is_none()
+                    && signature.params.as_slice() == [text]
+            })
+        });
+        let Some(constructor) = constructor else { return err(at, "internal: missing String constructor for str") };
+        self.call_fn_vals(constructor, &[(value, text)], at)
+    }
+
     /// &str: len / is_empty / as_bytes / as_ptr (the representation is the same as &[u8])
     pub(crate) fn str_method(&mut self, mc: &Expr) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, _) = mc else { unreachable!() };
@@ -934,6 +964,14 @@ impl Cx<'_> {
                 Some(self.b.ins().load(PTR, mf(), fat, 0)),
                 Ty::Ptr(false, intern(Ty::U8)),
             ),
+            "starts_with" | "ends_with"
+                if let [pattern] = mc_args.as_slice()
+                    && self.peek(pattern).is_some_and(crate::program::is_split_chars_pattern)
+                    && let Some(&id) = self.prog.index.get(&format!("__exr_str_{mc_name}_chars")) =>
+            {
+                let text = Ty::Ref(false, intern(Ty::Str));
+                return self.call_fn(id, Some((fat, text)), &[pattern], None, None, SP).map(Some);
+            }
             // split / lines / trim / starts_with / ends_with / contains / find: prelude fns
             "split" | "split_whitespace" | "lines" | "trim" | "starts_with" | "ends_with" | "contains" | "find"
                 if !(mc_name.to_string() == "split" && mc_args.first().is_some_and(|a| self.peek(a) != Some(Ty::Char)))
@@ -1032,9 +1070,7 @@ impl Cx<'_> {
             }
             // `"..".to_string()` / `to_owned()` are the prelude's String::from
             "to_string" | "to_owned" => {
-                return self
-                    .call_named("String::from", vec![], &[(fat, Ty::Ref(false, intern(Ty::Str)))], SP)
-                    .map(Some);
+                return self.string_from_str(fat, SP).map(Some);
             }
             m => {
                 // the prelude's `__exr_str_<m>` (`s.split("ab")` is __exr_str_split_str)
