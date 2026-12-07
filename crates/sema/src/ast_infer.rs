@@ -18,6 +18,8 @@ pub fn stmt_key(st: &Stmt) -> usize {
 }
 
 
+
+
 /// 推論結果: (let と式の型, 戻り値型, 引数の型)
 pub type Full = (LetTypes, Option<Ty>, Vec<Option<Ty>>);
 
@@ -325,6 +327,7 @@ struct Inf<'p> {
     into_of: Vec<(u32, Ty)>,
     /// Bindings whose declared type or initializer identifies a standard Path.
     path_vars: crate::fxhash::FxSet<u32>,
+    path_to_owned_calls: Vec<u64>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
@@ -390,7 +393,11 @@ pub fn infer(prog: &Program, recv: bool, params: &[(Pat, PTy)], body: &Block, si
 pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 
 /// 式の構文木のハッシュ → 型 (同じ形の式で型が違うものは None)。コード生成が複製した式の型を引くため
-pub type TextTypes = crate::fxhash::FxMap<u64, Option<Ty>>;
+#[derive(Clone, Default)]
+pub struct TextTypes {
+    pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
+    pub path_to_owned: Vec<u64>,
+}
 
 pub use crate::ast_closure::{expr_hash, expr_hash_memo};
 
@@ -532,6 +539,7 @@ fn infer_block(
             .collect(),
         into_of: vec![],
         path_vars: Default::default(),
+        path_to_owned_calls: Vec::new(),
         box_try_into: vec![],
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
@@ -580,7 +588,7 @@ fn infer_block(
         pvars.push(v);
         s.scopes[0].push((name, v));
     }
-    if prog.path_strip_prefix.is_some() {
+    if prog.track_path_values {
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(_, _, _, None)) && s.written_path_type(ty) {
                 s.path_vars.insert(variable);
@@ -695,7 +703,7 @@ fn infer_block(
         }
     }
     let recs = dedup;
-    let mut texts = TextTypes::with_capacity_and_hasher(recs.len(), Default::default());
+    let mut texts = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
     let mut memo = crate::fxhash::FxMap::default();
     for (e, v) in recs {
         let Some(t) = s.resolve(v) else { continue };
@@ -727,6 +735,7 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
+    let texts = TextTypes { types: texts, path_to_owned: s.path_to_owned_calls };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
 
@@ -1775,7 +1784,7 @@ impl Inf<'_> {
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
-                            if self.prog.path_strip_prefix.is_some()
+                            if self.prog.track_path_values
                                 && ann_ty.as_ref().map_or_else(|| init.as_ref().is_some_and(|e| self.path_value(e)), |ty| self.written_path_type(ty))
                             {
                                 self.path_vars.insert(v);
@@ -2838,7 +2847,19 @@ impl Inf<'_> {
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
-                self.method_call(recv, name, tf, args)
+                if let Some(id) = self.prog.path_to_owned
+                    && name == "to_owned" && tf.is_empty() && args.is_empty()
+                    && self.path_value(recv)
+                {
+                    self.expr(recv);
+                    let result = self.apply_helper(id, tf, Vec::new());
+                    if self.no_record == 0 || self.pos_record > 0 {
+                        self.path_to_owned_calls.push(expr_hash(e));
+                    }
+                    result
+                } else {
+                    self.method_call(recv, name, tf, args)
+                }
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);

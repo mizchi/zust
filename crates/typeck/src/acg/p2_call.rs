@@ -1283,6 +1283,12 @@ impl Cx<'_> {
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let msp = *msp;
+        if method == "to_owned" && self.explicit_trait.is_none()
+            && self.texts.path_to_owned.contains(&crate::ast_infer::expr_hash(e))
+        {
+            let call = self.keep_expr(Expr::MethodCall(recv.clone(), "to_path_buf".into(), Vec::new(), Vec::new(), msp));
+            return self.method_call_inner(call, expected);
+        }
         if self.prog.path_strip_prefix.is_some() && method == "strip_prefix" && self.explicit_trait.is_none()
             && let [prefix] = margs.as_slice()
             && self.peek(recv).is_some_and(|ty| self.strip_refs(ty) == Ty::Str)

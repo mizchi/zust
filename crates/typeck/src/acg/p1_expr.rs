@@ -1763,10 +1763,10 @@ impl Cx<'_> {
                 }).or_else(|| {
                     // A let chain clones its branches. Recover the inferred type of a generic
                     // unit variant such as `None` from the expression's stable hash.
-                    if self.prog.structs[sid as usize].generics.is_empty() || self.texts.is_empty() {
+                    if self.prog.structs[sid as usize].generics.is_empty() || self.texts.types.is_empty() {
                         return None;
                     }
-                    let ty = self.texts.get(&crate::ast_infer::expr_hash(e)).copied().flatten()?;
+                    let ty = self.texts.types.get(&crate::ast_infer::expr_hash(e)).copied().flatten()?;
                     matches!(ty, Ty::Struct(inferred) if self.prog.base_of(inferred) == self.prog.base_of(sid)).then_some(ty)
                 });
                 self.rg_written_on(p);

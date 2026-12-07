@@ -105,8 +105,8 @@ impl Cx<'_> {
                         .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| t.is_int()))
                         // (a macro's argument read again, `assert_eq!(f(-1, 1), 5i8)`: inference's type by the
                         // expression's shape, as peek reads it for a literal that is not negated)
-                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(lit_e)).flatten().filter(|t| t.is_int()))
-                        .or_else(|| (!self.texts.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
+                        .or_else(|| (!self.texts.types.is_empty()).then(|| self.peek(lit_e)).flatten().filter(|t| t.is_int()))
+                        .or_else(|| (!self.texts.types.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
                         .unwrap_or(Ty::I32);
                     if ty.signed() {
                         if let Ok(n) = i.base10_digits().parse::<u128>() {

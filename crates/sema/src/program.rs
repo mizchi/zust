@@ -742,6 +742,9 @@ pub struct Program {
     pub index: FxMap<String, u32>,
     /// The prelude helper for path prefix queries, when selected for this program.
     pub path_strip_prefix: Option<u32>,
+    /// The prelude `str::to_path_buf` implementation of `Path::to_owned`.
+    pub path_to_owned: Option<u32>,
+    pub track_path_values: bool,
     pub sigs: Vec<FnSig>,
     /// The number of the item that defines each user-defined fn (None for an extern)
     pub item_of: Vec<Option<u32>>,
@@ -2355,6 +2358,8 @@ impl Program {
             names: vec![],
             index: FxMap::default(),
             path_strip_prefix: None,
+            path_to_owned: None,
+            track_path_values: false,
             sigs: vec![],
             item_of: vec![],
             structs: AdtTable::new(),
@@ -4879,6 +4884,8 @@ impl Program {
         p.edition = edition;
         p.unwind_safe = p.struct_index.get("AssertUnwindSafe").copied().filter(|&s| p.struct_item.get(s as usize).is_some_and(|&i| i >= p.std_items_from));
         p.path_strip_prefix = p.index.get("__exr_path_strip_prefix").copied();
+        p.path_to_owned = p.index.get("str::to_path_buf").copied();
+        p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
         Ok(p)
     }
 
