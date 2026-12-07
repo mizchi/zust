@@ -190,7 +190,7 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             out.push_str(" }");
             out
         }
-        Expr::Ref(false, x) => const_expr_text(x)?,
+        Expr::Ref(mutable, x) => format!("(&{}{})", if *mutable { "mut " } else { "" }, const_expr_text(x)?),
         Expr::Unary(op, x, _) if op == "*" => format!("(*{})", const_expr_text(x)?),
         Expr::Index(b, i, _) => format!("{}[{}]", const_expr_text(b)?, const_expr_text(i)?),
         // A free or associated const function used in an array length or const argument.

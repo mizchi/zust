@@ -9292,7 +9292,8 @@ impl Program {
                 return Ok(kind.wrap(if negative { value.wrapping_neg() } else { value }));
             }
         }
-        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)?;
+        let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
+            .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
         }
@@ -9397,6 +9398,8 @@ impl Program {
         if path.global || segment.args.len() > function.generics.len() || args.len() != function.parameters.len() || depth > 48 {
             return None;
         }
+        let empty_env = TyEnv::default();
+        let env = Some(env.unwrap_or(&empty_env));
         let names: Vec<_> = function.generics.iter().map(String::as_str).collect();
         let result = self.resolve_g(&function.result, &names).ok()?;
         let templates = function.argument_types.iter().map(|ty| self.resolve_g(ty, &names).ok()).collect::<Option<Vec<_>>>()?;
@@ -9502,6 +9505,8 @@ impl Program {
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
+            // Generic scalar calls must keep references distinct from their referents.
+            Expr::Ref(..) if env.is_some() => Err("reference is not a scalar constant".into()),
             Expr::Ref(false, x) => eval(x, depth, want),
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
@@ -9806,6 +9811,9 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                if op == "*" && env.is_some() && let Expr::Ref(false, inner) = strip_parens(x) {
+                    return eval(inner, depth + 1, want);
+                }
                 if op == "*" && let Some(pointee) = self.const_array_pointee(x, *sp, depth + 1) {
                     let (part, other, element) = pointee?;
                     let result = eval(&part, depth + 1, It::of_ty(element).or(want));
@@ -9997,7 +10005,15 @@ impl Program {
                     },
                 }
             }
-            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => self.const_int_t(&p.segs[0].name, depth),
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                let name = &p.segs[0].name;
+                if env.is_some() && self.const_index.get(name).is_some_and(|&id| matches!(self.consts[id as usize].ty, Ty::Ref(..))
+                    || matches!(self.early_syn.get(&id), Some(TySyn::Ref(..))))
+                {
+                    return Err("reference is not a scalar constant".into());
+                }
+                self.const_int_t(name, depth)
+            }
             Expr::Path(Some(owner), p) if p.segs.len() == 1
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
