@@ -10,6 +10,9 @@ macro_rules! pick {
 macro_rules! declaration {
     ($stmt:stmt => $value:expr) => {{ let _ = stringify!($stmt); $value }};
 }
+macro_rules! definition {
+    ($stmt:stmt;) => {{ let _ = stringify!($stmt); 11 }};
+}
 fn main() {
     let mut steps = 0;
     tap! {
@@ -24,4 +27,5 @@ fn main() {
     pick!(false, steps += 100);
     println!("{steps}");
     println!("{} {}", declaration!(let _unused => 5), declaration!(let _typed: u8 => 9));
+    println!("{}", definition!(macro_rules! inner { () => {} };));
 }

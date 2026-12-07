@@ -3903,6 +3903,13 @@ impl Parser<'_> {
             let mut a = attrs;
             a.extend(it.attrs);
             it.attrs = a;
+            // A brace-delimited macro definition ends at its closing brace.
+            // In a stmt matcher, a following semicolon is a separate statement.
+            if macro_capture && matches!(&it.kind, ItemKind::MacroRules(_, body) if body.starts_with('{'))
+                && self.toks.get(self.i.wrapping_sub(1)).is_some_and(|token| token.text == ";")
+            {
+                self.i -= 1;
+            }
             // (a `const` / `static` in a body (often from a macro): an immutable binding of its value)
             match it.kind {
                 ItemKind::Const(n, t, Some(e)) => {
