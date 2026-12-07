@@ -20,12 +20,15 @@ pub(super) struct AsmOperand {
     inout: bool,
     discard: bool,
     byte_register: bool,
+    xmm_register: bool,
     pub(super) value: Expr,
 }
 
 pub(super) enum AsmEffect {
     Barrier,
     LockedNot(clif::Type),
+    ScalarSqrt(Ty),
+    ScalarFma(Ty),
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
@@ -153,6 +156,32 @@ fn asm_conditional_move(
     Some(AsmEffect::ConditionalMove { nonzero, comparison_bits, move_bits })
 }
 
+/// The scalar x86 floating-point instructions with a tied first operand.
+fn asm_scalar_float(templates: &[String], operands: &[AsmOperand]) -> Option<AsmEffect> {
+    let [template] = templates else { return None };
+    let (instruction, written) = template.trim().split_once(char::is_whitespace)?;
+    let names: Vec<_> = operands.iter().enumerate().map(|(index, operand)| {
+        let name = operand.name.clone().unwrap_or_else(|| index.to_string());
+        format!("{{{name}}}")
+    }).collect();
+    let references: Vec<_> = written.split(',').map(str::trim).collect();
+    if operands.iter().enumerate().any(|(index, operand)| !operand.xmm_register || operand.discard || operand.inout != (index == 0)) {
+        return None;
+    }
+    match (instruction, names.as_slice(), references.as_slice()) {
+        ("sqrtss" | "sqrtsd", [x], [destination, source]) if destination == x && source == x => {
+            Some(AsmEffect::ScalarSqrt(if instruction == "sqrtss" { Ty::F32 } else { Ty::F64 }))
+        }
+        ("vfmadd213ss" | "vfmadd213sd", [x, y, z], [destination, a, b]) if destination == x && a == y && b == z => {
+            Some(AsmEffect::ScalarFma(if instruction.ends_with("ss") { Ty::F32 } else { Ty::F64 }))
+        }
+        ("vfmaddss" | "vfmaddsd", [x, y, z], [destination, a, b, c]) if destination == x && a == x && b == y && c == z => {
+            Some(AsmEffect::ScalarFma(if instruction.ends_with("ss") { Ty::F32 } else { Ty::F64 }))
+        }
+        _ => None,
+    }
+}
+
 fn asm_comment(template: &str) -> bool {
     let mut rest = template.trim();
     while !rest.is_empty() {
@@ -232,9 +261,10 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         if toks.get(k + 1)?.text != "(" || toks.get(k + 3)?.text != ")" {
             return None;
         }
-        let byte_register = match toks.get(k + 2)?.text.as_str() {
-            "reg" => false,
-            "reg_byte" => true,
+        let (byte_register, xmm_register) = match toks.get(k + 2)?.text.as_str() {
+            "reg" => (false, false),
+            "reg_byte" => (true, false),
+            "xmm_reg" => (false, true),
             _ => return None,
         };
         let expression = toks.get(k + 4..)?;
@@ -248,14 +278,19 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         };
         let at = crate::parse::pos_at(g, original + from, base);
         let value = crate::parse::parse_expr_at(&part[from..end], at).ok()?;
-        operands.push(AsmOperand { name, inout, discard, byte_register, value });
+        operands.push(AsmOperand { name, inout, discard, byte_register, xmm_register, value });
     }
     if templates.is_empty() || options.iter().any(|x| x == "nomem") && options.iter().any(|x| x == "readonly") {
         return None;
     }
     asm_operands_used(&templates, &operands)?;
 
-    let effect = if let Some(effect) = asm_conditional_move(&templates, &operands) {
+    let effect = if operands.iter().any(|operand| operand.xmm_register) {
+        if !options.iter().any(|option| option == "pure") || !options.iter().any(|option| option == "nomem") {
+            return None;
+        }
+        asm_scalar_float(&templates, &operands)?
+    } else if let Some(effect) = asm_conditional_move(&templates, &operands) {
         if options.iter().any(|x| x == "preserves_flags")
             || !options.iter().any(|x| x == "pure") || !options.iter().any(|x| x == "nomem")
         {
@@ -2210,8 +2245,9 @@ impl Cx<'_> {
                     return Ok((None, Ty::Unit));
                 }
                 let conditional_move = matches!(effect, AsmEffect::ConditionalMove { .. });
-                if conditional_move && self.prog.target != crate::target::Target::X86_64Linux {
-                    return err(self.mstart, "conditional move inline assembly requires x86-64");
+                let scalar_float = matches!(effect, AsmEffect::ScalarSqrt(_) | AsmEffect::ScalarFma(_));
+                if (conditional_move || scalar_float) && self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "this inline assembly requires x86-64");
                 }
                 let mut outputs = vec![];
                 let mut values = vec![];
@@ -2242,7 +2278,7 @@ impl Cx<'_> {
                     if ty == Ty::Never {
                         return Ok((None, Ty::Never));
                     }
-                    if conditional_move {
+                    if conditional_move || scalar_float {
                         values.push((place, value, ty));
                         continue;
                     }
@@ -2281,6 +2317,27 @@ impl Cx<'_> {
                     }
                     let selected = self.b.ins().select(condition, *new, *current);
                     self.write(*place, Some(selected));
+                    return Ok((None, Ty::Unit));
+                }
+                if let AsmEffect::ScalarSqrt(expected) | AsmEffect::ScalarFma(expected) = effect {
+                    let bad_operands = || err(self.mstart, format!("scalar floating-point inline assembly expects `{}` operands", self.prog.tn(expected)));
+                    if values.iter().any(|(_, value, ty)| value.is_none() || *ty != expected) {
+                        return bad_operands();
+                    }
+                    let [first, rest @ ..] = values.as_slice() else { return bad_operands() };
+                    let (Some(place), Some(x), _) = *first else { return bad_operands() };
+                    let result = match rest {
+                        [] => self.b.ins().sqrt(x),
+                        [(_, Some(y), _), (_, Some(z), _)] => {
+                            // Both backends use libm's single-rounding operation for the asm.
+                            let symbol = if expected == Ty::F32 { "fmaf" } else { "fma" };
+                            let function = self.b.import_function(symbol, vec![clif_ty(expected).unwrap()]);
+                            let call = self.b.ins().call(function, &[x, *y, *z]);
+                            self.b.inst_results(call)[0]
+                        }
+                        _ => return bad_operands(),
+                    };
+                    self.write(place, Some(result));
                     return Ok((None, Ty::Unit));
                 }
                 // Keep the compiler barrier even when the template contains no machine instructions.
