@@ -640,7 +640,8 @@ impl Cx<'_> {
         };
         let mut bt = base_ty;
         while let Some(Ty::Ref(_, i)) = bt {
-            if bt.is_some_and(|t| t.is_fat()) {
+            // A record with an unsized tail still supplies its own iterator.
+            if bt.is_some_and(|t| t.is_fat()) && !matches!(*i, Ty::Struct(_)) {
                 break;
             }
             bt = Some(*i);
