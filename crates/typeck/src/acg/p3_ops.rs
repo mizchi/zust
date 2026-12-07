@@ -738,11 +738,16 @@ impl Cx<'_> {
                     r = f;
                     rt = ft;
                 }
-            } else if let (Ty::Struct(a), Ty::Struct(b)) = (lt, rt) {
-                // (`Cow<str> == String` and `String == Cow<str>`: both as their text)
-                let cow = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "__CowStr";
-                let string = |s: u32| self.prog.structs[self.prog.base_of(s) as usize].name == "String";
-                if (cow(a) && string(b)) || (string(a) && cow(b)) {
+            } else {
+                // String and Cow<str> compare by text, including through shared references.
+                let pair = match (lt, rt) {
+                    (Ty::Struct(a), Ty::Struct(b)) => Some((a, b)),
+                    (Ty::Ref(false, Ty::Struct(a)), Ty::Ref(false, Ty::Struct(b))) => Some((*a, *b)),
+                    _ => None,
+                };
+                if let Some((a, b)) = pair
+                    && matches!((self.std_struct_name(a), self.std_struct_name(b)), ("__CowStr", "String") | ("String", "__CowStr"))
+                {
                     if let (Some((f, ft)), Some((g, gt))) = (self.deref_to_slice(l, a, false), self.deref_to_slice(r, b, false)) {
                         l = f;
                         lt = ft;
@@ -1130,6 +1135,22 @@ impl Cx<'_> {
             Ty::Ref(_, i) => *i,
             t => t,
         };
+        // A constructor can already have a different type argument from the left operand.
+        // Keep that type when a heterogeneous comparison impl accepts both operands.
+        if let rhs @ (Expr::Call(..) | Expr::MethodCall(..)) = strip_paren(rhs)
+            && let Some(&rt) = self.lets.get(&(rhs as *const Expr as usize))
+            && rt != lt0
+            && cands.iter().any(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else { return false };
+                [lt, lt0].into_iter().any(|lhs| {
+                    let mut sol = vec![None; sig.generics.len()];
+                    self.prog.match_ty(*ps, lhs, &mut sol) && self.prog.match_ty(*pr, rt, &mut sol)
+                })
+            })
+        {
+            return Some(rt);
+        }
         let mut found = None;
         for &id in cands {
             let sig = &self.prog.sigs[id as usize];
