@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796636123188,
+  "lastUpdate": 1796636129025,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -332918,6 +332918,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/cba676e2b6a8b2cbc2c983731ca8591da3828d92"
         },
         "date": 1796635433513,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ab3c69b16f47556a8a40f2a6c32b416078af7b10",
+          "message": "Borrow the pointee of boxed and shared smart pointers (#1297)",
+          "timestamp": "2026-12-07T18:19:25+09:00",
+          "tree_id": "ddd0f8773fb014006f230a98fce4a8f8321d60b9",
+          "url": "https://github.com/mizchi/zust/commit/ab3c69b16f47556a8a40f2a6c32b416078af7b10"
+        },
+        "date": 1796636127979,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
