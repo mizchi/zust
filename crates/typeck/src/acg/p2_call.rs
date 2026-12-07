@@ -6238,7 +6238,18 @@ impl Cx<'_> {
         //  result shares with it, flows on: `Pin::new_unchecked(&mut fut).poll(cx)`'s `Ready(v)`, v of `F::Output`,
         //  outlives `fut`)
         if !kind {
+            // (a named pin local of the receiver's own type, `let mut future = Pin::new_unchecked(&mut fut);
+            // future.as_mut().poll(cx)`: its loan of the future is not what the result holds; what the future it
+            // points to holds is)
+            let pinned = match recv_ty {
+                Ty::Struct(pin) if self.prog.is_prelude_pin(pin) => match self.prog.structs[pin as usize].args.as_slice() {
+                    [Ty::Ref(true, future)] => Some(**future),
+                    _ => None,
+                },
+                _ => None,
+            };
             let mut keep: Vec<borrowck::Src> = vec![];
+            let mut pins: Vec<u32> = vec![];
             for s in &srcs {
                 let l = match *s {
                     borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
@@ -6246,6 +6257,14 @@ impl Cx<'_> {
                 };
                 // (not a temporary of the pin itself, which holds the loan: `unsafe { Pin::new_unchecked(&mut t) }`)
                 let pin_temp = self.bk.locals.get(l as usize).is_some_and(|x| x.name.starts_with('<') && (matches!(x.ty, Ty::Ref(..)) || x.ty == recv_ty));
+                if let Some(future) = pinned.filter(|_| !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.ty == recv_ty)) {
+                    if !pins.contains(&l) {
+                        pins.push(l);
+                        let pointee = self.bk_pinned_contents(l, future);
+                        keep.push(borrowck::Src::Local(pointee));
+                    }
+                    continue;
+                }
                 if !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.refs) && !keep.iter().any(|k| matches!(k, borrowck::Src::Local(m) if *m == l)) {
                     keep.push(borrowck::Src::Local(l));
                 }

@@ -1149,6 +1149,156 @@ fn move_site_in(e: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)>
 /// reference, edition 2021 captures `*n` by reference there (a reborrow of the referent, not a borrow of n), which is
 /// n's value: copying n is the same. rustc reports E0373 for a closure that escapes only where it uses n itself
 /// (`|| n`, `let x = n`, `(n, 1)`, `for _ in n`). Not where the closure binds a name n of its own
+/// Whether closure c's body uses its capture n (a pinned future, `Pin<&mut F>`) only to poll it: `n.as_mut().poll(cx)`.
+/// What the closure's result can hold of n is then only what a poll result holds, what the future holds, not the
+/// loan of n itself (`poll_fn(|cx| { .. future.as_mut().poll(cx) .. })`)
+pub fn pin_poll_uses_only(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    pin_poll_walk(body, n, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn pin_poll_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::MethodCall(r, method, generics, args, _) if method == "poll" && generics.is_empty() && args.len() == 1 => {
+            if let Expr::MethodCall(pin, as_mut, g2, a2, _) = unparen(r)
+                && as_mut == "as_mut" && g2.is_empty() && a2.is_empty() && is_name(pin, n)
+            {
+                *seen = true;
+            } else {
+                pin_poll_walk(r, n, ok, seen, d + 1);
+            }
+            pin_poll_walk(&args[0], n, ok, seen, d + 1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        // (a closure inside that captures n again, `|| budget(|| future.as_mut().poll(&mut cx))`: under the same rule,
+        // its result holds only poll results of n too; one that is itself the result cannot hold the loan unseen,
+        // since its type holds a closure (holds_no_closure))
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                pin_poll_walk(body, n, ok, seen, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| pin_poll_walk(c, n, ok, seen, d + 1)),
+    }
+}
+
+/// Whether closure c's body uses its capture n (a `Context`) only as the argument of polls, `x.poll(&mut n)` /
+/// `x.poll(n)` (in closures inside it too): the caller checks that no `poll` of the program has a result that borrows
+/// its context (a poll result then holds nothing of n)
+pub fn poll_context_uses_only(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    poll_context_walk(body, n, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn poll_context_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::MethodCall(r, method, generics, args, _) if method == "poll" && generics.is_empty() && args.len() == 1 => {
+            let arg = match unparen(&args[0]) {
+                Expr::Ref(true, x) => unparen(x),
+                x => x,
+            };
+            if is_name(arg, n) {
+                *seen = true;
+            } else {
+                poll_context_walk(&args[0], n, ok, seen, d + 1);
+            }
+            poll_context_walk(r, n, ok, seen, d + 1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                poll_context_walk(body, n, ok, seen, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| poll_context_walk(c, n, ok, seen, d + 1)),
+    }
+}
+
+/// Whether closure c's body uses its capture n only as a whole argument of calls of names, `f(core, n)` (in closures
+/// inside it too): those calls as (callee, argument index, number of arguments)
+pub fn call_arg_uses_only(c: &Expr, n: &str) -> Option<Vec<(String, usize, usize)>> {
+    let Expr::Closure(_, ps, _, body, _) = c else { return None };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return None;
+    }
+    let (mut ok, mut calls) = (true, vec![]);
+    call_arg_walk(body, n, &mut ok, &mut calls, 0);
+    (ok && !calls.is_empty()).then_some(calls)
+}
+
+fn call_arg_walk(e: &Expr, n: &str, ok: &mut bool, calls: &mut Vec<(String, usize, usize)>, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::Call(f, args) if matches!(unparen(f), Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()) => {
+            let Expr::Path(None, p) = unparen(f) else { return };
+            let callee = &p.segs[0].name;
+            if callee == n {
+                *ok = false;
+                return;
+            }
+            for (i, a) in args.iter().enumerate() {
+                if is_name(a, n) {
+                    calls.push((callee.clone(), i, args.len()));
+                } else {
+                    call_arg_walk(a, n, ok, calls, d + 1);
+                }
+            }
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                call_arg_walk(body, n, ok, calls, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| call_arg_walk(c, n, ok, calls, d + 1)),
+    }
+}
+
 pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
     deref_uses_only_by(c, n, None)
 }
