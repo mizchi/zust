@@ -382,6 +382,21 @@ fn main() {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_serde_derive() {
+    let sc = Scratch::new("proc-macro-worker-serde-derive");
+    copy_dir(&repo().join("cratebench/realworld/apps/derive"), &sc.0);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["fetch", "--locked"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let expected = std::fs::read_to_string(sc.0.join("expected.txt")).unwrap();
+    let args = ["run", "--offline", "-j1", "--experimental-proc-macro", "serde_derive", "--build-script-compiler", "zustc", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker serde_derive built by zustc"), "{err}");
+    assert!(err.contains("expanded Serialize") && err.contains("expanded Deserialize"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_thiserror() {
     let sc = Scratch::new("proc-macro-worker-thiserror");
     sc.write(&[("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nthiserror = \"=2.0.21\"\n[workspace]\n")]);

@@ -221,11 +221,9 @@ in one module still fails in zago with either backend because the generated help
 `thiserror-impl` 2.0.21 expands a unit struct, and tuple and named-field patterns in both structs and enums.
 Their output matches Cargo with the toolchain server disabled. The real-world `errors` benchmark also runs in
 that mode with the `thiserror-impl` worker and matches its expected output.
-`serde_derive` 1.0.229 gets past the `quote!` repetition over a mapped field iterator and a borrowed
-`TokenStream`, `flat_map` over borrowed sets, and a borrowed `match` result with an empty `vec![]` arm.
-The boxed iterator over borrowed fields also reaches its predicate in `Iterator::any`. The real-world
-`derive` benchmark still stops while building the worker. The compiler reports E0515 for a temporary
-borrow of variant attributes passed to `struct_from_ast`.
+`serde_derive` 1.0.229 builds with zustc and runs 26 `Serialize` and 26 `Deserialize` expansions in the
+real-world `derive` benchmark. With the toolchain proc-macro server disabled, the executable matches
+the benchmark's expected output, including JSON round trips and rejection of invalid input.
 `yoke-derive` 0.8.4 expands `Yokeable` for a struct with a borrowed field. The fixture matches Cargo with
 the toolchain server disabled. The `icu_normalizer` 2.4.0 survey configuration also builds with the
 `yoke-derive` worker selected and the toolchain server enabled for other macros such as `displaydoc`.
