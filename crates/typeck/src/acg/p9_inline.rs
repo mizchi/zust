@@ -73,6 +73,8 @@ impl<'p> Cx<'p> {
         if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
         }
+        let flat_result = super::flat_result_body(self.prog, body_id, sig, f);
+        let f = flat_result.as_ref().unwrap_or(f);
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
