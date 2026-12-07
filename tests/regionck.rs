@@ -9529,3 +9529,23 @@ fn part114_lifetime_errors_in_generics_and_bounds() {
     errors_at("fn main() {\n    0.clone::<'a>();\n}\n", &[(2, "use of undeclared lifetime name `'a`")], "turbofish");
     errors_at("struct S<'a>(&'a u8);\nimpl<'a> S<'a> {\n    fn m<'b>(&self) {}\n    fn f() { let x = 0u8; S(&x).m::<'a>(); S(&x).m::<'static>(); }\n}\nfn k<'c>(s: &S<'c>) { s.m::<'c>(); }\nfn main() { S::f(); k(&S(&0)); }\n", &[], "declared lifetimes");
 }
+
+#[test]
+fn part114_allowed_lifetime_lints_where_denied() {
+    // (elided_lifetimes_in_paths, redundant_lifetimes and explicit_outlives_requirements are allowed by default, not
+    // by `deny(warnings)`; denied for the crate, a group (`rust_2018_idioms`) or a module (lifetimes/elided-lint-in-mod.rs):
+    // a path with hidden lifetimes at its name, a lifetime that bounds make equal to another or 'static
+    // (regions/transitively-redundant-lifetimes.rs), and a bound its fields infer (rust-2018/edition-lint-infer-outlives.rs),
+    // each as rustc 1.97)
+    errors_at("struct Foo<'a>(&'a u8);\n#[deny(elided_lifetimes_in_paths)]\nmod w {\n    pub struct Bar<'a>(pub &'a u8);\n    pub fn f(_: Bar) {}\n}\nfn g(_: Foo) {}\nfn main() {}\n", &[(5, "hidden lifetime parameters in types are deprecated")], "a module's");
+    errors_at("#![deny(elided_lifetimes_in_paths)]\nstruct Foo<'a>(&'a u8);\nfn g<T: Fn(Foo<'_>)>(_: T) {}\nfn h(_: &dyn Fn(Foo)) {}\nfn main() {}\n", &[(4, "hidden lifetime parameters in types are deprecated")], "in a bound's arguments");
+    errors_at("#![deny(rust_2018_idioms)]\nstruct Foo<'a>(&'a u8);\nfn g(_: Foo<'_>, _: &dyn Fn(Foo<'_>)) {}\n#[allow(elided_lifetimes_in_paths)]\nmod w {\n    pub fn f(_: super::Foo) {}\n}\nfn main() {}\n", &[], "written or allowed");
+    errors_at("#![deny(redundant_lifetimes)]\nfn a<'a, 'b>(_: &'a &'b &'a ()) {}\nfn main() {}\n", &[(2, "unnecessary lifetime parameter `'b`")], "equal by implied bounds");
+    errors_at("#![deny(redundant_lifetimes)]\nfn s<'a>(_: &'a u8) where 'a: 'static {}\nfn main() {}\n", &[(2, "unnecessary lifetime parameter `'a`")], "equal to 'static");
+    errors_at("#![deny(redundant_lifetimes)]\nfn a1<'a, 'b>(_: &'a &'b ()) {}\nfn a2<'a>(_: &'a u8) where 'static: 'a {}\nstruct P<'a, 'b>(&'a &'b ());\nimpl<'a, 'b> P<'a, 'b> { fn m(&self) {} }\ntrait Tr<'a> { fn t<'b>(&self, _: &'a &'b ()); }\nfn main() {}\n", &[], "one way");
+    errors_at("#![deny(explicit_outlives_requirements)]\nstruct S<'a, T: 'a>(&'a T);\nfn main() {}\n", &[(2, "outlives requirements can be inferred")], "inline");
+    errors_at("#![deny(rust_2018_idioms)]\nstruct S<'a, T>(&'a T) where T: 'a;\nfn main() {}\n", &[(2, "outlives requirements can be inferred")], "a where clause");
+    errors_at("#![deny(explicit_outlives_requirements)]\nstruct C2<'a, T: 'static>(&'a T);\nstruct C3<'a, T: 'a>(std::marker::PhantomData<&'a ()>, T);\nstruct C4<'a, 'b: 'a>(&'a (), &'b ());\n#[allow(explicit_outlives_requirements)]\nstruct C5<'a, T: 'a>(&'a T);\nfn main() {}\n", &[], "not inferred");
+    // (nor a type parameter's bound a field: `T: 'a` of `struct S<'a, T: 'a>` is no "structure field `T`")
+    errors_at("#![deny(warnings)]\nstruct S<'a, T: 'a>(&'a T);\nfn a<'a, 'b>(_: &'a &'b &'a ()) {}\nfn g(s: S<u8>) -> u8 { *s.0 }\nfn main() { a(&&&()); g(S(&0)); }\n", &[], "warnings");
+}

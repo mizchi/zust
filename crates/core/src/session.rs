@@ -26,6 +26,7 @@ pub type R<T> = Result<T, String>;
 mod build;
 mod dead;
 mod dyncompat;
+mod lifetimes;
 mod parens;
 #[cfg(feature = "build")]
 pub use build::*;
@@ -2632,6 +2633,16 @@ impl Session {
         }
         if deny_unused_lifetimes.0 || deny_unused_lifetimes.1 {
             if let Some(e) = first_unused_lifetime(&src, &items[..user_src], deny_unused_lifetimes) {
+                return Err(e);
+            }
+        }
+        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements: allowed by default, looked
+        // at only where the source names one of them or their group)
+        if has_attrs && lifetimes::named(src0) {
+            let ol = self.ctx.own_lines as usize;
+            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
+            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol) {
                 return Err(e);
             }
         }
@@ -11103,19 +11114,22 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
         // (a struct's fields: `X: usize` is "structure field `X`")
         if (kw == "struct" || kw == "enum") && deny[0] {
             // (an enum's struct-like variants: their fields one level deeper)
+            // (not a type parameter's bound in its generics: `struct S<T: Copy>`)
             let field_depth = if kw == "enum" { 2 } else { 1 };
-            let mut depth = 0;
+            let (mut depth, mut angle) = (0, 0);
             for j in nk + 1..t.len() {
                 if t[j].0 == 1 {
                     match text.as_bytes()[t[j].1] {
-                        b'{' | b'(' | b'<' | b'[' => depth += 1,
-                        b'}' | b')' | b'>' | b']' => depth -= 1,
+                        b'{' | b'(' | b'[' => depth += 1,
+                        b'}' | b')' | b']' => depth -= 1,
+                        b'<' => angle += 1,
+                        b'>' if text.as_bytes()[t[j].1 - 1] != b'-' => angle -= 1,
                         _ => {}
                     }
                     continue;
                 }
                 let f = tw(j);
-                if depth == field_depth && j + 1 < t.len() && t[j + 1].0 == 1 && text.as_bytes()[t[j + 1].1] == b':' && f != "pub" && !snake(f) && !f.starts_with('_') {
+                if depth == field_depth && angle == 0 && j + 1 < t.len() && t[j + 1].0 == 1 && text.as_bytes()[t[j + 1].1] == b':' && f != "pub" && !snake(f) && !f.starts_with('_') {
                     let line = it.line + text[..t[j].1].matches('\n').count();
                     return Some((line, format!("structure field `{f}` should have a snake case name")));
                 }
