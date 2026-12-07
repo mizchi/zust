@@ -3438,6 +3438,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
         }
         let start = i;
         let mut kind: Option<&[u8]> = None;
+        let mut kind_at = start;
         let mut d = 0i32;
         let mut end = i;
         while end < j {
@@ -3451,6 +3452,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             } else if d == 0 && is_sym(end, b';') {
                 break;
             } else if d == 0 && kind.is_none() && ident(end) {
+                kind_at = end;
                 let w = tok(end);
                 kind = match w {
                     // (`const fn`, `unsafe extern "C" fn`: the fn)
@@ -3468,8 +3470,12 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize) -> Op
             }
             (start..h).any(|q| ident(q) && names.contains(&tok(q)))
         };
-        let goes_out = matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
-        outer_impl |= kind == Some(b"impl") && !local_impl;
+        // Derives can put each generated impl in its own anonymous const. Those impls
+        // are lifted on their own pass and can still use marker types from this scope.
+        let nested_impl = kind == Some(b"const") && kind_at + 1 < end && tok(kind_at + 1) == b"_"
+            && (kind_at + 2..end).any(|q| ident(q) && tok(q) == b"impl");
+        let goes_out = nested_impl || matches!(kind, Some(b"fn" | b"use" | b"trait" | b"impl" | b"mod" | b"extern")) && !local_impl;
+        outer_impl |= nested_impl || kind == Some(b"impl") && !local_impl;
         depends_on_local |= goes_out && (start..end.min(j)).any(|q| ident(q) && (names.contains(&tok(q)) || values.contains(&tok(q))));
         if outer_impl && depends_on_local {
             // A trait declaration or import can introduce methods without a reference to the trait name.
