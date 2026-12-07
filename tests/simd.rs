@@ -51,7 +51,7 @@ fn x86_simd_like_rustc() {
     let mut bad = vec![];
     for p in &progs {
         let n = p.file_stem().unwrap().to_string_lossy().into_owned();
-        if n == "sha1" && !std::is_x86_feature_detected!("sha") {
+        if matches!(n.as_str(), "sha1" | "sha256") && !std::is_x86_feature_detected!("sha") {
             continue;
         }
         if n == "avx512" && !std::is_x86_feature_detected!("avx512f") {

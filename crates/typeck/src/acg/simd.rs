@@ -641,6 +641,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
             r
         }
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" => sha1_emit(m, x.op, imm, v[0], v[1]),
+        "sha256msg1" | "sha256msg2" | "sha256rnds2" => sha256_emit(m, x.op, v),
         "add" => m.simd(sh, VOp::Add, v),
         "sub" => m.simd(sh, VOp::Sub, v),
         // (pmuludq / pmuldq: the even 32-bit lanes (the low half of each 64-bit lane) widened and multiplied: they are
@@ -1152,6 +1153,83 @@ fn sha1_emit(m: &mut crate::ir::Recorder, op: &str, imm: u32, a: Value, b: Value
                 a = m.iadd(sum, constant);
             }
             [d, c, b_state, a]
+        }
+        _ => unreachable!(),
+    };
+    let mut result = m.simd(shape, VOp::Splat, &words[..1]);
+    for (index, word) in words.into_iter().enumerate().skip(1) {
+        result = m.simd(shape, VOp::Replace(index as u8), &[result, word]);
+    }
+    result
+}
+
+/// Emit the three SHA-256 operations in 32-bit lanes, with wrapping addition.
+fn sha256_emit(m: &mut crate::ir::Recorder, op: &str, vectors: &[Value]) -> Value {
+    let shape = Shape::new(Lane::I32, VBits::B128);
+    let lane = |m: &mut crate::ir::Recorder, v, index| m.simd(shape, VOp::Extract(index), &[v]);
+    let sigma = |m: &mut crate::ir::Recorder, word, [a, b, c]: [i64; 3], shift_last| {
+        let a = m.iconst(Type::I32, a);
+        let b = m.iconst(Type::I32, b);
+        let c = m.iconst(Type::I32, c);
+        let first = m.rotr(word, a);
+        let second = m.rotr(word, b);
+        let third = if shift_last { m.ushr(word, c) } else { m.rotr(word, c) };
+        let pair = m.bxor(first, second);
+        m.bxor(pair, third)
+    };
+    let [a0, a1, a2, a3] = [0, 1, 2, 3].map(|index| lane(m, vectors[0], index));
+    let words = match op {
+        "sha256msg1" => {
+            let b0 = lane(m, vectors[1], 0);
+            let words = [a0, a1, a2, a3];
+            let next = [a1, a2, a3, b0];
+            [0, 1, 2, 3].map(|i| {
+                let term = sigma(m, next[i], [7, 18, 3], true);
+                m.iadd(words[i], term)
+            })
+        }
+        "sha256msg2" => {
+            let b2 = lane(m, vectors[1], 2);
+            let b3 = lane(m, vectors[1], 3);
+            let term0 = sigma(m, b2, [17, 19, 10], true);
+            let term1 = sigma(m, b3, [17, 19, 10], true);
+            let w0 = m.iadd(a0, term0);
+            let w1 = m.iadd(a1, term1);
+            let term2 = sigma(m, w0, [17, 19, 10], true);
+            let term3 = sigma(m, w1, [17, 19, 10], true);
+            [w0, w1, m.iadd(a2, term2), m.iadd(a3, term3)]
+        }
+        "sha256rnds2" => {
+            // The input registers hold CDGH and ABEF, with the first letter in the high lane.
+            let [mut h, mut g, mut d, mut c] = [a0, a1, a2, a3];
+            let [mut f, mut e, mut b, mut a] = [0, 1, 2, 3].map(|index| lane(m, vectors[1], index));
+            for index in 0..2 {
+                let word = lane(m, vectors[2], index);
+                let difference = m.bxor(f, g);
+                let selected = m.band(e, difference);
+                let choose = m.bxor(g, selected);
+                let e_term = sigma(m, e, [6, 11, 25], false);
+                let sum = m.iadd(h, word);
+                let sum = m.iadd(sum, choose);
+                let first = m.iadd(sum, e_term);
+                let common = m.band(a, b);
+                let either = m.bor(a, b);
+                let with_c = m.band(either, c);
+                let majority = m.bor(common, with_c);
+                let a_term = sigma(m, a, [2, 13, 22], false);
+                let second = m.iadd(majority, a_term);
+                let next_a = m.iadd(first, second);
+                let next_e = m.iadd(first, d);
+                h = g;
+                g = f;
+                f = e;
+                e = next_e;
+                d = c;
+                c = b;
+                b = a;
+                a = next_a;
+            }
+            [f, e, b, a]
         }
         _ => unreachable!(),
     };
