@@ -64,6 +64,8 @@ pub struct FnSig {
     /// The symbol name in the object file
     pub symbol: String,
     pub is_extern: bool,
+    /// SigSyn::extern_rust
+    pub extern_rust: bool,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -1901,6 +1903,7 @@ impl Insts {
             ret: prog.subst(b.ret, &args),
             symbol: format!("{}<{}>", b.symbol, names.join(",")),
             is_extern: false,
+            extern_rust: false,
             variadic: false,
             is_main: false,
             impl_of,
@@ -3814,6 +3817,7 @@ impl Program {
                     ret,
                     symbol: format!("{}{sym_suffix}", ss.symbol),
                     is_extern: ss.is_extern,
+                    extern_rust: ss.extern_rust,
                     variadic: ss.variadic,
                     is_main: ss.is_main,
                     impl_of,
@@ -14863,6 +14867,7 @@ impl Program {
         h.add(&(
             s.symbol.as_str(),
             s.is_extern,
+            s.extern_rust,
             s.is_main,
             s.has_self,
             s.params.len(),

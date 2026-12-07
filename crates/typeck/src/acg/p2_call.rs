@@ -9685,15 +9685,22 @@ impl Cx<'_> {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
-    /// A call of a foreign fn with structs by value: a struct of at most 16 bytes is passed as its eightbytes and
-    /// returned in rax / rdx / xmm0 / xmm1; a larger return comes through the hidden pointer (our sret, as in C)
+    /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
+    /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     fn c_call(&mut self, target: u32, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         let mut it = cv.into_iter();
         let mut args = vec![];
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                match self.c_classes(sig.ret) {
+                let classes = if sig.extern_rust && sig.ret.is_fat() {
+                    Some(vec![PTR, PTR])
+                } else if sig.extern_rust && self.prog.size_align(sig.ret).0 == 0 {
+                    Some(vec![])
+                } else {
+                    self.c_classes(sig.ret)
+                };
+                match classes {
                     Some(c) => Some(c),
                     // (AAPCS64 passes the result's address in x8, not as the first argument)
                     None if self.prog.target.is_aarch64() => {
@@ -9726,6 +9733,15 @@ impl Cx<'_> {
                     _ => ngrn += 1,
                 }
                 args.push(v);
+                continue;
+            }
+            if sig.extern_rust && pt.is_fat() {
+                args.push(self.b.ins().load(PTR, mf(), v, 0));
+                args.push(self.b.ins().load(PTR, mf(), v, 8));
+                ngrn += 2;
+                continue;
+            }
+            if sig.extern_rust && self.prog.size_align(pt).0 == 0 {
                 continue;
             }
             let Some(cls) = self.c_classes(pt) else {

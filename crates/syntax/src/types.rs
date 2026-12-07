@@ -324,6 +324,8 @@ pub struct SigSyn {
     pub ret: TySyn,
     pub symbol: String,
     pub is_extern: bool,
+    /// Whether a foreign declaration explicitly uses the Rust ABI.
+    pub extern_rust: bool,
     /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
     pub variadic: bool,
     pub is_main: bool,

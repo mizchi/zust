@@ -802,7 +802,7 @@ fn pattern_paths(region: &str) -> Option<(FxSet<(u32, u32)>, FxMap<String, usize
                     block(b, out);
                 }
             }
-            K::Impl(_, _, _, ms) | K::Trait(_, _, _, ms) | K::Extern(ms) | K::Mod(_, Some(ms)) => ms.iter().for_each(|m| item(m, out)),
+            K::Impl(_, _, _, ms) | K::Trait(_, _, _, ms) | K::Extern(ms, _) | K::Mod(_, Some(ms)) => ms.iter().for_each(|m| item(m, out)),
             K::Const(_, _, Some(e)) | K::Static(_, _, _, e) => expr(e, out),
             K::Enum(_, _, vs) => vs.iter().filter_map(|v| v.2.as_ref()).for_each(|e| expr(e, out)),
             _ => {}

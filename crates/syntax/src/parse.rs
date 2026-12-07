@@ -1167,7 +1167,8 @@ pub enum ItemKind {
     Static(bool, String, Ty, Expr),
     Type(String, Generics, Vec<Bound>, Option<Ty>),
     Mod(String, Option<Vec<Item>>),
-    Extern(Vec<Item>),
+    /// Foreign declarations and whether they explicitly use the Rust ABI.
+    Extern(Vec<Item>, bool),
     MacroRules(String, String),
     Macro(Path, String),
     ExternCrate(String),
@@ -4919,13 +4920,17 @@ impl Parser<'_> {
                     self.expect_punct(";")?;
                     return Ok(ItemKind::ExternCrate(n));
                 }
-                if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
+                let rust_abi = if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lit) {
+                    let rust_abi = crate::cfg::str_value(&token.text).as_deref() == Some("Rust");
                     self.i += 1;
-                }
+                    rust_abi
+                } else {
+                    false
+                };
                 let outer = std::mem::replace(&mut self.in_extern, true);
                 let items = self.items_in_braces();
                 self.in_extern = outer;
-                Ok(ItemKind::Extern(items?))
+                Ok(ItemKind::Extern(items?, rust_abi))
             }
             "macro" if self.fragment => {
                 self.i += 1;
@@ -5321,7 +5326,7 @@ impl Counts {
             }
             ItemKind::Type(_, g, ..) => self.const_defaults(g),
             ItemKind::Const(_, _, Some(e)) | ItemKind::Static(_, _, _, e) => self.expr(e),
-            ItemKind::Mod(_, Some(items)) | ItemKind::Extern(items) => {
+            ItemKind::Mod(_, Some(items)) | ItemKind::Extern(items, _) => {
                 for i in items {
                     self.item(i);
                 }
