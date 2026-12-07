@@ -4401,7 +4401,9 @@ impl Cx<'_> {
                     self.bk.macro_let = ml0;
                     self.bk.direct.truncate(ext0);
                     self.bk.extended.truncate(ext1);
-                    let srcs = self.bk_frame_end();
+                    // The initializer's borrows belong to its binding. A use of that binding
+                    // can carry them into the block's result.
+                    let srcs = self.bk_frame_end_quiet();
                     let (mut v, mut t) = r?;
                     if t == Ty::Never {
                         // (the code after it is unreachable but still checked: `let y: u32 = x;` with `x: !`)

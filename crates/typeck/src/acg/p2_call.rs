@@ -8619,7 +8619,8 @@ impl Cx<'_> {
             // references or values and whose result holds no reference (`eq: impl FnMut(&T) -> bool` of `fn get(&self,
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
-            let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip)) && self.arg_apart(&sig0, pt, &fb);
+            let apart = self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
+                && !self.bk_ret_from(id, i + skip) && self.arg_apart(&sig0, pt, &fb);
             // The fallback callable is consumed by these methods. Only loans its
             // result may hold flow into the call result, even for recursive payload types.
             let fallback = self.bk_on() && !top_ref && !ref_result && fb.is_some()
@@ -11467,7 +11468,7 @@ impl Cx<'_> {
         let shared = |t: Ty| matches!(t, Ty::Ref(false, _)) || plain(t);
         // A hidden result can contain the callback, even if its bounds only mention the callback's output.
         sig.ret_from & crate::types::OPAQUE_FROM == 0
-            && plain(*bret)
+            && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
     }
