@@ -10263,13 +10263,27 @@ fn __exr_path_mode<G>(p: &str) -> u32 {
 
 // Path (= str) のメソッド
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Prefix<'a> {
+    Verbatim(&'a str),
+    VerbatimUNC(&'a str, &'a str),
+    VerbatimDisk(u8),
+    DeviceNS(&'a str),
+    UNC(&'a str, &'a str),
+    Disk(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixComponent<'a> {
     text: &'a str,
+    kind: Prefix<'a>,
 }
 
 impl<'a> PrefixComponent<'a> {
     pub fn as_os_str(&self) -> &'a str {
         self.text
+    }
+    pub fn kind(&self) -> Prefix<'a> {
+        self.kind
     }
 }
 
