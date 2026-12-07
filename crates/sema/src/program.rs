@@ -9584,6 +9584,13 @@ impl Program {
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
+                if target == "bool" {
+                    let (value, actual) = eval(x, depth, None)?;
+                    if actual == Some(It::BOOL) {
+                        return boolean(value != 0);
+                    }
+                    return Err("cannot cast this scalar constant to `bool`".into());
+                }
                 if target == "char" {
                     let byte = It::of_name("u8");
                     let (value, actual) = eval(x, depth, byte)?;
