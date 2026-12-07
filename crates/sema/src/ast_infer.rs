@@ -2236,11 +2236,25 @@ impl Inf<'_> {
             matches!(t, Some(Ty::Struct(_)))
         };
         let adt = is_adt(self, l) || is_adt(self, r);
-        if adt && !self.prog.primitive_binary_operators.is_empty()
-            && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
-            && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
-        {
-            return self.apply_recv(Some(id), vec![r], l);
+        if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
+            if let Some(lhs) = self.resolve(l) {
+                if let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op) {
+                    return self.apply_recv(Some(id), vec![r], l);
+                }
+            } else {
+                let left = self.find(l) as usize;
+                if self.int_lit[left] {
+                    // The right operand determines the literal's type if it has one integer operator.
+                    let mut candidates = self.prog.primitive_binary_operators.iter().filter(|&&(lhs, right, operator, _)| {
+                        lhs.is_int() && right == rhs && operator == op
+                    });
+                    if let Some(&(lhs, _, _, id)) = candidates.next() && candidates.next().is_none() {
+                        let ty = self.known(lhs);
+                        self.unify(l, ty);
+                        return self.apply_recv(Some(id), vec![r], l);
+                    }
+                }
+            }
         }
         let (l, r) = if adt || matches!(op, "&&" | "||" | "<<" | ">>" | "<<=" | ">>=") {
             (l, r)
