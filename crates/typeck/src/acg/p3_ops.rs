@@ -1262,6 +1262,9 @@ impl Cx<'_> {
                 }
             }
             Ty::Struct(sid) => {
+                if t.is_dst_struct() && let Some(field) = self.unsized_newtype_field(sid) {
+                    return self.eq_at(a, b, Ty::Ref(false, intern(field)), span);
+                }
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
                     let fields = sd.fields.clone();

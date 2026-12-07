@@ -18,6 +18,16 @@ fn more() {
     let c = CString::new("t\tq\"\u{e9}").unwrap();
     println!("{:?} {:?}", c, c.as_c_str());
     println!("{}", CStr::from_bytes_with_nul(b"\0").unwrap() == <&CStr>::default());
+    let p = c.as_ptr();
+    let borrowed = unsafe { CStr::from_ptr(p) };
+    let boxed = c.clone().into_boxed_c_str();
+    assert!(borrowed.as_ptr() == p);
+    assert!(c.as_c_str().as_ptr() == p);
+    assert_eq!(boxed.as_ref(), borrowed);
+    assert!(c"abc" < borrowed);
+    let mut map = std::collections::HashMap::<&CStr, u8>::new();
+    map.insert(borrowed, 7);
+    assert_eq!(map.get(boxed.as_ref()), Some(&7));
 }
 fn errors() {
     use std::error::Error;
