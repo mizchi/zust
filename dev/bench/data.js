@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796661132816,
+  "lastUpdate": 1796661139452,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -213112,6 +213112,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 252.949,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b45ccd9d4250bbc611ef57a225a0a4aad208bab1",
+          "message": "Advance the self-hosted serde_derive worker build (#1384)\n\n* Exclude known opaque closures from reference dispatch speculation\n\n* Flatten borrowed BTreeSet values without consuming them\n\n* Preserve slice bindings when borrowing an inferred Vec\n\n* Record the next serde derive worker build blocker\n\n* Check blanket impl bounds on trait objects",
+          "timestamp": "2026-12-08T01:22:08+09:00",
+          "tree_id": "4213ae5bee911972e16da94e7acd6b54009dc0fe",
+          "url": "https://github.com/mizchi/zust/commit/b45ccd9d4250bbc611ef57a225a0a4aad208bab1"
+        },
+        "date": 1796661138532,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.812,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.394,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.801,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.546,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.794,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.528,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.298,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 418.576,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 252.836,
             "unit": "MiB"
           }
         ]
