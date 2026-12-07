@@ -5065,9 +5065,11 @@ impl Inf<'_> {
             }
             hops += 1;
         }
-        // (`w.iter()` of a struct that derefs to a slice or an array, `impl<T> Deref for W<T> { type Target = [T]; }`
-        // (smallvec): the slice's, its `Iter<T>`, as a slice receiver's above)
-        if callee.is_none() && hops > 0 && matches!(n, "iter" | "iter_mut") && args.is_empty() {
+        // A struct that dereferences to a sequence can use its iteration and splitting methods.
+        if callee.is_none() && hops > 0
+            && (matches!(n, "iter" | "iter_mut") && args.is_empty()
+                || matches!(n, "split" | "rsplit" | "split_mut") && args.len() == 1)
+        {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
                 return self.seq_method(rv, el, n, tf, args);
@@ -5665,7 +5667,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "split_first" | "split_first_mut" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
+            "split_first" | "split_first_mut" | "split_last" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

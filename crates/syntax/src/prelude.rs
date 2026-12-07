@@ -2858,6 +2858,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         ("split_at_mut", "__exr_slice_split_at_mut"),
         ("split", "__exr_slice_split"),
         ("rsplit", "__exr_slice_rsplit"),
+        ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),

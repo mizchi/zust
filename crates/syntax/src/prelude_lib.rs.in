@@ -2021,6 +2021,60 @@ fn __exr_slice_rsplit<'a, T, F: FnMut(&T) -> bool>(s: &'a [T], pred: F) -> __Sli
     __SliceRSplit { split: __exr_slice_split(s, pred) }
 }
 
+pub struct __SliceSplitMut<'a, T, F> {
+    rest: Option<&'a mut [T]>,
+    pred: F,
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> Iterator for __SliceSplitMut<'a, T, F> {
+    type Item = &'a mut [T];
+
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let rest = self.rest.as_ref()?;
+        let mut index = 0;
+        while index < rest.len() {
+            if (self.pred)(&rest[index]) {
+                let (head, tail) = __exr_slice_split_at_mut(self.rest.take()?, index);
+                let (_, tail) = __exr_slice_split_first_mut(tail)?;
+                self.rest = Some(tail);
+                return Some(head);
+            }
+            index += 1;
+        }
+        self.rest.take()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.rest {
+            Some(rest) => (1, rest.len().checked_add(1)),
+            None => (0, Some(0)),
+        }
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> DoubleEndedIterator for __SliceSplitMut<'a, T, F> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let rest = self.rest.as_ref()?;
+        let mut index = rest.len();
+        while index != 0 {
+            index -= 1;
+            if (self.pred)(&rest[index]) {
+                let (head, tail) = __exr_slice_split_at_mut(self.rest.take()?, index + 1);
+                let (head, _) = __exr_slice_split_at_mut(head, index);
+                self.rest = Some(head);
+                return Some(tail);
+            }
+        }
+        self.rest.take()
+    }
+}
+
+impl<'a, T, F: FnMut(&T) -> bool> FusedIterator for __SliceSplitMut<'a, T, F> {}
+
+fn __exr_slice_split_mut<'a, T, F: FnMut(&T) -> bool>(s: &'a mut [T], pred: F) -> __SliceSplitMut<'a, T, F> {
+    __SliceSplitMut { rest: Some(s), pred }
+}
+
 // `s.splitn(n, |x| ..)`: at most n pieces between the elements pred takes, the last one the rest
 pub struct SliceSplitN<T, F> {
     ptr: *const T,
