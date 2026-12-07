@@ -2537,6 +2537,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
     }
+    if need.contains("BuildHasher") {
+        need.insert("build_hasher");
+    }
     if need.contains("HashSet") {
         need.extend(["HashMap", "keys", "into_iter", "contains_key", "next"]);
     }
@@ -3354,6 +3357,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if refcell_default {
         need.extend(["__refcell_default", "Default", "default"]);
     }
+    let random_state_default = need.contains("RandomState")
+        && (need.contains("Default") || need.contains("default"));
+    if random_state_default {
+        need.extend(["Default", "default"]);
+    }
     let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default;
     let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
@@ -3763,7 +3771,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && refcell_default)
+                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default))
                 {
                     continue;
                 }
@@ -3894,6 +3902,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(o) = owner(h as usize) {
                     if !need.contains(o) {
+                        continue;
+                    }
+                    if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
                         continue;
                     }
                     // (the methods of a map entry's two kinds, of names every program has (`get`, `insert`, `remove`,
