@@ -3180,9 +3180,9 @@ impl Cx<'_> {
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 
-    /// Retain the trait arguments when taking an associated function from a type parameter's bound.
+    /// Find an associated function from a type parameter's bound, retaining the trait arguments.
     #[cold]
-    fn parameterized_fn_value_path(&self, p: &Path) -> Option<Expr> {
+    pub(crate) fn parameterized_fn_path(&self, p: &Path, call_args: Option<&[Expr]>) -> Option<Expr> {
         let [parameter, method] = p.segs.as_slice() else { return None };
         if p.global || !parameter.args.is_empty() || !method.args.is_empty() {
             return None;
@@ -3191,9 +3191,25 @@ impl Cx<'_> {
         let (_, bounds) = signature.generics.iter().find(|(name, _)| name == &parameter.name)?;
         let mut candidates = bounds.iter().filter_map(|bound| {
             let (name, args) = crate::ast_summary::bound_args(bound)?;
+            let matches_call = |signature: &crate::program::FnSig| {
+                let Some(actual) = call_args else { return true };
+                if signature.params.len() != actual.len() || signature.generics.len() != args.len() + 1 {
+                    return false;
+                }
+                let Some(owner) = self.path_self_ty(p) else { return false };
+                let mut types = vec![owner];
+                for arg in &args {
+                    let Ok(ty) = self.prog.resolve_env(arg, &self.env) else { return false };
+                    types.push(ty);
+                }
+                signature.params.iter().zip(actual).all(|(&param, value)| {
+                    self.peek(value) == Some(self.prog.subst(param, &types))
+                })
+            };
             self.prog.traits.get(&name)?.iter().any(|&id| {
-                !self.prog.sigs[id as usize].has_self
-                    && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                let signature = &self.prog.sigs[id as usize];
+                !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    && matches_call(signature)
             }).then_some((bound, args))
         });
         let (selected, args) = candidates.next()?;
@@ -3718,7 +3734,7 @@ impl Cx<'_> {
         // the trait of the fn a call `T::m(..)` takes)
         if q.is_none() && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
             let tr = self.callee(e).and_then(|(_, sg)| sg.trait_of.clone().or(sg.impl_trait.clone()));
-            if let Some(path) = self.parameterized_fn_value_path(p) {
+            if let Some(path) = self.parameterized_fn_path(p, None) {
                 let path = self.keep_expr(path);
                 return self.expr(path, _expected);
             }
