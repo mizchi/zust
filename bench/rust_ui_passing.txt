@@ -5826,6 +5826,7 @@ compile-fail	nll/issue-30438-a.rs
 compile-fail	nll/issue-30438-b.rs
 compile-fail	nll/issue-30438-c.rs
 compile-fail	nll/issue-31567.rs
+check-pass	nll/issue-32382-index-assoc-type-with-lifetime.rs
 compile-fail	nll/issue-40510-1.rs
 check-pass	nll/issue-40510-2.rs
 compile-fail	nll/issue-40510-3.rs
