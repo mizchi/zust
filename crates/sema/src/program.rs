@@ -5072,7 +5072,6 @@ impl Program {
             if let [lhs, rhs] = sg.params.as_slice()
                 && (lhs.is_int() || lhs.is_float())
                 && sg.has_self && !sg.is_generic()
-                && p.item_of[i].is_some_and(|item| item < p.prelude_from)
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
                 let trait_name = written_trait.strip_prefix("std::ops::")

@@ -9504,6 +9504,14 @@ impl Ipv6Addr {
         }
         b
     }
+    pub const fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+        let bits = self.to_bits();
+        if bits >> 32 == 0xffff {
+            Some(Ipv4Addr::from_bits(bits as u32))
+        } else {
+            None
+        }
+    }
 }
 
 impl From<[u8; 16]> for Ipv6Addr {
@@ -16338,6 +16346,12 @@ impl Mul<u32> for Duration {
     type Output = Duration;
     fn mul(self, rhs: u32) -> Duration {
         self.checked_mul(rhs).expect("overflow when multiplying duration by scalar")
+    }
+}
+impl Mul<Duration> for u32 {
+    type Output = Duration;
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
     }
 }
 impl Div<u32> for Duration {
