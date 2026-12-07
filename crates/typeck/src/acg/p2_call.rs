@@ -10507,6 +10507,18 @@ impl Cx<'_> {
             }
             for b in bounds {
                 let tr = b.split('<').next().unwrap_or(b).trim();
+                // The return target is part of AsRef's identity. A custom AsRef of
+                // &[E] for a different target cannot implement this built-in bound.
+                if method == "as_ref" && tr == "AsRef" && !self.prog.user_traits.contains(tr)
+                    && gargs.is_empty() && margs.is_empty()
+                    && self.explicit_trait.as_ref().is_none_or(|(name, trait_name)| name != method || trait_name == tr)
+                    && let slice @ Ty::Slice(_) = self.strip_refs(t)
+                    && let Some((_, targets)) = crate::ast_summary::bound_args(b)
+                    && let [target] = targets.as_slice()
+                    && self.resolve_body_ty(target).ok() == Some(slice)
+                {
+                    return self.as_ref_rewrite(recv, Some(Ty::Ref(false, intern(slice))));
+                }
                 // (the blanket impl's method, named with the bound's trait arguments as this instance has them:
                 // `<str as Equivalent<String>>::equivalent`)
                 if unsized_ref {
