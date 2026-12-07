@@ -821,6 +821,35 @@ fn main() {
 }
 
 #[test]
+fn impl_owners_resolve_through_associated_type_aliases() {
+    let source = r#"
+mod hidden {
+    trait HasOutput { type Output; }
+    impl<T> HasOutput for fn() -> T { type Output = T; }
+
+    type Never = <fn() -> ! as HasOutput>::Output;
+    type Callback = <fn() -> fn(u8) -> u16 as HasOutput>::Output;
+    type Pointer = <fn() -> *const u8 as HasOutput>::Output;
+
+    trait Marker {}
+    impl Marker for Never {}
+    impl Marker for Callback {}
+    impl Marker for Pointer {}
+
+    fn require_marker<T: Marker>() {}
+    pub fn check() {
+        require_marker::<Never>();
+        require_marker::<Callback>();
+        require_marker::<Pointer>();
+    }
+}
+fn main() { hidden::check(); }
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"
