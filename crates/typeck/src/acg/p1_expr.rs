@@ -4124,6 +4124,68 @@ impl Cx<'_> {
     }
 
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
+    /// A callback whose successful results come only from its own immutable arguments.
+    fn closure_returns_argument_result(&mut self, c: &Expr, ret: Ty) -> bool {
+        let Expr::Closure(_, parameters, _, body, _) = c else { return false };
+        let Ty::Struct(result) = ret else { return false };
+        if self.prog.struct_index.get("Result") != Some(&self.prog.base_of(result))
+            || ["Ok", "Err"].iter().any(|n| self.lookup(n).is_some() || self.prog.struct_index.contains_key(*n) || self.prog.index.contains_key(*n))
+        {
+            return false;
+        }
+        let [_, error] = self.prog.structs[result as usize].args.as_slice() else { return false };
+        if self.bk_ty(*error).1 {
+            return false;
+        }
+        let inputs: Vec<&str> = parameters.iter().filter_map(|(p, _)| match p {
+            Pat::Ident(false, false, name, None) if !crate::ast_closure::binds_name(body, name, 0) => Some(name.as_str()),
+            _ => None,
+        }).collect();
+        fn tail(e: &Expr, inputs: &[&str]) -> bool {
+            match strip_paren(e) {
+                Expr::Block(_, _, b) => match b.stmts.last() {
+                    Some(Stmt::Expr(e, false)) | Some(Stmt::Expr(e @ Expr::Return(..), true)) => tail(e, inputs),
+                    _ => false,
+                },
+                Expr::If(_, b, Some(els)) => {
+                    matches!(b.stmts.last(), Some(Stmt::Expr(e, false)) | Some(Stmt::Expr(e @ Expr::Return(..), true)) if tail(e, inputs))
+                        && tail(els, inputs)
+                }
+                Expr::Match(_, arms) => arms.iter().all(|arm| tail(&arm.body, inputs)),
+                Expr::Return(Some(value), _) => tail(value, inputs),
+                Expr::Call(f, args) => match (strip_paren(f), args.as_slice()) {
+                    (Expr::Path(None, p), [_]) if ident_of(p) == Some("Err") => true,
+                    (Expr::Path(None, p), [value]) if ident_of(p) == Some("Ok") => {
+                        matches!(strip_paren(value), Expr::Path(None, p) if ident_of(p).is_some_and(|n| inputs.contains(&n)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        fn explicit_returns(e: &Expr, inputs: &[&str]) -> bool {
+            match e {
+                Expr::Closure(..) => true,
+                Expr::Macro(..) => false,
+                Expr::Return(Some(value), _) if !tail(value, inputs) => false,
+                _ => {
+                    let block = match e {
+                        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b)
+                        | Expr::If(_, b, _) | Expr::While(_, _, b) | Expr::For(_, _, _, b) => Some(b),
+                        _ => None,
+                    };
+                    if block.is_some_and(|b| b.stmts.iter().any(|s| matches!(s, Stmt::Item(..) | Stmt::Let(_, _, _, Some(_), _)))) {
+                        return false;
+                    }
+                    let mut valid = true;
+                    crate::ast_closure::each_child_pub(e, &mut |child| valid = valid && explicit_returns(child, inputs));
+                    valid
+                }
+            }
+        }
+        !inputs.is_empty() && tail(body, &inputs) && explicit_returns(body, &inputs)
+    }
+
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
         let prog = self.prog;
@@ -4503,7 +4565,18 @@ impl Cx<'_> {
                         // &source.as_ref()[a..b]` with `source: &'a Source` bound by a match): edition 2021 captures
                         // `*source` by reference, a reborrow of what it points to, which is what the local holds (the
                         // summary takes a parameter so, Closure::deref))
-                        let deref_only = fs.is_empty() && matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, &name);
+                        let deref_only = fs.is_empty() && match lt {
+                            Ty::Ref(false, _) => crate::ast_closure::deref_uses_only(c, &name),
+                            Ty::Ref(true, Ty::Struct(target)) if self.rg_on()
+                                && bound.as_deref().and_then(|(text, _, _)| text.split_once("->"))
+                                    .is_some_and(|(_, output)| output.contains('\''))
+                                && self.closure_returns_argument_result(c, rt) => crate::ast_closure::deref_uses_only_by(c, &name, &|method| {
+                                self.prog.self_method(*target, method).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
+                                    && self.prog.user_trait_methods(method).is_empty()
+                                    && self.prog.ref_own_method(lt, method).is_none()
+                            }),
+                            _ => false,
+                        };
                         if ((!refs || copy) && crate::ast_closure::value_uses_only(c, &name, &fs)) || deref_only {
                             self.bk.confined.insert(ln, sid);
                             if refs {

@@ -1143,12 +1143,16 @@ fn move_site_in(e: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)>
 /// n's value: copying n is the same. rustc reports E0373 for a closure that escapes only where it uses n itself
 /// (`|| n`, `let x = n`, `(n, 1)`, `for _ in n`). Not where the closure binds a name n of its own
 pub fn deref_uses_only(c: &Expr, n: &str) -> bool {
+    deref_uses_only_by(c, n, &|_| true)
+}
+
+pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: &dyn Fn(&str) -> bool) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
         return false;
     }
     let (mut ok, mut seen) = (true, false);
-    deref_walk(body, n, &mut ok, &mut seen, 0);
+    deref_walk(body, n, derefs_receiver, &mut ok, &mut seen, 0);
     ok && seen
 }
 
@@ -1316,7 +1320,7 @@ fn is_name(e: &Expr, n: &str) -> bool {
     }
 }
 
-fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
+fn deref_walk(e: &Expr, n: &str, derefs_receiver: &dyn Fn(&str) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -1328,11 +1332,15 @@ fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
         if is_name(x, n) {
             *seen = true;
         } else {
-            deref_walk(x, n, ok, seen, d + 1);
+            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
         }
     };
     match e {
-        Expr::MethodCall(r, _, _, args, _) => {
+        Expr::MethodCall(r, method, _, args, _) => {
+            if is_name(r, n) && !derefs_receiver(method) {
+                *ok = false;
+                return;
+            }
             slot(r, ok, seen);
             for a in args {
                 slot(a, ok, seen);
@@ -1347,7 +1355,7 @@ fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
         Expr::Field(b, _, _) => slot(b, ok, seen),
         Expr::Index(b, i, _) => {
             slot(b, ok, seen);
-            deref_walk(i, n, ok, seen, d + 1);
+            deref_walk(i, n, derefs_receiver, ok, seen, d + 1);
         }
         Expr::Unary(op, x, _) if op == "*" => slot(x, ok, seen),
         // A standard assertion with just a condition evaluates the expression as written.
@@ -1359,7 +1367,7 @@ fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
             if let Some(args) = macro_args_in(args, pos.at)
                 && let [condition] = args.as_slice()
             {
-                deref_walk(condition, n, ok, seen, d + 1);
+                deref_walk(condition, n, derefs_receiver, ok, seen, d + 1);
             } else if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
             }
@@ -1371,7 +1379,7 @@ fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
             }
         }
         x if is_name(x, n) => *ok = false,
-        _ => each_child(e, &mut |c| deref_walk(c, n, ok, seen, d + 1)),
+        _ => each_child(e, &mut |c| deref_walk(c, n, derefs_receiver, ok, seen, d + 1)),
     }
 }
 
