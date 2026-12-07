@@ -113,6 +113,36 @@ fn link_and_run() {
     assert_eq!(s.trim(), "45 6765 -1005");
 }
 
+#[test]
+fn library_link_discards_unused_definitions_and_relocations() {
+    use zustc::minclif::{Machine, write_library_object_for};
+
+    let mut builder = FunctionBuilder::new(vec![], vec![]);
+    let external = builder.import_function("unprovided_hook");
+    builder.call(external, &[], &[]);
+    builder.return_(&[]);
+    let (code, relocs) = builder.finish();
+    let funcs = [sum(), ("mc_unused".into(), code, relocs, true)];
+    let datas = [("mc_unused_data".into(), vec![0; 8], vec![(0, "another_unprovided_hook".into(), 0)], true)];
+    let object = write_library_object_for(Machine::X86_64, &funcs, &datas, &[], &[true, false]);
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("minclif-library-gc");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.o"), object).unwrap();
+    std::fs::write(dir.join("main.c"), "long mc_sum(long);\nint main(){return mc_sum(5) != 10;}\n").unwrap();
+    let exe = dir.join("app");
+    let link = std::process::Command::new("cc")
+        .arg("-Wl,--gc-sections")
+        .arg(dir.join("main.c"))
+        .arg(dir.join("f.o"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+}
+
 /// 浮動小数点・i128・オーバーフロー・ビット演算・間接呼び出し・データ: 1 関数の中で計算して printf で出す
 fn ext() -> (Vec<(String, Vec<u8>, Vec<zustc::minclif::Reloc>, bool)>, Vec<zustc::minclif::DataDef>, Vec<String>) {
     use zustc::minclif::FloatCC;

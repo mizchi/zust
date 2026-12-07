@@ -2281,8 +2281,7 @@ pub fn write_object_full(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &
     write_object_for(Machine::X86_64, funcs, datas)
 }
 
-/// The machine of an ELF object: its e_machine, the relocation type of a pointer in data, and the bytes between
-/// functions
+/// The machine of an ELF object and the relocation type of a pointer in data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Machine {
     X86_64,
@@ -2305,18 +2304,69 @@ impl Machine {
         }
     }
 
-    /// int3 / zeros (`udf #0`)
     fn text_fill(self) -> u8 {
         match self {
-            Machine::X86_64 => 0xCC,
+            Machine::X86_64 => 0xcc,
             Machine::Aarch64 => 0,
         }
     }
 }
 
-/// An ELF .o for machine with fns in .text and data in .data (the fns' relocation types are that machine's)
+/// An ELF relocatable object for the target machine.
 pub fn write_object_for(machine: Machine, funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Vec<u8> {
     write_object_with_weak_data_for(machine, funcs, datas, &[])
+}
+
+#[derive(Default)]
+struct ElfSection {
+    name: u32,
+    kind: u32,
+    flags: u64,
+    offset: usize,
+    size: usize,
+    link: u32,
+    info: u32,
+    align: u64,
+    entry_size: u64,
+}
+
+impl ElfSection {
+    fn write(&self, out: &mut Vec<u8>) {
+        for value in [self.name, self.kind] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [self.flags, 0, self.offset as u64, self.size as u64] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [self.link, self.info] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [self.align, self.entry_size] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn append(mut self, out: &mut Vec<u8>, contents: &[u8]) -> Self {
+        let alignment = self.align as usize;
+        out.resize((out.len() + alignment - 1) & !(alignment - 1), 0);
+        self.offset = out.len();
+        self.size = contents.len();
+        out.extend_from_slice(contents);
+        self
+    }
+}
+
+fn elf_string(table: &mut Vec<u8>, name: &str) -> u32 {
+    let offset = table.len() as u32;
+    table.extend_from_slice(name.as_bytes());
+    table.push(0);
+    offset
+}
+
+fn elf_rela(out: &mut Vec<u8>, offset: u64, symbol: u32, kind: u64, addend: i64) {
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&((u64::from(symbol) << 32) | kind).to_le_bytes());
+    out.extend_from_slice(&addend.to_le_bytes());
 }
 
 /// Write an ELF object whose specified data definitions are coalesced across linked objects.
@@ -2326,160 +2376,225 @@ pub fn write_object_with_weak_data_for(
     datas: &[DataDef],
     weak_data: &[String],
 ) -> Vec<u8> {
-    let pad = |v: &mut Vec<u8>, a: usize, fill: u8| {
-        while v.len() % a != 0 {
-            v.push(fill);
+    write_elf(machine, funcs, datas, weak_data, None)
+}
+
+/// Give library definitions separate sections so the linker can discard unused code, data and relocations.
+/// The panic table uses offsets from one address, so its functions share a text section.
+pub fn write_library_object_for(
+    machine: Machine,
+    funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)],
+    datas: &[DataDef],
+    weak_data: &[String],
+    trap_functions: &[bool],
+) -> Vec<u8> {
+    assert_eq!(funcs.len(), trap_functions.len());
+    write_elf(machine, funcs, datas, weak_data, Some(trap_functions))
+}
+
+fn elf_definition_sections<'a>(
+    out: &mut Vec<u8>,
+    sections: &mut Vec<ElfSection>,
+    name: u32,
+    flags: u64,
+    definitions: impl Iterator<Item = &'a [u8]>,
+    split: bool,
+    fill: u8,
+) -> Vec<(u32, u64)> {
+    let section = || ElfSection { name, kind: 1, flags, align: 16, ..ElfSection::default() };
+    if split {
+        definitions.map(|bytes| {
+            let index = sections.len() as u32;
+            sections.push(section().append(out, bytes));
+            (index, 0)
+        }).collect()
+    } else {
+        let index = sections.len() as u32;
+        let mut payload = Vec::new();
+        let positions = definitions.map(|bytes| {
+            payload.resize((payload.len() + 15) & !15, fill);
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(bytes);
+            (index, offset)
+        }).collect();
+        sections.push(section().append(out, &payload));
+        positions
+    }
+}
+
+fn write_elf(
+    machine: Machine,
+    funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)],
+    datas: &[DataDef],
+    weak_data: &[String],
+    trap_functions: Option<&[bool]>,
+) -> Vec<u8> {
+    const SYMTAB: u32 = 1;
+    const STRTAB: u32 = 2;
+    const SHSTRTAB: u32 = 3;
+    const GNU_STACK: usize = 4;
+    const FIRST_DEFINITION: usize = 5;
+    const SHN_LORESERVE: u32 = 0xff00;
+    const SHN_XINDEX: u16 = 0xffff;
+
+    let split = trap_functions.is_some();
+    let mut out = vec![0u8; 64];
+    let mut sections = Vec::with_capacity(FIRST_DEFINITION + if split { funcs.len() + datas.len() } else { 2 });
+    for _ in 0..FIRST_DEFINITION {
+        sections.push(ElfSection::default());
+    }
+    let mut shstr = vec![0];
+    let text_name = elf_string(&mut shstr, ".text");
+    let data_name = elf_string(&mut shstr, ".data");
+    let (func_positions, grouped_text) = match trap_functions {
+        Some(traps) => {
+            let codes = |grouped| funcs.iter().zip(traps).filter(move |(_, trap)| **trap == grouped).map(|(f, _)| f.1.as_slice());
+            let grouped = elf_definition_sections(&mut out, &mut sections, text_name, 6, codes(true), false, machine.text_fill());
+            let grouped_text = grouped.first().map(|&(section, _)| section);
+            let mut grouped = grouped.into_iter();
+            let mut split = elf_definition_sections(&mut out, &mut sections, text_name, 6, codes(false), true, machine.text_fill()).into_iter();
+            let positions = traps.iter().map(|trap| if *trap { grouped.next().unwrap() } else { split.next().unwrap() }).collect();
+            (positions, grouped_text)
+        }
+        None => {
+            let positions = elf_definition_sections(&mut out, &mut sections, text_name, 6, funcs.iter().map(|f| f.1.as_slice()), false, machine.text_fill());
+            let grouped_text = positions.first().map(|&(section, _)| section);
+            (positions, grouped_text)
         }
     };
-    let mut text: Vec<u8> = vec![];
-    let mut offs = vec![];
-    for (_, code, _, _) in funcs {
-        pad(&mut text, 16, machine.text_fill());
-        offs.push(text.len());
-        text.extend_from_slice(code);
-    }
-    let mut data: Vec<u8> = vec![];
-    let mut doffs = vec![];
-    for (_, bytes, _, _) in datas {
-        pad(&mut data, 16, 0);
-        doffs.push(data.len());
-        data.extend_from_slice(bytes);
-    }
-    // Symbols: 0 = null, 1 = .text, 2 = .data section symbols, locals, globals, undefined
-    let mut strtab: Vec<u8> = vec![0];
-    let add_str = |s: &str, t: &mut Vec<u8>| -> u32 {
-        let o = t.len() as u32;
-        t.extend_from_slice(s.as_bytes());
-        t.push(0);
-        o
-    };
-    // (name, info, shndx, value, size)
-    let mut syms: Vec<(u32, u8, u16, u64, u64)> = vec![(0, 0, 0, 0, 0), (0, 3, 1, 0, 0), (0, 3, 2, 0, 0)];
-    let mut index: FMap<String, u32> = FMap::default();
-    for pass in 0..2 {
-        let global = pass == 1;
-        for (i, (name, code, _, g)) in funcs.iter().enumerate() {
-            if *g == global {
-                let n = add_str(name, &mut strtab);
-                syms.push((n, ((global as u8) << 4) | 2, 1, offs[i] as u64, code.len() as u64));
-                index.insert(name.clone(), syms.len() as u32 - 1);
+    let data_positions = elf_definition_sections(&mut out, &mut sections, data_name, 3, datas.iter().map(|d| d.1.as_slice()), split, 0);
+
+    let mut strtab = vec![0];
+    // (name, info, (section, offset), size)
+    let mut symbols = vec![(0u32, 0u8, (0u32, 0u64), 0u64)];
+    let mut symbol_index: FMap<String, u32> = FMap::default();
+    for global in [false, true] {
+        for (i, (name, code, _, exported)) in funcs.iter().enumerate() {
+            if *exported == global {
+                symbol_index.insert(name.clone(), symbols.len() as u32);
+                symbols.push((elf_string(&mut strtab, name), (u8::from(global) << 4) | 2, func_positions[i], code.len() as u64));
             }
         }
-        for (i, (name, bytes, _, g)) in datas.iter().enumerate() {
+        for (i, (name, bytes, _, exported)) in datas.iter().enumerate() {
             let weak = weak_data.contains(name);
-            if (*g || weak) == global {
-                let n = add_str(name, &mut strtab);
+            if (*exported || weak) == global {
                 let binding = if weak { 2 } else { u8::from(global) };
-                syms.push((n, (binding << 4) | 1, 2, doffs[i] as u64, bytes.len() as u64));
-                index.insert(name.clone(), syms.len() as u32 - 1);
+                symbol_index.insert(name.clone(), symbols.len() as u32);
+                symbols.push((elf_string(&mut strtab, name), (binding << 4) | 1, data_positions[i], bytes.len() as u64));
             }
         }
     }
-    let first_global = syms.iter().position(|s| s.1 >> 4 != 0).unwrap_or(syms.len()) as u32;
-    let undefined = |name: &str, syms: &mut Vec<(u32, u8, u16, u64, u64)>, index: &mut FMap<String, u32>, strtab: &mut Vec<u8>| {
-        if !index.contains_key(name) {
-            let n = add_str(name, strtab);
-            syms.push((n, 1 << 4, 0, 0, 0));
-            index.insert(name.to_string(), syms.len() as u32 - 1);
+    let first_global = symbols.iter().position(|symbol| symbol.1 >> 4 != 0).unwrap_or(symbols.len()) as u32;
+    let mut undefined = |name: &String| {
+        if !symbol_index.contains_key(name) {
+            symbol_index.insert(name.clone(), symbols.len() as u32);
+            symbols.push((elf_string(&mut strtab, name), 1 << 4, (0, 0), 0));
         }
     };
-    for (_, _, rs, _) in funcs {
-        for r in rs {
-            undefined(&r.name, &mut syms, &mut index, &mut strtab);
+    for (_, _, relocs, _) in funcs {
+        for reloc in relocs {
+            undefined(&reloc.name);
         }
     }
-    for (_, _, rs, _) in datas {
-        for r in rs {
-            undefined(&r.1, &mut syms, &mut index, &mut strtab);
+    for (_, _, relocs, _) in datas {
+        for (_, name, _) in relocs {
+            undefined(name);
         }
     }
-    let first_global = first_global.min(syms.len() as u32);
-    let mut symtab: Vec<u8> = vec![];
-    for &(name, info, shndx, value, size) in &syms {
+    let extended_symbols = symbols.iter().any(|&(_, _, (section, _), _)| section >= SHN_LORESERVE);
+    let mut symtab = Vec::with_capacity(symbols.len() * 24);
+    let mut symtab_shndx = Vec::new();
+    for (name, info, (section, offset), size) in symbols {
         symtab.extend_from_slice(&name.to_le_bytes());
         symtab.push(info);
         symtab.push(0);
+        let shndx = if section >= SHN_LORESERVE { SHN_XINDEX } else { section as u16 };
         symtab.extend_from_slice(&shndx.to_le_bytes());
-        symtab.extend_from_slice(&value.to_le_bytes());
+        symtab.extend_from_slice(&offset.to_le_bytes());
         symtab.extend_from_slice(&size.to_le_bytes());
-    }
-    let sym_of = |name: &str| -> u64 { index[name] as u64 };
-    let rela_entry = |out: &mut Vec<u8>, off: u64, sym: u64, kind: u64, addend: i64| {
-        out.extend_from_slice(&off.to_le_bytes());
-        out.extend_from_slice(&((sym << 32) | kind).to_le_bytes());
-        out.extend_from_slice(&addend.to_le_bytes());
-    };
-    let mut rela_text: Vec<u8> = vec![];
-    for (i, (_, _, rs, _)) in funcs.iter().enumerate() {
-        for r in rs {
-            rela_entry(&mut rela_text, offs[i] as u64 + r.offset as u64, sym_of(&r.name), r.kind as u64, r.addend);
+        if extended_symbols {
+            let index = if shndx == SHN_XINDEX { section } else { 0 };
+            symtab_shndx.extend_from_slice(&index.to_le_bytes());
         }
     }
-    let mut rela_data: Vec<u8> = vec![];
-    for (i, (_, _, rs, _)) in datas.iter().enumerate() {
-        for (o, name, addend) in rs {
-            rela_entry(&mut rela_data, doffs[i] as u64 + *o as u64, sym_of(name), machine.abs64(), *addend);
-        }
+    sections[SYMTAB as usize] = ElfSection {
+        name: elf_string(&mut shstr, ".symtab"), kind: 2, link: STRTAB, info: first_global, align: 8, entry_size: 24, ..ElfSection::default()
+    }.append(&mut out, &symtab);
+    sections[STRTAB as usize] = ElfSection {
+        name: elf_string(&mut shstr, ".strtab"), kind: 3, align: 1, ..ElfSection::default()
+    }.append(&mut out, &strtab);
+    if extended_symbols {
+        sections.push(ElfSection {
+            name: elf_string(&mut shstr, ".symtab_shndx"), kind: 18, link: SYMTAB, align: 4, entry_size: 4, ..ElfSection::default()
+        }.append(&mut out, &symtab_shndx));
     }
-    // (Name positions: .text 1, .data 7, .symtab 13, .strtab 21, .rela.text 29, .rela.data 40, .shstrtab 51, .note.GNU-stack 61)
-    let shstr = b"\0.text\0.data\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack\0".to_vec();
-    let mut out = vec![0u8; 64];
-    pad(&mut out, 16, 0);
-    let text_off = out.len();
-    out.extend_from_slice(&text);
-    pad(&mut out, 16, 0);
-    let data_off = out.len();
-    out.extend_from_slice(&data);
-    pad(&mut out, 8, 0);
-    let sym_off = out.len();
-    out.extend_from_slice(&symtab);
-    let str_off = out.len();
-    out.extend_from_slice(&strtab);
-    pad(&mut out, 8, 0);
-    let rt_off = out.len();
-    out.extend_from_slice(&rela_text);
-    let rd_off = out.len();
-    out.extend_from_slice(&rela_data);
-    let shstr_off = out.len();
-    out.extend_from_slice(&shstr);
-    pad(&mut out, 8, 0);
-    let sh_off = out.len();
-    let sh = |o: &mut Vec<u8>, name: u32, ty: u32, flags: u64, off: usize, size: usize, link: u32, info: u32, al: u64, ent: u64| {
-        for x in [name, ty] {
-            o.extend_from_slice(&x.to_le_bytes());
-        }
-        for x in [flags, 0, off as u64, size as u64] {
-            o.extend_from_slice(&x.to_le_bytes());
-        }
-        for x in [link, info] {
-            o.extend_from_slice(&x.to_le_bytes());
-        }
-        for x in [al, ent] {
-            o.extend_from_slice(&x.to_le_bytes());
+
+    let rela_text = elf_string(&mut shstr, ".rela.text");
+    let rela_data = elf_string(&mut shstr, ".rela.data");
+    let mut append_relas = |name, section, relocs: &[u8]| {
+        if !relocs.is_empty() {
+            sections.push(ElfSection {
+                name, kind: 4, flags: 0x40, link: SYMTAB, info: section, align: 8, entry_size: 24, ..ElfSection::default()
+            }.append(&mut out, relocs));
         }
     };
-    // 0 null, 1 .text, 2 .data, 3 .symtab, 4 .strtab, 5 .rela.text, 6 .rela.data, 7 .shstrtab, 8 .note.GNU-stack
-    sh(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    sh(&mut out, 1, 1, 6, text_off, text.len(), 0, 0, 16, 0);
-    sh(&mut out, 7, 1, 3, data_off, data.len(), 0, 0, 16, 0);
-    sh(&mut out, 13, 2, 0, sym_off, symtab.len(), 4, first_global, 8, 24);
-    sh(&mut out, 21, 3, 0, str_off, strtab.len(), 0, 0, 1, 0);
-    sh(&mut out, 29, 4, 0x40, rt_off, rela_text.len(), 3, 1, 8, 24);
-    sh(&mut out, 40, 4, 0x40, rd_off, rela_data.len(), 3, 2, 8, 24);
-    sh(&mut out, 51, 3, 0, shstr_off, shstr.len(), 0, 0, 1, 0);
-    sh(&mut out, 61, 1, 0, shstr_off, 0, 0, 0, 1, 0);
-    let mut h: Vec<u8> = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    h.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
-    h.extend_from_slice(&machine.e_machine().to_le_bytes()); // EM_X86_64 / EM_AARCH64
-    h.extend_from_slice(&1u32.to_le_bytes());
-    h.extend_from_slice(&0u64.to_le_bytes());
-    h.extend_from_slice(&0u64.to_le_bytes());
-    h.extend_from_slice(&(sh_off as u64).to_le_bytes());
-    h.extend_from_slice(&0u32.to_le_bytes());
-    for x in [64u16, 0, 0, 64, 9, 7] {
-        h.extend_from_slice(&x.to_le_bytes());
+    let mut rela = Vec::new();
+    let mut grouped_rela = Vec::new();
+    for ((_, _, relocs, _), &(section, offset)) in funcs.iter().zip(&func_positions) {
+        let grouped = Some(section) == grouped_text;
+        let target = if grouped { &mut grouped_rela } else { &mut rela };
+        for reloc in relocs {
+            elf_rela(target, offset + u64::from(reloc.offset), symbol_index[&reloc.name], reloc.kind as u64, reloc.addend);
+        }
+        if !grouped {
+            append_relas(rela_text, section, &rela);
+            rela.clear();
+        }
     }
-    out[..64].copy_from_slice(&h);
+    if let Some(section) = grouped_text {
+        append_relas(rela_text, section, &grouped_rela);
+    }
+    for ((_, _, relocs, _), &(section, offset)) in datas.iter().zip(&data_positions) {
+        for &(at, ref name, addend) in relocs {
+            elf_rela(&mut rela, offset + u64::from(at), symbol_index[name], machine.abs64(), addend);
+        }
+        if split {
+            append_relas(rela_data, section, &rela);
+            rela.clear();
+        }
+    }
+    if let (false, Some(&(section, _))) = (split, data_positions.first()) {
+        append_relas(rela_data, section, &rela);
+    }
+    sections[GNU_STACK] = ElfSection { name: elf_string(&mut shstr, ".note.GNU-stack"), kind: 1, align: 1, ..ElfSection::default() };
+    sections[SHSTRTAB as usize] = ElfSection {
+        name: elf_string(&mut shstr, ".shstrtab"), kind: 3, align: 1, ..ElfSection::default()
+    }.append(&mut out, &shstr);
+    out.resize((out.len() + 7) & !7, 0);
+    let sh_off = out.len() as u64;
+    let section_count = sections.len();
+    let encoded_count = if section_count >= SHN_LORESERVE as usize {
+        sections[0].size = section_count;
+        0
+    } else {
+        section_count as u16
+    };
+    for section in sections {
+        section.write(&mut out);
+    }
+
+    let mut header: Vec<u8> = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    header.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+    header.extend_from_slice(&machine.e_machine().to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&sh_off.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    for value in [64u16, 0, 0, 64, encoded_count, SHSTRTAB as u16] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    out[..64].copy_from_slice(&header);
     out
 }
 

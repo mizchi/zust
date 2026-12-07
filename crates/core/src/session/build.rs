@@ -859,6 +859,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut funcs: Vec<(String, Vec<u8>, Vec<Reloc>, bool)> = vec![];
     let mut fn_off: Vec<(u32, u64)> = vec![];
     let mut text_end = 0u64;
+    let split_library = ctx.lib.is_some() && writer.is_none();
+    let mut trap_functions = Vec::new();
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -916,9 +918,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         let s = &prog.sigs.get(uid as usize);
         let global = insts.get(uid).is_none() && (s.is_some_and(|s| s.is_main || s.export)
             || a.archive && prog.item_of[uid as usize].is_some_and(|it| a.archive_export(it)));
-        text_end = (text_end + 15) / 16 * 16;
-        fn_off.push((uid, text_end));
-        text_end += blob.code.len() as u64;
+        let has_traps = !blob.traps.is_empty();
+        if !split_library || has_traps {
+            text_end = (text_end + 15) / 16 * 16;
+            fn_off.push((uid, text_end));
+            text_end += blob.code.len() as u64;
+        }
+        if split_library {
+            trap_functions.push(has_traps);
+        }
         funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
     }
     // The panic trap table (same format as driver.rs)
@@ -1009,7 +1017,12 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         uv(&mut bytes, nf);
         bytes.extend_from_slice(&fbytes);
-        let mut rs = match funcs.first() {
+        let first_function = if split_library {
+            trap_functions.iter().position(|trap| *trap).and_then(|index| funcs.get(index))
+        } else {
+            funcs.first()
+        };
+        let mut rs = match first_function {
             Some(f) => vec![(0u32, f.0.clone(), 0i64)],
             None => vec![],
         };
@@ -1069,7 +1082,13 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         Some(w) => w(&funcs, &datas),
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
-            Ok(crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics))
+            let object = if split_library {
+                trap_functions.resize(funcs.len(), false);
+                crate::minclif::write_library_object_for(machine, &funcs, &datas, &shared_thread_statics, &trap_functions)
+            } else {
+                crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics)
+            };
+            Ok(object)
         }
     }
 }
