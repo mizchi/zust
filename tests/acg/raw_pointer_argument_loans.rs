@@ -15,6 +15,16 @@ fn extract<T, F>(value: Guard<T, F>) -> T {
     }
 }
 
+fn extract_raw<T, F>(value: Guard<T, F>) -> T {
+    let guard = ManuallyDrop::new(value);
+    unsafe {
+        let value = ptr::read(&raw const guard.value);
+        let cleanup = ptr::read(&raw const guard.cleanup);
+        drop(ManuallyDrop::into_inner(cleanup));
+        ManuallyDrop::into_inner(value)
+    }
+}
+
 fn main() {
     let mut buffer = [5u8, 7];
     let value = Guard {
@@ -23,6 +33,14 @@ fn main() {
     };
     let taken = extract(value);
     taken[1] = 42;
+    println!("{:?}", buffer);
+
+    let value = Guard {
+        value: ManuallyDrop::new(&mut buffer[..]),
+        cleanup: ManuallyDrop::new(String::from("cleanup")),
+    };
+    let taken = extract_raw(value);
+    taken[0] = 29;
     println!("{:?}", buffer);
 
     let number = 17u8;

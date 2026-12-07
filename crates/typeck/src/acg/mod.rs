@@ -463,6 +463,7 @@ pub struct ItemFn {
     pub attrs: Vec<String>,
     pub sig: crate::parse::FnSig,
     pub block: crate::parse::Block,
+    pub declaration: Sp,
 }
 
 /// panic の trap の最初のコード (1〜4 はほかの trap)。関数ごとに 245 か所まで場所を覚える
@@ -614,6 +615,7 @@ impl<'p> Cx<'p> {
             caller_loc: false,
             caller_locs: vec![],
             caller_in: None,
+            custom_panic_caller: None,
             self_sid: None,
             sret: None,
             fresh: Default::default(),
@@ -635,6 +637,7 @@ impl<'p> Cx<'p> {
             edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
+            closure_body: false,
             gen_lets: vec![],
             gen_pending: None,
             closure_ix: Default::default(),
@@ -877,6 +880,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.closure_body = root != body_id;
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
@@ -1638,6 +1642,8 @@ pub struct Cx<'p> {
     /// called), stored back before
     /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
     pub caller_in: Option<(Value, Value)>,
+    /// The incoming panic location in a tracked function in a program with a custom panic handler.
+    custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
@@ -1685,6 +1691,8 @@ pub struct Cx<'p> {
     pub once_env: bool,
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
+    /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
+    pub closure_body: bool,
     pub root: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
@@ -2784,6 +2792,10 @@ impl Cx<'_> {
     }
 
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
+        // (a plain name, the most common, writes no arguments)
+        if self.user_code && !matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())) {
+            self.lifetime_args_order(t, 0)?;
+        }
         let ts = crate::ast_types::tysyn(t, Some(&crate::types::TySyn::Named("Self".into()))).map_err(|e| self.item_line_err(e))?;
         let r = self.resolve_body_ty(&ts).map_err(|e| self.local_len_err(t, e))?;
         // (E0277: a type written in the program's code that puts a maybe-unsized type where only a sized one may be:
@@ -3591,6 +3603,9 @@ impl Cx<'_> {
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
                 self.caller_in = Some((v, t));
             }
+        } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {
+            let empty = self.b.ins().iconst(PTR, 0);
+            self.custom_panic_caller = self.swap_custom_panic_caller(empty).map(|location| (location, f.declaration));
         }
         if let Some(Stmt::Expr(e, false)) = f.block.stmts.last() {
             self.mark_ret_call(e);
@@ -4921,7 +4936,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // Use the concrete local binding when generic inference left a different scalar hint.
         if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+            if let Expr::Path(None, path) = e
+                && let Some((_, actual)) = ident_of(path).and_then(|name| self.lookup(name))
+                && (actual.is_int() || actual.is_float() || matches!(actual, Ty::Bool | Ty::Char))
+            {
+                return Some(actual);
+            }
             return Some(t);
         }
         // (書き換えで複製した式は、同じ形の式の型で引く。形が同じで型の違う式があれば使わない)

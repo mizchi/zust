@@ -64,6 +64,8 @@ pub struct FnSig {
     /// The symbol name in the object file
     pub symbol: String,
     pub is_extern: bool,
+    /// SigSyn::extern_rust
+    pub extern_rust: bool,
     /// SigSyn::variadic
     pub variadic: bool,
     pub is_main: bool,
@@ -1074,6 +1076,7 @@ pub struct Program {
     pub alias_rcodes: FxMap<String, Vec<u8>>,
     /// the generics a method of the trait starts with: Self and the trait's own parameters
     pub trait_ngen: FxMap<String, usize>,
+    trait_params: FxMap<String, Vec<String>>,
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
     pub impl_targs: FxMap<String, Vec<(Ty, Vec<Ty>, usize)>>,
@@ -1132,6 +1135,8 @@ pub struct Program {
     pub const_generics: FxMap<u32, GenericConst>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
+    /// Source coordinates for calls to a custom panic handler in the current crate.
+    pub panic_source: Option<PanicSource>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -1205,6 +1210,13 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+}
+
+#[derive(Clone)]
+pub struct PanicSource {
+    pub map: crate::srcmap::SrcMap,
+    pub own_lines: u32,
+    pub cache_key: u64,
 }
 
 fn declared_const_param(bounds: &[String]) -> Option<&str> {
@@ -1900,6 +1912,7 @@ impl Insts {
             ret: prog.subst(b.ret, &args),
             symbol: format!("{}<{}>", b.symbol, names.join(",")),
             is_extern: false,
+            extern_rust: false,
             variadic: false,
             is_main: false,
             impl_of,
@@ -2422,6 +2435,7 @@ impl Program {
             alias_lts: FxMap::default(),
             alias_rcodes: FxMap::default(),
             trait_ngen: FxMap::default(),
+            trait_params: FxMap::default(),
             impl_targs: FxMap::default(),
             impl_targ_bounds: FxMap::default(),
             impl_targs_lts: HashSet::default(),
@@ -2501,6 +2515,7 @@ impl Program {
             traits: FxMap::default(),
             impls: HashSet::default(),
             panic_handler: None,
+            panic_source: None,
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),
@@ -3812,6 +3827,7 @@ impl Program {
                     ret,
                     symbol: format!("{}{sym_suffix}", ss.symbol),
                     is_extern: ss.is_extern,
+                    extern_rust: ss.extern_rust,
                     variadic: ss.variadic,
                     is_main: ss.is_main,
                     impl_of,
@@ -3946,7 +3962,11 @@ impl Program {
                     }).collect();
                     if !defaults.is_empty() { p.trait_object_defaults.insert(tr.clone(), defaults); }
                 }
-                p.trait_ngen.insert(tr.clone(), 1 + sm.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count());
+                let params: Vec<_> = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
+                p.trait_ngen.insert(tr.clone(), 1 + params.len());
+                if !params.is_empty() {
+                    p.trait_params.insert(tr.clone(), params);
+                }
             }
         }
         // (own parameters follow the impl's (impl_generics) or the trait's (`Self` and the trait's); one declared
@@ -6245,6 +6265,44 @@ impl Program {
         None
     }
 
+    /// Bounds declared on the projection named by a type alias, with their declaration's bindings.
+    pub fn alias_projection_bounds(&self, written: &TySyn, caller: &TyEnv) -> Option<(&[String], TyEnv)> {
+        let (alias, args) = match written {
+            TySyn::Named(alias) => (alias, &[][..]),
+            TySyn::App(alias, args) => (alias, args.as_slice()),
+            _ => return None,
+        };
+        let (parameters, TySyn::Assoc(base, name)) = self.aliases.get(alias)? else { return None };
+        let (owner, trait_args, tr, member) = if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+            let (tr, name) = qualified.split_once('#')?;
+            let TySyn::Tuple(parts) = &**base else { return None };
+            let (owner, args) = parts.split_first()?;
+            (owner, args, tr, name)
+        } else {
+            let (name, tr) = crate::ast_types::split_trait_assoc(name);
+            (&**base, &[][..], tr?, name)
+        };
+        let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+        let tr = tr.rsplit("::").next().unwrap_or(tr);
+        let bounds = self.assoc_bounds.get(&(tr.to_string(), member.to_string()))?;
+        let trait_params = self.trait_params.get(tr).map_or(&[][..], Vec::as_slice);
+        if args.len() > parameters.len() || trait_args.len() != trait_params.len() {
+            return None;
+        }
+        let alias_edition = self.alias_editions.get(alias).copied().unwrap_or(self.edition);
+        let mut values = args.iter().map(|arg| self.resolve_env(arg, caller)).collect::<R<Vec<_>>>().ok()?;
+        if values.len() < parameters.len() {
+            self.fill_defaults(parameters, self.alias_defaults.get(alias)?, &mut values, alias_edition).ok()?;
+        }
+        let resolve = |ty| self.resolve_with_edition(ty, &|name| {
+            parameters.iter().position(|param| param == name).map(|i| values[i])
+        }, alias_edition).ok();
+        let params = trait_params.iter().cloned().zip(trait_args.iter().map(resolve))
+            .map(|(name, value)| Some((name, value?))).collect::<Option<_>>()?;
+        let bindings = TyEnv { self_sid: None, self_ty: Some(resolve(owner)?), params };
+        Some((bounds, bindings))
+    }
+
     /// Whether trait sup is tr or one of its supertraits
     fn trait_or_super(&self, tr: &str, sup: &str) -> bool {
         let mut seen = vec![tr.to_string()];
@@ -7994,6 +8052,11 @@ impl Program {
                     None => (n, true),
                 };
                 if self.has_param(bt) {
+                    if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
+                        && let Some(ty) = self.hash_map_iter_assoc(bt, n)
+                    {
+                        return Ok(ty);
+                    }
                     // (with its trait, when another trait has an associated type of the name too: `<T as
                     // VectorFromWasmAbi>::Abi` is not T's IntoWasmAbi's once T is known). Keep the trait for
                     // `Owned` too, which also has a built-in impl.
@@ -11246,7 +11309,7 @@ impl Program {
     /// Clone for every T)
     pub fn clone_needs_args(&self, b: u32, own: bool) -> bool {
         let name = self.structs[b as usize].name.as_str();
-        own || name.starts_with("#tuple")
+        own || is_tuple_name(name)
             || matches!(name, "Option" | "Result" | "Vec" | "VecDeque" | "BinaryHeap" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "RefCell" | "Reverse" | "ManuallyDrop")
     }
 
@@ -11421,9 +11484,7 @@ impl Program {
     }
 
     pub fn is_tuple(&self, sid: u32) -> bool {
-        self.structs[self.base_of(sid) as usize]
-            .name
-            .starts_with("#tuple")
+        is_tuple_name(&self.structs[self.base_of(sid) as usize].name)
     }
 
     /// For an instance, its base definition
@@ -11715,7 +11776,7 @@ impl Program {
     /// per level: one over 512 bytes becomes its head plus a hash of the whole (the hash keeps symbol names distinct)
     fn inst_name(&self, base_name: &str, args: &[Ty]) -> String {
         let names: Vec<String> = args.iter().map(|&t| self.tn(t)).collect();
-        let full = if base_name.starts_with("#tuple") {
+        let full = if is_tuple_name(base_name) {
             if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
         } else {
             format!("{}<{}>", base_name, names.join(", "))
@@ -12742,6 +12803,11 @@ impl Program {
         if let Some((member, count)) = crate::ast_types::gat_name(name) {
             return self.assoc_of_gat(t, member, tr, count);
         }
+        if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
+            && let Some(ty) = self.hash_map_iter_assoc(t, name)
+        {
+            return Some(ty);
+        }
         let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
         if name == "Owned" && tr.is_some() {
             return qualified;
@@ -13139,6 +13205,40 @@ impl Program {
             return None;
         }
         self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
+    }
+
+    /// Resolve HashMap iterator projections before the prelude's collection methods are available.
+    fn hash_map_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+        let (sid, borrow) = match t {
+            Ty::Struct(sid) => (sid, None),
+            Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
+            _ => return None,
+        };
+        let base = self.base_of(sid);
+        if self.structs[base as usize].name != "HashMap"
+            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+        {
+            return None;
+        }
+        let &[key, value, ..] = self.structs[sid as usize].args.as_slice() else { return None };
+        let (base, args) = match name {
+            "IntoIter" => {
+                let iter = match borrow {
+                    None => "HmIntoIter",
+                    Some(false) => "HmIter",
+                    Some(true) => "HmIterMut",
+                };
+                let &base = self.struct_index.get(iter)?;
+                (base, vec![key, value])
+            }
+            "Item" => {
+                let values = if let Some(mutable) = borrow { vec![Ty::Ref(false, intern(key)), Ty::Ref(mutable, intern(value))] }
+                    else { vec![key, value] };
+                (self.tuple_base(2), values)
+            }
+            _ => return None,
+        };
+        self.instantiate(base, args).ok().map(Ty::Struct)
     }
 
     /// `<t as IntoIterator>::IntoIter` / `::Item` of std's impls, which the prelude does not write out (its
@@ -14822,6 +14922,7 @@ impl Program {
         h.add(&(
             s.symbol.as_str(),
             s.is_extern,
+            s.extern_rust,
             s.is_main,
             s.has_self,
             s.params.len(),
@@ -15727,8 +15828,15 @@ pub fn adt_region_count(prog: &Program, base: u32) -> usize {
 #[inline]
 pub fn adt_shape(prog: &Program, sid: u32) -> (&StructDef, u32, bool) {
     let sd = &prog.structs[sid as usize];
-    let tuple = sd.name.starts_with('(') || sd.name.starts_with("#tuple");
+    let tuple = sd.name.starts_with('(') || is_tuple_name(&sd.name);
     (sd, sd.base.unwrap_or(sid), tuple)
+}
+
+/// Whether a struct's name is a tuple's, `#tupleN`. Not a closure's of a method of an impl for a tuple, whose name
+/// starts with its self type's (`#tuple2::to_socket_addrs::{closure#0}` of std's `impl ToSocketAddrs for (&str, u16)`,
+/// tokio's `lookup_host`, #743): a closure, not a tuple of its captures and its result
+pub fn is_tuple_name(name: &str) -> bool {
+    name.strip_prefix("#tuple").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Variance of ADTs, computed lazily from each definition's fields.

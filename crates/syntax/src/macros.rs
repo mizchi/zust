@@ -1111,6 +1111,78 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
     }
 }
 
+/// Whether text may name a lifetime by a keyword, `'ref` (a cheap filter: a string or a comment passes it too)
+fn may_name_keyword_lifetime(text: &str) -> bool {
+    let b = text.as_bytes();
+    text.match_indices('\'').any(|(at, _)| {
+        let n = b[at + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        n > 1 && crate::parse::keyword_lifetime(&text[at + 1..at + 1 + n])
+    })
+}
+
+/// rustc's parser reads the fragments a rule matches (not `tt` / `lifetime` / `meta` ones), and a lifetime named by a
+/// keyword in one is its error even when the transcriber drops it (parser/cfg-keyword-lifetime, `($i:item) => {}`): its
+/// position, and whether it is a label's
+#[cold]
+#[inline(never)]
+fn keyword_lifetime_fragment(pat: &[Pt], binds: &HashMap<String, Bind>) -> Option<(proc_macro2::LineColumn, bool)> {
+    fn of_bind(b: &Bind) -> Option<(proc_macro2::LineColumn, bool)> {
+        match b {
+            Bind::One(toks, ..) => keyword_lifetime_in(toks),
+            Bind::Many(v) => v.iter().find_map(of_bind),
+        }
+    }
+    pat.iter().find_map(|p| match p {
+        Pt::Var(name, kind) if matches!(kind.as_str(), "item" | "ty" | "path" | "expr" | "expr_2021" | "stmt" | "pat" | "pat_param" | "block") => {
+            binds.get(name).and_then(of_bind)
+        }
+        Pt::Group(_, inner) | Pt::Rep(inner, ..) => keyword_lifetime_fragment(inner, binds),
+        _ => None,
+    })
+}
+
+/// The first lifetime named by a keyword in toks, outside a macro call's and an attribute's tokens (`m!('ref)`,
+/// `#[a('ref)]`, which the parser does not read), and whether it is a label's (`'ref: loop`, `break 'ref`)
+fn keyword_lifetime_in(toks: &[TokenTree]) -> Option<(proc_macro2::LineColumn, bool)> {
+    let mut k = 0;
+    while k < toks.len() {
+        match &toks[k] {
+            TokenTree::Punct(p) if p.as_char() == '\'' && p.spacing() == Spacing::Joint => {
+                if let Some(TokenTree::Ident(n)) = toks.get(k + 1) {
+                    if crate::parse::keyword_lifetime(&n.to_string()) {
+                        let label = matches!(k.checked_sub(1).map(|j| &toks[j]), Some(TokenTree::Ident(b)) if b == "break" || b == "continue")
+                            || punct_at(toks, k + 2, ':') && match toks.get(k + 3) {
+                                Some(TokenTree::Ident(w)) => w == "loop" || w == "while" || w == "for",
+                                Some(TokenTree::Group(g)) => g.delimiter() == Delimiter::Brace,
+                                _ => false,
+                            };
+                        return Some((p.span().start(), label));
+                    }
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '!' && k > 0 && matches!(toks[k - 1], TokenTree::Ident(_)) => {
+                // (`m!(..)`, `macro_rules! m { .. }`)
+                k += 1 + usize::from(matches!(toks.get(k + 1), Some(TokenTree::Ident(_))));
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                k += 1 + usize::from(punct_at(toks, k + 1, '!'));
+                if !matches!(toks.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket) {
+                    continue;
+                }
+            }
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                if let Some(found) = keyword_lifetime_in(&inner) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
 /// パターン pat を toks 全体に合わせる
 /// How far a rule's leading literal tokens reach into a call's tokens: its tokens and delimited groups (not looked
 /// into), `$x:tt`; it stops at a fragment of another kind or a repetition, whose length it does not know
@@ -4114,6 +4186,14 @@ fn expand_joined(
                     for r in rules.iter() {
                         let mut binds = HashMap::default();
                         if match_pat(&r.pat, &args, &mut binds, r.edition) {
+                            if may_name_keyword_lifetime(arguments) {
+                                if let Some((lc, label)) = keyword_lifetime_fragment(&r.pat, &binds) {
+                                    let base = crate::parse::pos_at(&text, args_start, crate::parse::Pos { line: 1, col: 0 });
+                                    let line = base.line as usize + lc.line - 1;
+                                    let col = if lc.line == 1 { base.col as usize + lc.column } else { lc.column };
+                                    return Err(format!("{line}:{}: {} cannot use keyword names", col + 1, if label { "labels" } else { "lifetimes" }));
+                                }
+                            }
                             let mut body = String::new();
                             template_context = origins.spans.as_mut().map(|spans| spans.expansion(r.edition, r.external));
                             let input_edition = |at| origin_at(&origins, args_start + at).0;

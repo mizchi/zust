@@ -43,6 +43,7 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
             quals: vec![],
         },
         block: Block { stmts, spos: Default::default() },
+        declaration: SP,
     }
 }
 
@@ -193,6 +194,67 @@ impl Cx<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// E0747 of a body's type that gives a struct or enum of the program's a lifetime argument after a type argument
+    /// (`Vec<S<_, 'a>>` with `struct S<'a, T>`, parser/issues/issue-14303-fncall): rustc infers the lifetimes at the
+    /// first type argument, and the lifetime then meets a type parameter, or no parameter is left for it
+    pub(crate) fn lifetime_args_order(&self, t: &crate::parse::Ty, depth: u32) -> R<()> {
+        use crate::parse::Ty as PTy;
+        if depth > 16 {
+            return Ok(());
+        }
+        match t {
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => self.lifetime_args_order(i, depth + 1),
+            PTy::Tuple(ts) => ts.iter().try_for_each(|t| self.lifetime_args_order(t, depth + 1)),
+            PTy::Path(None, p) => {
+                if let [s] = p.segs.as_slice() && s.args.len() > 1 {
+                    let first = s.args.iter().position(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..)));
+                    if first.is_some_and(|f| s.args[f..].iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
+                        self.misordered_lifetime_arg(&s.name, &s.args)?;
+                    }
+                }
+                for s in &p.segs {
+                    for a in &s.args {
+                        if let GArg::Ty(t) = a {
+                            self.lifetime_args_order(t, depth + 1)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// lifetime_args_order's error for `name<args>`, when name is a struct or enum of the program's (not the prelude's,
+    /// which may leave out parameters std's have) and the arguments are as many as its parameters of each kind (E0107
+    /// otherwise)
+    #[cold]
+    #[inline(never)]
+    fn misordered_lifetime_arg(&self, name: &str, args: &[GArg]) -> R<()> {
+        let Some(&sid) = self.prog.struct_index.get(name) else { return Ok(()) };
+        let b = self.prog.base_of(sid);
+        if self.prog.struct_item.get(b as usize).is_none_or(|&i| i >= self.prog.prelude_from) {
+            return Ok(());
+        }
+        let lts = self.prog.adt_regions.get(&b).map_or(0, |r| r.lts.len());
+        let tys = self.prog.structs[b as usize].generics.len();
+        let args: Vec<&GArg> = args.iter().filter(|a| !matches!(a, GArg::Bind(..))).collect();
+        let given = args.iter().filter(|a| matches!(a, GArg::Lifetime(_))).count();
+        // (a constant argument: its parameter may be a const one)
+        if lts == 0 || given != lts || args.len() - given != tys || args.iter().any(|a| matches!(a, GArg::Const(_))) {
+            return Ok(());
+        }
+        // (the lifetimes before the first type argument are its first ones; the type arguments after it take the
+        // type parameters until a lifetime comes)
+        let first = args.iter().position(|a| !matches!(a, GArg::Lifetime(_))).unwrap_or(0);
+        let next = args[first..].iter().position(|a| matches!(a, GArg::Lifetime(_))).map_or(args.len(), |k| first + k);
+        if next - first < tys {
+            return err(SP, "lifetime provided when a type was expected (E0747)");
+        }
+        let what = if matches!(args[first], GArg::Ty(crate::parse::Ty::Infer)) { "placeholder" } else { "type" };
+        err(SP, format!("{what} provided when a lifetime was expected (E0747)"))
     }
 
     /// `Enum::<()>::V::<()>(..)` / `Alias::V::<()>(..)` / `Self::V::<()>(..)`: E0109 for type arguments on a variant
@@ -5407,10 +5469,18 @@ impl Cx<'_> {
             }
         }
         let sr = self.b.import_signature(clif_sig(&sig));
-        if let Indirect::Vtable { caller: Some(pos), .. } = callee {
-            let (line, column) = self.loc(pos);
-            self.store_tc_caller(((line as i64) << 16) | column as i64);
-        }
+        let previous = if let Indirect::Vtable { caller: Some(pos), .. } = callee {
+            if self.custom_panic_caller_helper().is_some() {
+                let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+                self.swap_custom_panic_caller(location)
+            } else {
+                let (line, column) = self.loc(pos);
+                self.store_tc_caller(((line as i64) << 16) | column as i64);
+                None
+            }
+        } else {
+            None
+        };
         let call = if has_fat(&sig) {
             let args = self.abi_args(&sig, &cv);
             self.b.ins().call_indirect(sr, fp, &args)
@@ -5421,6 +5491,9 @@ impl Cx<'_> {
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), ret));
@@ -5904,7 +5977,8 @@ impl Cx<'_> {
                 }
             }
         }
-        let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let caller = ((self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+            && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
         let r = self.indirect_call(
             Indirect::Vtable { object: fat, index: slot, caller, pinned: pin.is_some() },
             &ps, ret, &args, SP,
@@ -6949,8 +7023,28 @@ impl Cx<'_> {
         let assoc = |a: &str| -> Option<Vec<String>> { self.prog.assoc_bounds.get(&(sig.trait_of.clone()?, a.to_string())).cloned() };
         let param = |t: &str| -> Option<Vec<String>> { sig.generics.iter().find(|g| g.0 == t).map(|g| g.1.clone()) };
         let plain = |s: &crate::parse::Seg| s.args.is_empty() && s.fn_args.is_none();
+        let projected_alias = q.is_none() && !p.global
+            && matches!(p.segs.as_slice(), [alias, _] if param(&alias.name).is_none() && self.prog.aliases.contains_key(&alias.name));
         let (qty, m, bounds): (String, &crate::parse::Seg, Vec<String>) = match (q, p.segs.as_slice()) {
-            (None, [t, m]) if plain(t) && t.name != "Self" => (t.name.clone(), m, param(&t.name)?),
+            (None, [t, m]) if plain(t) && t.name != "Self" && param(&t.name).is_some() => (t.name.clone(), m, param(&t.name)?),
+            (None, [alias, m]) if projected_alias && cargs.len() == 1 => {
+                let (_, crate::types::TySyn::Assoc(_, projection)) = self.prog.aliases.get(&alias.name)? else { return None };
+                let (member, owner) = crate::ast_types::split_trait_assoc(projection);
+                let bounds = self.prog.assoc_bounds_of(owner?, member.trim_start_matches(crate::ast_types::NO_STD_ASSOC))?;
+                let path = Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: p.pos };
+                let ty = PTy::Path(None, path);
+                let environment = TyEnv {
+                    self_sid: self.self_sid,
+                    self_ty: sig.self_ty,
+                    params: sig.generics.iter().enumerate().map(|(i, (name, _))| (name.clone(), Ty::Param(i as u8))).collect(),
+                };
+                let syntax = crate::ast_types::tysyn(&ty, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+                let target = self.prog.resolve_env(&syntax, &environment).ok()?;
+                if !self.prog.has_param(target) {
+                    return None;
+                }
+                (crate::parse::ty_text(&ty), m, bounds.clone())
+            }
             (None, [s, a, m]) if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
             // (`F::Sig::m(..)`, F a parameter one of whose bounds, a trait of the program's written with no arguments,
             // declares `Sig`)
@@ -6961,7 +7055,20 @@ impl Cx<'_> {
                 if hits.next().is_some() {
                     return None;
                 }
-                (format!("{}::{}", t.name, a.name), m, bs)
+                let projection = crate::types::TySyn::Assoc(
+                    Box::new(crate::types::TySyn::Named(t.name.clone())), a.name.clone(),
+                );
+                let mut bounds = bs;
+                for (subject, owner, predicates) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+                    if *subject == projection && owner.is_empty() {
+                        for bound in predicates {
+                            if !bounds.contains(bound) {
+                                bounds.push(bound.clone());
+                            }
+                        }
+                    }
+                }
+                (format!("{}::{}", t.name, a.name), m, bounds)
             }
             (Some(qt), [m]) => match &**qt {
                 PTy::Path(None, qp) => match qp.segs.as_slice() {
@@ -6996,15 +7103,27 @@ impl Cx<'_> {
         let declares = |b: &&String| {
             let head = b.split('<').next().unwrap_or(b).trim();
             let tr = head.rsplit("::").next().unwrap_or(head);
-            !self.prog.tdb.user.contains(tr) && std_trait(&m.name).contains(&tr)
+            if !self.prog.tdb.user.contains(tr) {
+                return std_trait(&m.name).contains(&tr);
+            }
+            projected_alias && self.prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id| {
+                let signature = &self.prog.sigs[id as usize];
+                !signature.has_self && signature.params == [Ty::Param(1)] && signature.ret == Ty::Param(0)
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(m.name.as_str())
+            }))
         };
         // (and the supertraits of the program's traits among them, `T: UInt` with `trait UInt: From<u8> + From<bool>`
         // (zmij's `Self::SigType::from(0)`): of a trait with no parameters, whose supertraits name none)
         let mut bounds = bounds;
         let mut k = 0;
         while k < bounds.len() && bounds.len() < 64 {
-            let b = bounds[k].trim();
-            if !b.contains('<') {
+            let bound = bounds[k].trim();
+            let head = bound.split('<').next()?.trim();
+            if !bound.contains('<') || self.prog.trait_ngen.get(head) == Some(&1)
+                && crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| args.is_empty())
+            {
+                // Bindings such as `Int<OtherSign = Self::SignedInt>` do not supply trait parameters.
+                let b = head;
                 // (as written where they take arguments (`From < u8 >`, which trait_supers keeps as `From`))
                 let head = |s: &str| s.split('<').next().unwrap_or(s).trim().to_string();
                 let written: Vec<String> = match self.prog.trait_super_args.get(b) {
@@ -7063,6 +7182,13 @@ impl Cx<'_> {
                 b
             }
         };
+        if projected_alias && !crate::ast_summary::bound_args(b).is_some_and(|(_, types)| {
+            matches!(types.as_slice(), [crate::types::TySyn::Prim(ty)] if ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char))
+        }) {
+            // A bare alias only supplies the conversion's source when the bound names
+            // a scalar directly. Owner-dependent arguments need the declaration's bindings.
+            return None;
+        }
         let turbofish = if m.args.is_empty() { String::new() } else { format!("::<{}>", m.args.iter().map(|a| match a {
             crate::parse::GArg::Ty(t) => crate::parse::ty_text(t),
             crate::parse::GArg::Lifetime(l) => l.clone(),
@@ -7298,7 +7424,12 @@ impl Cx<'_> {
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {
-            if let Some(ne) = self.bound_path_call(func, cargs) {
+            let parameterized = match strip_paren(func) {
+                Expr::Path(None, path) if !self.env.params.is_empty() => self.parameterized_fn_path(path, Some(cargs))
+                    .map(|qualified| Expr::Call(Box::new(qualified), cargs.clone())),
+                _ => None,
+            };
+            if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
                 if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
                     self.lets.insert(ne as *const Expr as usize, t);

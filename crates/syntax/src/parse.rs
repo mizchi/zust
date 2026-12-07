@@ -1148,6 +1148,7 @@ pub struct Item {
     pub vis: bool,
     pub kind: ItemKind,
     pub line: u32,
+    pub col: u32,
     /// The token text of a const / static's initializer expression (spaced the same as proc_macro2's display)
     pub init_text: String,
     /// Index of the unit variant selected by derive(Default).
@@ -1167,7 +1168,8 @@ pub enum ItemKind {
     Static(bool, String, Ty, Expr),
     Type(String, Generics, Vec<Bound>, Option<Ty>),
     Mod(String, Option<Vec<Item>>),
-    Extern(Vec<Item>),
+    /// Foreign declarations and whether they explicitly use the Rust ABI.
+    Extern(Vec<Item>, bool),
     MacroRules(String, String),
     Macro(Path, String),
     ExternCrate(String),
@@ -1821,15 +1823,21 @@ impl Parser<'_> {
 
     // ------------------------------------------------ Paths, types
 
-    fn lifetime(&mut self) -> Option<String> {
-        match self.tok(0) {
-            Some(t) if t.kind == TokKind::Lifetime => {
-                let s = t.text.clone();
-                self.i += 1;
-                Some(s)
-            }
-            _ => None,
+    #[inline(always)]
+    fn lifetime(&mut self) -> R<Option<String>> {
+        if self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) { self.lifetime_here().map(Some) } else { Ok(None) }
+    }
+
+    fn lifetime_here(&mut self) -> R<String> {
+        let t = &self.toks[self.i];
+        // (rustc's `expect_lifetime`: a keyword's name is an error, also in cfg'd-out code
+        // (parser/cfg-keyword-lifetime); the raw `'r#ref` is a name, and an edition's own keyword (`'async`) is left alone)
+        if !t.joint && keyword_lifetime(&t.text[1..]) {
+            return Err(self.err_plain("lifetimes cannot use keyword names"));
         }
+        let s = t.text.clone();
+        self.i += 1;
+        Ok(s)
     }
 
     /// The contents of `<..>` (from after the opening `<`; eats up to the closing `>`)
@@ -1839,12 +1847,13 @@ impl Parser<'_> {
 
     fn generic_args_with_bindings(&mut self, allow_bindings: bool) -> R<Vec<GArg>> {
         let mut v = Vec::new();
+        let (list, mut constraint) = (self.i, false);
         loop {
             if self.eat_close_angle() {
                 return Ok(v);
             }
             let start = self.i;
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 v.push(GArg::Lifetime(l));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident)
                 && self.punct_at(1, "=")
@@ -1862,8 +1871,19 @@ impl Parser<'_> {
                 // (a generic associated type's binding / bound, `Item<'a> = &'a T` / `Gat<'b>: Tr`: the arguments are
                 // dropped)
                 let n = self.ident()?;
+                let from = self.i;
                 self.i += 1;
-                let _ = self.generic_args_with_bindings(false)?;
+                let own = self.generic_args_with_bindings(false)?;
+                // (E0637: an anonymous lifetime in them, `Cursor<'_> = ..`, `D<&u8> = ..`, which rustc forbids there; a
+                // fn pointer type's or `Fn(..)` sugar's binds its own. generic-associated-types/issue-70304.rs)
+                if !self.fragment && let Some(underscore) = own.iter().find_map(|a| gat_arg_anon(a, 0)) {
+                    let at = (from..self.i).find(|&k| match underscore {
+                        true => self.toks[k].kind == TokKind::Lifetime && self.toks[k].text == "'_",
+                        false => self.toks[k].text.starts_with('&') && self.toks.get(k + 1).is_some_and(|t| t.kind != TokKind::Lifetime),
+                    });
+                    let m = if underscore { "`'_` cannot be used here (E0637)" } else { "`&` without an explicit lifetime name cannot be used here (E0637)" };
+                    self.defer(at.unwrap_or(from), m);
+                }
                 if self.eat_punct("=") {
                     v.push(GArg::Bind(n, self.ty()?));
                 } else {
@@ -1892,6 +1912,12 @@ impl Parser<'_> {
             }
             if !allow_bindings && !self.fragment && matches!(v.last(), Some(GArg::Bind(..))) {
                 self.defer(start, "associated item constraints are not allowed here (E0229)");
+            }
+            // (rustc's AST validation: `One<A = (), T>`, at the first argument (suggestions/suggest-move-types))
+            if matches!(v.last(), Some(GArg::Bind(..))) {
+                constraint = true;
+            } else if constraint && !self.fragment {
+                self.defer(if matches!(v[0], GArg::Bind(..)) { start } else { list }, "generic arguments must come before the first constraint");
             }
             if !self.eat_punct(",") {
                 if self.eat_close_angle() {
@@ -2046,7 +2072,7 @@ impl Parser<'_> {
     /// One bound (none when no bound starts here)
     fn bounds_one(&mut self) -> R<Vec<Bound>> {
         let mut v = Vec::new();
-        if let Some(l) = self.lifetime() {
+        if let Some(l) = self.lifetime()? {
             v.push(Bound::Lifetime(l));
         } else if self.is_open("(") {
             self.i += 1;
@@ -2147,7 +2173,7 @@ impl Parser<'_> {
     fn fragment_fn_param(&mut self) -> R<Ty> {
         let start = self.i;
         if self.eat_punct("&") {
-            self.lifetime();
+            self.lifetime()?;
         }
         self.eat_ident("mut");
         if self.eat_ident("self") {
@@ -2185,11 +2211,11 @@ impl Parser<'_> {
                 self.i += 1;
                 // A lifetime parameter may have bounds. Other kinds of parameters are checked after parsing.
                 while !self.eat_close_angle() {
-                    if let Some(l) = self.lifetime() {
+                    if let Some(l) = self.lifetime()? {
                         binder.push(l);
                         if self.eat_punct(":") {
                             let at = self.i;
-                            while self.lifetime().is_some() {
+                            while self.lifetime()?.is_some() {
                                 if !self.eat_punct("+") {
                                     break;
                                 }
@@ -2439,7 +2465,7 @@ impl Parser<'_> {
     }
 
     fn ty_ref_rest(&mut self) -> R<Ty> {
-        let l = self.lifetime();
+        let l = self.lifetime()?;
         let m = self.eat_ident("mut");
         Ok(Ty::Ref(l, m, Box::new(self.ty_no_bounds()?)))
     }
@@ -3639,7 +3665,7 @@ impl Parser<'_> {
                     return Err(e);
                 }
                 let lp = self.pos();
-                let l = self.lifetime();
+                let l = self.lifetime()?;
                 let pos = if l.is_some() { lp } else { kw };
                 let v = if self.expr_follows() && !(self.is_open("{") && !ss) { Some(Box::new(self.expr(ss)?)) } else { None };
                 return Ok(Expr::Break(l, v, pos));
@@ -3651,7 +3677,7 @@ impl Parser<'_> {
                     return Err(e);
                 }
                 let lp = self.pos();
-                let l = self.lifetime();
+                let l = self.lifetime()?;
                 return Ok(Expr::Continue(l.clone(), if l.is_some() { lp } else { kw }));
             }
             "let" => {
@@ -4005,7 +4031,7 @@ impl Parser<'_> {
             if self.fragment && self.is_punct("#") {
                 self.attrs()?;
             }
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 if self.eat_punct(":") {
                     // (`'a: 'b` as the where clause has it)
                     let bs = self.bounds()?;
@@ -4125,13 +4151,34 @@ impl Parser<'_> {
             if self.is_open("{") || self.is_punct(";") || self.is_punct("=") || self.at_end() {
                 break;
             }
-            if let Some(l) = self.lifetime() {
+            if let Some(l) = self.lifetime()? {
                 self.expect_punct(":")?;
                 let bs = self.bounds()?;
                 g.preds.push((Ty::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: l, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() }), bs));
             } else {
                 let mut binder = vec![];
                 if self.eat_ident("for") {
+                    // (E0658: a predicate's binder declares only lifetimes, `for<T> T:` (rustc's error at the type or
+                    // const parameter's name; associated-type-where-non-lifetime-type))
+                    if !self.fragment && self.deferred.is_none() && self.is_punct("<") {
+                        let (mut k, mut depth, mut start) = (self.i + 1, 1u32, true);
+                        while let Some(t) = self.toks.get(k) {
+                            if t.kind == TokKind::Punct && t.text == "<" {
+                                depth += 1;
+                            } else if t.kind == TokKind::Punct && t.text == ">" && !(k > 0 && self.toks[k - 1].text == "-") {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            } else if start && t.kind == TokKind::Ident {
+                                let at = if t.text == "const" { k + 1 } else { k };
+                                self.defer(at, "only lifetime parameters can be used in this context");
+                                break;
+                            }
+                            start = depth == 1 && t.kind == TokKind::Punct && t.text == ",";
+                            k += 1;
+                        }
+                    }
                     binder = self.binder_args()?;
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
@@ -4259,7 +4306,7 @@ impl Parser<'_> {
             self.attrs()?;
             if self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "&" | "mut" | "self")) {
                 let save = self.i;
-                let by_ref = self.eat_punct("&").then(|| self.lifetime());
+                let by_ref = if self.eat_punct("&") { Some(self.lifetime()?) } else { None };
                 let mutable = self.eat_ident("mut");
                 if self.is_ident("self") && !self.punct_at(1, "::") {
                     self.i += 1;
@@ -4460,7 +4507,7 @@ impl Parser<'_> {
     pub fn item(&mut self) -> R<Item> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
-        let line = self.tok(0).map(|t| t.line).unwrap_or(0);
+        let (line, col) = self.tok(0).map(|t| (t.line, t.col)).unwrap_or_default();
         let vis = self.vis()?;
         self.init_text = String::new();
         let derive_default = if self.is_ident("enum") && !self.fragment {
@@ -4491,7 +4538,7 @@ impl Parser<'_> {
         let trait_member = std::mem::take(&mut self.trait_member);
         let kind = self.item_kind(derive_default, &mut enum_default, trait_member)?;
         let init_text = std::mem::take(&mut self.init_text);
-        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, init_text: init_text, enum_default })
+        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default })
     }
 
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, trait_member: bool) -> R<ItemKind> {
@@ -4919,13 +4966,17 @@ impl Parser<'_> {
                     self.expect_punct(";")?;
                     return Ok(ItemKind::ExternCrate(n));
                 }
-                if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
+                let rust_abi = if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lit) {
+                    let rust_abi = crate::cfg::str_value(&token.text).as_deref() == Some("Rust");
                     self.i += 1;
-                }
+                    rust_abi
+                } else {
+                    false
+                };
                 let outer = std::mem::replace(&mut self.in_extern, true);
                 let items = self.items_in_braces();
                 self.in_extern = outer;
-                Ok(ItemKind::Extern(items?))
+                Ok(ItemKind::Extern(items?, rust_abi))
             }
             "macro" if self.fragment => {
                 self.i += 1;
@@ -5321,7 +5372,7 @@ impl Counts {
             }
             ItemKind::Type(_, g, ..) => self.const_defaults(g),
             ItemKind::Const(_, _, Some(e)) | ItemKind::Static(_, _, _, e) => self.expr(e),
-            ItemKind::Mod(_, Some(items)) | ItemKind::Extern(items) => {
+            ItemKind::Mod(_, Some(items)) | ItemKind::Extern(items, _) => {
                 for i in items {
                     self.item(i);
                 }
@@ -5517,6 +5568,12 @@ pub fn reserved_kw(s: &str, with_paths: bool) -> bool {
     core || (with_paths && matches!(s, "self" | "Self" | "crate" | "super" | "true" | "false" | "mut" | "ref"))
 }
 
+/// A lifetime's name (after the `'`) that is a keyword of every edition (`'ref`, `'self`; not `'static`)
+#[inline]
+pub(crate) fn keyword_lifetime(n: &str) -> bool {
+    (reserved_kw(n, true) && n != "static") || unused_kw(n)
+}
+
 /// A keyword reserved for the future in every edition (`let final = ();` is an error; `r#final` is a name)
 pub fn unused_kw(s: &str) -> bool {
     match s.len() {
@@ -5558,6 +5615,35 @@ pub(crate) fn double_binding<'a>(p: &'a Pat, seen: &mut crate::fxhash::FxSet<&'a
             }
             ps.first().and_then(|q| double_binding(q, seen))
         }
+        _ => None,
+    }
+}
+
+/// An anonymous lifetime in a generic associated type binding's own argument: Some(true) for `'_`, Some(false) for a
+/// `&` without one (not in a fn pointer type or `Fn(..)` sugar, which bind their own)
+fn gat_arg_anon(a: &GArg, depth: u32) -> Option<bool> {
+    fn ty(t: &Ty, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        let path = |p: &Path| p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| gat_arg_anon(a, depth + 1));
+        match t {
+            Ty::Ref(None, ..) => Some(false),
+            Ty::Ref(Some(l), ..) if l == "'_" => Some(true),
+            Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty(i, depth + 1),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| ty(t, depth + 1)),
+            Ty::Path(q, p) => q.as_deref().and_then(|q| ty(q, depth + 1)).or_else(|| path(p)),
+            Ty::Dyn(bs) | Ty::Impl(bs) => bs.iter().find_map(|b| match b {
+                Bound::Lifetime(l) if l == "'_" => Some(true),
+                Bound::Trait(_, p) => path(p),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    match a {
+        GArg::Lifetime(l) if l == "'_" => Some(true),
+        GArg::Ty(t) | GArg::Bind(_, t) => ty(t, depth),
         _ => None,
     }
 }

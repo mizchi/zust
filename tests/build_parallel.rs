@@ -51,3 +51,28 @@ fn parallel_builds_write_the_object_of_one_job() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A closure of a method of a generic impl for a tuple, built with every wave split across children: its struct's
+/// name starts with the self type's (`#tuple2::go::{closure#0}`), which was taken for a tuple's, so a child wrote the
+/// closure as a tuple of its captures and its result, and the parent could not read the fn back ("internal: cannot
+/// decode a compiled function"; in a check, tokio's `lookup_host` gave errors -j1 does not, #743)
+#[test]
+fn closure_of_an_impl_for_a_tuple_is_sent_as_a_closure() {
+    let dir = std::env::temp_dir().join(format!("zust_build_parallel_tuple_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("t.rs");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/acg/closure_in_tuple_impl.rs"), &src).unwrap();
+    let out = dir.join("t");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .args(["--no-cache", "-j", "4"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .env("ZUSTC_BUILD_PAR_MIN", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = std::process::Command::new(&out).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1002 3004 (5, 6)\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

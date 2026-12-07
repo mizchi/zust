@@ -134,6 +134,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        // (E0261: a method call's lifetime arguments are the function's)
+        if let Expr::MethodCall(_, _, targs, ..) = e
+            && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
+        {
+            self.turbofish_lifetimes(targs, super::borrowck::pos(e))?;
+        }
         // (peek_m: the method call the next call with a receiver is of, where nothing expects its result)
         // (a method call the lowering wrote in place of another has no type of the inference's: the one it stands for stays)
         let pm = self.peek_m;
@@ -2201,7 +2207,9 @@ impl Cx<'_> {
                 // `c.borrow().get(9).unwrap()`, stores its own location in between)
                 self.caller_locs.push((method.to_string(), at, false));
             }
-        } else if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none() {
+        } else if !self.prog.track_caller.is_empty()
+            && (self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+        {
             // (a method that may be a user `#[track_caller]` one: where it is called, stored right before the call)
             let at = if self.caller_in.is_some() { super::CallAt::CallerIn } else { super::CallAt::Pos(msp.at) };
             self.caller_locs.push((method.to_string(), at, true));
@@ -3710,6 +3718,26 @@ impl Cx<'_> {
                 }
                 self.prog.overloads.get(&self.prog.names[id as usize]).into_iter().flatten().copied().find(|&c| fits_pin(c, sid))
             });
+            // (an override in a trait impl for another instance is not this receiver's: the trait's default, when this
+            // instance's impl of the trait does not override it (`impl Schedule for Arc<current_thread::Handle>` without
+            // `yield_now`, beside multi_thread's `impl Schedule for Arc<Handle>` with one: tokio's `Harness::poll`, #743))
+            let own = match own {
+                Some(id) if self.trait_impl_of_other_instance(id, sid) => {
+                    // (the default of the override's trait, which this instance implements (the solver's answer, with
+                    // the impl's bounds): not of an impl whose bounds fail, `Stream::size_hint` of `impl<P: DerefMut>
+                    // Stream for Pin<P>` on a `Pin<&dyn Body>`, which goes on to what the pin derefs to)
+                    let tr = self.prog.sigs[id as usize].impl_trait.clone();
+                    self.prog.impl_default_method(sid, &name).filter(|&d| {
+                        let dt = self.prog.sigs[d as usize].trait_of.as_deref();
+                        fits_pin(d, sid) && dt.is_some() && dt == tr.as_deref()
+                            && dt.is_some_and(|t| {
+                                let t = t.split('<').next().unwrap_or(t).trim();
+                                self.prog.tdb.user.contains(t) && self.prog.tdb.select(self.prog, Ty::Struct(sid), t, None).is_some()
+                            })
+                    }).or(Some(id))
+                }
+                own => own,
+            };
             let found = own.or_else(|| self.prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid))).filter(|&id| {
                 if self.prog.blanket_method(&name).as_ref() != Some(&id) || self.prog.method(sid, "deref").is_none() {
                     return true;
@@ -4423,7 +4451,10 @@ impl Cx<'_> {
             }
             seen.push(at);
             match at {
-                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none() => match deref_target(s) {
+                // (nor past a Vec's or a String's builtin `drain`, `__drain` once lowered: not to the slice a Vec derefs
+                // to, `g.drain(..)` of a guard of the program's (tokio's parking_lot wrapper's, #743))
+                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none() && self.guard_of(at).is_none()
+                    && !(m == "drain" && self.prog.method(s, "__drain").is_some()) => match deref_target(s) {
                     Some(n) => at = n,
                     None => break,
                 },
@@ -5307,7 +5338,7 @@ impl Cx<'_> {
     /// プリミティブ型への trait 実装のメソッド (`impl Tr for u32` の `x.m()`)
     #[cold]
     #[inline(never)]
-    fn unit_trait_method(&mut self, recv: &Expr, by_ref: bool, method: &str, (gargs, margs): (&[GArg], &[Expr]), msp: crate::parse::Span, expected: Option<Ty>, written: bool) -> R<Option<V>> {
+    fn unit_trait_method(&mut self, recv: &Expr, recv_ty: Ty, method: &str, (gargs, margs): (&[GArg], &[Expr]), msp: crate::parse::Span, expected: Option<Ty>, written: bool) -> R<Option<V>> {
         // (only an impl for `()` itself, or a default of a trait implemented for it: a blanket impl's method is left to
         // the method call, which checks the impl's bounds)
         let Some(pm) = self.prog.prim_method(Ty::Unit, method).filter(|&pm| self.prog.blanket_method(method).as_ref() != Some(&pm)) else { return Ok(None) };
@@ -5321,22 +5352,47 @@ impl Cx<'_> {
                 self.prog.sigs[i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() == Some(want.as_str()))
             })
         });
-        let id = named.or_else(|| self.prog.prim_self_method(Ty::Unit, method)).unwrap_or(pm);
-        let sig = &self.prog.sigs[id as usize];
-        let tr = match sig.impl_trait.as_deref() {
-            Some(it) => it.split('<').next().unwrap_or(it).trim().to_string(),
+        let enclosing_trait = self.prog.sigs.get(self.root as usize)
+            .filter(|sig| sig.self_ty == Some(Ty::Unit))
+            .and_then(|sig| sig.impl_trait.as_deref())
+            .and_then(|tr| tr.split('<').next())
+            .map(str::trim);
+        let trait_name = |id: u32| match self.prog.sigs[id as usize].impl_trait.as_deref() {
+            Some(it) => Some(it.split('<').next().unwrap_or(it).trim()),
             // (a trait's default method: the trait is its name's path)
             None => match self.prog.names[id as usize].rsplit_once("::") {
-                Some((tr, _)) if self.prog.traits.contains_key(tr) => tr.to_string(),
-                _ => return Ok(None),
+                Some((tr, _)) if self.prog.traits.contains_key(tr) => Some(tr),
+                _ => None,
             },
         };
-        // (a `&()` receiver: as it is to a `&self`, `*recv` to a `self`)
-        // (a trait declared at the root, which no type of the program's shares a name with: one in a module or a body is
-        // in scope only where it is declared or imported, which is not tracked here)
-        if !self.prog.unit_traits.iter().any(|t| *t == tr) || self.prog.struct_index.contains_key(&tr) {
-            return Ok(None);
-        }
+        // A trait defining this impl is in scope in its own methods, including a trait defined in a module.
+        // Outside the impl, this lookup only knows root traits that do not share a name with a type.
+        let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
+            || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)));
+        let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
+        let scoped = enclosing_trait.and_then(|_| {
+            let key = format!("#tuple0::{method}");
+            let rank = |id: u32| {
+                let sig = &self.prog.sigs[id as usize];
+                if !sig.has_self || !visible(id) { return None; }
+                let &param = sig.params.first()?;
+                // Probe the receiver as written, then the unit value, shared borrow, and mutable borrow.
+                match param {
+                    p if p == recv_ty => Some(0),
+                    Ty::Unit => Some(1),
+                    Ty::Ref(false, Ty::Unit) => Some(2),
+                    Ty::Ref(true, Ty::Unit) if !matches!(recv_ty, Ty::Ref(false, _)) => Some(3),
+                    _ => None,
+                }
+            };
+            std::iter::once(ordinary).chain(self.prog.index.get(&key).copied())
+                .chain(self.prog.overloads.get(&key).into_iter().flatten().copied())
+                .filter_map(|id| rank(id).map(|rank| (rank, id)))
+                .min_by_key(|&(rank, _)| rank).map(|(_, id)| id)
+        });
+        let id = named.or(scoped).unwrap_or(ordinary);
+        let Some(tr) = trait_name(id).filter(|_| visible(id)) else { return Ok(None) };
+        let sig = &self.prog.sigs[id as usize];
         // (E0107: more type arguments than the method and its impl have)
         if gargs.len() > sig.generics.len() {
             let n = sig.generics.len();
@@ -5347,7 +5403,7 @@ impl Cx<'_> {
         if let Some(w) = expected.filter(|_| written && sig.ret_from & crate::types::OPAQUE_FROM != 0) {
             return err(expr_start(recv), format!("mismatched types: expected `{}`, found opaque type (E0308)", self.prog.tn(w)));
         }
-        let a0 = match (sig.params.first(), by_ref) {
+        let a0 = match (sig.params.first(), matches!(recv_ty, Ty::Ref(..))) {
             (Some(Ty::Ref(..)), true) => recv.clone(),
             (Some(Ty::Ref(m, _)), false) => Expr::Ref(*m, Box::new(recv.clone())),
             (_, true) => Expr::Unary("*".into(), Box::new(recv.clone()), Default::default()),
@@ -5462,9 +5518,9 @@ impl Cx<'_> {
         }
         // (`().m()` with `impl Tr for ()` (its `#tuple0::m`, or the trait's default): `<() as Tr>::m(recv)`, the receiver
         // borrowed as the method's self takes it)
-        if matches!(t, Ty::Unit | Ty::Ref(_, Ty::Unit)) && !self.prog.unit_traits.is_empty() {
+        if matches!(t, Ty::Unit | Ty::Ref(_, Ty::Unit)) {
             let written = self.ann_init == e as *const Expr as usize;
-            if let Some(r) = self.unit_trait_method(recv, matches!(t, Ty::Ref(..)), method, (gargs, margs), *msp, expected, written)? {
+            if let Some(r) = self.unit_trait_method(recv, t, method, (gargs, margs), *msp, expected, written)? {
                 return Ok(Some(r));
             }
         }
@@ -8696,6 +8752,7 @@ impl Cx<'_> {
                 let actual = strip_paren(a);
                 match if ref_self { tail_only(actual) } else { actual } {
                     Expr::Ref(_, place) => Some(&**place),
+                    Expr::RawRef(_, place) if matches!(pt, Ty::Ptr(..)) => Some(&**place),
                     _ => None,
                 }
             } else {
@@ -9547,7 +9604,8 @@ impl Cx<'_> {
         // were evaluated, may have been overwritten by a call among them)
         // (a user `#[track_caller]` fn: where it is called from, or where the `#[track_caller]` fn making the call was;
         // and the formatted panic of a `#[track_caller]` fn (assert_eq!), which reads it)
-        let tc = self.prog.track_caller.contains(&id) && self.prog.panic_handler.is_none();
+        let custom_tc = self.custom_panic_caller_helper().is_some();
+        let tc = self.prog.track_caller.contains(&id) && (self.prog.panic_handler.is_none() || custom_tc);
         let at = match self.caller_locs.last() {
             Some((m, at, tc_only)) if (tc || !tc_only)
                 && self.prog.names.get(id as usize).is_some_and(|n| {
@@ -9562,7 +9620,15 @@ impl Cx<'_> {
             let (l, c) = cx.loc(at);
             ((l as i64) << 16) | c as i64
         };
-        if tc {
+        let mut previous = None;
+        if tc && custom_tc {
+            let pos = match at {
+                Some(super::CallAt::Pos(pos)) => pos,
+                _ => span,
+            };
+            let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+            previous = self.swap_custom_panic_caller(location);
+        } else if tc {
             let loc = match at {
                 Some(super::CallAt::Loc(l)) => l,
                 Some(super::CallAt::Pos(p)) => loc_of(self, p),
@@ -9593,6 +9659,9 @@ impl Cx<'_> {
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), result));
@@ -9705,15 +9774,22 @@ impl Cx<'_> {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
-    /// A call of a foreign fn with structs by value: a struct of at most 16 bytes is passed as its eightbytes and
-    /// returned in rax / rdx / xmm0 / xmm1; a larger return comes through the hidden pointer (our sret, as in C)
+    /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
+    /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     fn c_call(&mut self, target: u32, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         let mut it = cv.into_iter();
         let mut args = vec![];
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                match self.c_classes(sig.ret) {
+                let classes = if sig.extern_rust && sig.ret.is_fat() {
+                    Some(vec![PTR, PTR])
+                } else if sig.extern_rust && self.prog.size_align(sig.ret).0 == 0 {
+                    Some(vec![])
+                } else {
+                    self.c_classes(sig.ret)
+                };
+                match classes {
                     Some(c) => Some(c),
                     // (AAPCS64 passes the result's address in x8, not as the first argument)
                     None if self.prog.target.is_aarch64() => {
@@ -9746,6 +9822,15 @@ impl Cx<'_> {
                     _ => ngrn += 1,
                 }
                 args.push(v);
+                continue;
+            }
+            if sig.extern_rust && pt.is_fat() {
+                args.push(self.b.ins().load(PTR, mf(), v, 0));
+                args.push(self.b.ins().load(PTR, mf(), v, 8));
+                ngrn += 2;
+                continue;
+            }
+            if sig.extern_rust && self.prog.size_align(pt).0 == 0 {
                 continue;
             }
             let Some(cls) = self.c_classes(pt) else {
@@ -10083,6 +10168,18 @@ impl Cx<'_> {
         Some((name, methods))
     }
 
+    /// Whether e names a parameter of the fn (its binding in the fn's outermost scope, not one a `let` shadows it by).
+    /// Not a closure's (one whose type is inferred may be of an opaque type)
+    fn is_fn_param(&self, e: &Expr) -> bool {
+        if self.closure_body {
+            return false;
+        }
+        let Expr::Path(None, p) = strip_paren(e) else { return false };
+        let Some(n) = ident_of(p) else { return false };
+        let Some((si, loc)) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1))) else { return false };
+        si == 0 && self.scopes[0].iter().find(|b| b.0 == n).map(|b| b.1) == Some(loc)
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
             return None;
@@ -10405,8 +10502,10 @@ impl Cx<'_> {
                 }
             }
         }
-        // (and one that may be a value of an opaque type: as one, it would call through the opaque type's bound)
-        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && self.may_be_opaque(rt) {
+        // (and one that may be a value of an opaque type: as one, it would call through the opaque type's bound. Not a
+        // parameter of the fn, of the type it declares (an argument-position `impl Trait` is a type parameter's):
+        // `buf.put_bytes(..)` of `buf: &mut ReadBuf<'_>` (tokio's `Repeat::poll_read`, #743))
+        if g.is_none() && matches!(rt, Ty::Ref(..)) && !self.prog.opaque.is_empty() && !self.is_fn_param(recv) && self.may_be_opaque(rt) {
             let alt = self.ref_impl_walk(all, rt, method, Some(OPAQUE as usize), 0);
             if let Some((f, ..)) = alt.filter(|_| alt != pick) {
                 let s = &self.prog.sigs[f as usize];

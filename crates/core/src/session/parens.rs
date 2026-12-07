@@ -491,13 +491,17 @@ fn head_start(b: &[u8]) -> usize {
 
 /// The crate's levels of the lint: by its inner attributes, in its head (before its first item), in order
 pub(super) fn crate_levels(src0: &str) -> Levels {
+    crate_levels_in_group(src0, "unused_parens", "unused", (1, false))
+}
+
+/// The crate's levels of the lint n of a group (`at` its default levels), as crate_levels
+pub(super) fn crate_levels_in_group(src0: &str, n: &str, group: &str, mut at: Levels) -> Levels {
     let b = src0.as_bytes();
-    let mut at = (1, false);
     let mut i = skip_space(b, head_start(b));
     while let Some((open, true)) = super::attribute_open(b, i) {
         let Some(close) = super::attr_close(b, open) else { break };
         let text: String = src0[open + 1..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = super::lint_attr(&text, "unused_parens") {
+        if let Some((level, names)) = super::lint_attr_in_group(&text, n, group) {
             apply(&mut at, level, names);
         }
         i = skip_space(b, close + 1);
@@ -513,6 +517,11 @@ pub(super) fn crate_levels(src0: &str) -> Levels {
 /// the byte range of its scope and the source order of its attribute. None where what one covers is not known (`#[allow(..)]
 /// mod x;`) and an unknown scope should suppress the lint.
 pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
+    levels_around_in_group(src0, offset, lint_name, "unused", require_known_scope)
+}
+
+/// levels_around for the lint of a group
+pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str, group: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let skip = |i: usize| skip_space(b, i);
@@ -550,14 +559,14 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
                 let text = crate::cfg::blank_comments(text);
                 let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
                 // cfg_attr preserves its expanded attribute entries in the same bracket pair.
-                let entries = if text.contains(',') && (text.contains("unused") || text.contains("warnings")) {
+                let entries = if text.contains(',') && (text.contains(group) || text.contains(lint_name) || text.contains("warnings")) {
                     crate::cfg::attr_entries(&text)
                 } else {
                     Vec::new()
                 };
                 let one = text.as_str();
                 let entries = if entries.is_empty() { std::slice::from_ref(&one) } else { &entries };
-                let mut lints = entries.iter().filter_map(|entry| super::lint_attr(entry, lint_name)).peekable();
+                let mut lints = entries.iter().filter_map(|entry| super::lint_attr_in_group(entry, lint_name, group)).peekable();
                 if inner {
                     if lints.peek().is_some() {
                         if let Some(&body) = open.last() {

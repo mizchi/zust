@@ -20,12 +20,15 @@ pub(super) struct AsmOperand {
     inout: bool,
     discard: bool,
     byte_register: bool,
+    xmm_register: bool,
     pub(super) value: Expr,
 }
 
 pub(super) enum AsmEffect {
     Barrier,
     LockedNot(clif::Type),
+    ScalarSqrt(Ty),
+    ScalarFma(Ty),
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
@@ -153,6 +156,32 @@ fn asm_conditional_move(
     Some(AsmEffect::ConditionalMove { nonzero, comparison_bits, move_bits })
 }
 
+/// The scalar x86 floating-point instructions with a tied first operand.
+fn asm_scalar_float(templates: &[String], operands: &[AsmOperand]) -> Option<AsmEffect> {
+    let [template] = templates else { return None };
+    let (instruction, written) = template.trim().split_once(char::is_whitespace)?;
+    let names: Vec<_> = operands.iter().enumerate().map(|(index, operand)| {
+        let name = operand.name.clone().unwrap_or_else(|| index.to_string());
+        format!("{{{name}}}")
+    }).collect();
+    let references: Vec<_> = written.split(',').map(str::trim).collect();
+    if operands.iter().enumerate().any(|(index, operand)| !operand.xmm_register || operand.discard || operand.inout != (index == 0)) {
+        return None;
+    }
+    match (instruction, names.as_slice(), references.as_slice()) {
+        ("sqrtss" | "sqrtsd", [x], [destination, source]) if destination == x && source == x => {
+            Some(AsmEffect::ScalarSqrt(if instruction == "sqrtss" { Ty::F32 } else { Ty::F64 }))
+        }
+        ("vfmadd213ss" | "vfmadd213sd", [x, y, z], [destination, a, b]) if destination == x && a == y && b == z => {
+            Some(AsmEffect::ScalarFma(if instruction.ends_with("ss") { Ty::F32 } else { Ty::F64 }))
+        }
+        ("vfmaddss" | "vfmaddsd", [x, y, z], [destination, a, b, c]) if destination == x && a == x && b == y && c == z => {
+            Some(AsmEffect::ScalarFma(if instruction.ends_with("ss") { Ty::F32 } else { Ty::F64 }))
+        }
+        _ => None,
+    }
+}
+
 fn asm_comment(template: &str) -> bool {
     let mut rest = template.trim();
     while !rest.is_empty() {
@@ -232,9 +261,10 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         if toks.get(k + 1)?.text != "(" || toks.get(k + 3)?.text != ")" {
             return None;
         }
-        let byte_register = match toks.get(k + 2)?.text.as_str() {
-            "reg" => false,
-            "reg_byte" => true,
+        let (byte_register, xmm_register) = match toks.get(k + 2)?.text.as_str() {
+            "reg" => (false, false),
+            "reg_byte" => (true, false),
+            "xmm_reg" => (false, true),
             _ => return None,
         };
         let expression = toks.get(k + 4..)?;
@@ -248,14 +278,19 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         };
         let at = crate::parse::pos_at(g, original + from, base);
         let value = crate::parse::parse_expr_at(&part[from..end], at).ok()?;
-        operands.push(AsmOperand { name, inout, discard, byte_register, value });
+        operands.push(AsmOperand { name, inout, discard, byte_register, xmm_register, value });
     }
     if templates.is_empty() || options.iter().any(|x| x == "nomem") && options.iter().any(|x| x == "readonly") {
         return None;
     }
     asm_operands_used(&templates, &operands)?;
 
-    let effect = if let Some(effect) = asm_conditional_move(&templates, &operands) {
+    let effect = if operands.iter().any(|operand| operand.xmm_register) {
+        if !options.iter().any(|option| option == "pure") || !options.iter().any(|option| option == "nomem") {
+            return None;
+        }
+        asm_scalar_float(&templates, &operands)?
+    } else if let Some(effect) = asm_conditional_move(&templates, &operands) {
         if options.iter().any(|x| x == "preserves_flags")
             || !options.iter().any(|x| x == "pure") || !options.iter().any(|x| x == "nomem")
         {
@@ -1501,7 +1536,7 @@ impl Cx<'_> {
         self.b.set_cold_block(pb);
         self.b.ins().brif(cond, pb, &[], cont, &[]);
         self.b.switch_to_block(pb);
-        self.panic_call();
+        self.panic_call(span);
         self.b.switch_to_block(cont);
     }
 
@@ -1579,20 +1614,78 @@ impl Cx<'_> {
         self.b.iconst_value(v)
     }
 
+    pub(crate) fn custom_panic_caller_helper(&self) -> Option<u32> {
+        if self.prog.panic_handler.is_none() { return None; }
+        let name = if self.prog.target.is_wasm() { "__exr_swap_wasm_panic_caller" } else { "__exr_swap_panic_caller" };
+        self.prog.index.get(name).copied()
+    }
+
+    pub(crate) fn swap_custom_panic_caller(&mut self, location: Value) -> Option<Value> {
+        let id = self.custom_panic_caller_helper()?;
+        let f = self.fref(id, &self.prog.sigs[id as usize]);
+        let call = self.b.ins().call(f, &[location]);
+        self.b.inst_results(call).first().copied()
+    }
+
     /// Panics: calls the `#[panic_handler]` if there is one (it does not return), and traps otherwise
-    pub(crate) fn panic_call(&mut self) -> V {
+    pub(crate) fn panic_call(&mut self, span: Sp) -> V {
         if let Some(h) = self.prog.panic_handler {
             let sig = self.prog.sigs[h as usize].clone();
             let info_ty = match sig.params.first() {
                 Some(Ty::Ref(_, t)) => **t,
                 _ => Ty::U8,
             };
-            let info = self.temp(info_ty);
+            let info = if let Ty::Struct(sid) = info_ty
+                && self.prog.struct_item.get(sid as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+                && let Some((Ty::Ptr(..), offset)) = self.prog.field(sid, "_location")
+            {
+                if let Some(location) = self.panic_location(span) {
+                    let info = self.temp(info_ty);
+                    self.b.ins().store(mf(), location, info, offset as i32);
+                    info
+                } else {
+                    self.data_addr(vec![0; self.prog.size_align(info_ty).0 as usize])
+                }
+            } else {
+                self.temp(info_ty)
+            };
             let f = self.fref(h, &sig);
             self.b.ins().call(f, &[info]);
         }
         self.b.ins().trap(TrapCode::unwrap_user(3));
         self.dead()
+    }
+
+    /// Store the source location for a custom panic handler that has access to PanicInfo::location.
+    pub(crate) fn panic_location(&mut self, span: Sp) -> Option<Value> {
+        let Some((caller, declaration)) = self.custom_panic_caller else { return self.lexical_panic_location(span) };
+        // A call through an ordinary function pointer erases tracking and uses the function's declaration.
+        let fallback = self.lexical_panic_location(declaration).or_else(|| self.lexical_panic_location(span));
+        let Some(fallback) = fallback else { return Some(caller) };
+        let present = self.b.ins().icmp_imm(IntCC::NotEqual, caller, 0);
+        Some(self.b.ins().select(present, caller, fallback))
+    }
+
+    fn lexical_panic_location(&mut self, span: Sp) -> Option<Value> {
+        if span.line == 0 || !self.prog.index.contains_key("PanicInfo::location") { return None; }
+        let source = self.prog.panic_source.as_ref()?;
+        let (combined_line, column) = self.origin.diagnostic_pos(span);
+        if combined_line > source.own_lines { return None; }
+        let (file, line) = source.map.locate(combined_line);
+        let column = source.map.fix_col(combined_line, column);
+        let &loc = self.prog.struct_index.get("Location")?;
+        let (file_ty, file_off) = self.prog.field(loc, "file")?;
+        let (_, line_off) = self.prog.field(loc, "line")?;
+        let (_, column_off) = self.prog.field(loc, "column")?;
+        let place = self.temp(Ty::Struct(loc));
+        let file = self.str_const(file);
+        let dst = self.b.ins().iadd_imm(place, i64::from(file_off));
+        self.copy(dst, file, file_ty);
+        let line = self.b.ins().iconst(types::I32, i64::from(line));
+        let column = self.b.ins().iconst(types::I32, i64::from(column));
+        self.b.ins().store(mf(), line, place, line_off as i32);
+        self.b.ins().store(mf(), column, place, column_off as i32);
+        Some(place)
     }
 
     /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
@@ -1882,7 +1975,7 @@ impl Cx<'_> {
                     self.b.ins().trap(code);
                     return Ok(self.dead());
                 }
-                Ok(self.panic_call())
+                Ok(self.panic_call(self.mstart))
             }
             "assert" | "debug_assert" => {
                 let args = self.macro_args(p, g)?;
@@ -2210,8 +2303,9 @@ impl Cx<'_> {
                     return Ok((None, Ty::Unit));
                 }
                 let conditional_move = matches!(effect, AsmEffect::ConditionalMove { .. });
-                if conditional_move && self.prog.target != crate::target::Target::X86_64Linux {
-                    return err(self.mstart, "conditional move inline assembly requires x86-64");
+                let scalar_float = matches!(effect, AsmEffect::ScalarSqrt(_) | AsmEffect::ScalarFma(_));
+                if (conditional_move || scalar_float) && self.prog.target != crate::target::Target::X86_64Linux {
+                    return err(self.mstart, "this inline assembly requires x86-64");
                 }
                 let mut outputs = vec![];
                 let mut values = vec![];
@@ -2242,7 +2336,7 @@ impl Cx<'_> {
                     if ty == Ty::Never {
                         return Ok((None, Ty::Never));
                     }
-                    if conditional_move {
+                    if conditional_move || scalar_float {
                         values.push((place, value, ty));
                         continue;
                     }
@@ -2281,6 +2375,27 @@ impl Cx<'_> {
                     }
                     let selected = self.b.ins().select(condition, *new, *current);
                     self.write(*place, Some(selected));
+                    return Ok((None, Ty::Unit));
+                }
+                if let AsmEffect::ScalarSqrt(expected) | AsmEffect::ScalarFma(expected) = effect {
+                    let bad_operands = || err(self.mstart, format!("scalar floating-point inline assembly expects `{}` operands", self.prog.tn(expected)));
+                    if values.iter().any(|(_, value, ty)| value.is_none() || *ty != expected) {
+                        return bad_operands();
+                    }
+                    let [first, rest @ ..] = values.as_slice() else { return bad_operands() };
+                    let (Some(place), Some(x), _) = *first else { return bad_operands() };
+                    let result = match rest {
+                        [] => self.b.ins().sqrt(x),
+                        [(_, Some(y), _), (_, Some(z), _)] => {
+                            // Both backends use libm's single-rounding operation for the asm.
+                            let symbol = if expected == Ty::F32 { "fmaf" } else { "fma" };
+                            let function = self.b.import_function(symbol, vec![clif_ty(expected).unwrap()]);
+                            let call = self.b.ins().call(function, &[x, *y, *z]);
+                            self.b.inst_results(call)[0]
+                        }
+                        _ => return bad_operands(),
+                    };
+                    self.write(place, Some(result));
                     return Ok((None, Ty::Unit));
                 }
                 // Keep the compiler barrier even when the template contains no machine instructions.
@@ -2371,17 +2486,20 @@ impl Cx<'_> {
             self.b.ins().trapz(cond, code);
             return;
         }
-        self.panic_unless(cond);
+        self.panic_unless_with_span(cond, span);
     }
 
     /// Panics if cond is false
     pub(crate) fn panic_unless(&mut self, cond: Value) {
+        self.panic_unless_with_span(cond, SP);
+    }
+
+    fn panic_unless_with_span(&mut self, cond: Value, span: Sp) {
         let ok = self.b.create_block();
         let bad = self.b.create_block();
         self.b.ins().brif(cond, ok, &[], bad, &[]);
         self.b.switch_to_block(bad);
-        self.panic_call();
-        self.b.ins().trap(TrapCode::unwrap_user(3));
+        self.panic_call(span);
         self.b.switch_to_block(ok);
     }
 
@@ -2422,6 +2540,19 @@ impl Cx<'_> {
         };
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
         let sflag = self.last_scrut;
+        // (a capture held by value, or a local's field, is emptied (zeroed) by the release, which assumes what a
+        //  pattern binds was read already: the Ok / Err value is read below, so read it from a copy. Without it
+        //  `move || { let v = cap?; .. }` saw `None` / `Ok(0)`, tokio's `async { child?.wait_with_output().await }`, #743)
+        let place = match place {
+            Place::Mem(..) if is_place_expr(texpr) && self.needs_drop(place.ty()) && self.zeroable(place.ty()) => {
+                let t = place.ty();
+                let copy = self.temp(t);
+                let (v, _) = self.read(place);
+                self.write(Place::Mem(copy, 0, t), v);
+                Place::Mem(copy, 0, t)
+            }
+            p => p,
+        };
         self.release(texpr, sflag)?;
         let (place, _) = self.pat_deref(place, BindMode::Move);
         let Ty::Struct(inst) = place.ty() else {
@@ -2673,13 +2804,24 @@ impl Cx<'_> {
                 return Ok(Some((Some(x), t)));
             }
         }
-        // `f64::from_bits(u)` / `f32::from_bits(u)`
-        if name == "from_bits" && p.segs.len() == 2 && cargs.len() == 1 && matches!(p.segs[0].name.as_str(), "f64" | "f32") {
-            let f64_ = p.segs[0].name == "f64";
-            let (v, _) = self.expr(&cargs[0], Some(if f64_ { Ty::U64 } else { Ty::U32 }))?;
-            let Some(a) = v else { return Ok(Some((None, Ty::Never))) };
-            let ft = if f64_ { types::F64 } else { types::F32 };
-            return Ok(Some((Some(self.b.ins().bitcast(ft, MemFlagsData::new(), a)), if f64_ { Ty::F64 } else { Ty::F32 })));
+        // A concrete primitive impl's `Self::from_bits` is the inherent bitcast.
+        // In a generic impl or trait default, Self still selects the bound's method.
+        if let ([owner, member], [argument]) = (p.segs.as_slice(), cargs.as_slice())
+            && name == "from_bits" && owner.args.is_empty() && member.args.is_empty()
+        {
+            let float = if owner.name == "Self" {
+                let signature = &self.prog.sigs[self.root as usize];
+                signature.self_ty.filter(|_| signature.trait_of.is_none())
+            } else {
+                Ty::prim(&owner.name)
+            };
+            if let Some(float @ (Ty::F32 | Ty::F64)) = float {
+                let integer = if float == Ty::F64 { Ty::U64 } else { Ty::U32 };
+                let (value, actual) = self.expr(argument, Some(integer))?;
+                let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
+                self.same(SP, actual, integer)?;
+                return Ok(Some((Some(self.b.ins().bitcast(clif_ty(float).unwrap(), MemFlagsData::new(), value)), float)));
+            }
         }
         // `core::arch::wasm32`'s SIMD intrinsics (`f32x4_add(a, b)`): one instruction each
         if crate::simd_sig::maybe_simd(&name) {
@@ -3180,9 +3322,9 @@ impl Cx<'_> {
         (self.prog.sigs[id as usize].trait_of.as_deref() != Some(dt.as_str())).then_some(dt)
     }
 
-    /// Retain the trait arguments when taking an associated function from a type parameter's bound.
+    /// Find an associated function from a type parameter's bound, retaining the trait arguments.
     #[cold]
-    fn parameterized_fn_value_path(&self, p: &Path) -> Option<Expr> {
+    pub(crate) fn parameterized_fn_path(&self, p: &Path, call_args: Option<&[Expr]>) -> Option<Expr> {
         let [parameter, method] = p.segs.as_slice() else { return None };
         if p.global || !parameter.args.is_empty() || !method.args.is_empty() {
             return None;
@@ -3191,9 +3333,25 @@ impl Cx<'_> {
         let (_, bounds) = signature.generics.iter().find(|(name, _)| name == &parameter.name)?;
         let mut candidates = bounds.iter().filter_map(|bound| {
             let (name, args) = crate::ast_summary::bound_args(bound)?;
+            let matches_call = |signature: &crate::program::FnSig| {
+                let Some(actual) = call_args else { return true };
+                if signature.params.len() != actual.len() || signature.generics.len() != args.len() + 1 {
+                    return false;
+                }
+                let Some(owner) = self.path_self_ty(p) else { return false };
+                let mut types = vec![owner];
+                for arg in &args {
+                    let Ok(ty) = self.prog.resolve_env(arg, &self.env) else { return false };
+                    types.push(ty);
+                }
+                signature.params.iter().zip(actual).all(|(&param, value)| {
+                    self.peek(value) == Some(self.prog.subst(param, &types))
+                })
+            };
             self.prog.traits.get(&name)?.iter().any(|&id| {
-                !self.prog.sigs[id as usize].has_self
-                    && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                let signature = &self.prog.sigs[id as usize];
+                !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                    && matches_call(signature)
             }).then_some((bound, args))
         });
         let (selected, args) = candidates.next()?;
@@ -3718,7 +3876,7 @@ impl Cx<'_> {
         // the trait of the fn a call `T::m(..)` takes)
         if q.is_none() && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
             let tr = self.callee(e).and_then(|(_, sg)| sg.trait_of.clone().or(sg.impl_trait.clone()));
-            if let Some(path) = self.parameterized_fn_value_path(p) {
+            if let Some(path) = self.parameterized_fn_path(p, None) {
                 let path = self.keep_expr(path);
                 return self.expr(path, _expected);
             }
@@ -4210,7 +4368,7 @@ impl Cx<'_> {
     /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
     /// the trait arguments are needed to select even a single constant of that name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<&[String]>) -> Option<u32> {
+    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
         if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
             return None;
         }
@@ -4223,10 +4381,10 @@ impl Cx<'_> {
                 let args = (!args.is_empty()).then_some(args.as_slice());
                 return self.prog.const_impl_matches(ci, Some(ty), Some(&segment.name), args).then_some(());
             }
-            if let Some(bounds) = bounds {
+            if let Some((bounds, environment)) = bounds {
                 return bounds.iter().any(|bound| {
                     let Some((trait_name, args)) = crate::ast_summary::bound_args(bound) else { return false };
-                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, &self.env).ok()).collect::<Option<Vec<_>>>() else { return false };
+                    let Some(args) = args.iter().map(|arg| self.prog.resolve_env(arg, environment).ok()).collect::<Option<Vec<_>>>() else { return false };
                     let args = (!args.is_empty()).then_some(args.as_slice());
                     self.prog.const_impl_matches(ci, Some(ty), Some(&trait_name), args)
                 }).then_some(());
@@ -4236,6 +4394,26 @@ impl Cx<'_> {
         let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
         let one = matching.next()?;
         matching.next().is_none().then_some(one)
+    }
+
+    /// The bounds of the associated type that a qualified type alias names.
+    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<(&[String], TyEnv)> {
+        self.prog.aliases.get(&alias.name)?;
+        // A concrete alias uses ordinary associated item lookup, including inherent constants.
+        // Consult the projection's bounds only when the original signature leaves it abstract.
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let environment = TyEnv {
+            self_ty: sig.self_ty,
+            self_sid: None,
+            params: sig.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
+        };
+        let written = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: Default::default() });
+        let syntax = crate::ast_types::tysyn(&written, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+        let resolved = self.prog.resolve_env(&syntax, &environment).ok()?;
+        if !self.prog.has_param(resolved) {
+            return None;
+        }
+        self.prog.alias_projection_bounds(&syntax, &self.env)
     }
 
     /// Different traits can index the same associated constant under separate qualified keys.
@@ -4297,9 +4475,8 @@ impl Cx<'_> {
             let ty = if a == "Self" {
                 self.env.self_ty.or(self.self_sid.map(Ty::Struct))
             } else if parameter || self.prog.aliases.contains_key(&a) {
-                // (`T::N` of a type parameter, `Alias::N` of a type alias: the type it stands for)
-                let ty = crate::parse::Ty::Path(None, path_of(&a));
-                self.parse_ty(&ty).ok()
+                // Resolve the type namespace even when a local has the same name.
+                self.prog.path_self(p, &self.env)
             } else if let Some(t) = crate::simd_sig::vector_name(&a).filter(|_| !self.prog.struct_index.contains_key(&a)) {
                 // (a vector type by name, `v128::BYTES` of a projection `V::Half::BYTES` with `type Half = __m128i`:
                 // its impl's const under the name the impl wrote)
@@ -4309,11 +4486,14 @@ impl Cx<'_> {
                 // (zmij): the type, for the defaults of the traits it implements below)
                 Ty::prim(&a).filter(|_| !self.prog.struct_index.contains_key(&a))
             };
-            let bounds = parameter.then(|| {
+            let alias_bounds = self.alias_projection_bounds(&p.segs[0]);
+            let bounds = if parameter {
                 self.prog.sigs.get(self.root as usize)
                     .and_then(|sig| sig.generics.iter().find(|(name, _)| name == &a))
-                    .map_or(&[][..], |(_, bounds)| bounds.as_slice())
-            });
+                    .map(|(_, bounds)| (bounds.as_slice(), &self.env))
+            } else {
+                alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
+            };
             if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
                 && let Some(ci) = self.collection_const(t, &n, None, bounds)
             {
@@ -4326,7 +4506,7 @@ impl Cx<'_> {
                 Some(t) => Some(self.ty_key(t)),
                 None => Some(a.clone()),
             }?;
-            if let Some(bounds) = bounds
+            if let Some((bounds, _)) = bounds
                 && self.prog.const_by_last.get(&n).is_some_and(|items| items.len() > 1)
                 && let Some(ci) = self.const_from_bounds(&base, &n, bounds)
             {
@@ -4444,20 +4624,30 @@ impl Cx<'_> {
             _ => self.prog.path_self(p, &self.env),
         };
         let (mut tr, mut args) = (None, None);
-        if n == 2 && self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) {
-            // (the fn's own bounds: `root`, also for a body inlined into another)
-            let g = &p.segs[0].name;
-            let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|x| x.0 == *g)).map(|x| x.1.clone()).unwrap_or_default();
+        if n == 2 {
+            // The declared bound selects the trait even when the concrete type implements
+            // another trait with a constant of the same name.
+            let owner = &p.segs[0].name;
+            let bounds = self.prog.sigs.get(self.root as usize)
+                .and_then(|sig| sig.generics.iter().find(|(name, _)| name == owner))
+                .map(|(_, bounds)| bounds.as_slice()).unwrap_or_default();
             let group = &self.prog.const_groups[self.prog.const_group[&ci] as usize];
             let of_group = |b: &str| {
                 let b = b.split('<').next().unwrap_or(b).trim();
                 let b = b.rsplit("::").next().unwrap_or(b);
                 group.iter().any(|c| self.prog.const_impls.get(c).is_some_and(|im| im.trait_name.as_deref() == Some(b)))
             };
-            if let Some(b) = bounds.iter().find(|b| of_group(b)) {
-                let (trn, a) = self.dyn_trait_args(b);
+            if let Some(b) = bounds.iter().find(|b| of_group(b)).cloned() {
+                let (trn, a) = self.dyn_trait_args(&b);
                 tr = Some(trn);
                 args = Some(a);
+            } else if let Some((bounds, environment)) = self.alias_projection_bounds(&p.segs[0])
+                && let Some(bound) = bounds.iter().find(|bound| of_group(bound))
+                && let Some((name, types)) = crate::ast_summary::bound_args(bound)
+                && let Some(types) = types.iter().map(|ty| self.prog.resolve_env(ty, &environment).ok()).collect()
+            {
+                tr = Some(name);
+                args = Some(types);
             }
         }
         self.prog.pick_const(ci, t, tr.as_deref(), args.as_deref(), expected)

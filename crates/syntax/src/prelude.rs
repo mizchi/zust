@@ -3085,6 +3085,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("cycle") {
         need.extend(["Cycle", "__exr_clone"]);
     }
+    if need.contains("PanicInfo") && sc.has("track_caller") && need.contains("location") {
+        need.extend(["__exr_swap_panic_caller", "__exr_swap_wasm_panic_caller"]);
+    }
     // The panic of the arithmetic checks (a no_std program with a panic_handler does not use it). Not of every text
     // with `no_std` in it: a `#![no_std]` crate that uses std (proc-macro2: `extern crate std;`, gone from the text by
     // now, and its `std::` paths) is a std program's part, and its traps without the runtime ended the program by a

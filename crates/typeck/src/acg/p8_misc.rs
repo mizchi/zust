@@ -1056,7 +1056,8 @@ impl Cx<'_> {
         }
         let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         // A literal binding in an initializer can take its type from a later use, such as an array index.
-        let infer_locals = crate::program::names_word(&src, "let");
+        // A match arm can also carry the constant's declared type back into the scrutinee.
+        let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..));
         let ce = match ce {
             Expr::Block(..) => ce,
             ce if infer_locals => Expr::Block(None, false, PBlock {
