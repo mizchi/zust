@@ -1283,6 +1283,15 @@ impl Cx<'_> {
                 return Ok((Some(p), want));
             }
         }
+        // Pin's shared dereference borrows the pointee of its standard pointer.
+        if let (Some(want @ Ty::Ref(false, target)), Some(value), Ty::Ref(_, Ty::Struct(pin))) = (expected, v, t)
+            && self.prog.is_prelude_pin(*pin)
+            && let [Ty::Box(inner) | Ty::Ref(_, inner)] = self.prog.structs[*pin as usize].args.as_slice()
+            && inner == &target
+        {
+            let ptr = if target.is_unsized() { value } else { self.b.ins().load(PTR, mf(), value, 0) };
+            return Ok((Some(ptr), want));
+        }
         // (a value of a closure type with no captures where a fn pointer is expected: its fn-pointer instance)
         if let (Some(want @ Ty::Fn(_)), Ty::Struct(sid), true) = (expected, t, self.lub_fnptr > 0 && matches!(e, Expr::Path(None, p) if p.segs.len() == 1)) {
             let b = self.prog.base_of(sid);
