@@ -1350,6 +1350,20 @@ fn deref_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
             deref_walk(i, n, ok, seen, d + 1);
         }
         Expr::Unary(op, x, _) if op == "*" => slot(x, ok, seen),
+        // A standard assertion with just a condition evaluates the expression as written.
+        Expr::Macro(path, args, pos)
+            if matches!(path.segs.as_slice(), [name] if !path.global && matches!(name.name.as_str(), "assert" | "debug_assert"))
+                || matches!(path.segs.as_slice(), [root, name] if matches!(root.name.as_str(), "std" | "core")
+                    && matches!(name.name.as_str(), "assert" | "debug_assert")) =>
+        {
+            if let Some(args) = macro_args_in(args, pos.at)
+                && let [condition] = args.as_slice()
+            {
+                deref_walk(condition, n, ok, seen, d + 1);
+            } else if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
         // (a macro's arguments: the name in them, as a use of its own (`println!("{}", n)` borrows n))
         Expr::Macro(_, g, _) => {
             if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
