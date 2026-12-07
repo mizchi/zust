@@ -9316,7 +9316,12 @@ impl Program {
             other => (other, false),
         };
         if let Expr::Lit(text, pos) = literal {
-            if text.starts_with('\'') {
+            let float = match crate::lit::lit(text) {
+                Some(crate::lit::Lit::Float(_)) => true,
+                Some(crate::lit::Lit::Int(literal)) => matches!(literal.suffix(), "f32" | "f64"),
+                _ => false,
+            };
+            if text.starts_with('\'') || float {
                 return Err(placed_at(mismatch.into(), *pos));
             }
             if text.starts_with(|c: char| c.is_ascii_digit()) && let Some(magnitude) = lit_int(text).map(|v| v as u128) {
