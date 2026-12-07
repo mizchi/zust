@@ -889,6 +889,20 @@ mod tests {
         split(src).unwrap().iter().map(|i| i.hash).collect()
     }
 
+    /// In a workspace's source, a dependency crate's glob of its enum is written as paths by its own crate's enums
+    /// only: another crate's enum with a variant of the same name changes nothing of its text (prep::rmeta takes a
+    /// crate's text as it is in any dependent)
+    #[test]
+    fn glob_variants_shared_with_another_crate_only() {
+        let a = "pub mod a {\npub enum U { Float(f64), Other }\nimpl U {\n    fn f(&self) -> u8 {\n        use self::U::*;\n        match *self { Float(_) => 1, Other => 2 }\n    }\n}\n}\n";
+        let b = "pub mod b {\npub enum C { Other, Float }\n}\n";
+        let crates: Vec<String> = ["a", "b"].iter().map(|x| x.to_string()).collect();
+        assert!(qualify_glob_variants_with_spans(&format!("{a}{b}"), &crates, &mut vec![], None).is_none());
+        // (not crate modules: shared, as before)
+        let out = qualify_glob_variants_with_spans(&format!("{a}{b}"), &[], &mut vec![], None).unwrap();
+        assert!(out.contains("U::Float(_) => 1"), "{out}");
+    }
+
     #[test]
     fn module_enum_glob_uses_its_own_declaration_and_scope() {
         let src = r#"
@@ -2428,10 +2442,10 @@ fn qualify_crate_std_aliases_with_spans(
 }
 
 pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Option<String> {
-    qualify_glob_variants_with_spans(src, fix, None)
+    qualify_glob_variants_with_spans(src, &[], fix, None)
 }
 
-pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>) -> Option<String> {
+pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>) -> Option<String> {
     // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
     // a lowercase segment before it)
     let type_list = || src.match_indices("::{").any(|(i, _)| {
@@ -2505,10 +2519,22 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
             q = if toks[q].0 == 1 && matches!(s[toks[q].1], b'(' | b'[' | b'{') && close[q] != usize::MAX { close[q] + 1 } else { q + 1 };
         }
     }
-    let shared = |v: &[u8], e: &[u8], decl: Option<usize>| {
+    // (the dependency crate, `pub mod serde_core { .. }` at the top of a workspace source, around each token: a
+    // dependency's text comes out the same whatever its dependent and that dependent's other dependencies declare)
+    let crate_of = |k: usize| -> usize {
+        let mut o = brace_of[k];
+        while o != usize::MAX && brace_of[o] != usize::MAX {
+            o = brace_of[o];
+        }
+        let dep = o != usize::MAX && o >= 2 && is_id(o - 2, b"mod") && toks[o - 1].0 == 0
+            && crates.iter().any(|c| c.as_bytes() == tok(o - 1));
+        if dep { o } else { usize::MAX }
+    };
+    let shared = |v: &[u8], e: &[u8], decl: Option<usize>, at_tok: usize| {
         let target = |name: &[u8], at| decl.map_or(name == e, |d| at == d);
+        let region = crate_of(at_tok);
         variants.iter().any(|&(name, variant, at, _)| variant == v && target(name, at))
-            && variants.iter().any(|&(name, variant, at, _)| variant == v && !target(name, at))
+            && variants.iter().any(|&(name, variant, at, _)| variant == v && !target(name, at) && (region == usize::MAX || crate_of(at) == region))
     };
     // (a `use path::E::*;`: its scope's `{`, the path up to the `*`, E, and its declaration for a module's glob)
     // (an explicit import of a shared variant, `use B::X;`, is one too, of that name only: hoisting moves it as well)
@@ -2595,11 +2621,11 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
                     d += 1;
                 } else if is_sym(r, b'}') {
                     d -= 1;
-                } else if d == 0 && toks[r].0 == 0 && !is_id(r, b"self") && (is_sym(r - 1, b'{') || is_sym(r - 1, b',')) && (is_sym(r + 1, b',') || is_sym(r + 1, b'}')) && shared(tok(r), tok(e), sdecl) {
+                } else if d == 0 && toks[r].0 == 0 && !is_id(r, b"self") && (is_sym(r - 1, b'{') || is_sym(r - 1, b',')) && (is_sym(r + 1, b',') || is_sym(r + 1, b'}')) && shared(tok(r), tok(e), sdecl, o) {
                     globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(r)), sdecl));
                 }
             }
-        } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl) {
+        } else if toks[q].0 == 0 && shared(tok(q), tok(e), sdecl, o) {
             globs.push((o, &s[toks[start].1..toks[q - 1].2], tok(e), decl, Some(tok(q)), sdecl));
         }
     }
@@ -2712,7 +2738,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, fix: &mut Vec<(u32, u3
             } else {
                 false
             };
-            if !unit_arm && !shared(tok(k), e, sdecl) {
+            if !unit_arm && !shared(tok(k), e, sdecl, o) {
                 continue;
             }
             // (a name of its own: not after `::` / `.` nor before `::` / `:` / `!`, nor a definition)
