@@ -17,14 +17,14 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 17:54 UTC on `2a3f092`: 227 of 273 crates build (85.7% of their downloads); 852 errors in 41 packages.
+Survey of 2026-12-07 18:35 UTC on `40773a1`: 231 of 273 crates build (87.4% of their downloads); 851 errors in 40 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 2.4% | 5 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.1% | 0 |
-| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.9% | 0 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
+| 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.1% | 0 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.9% | 0 |
+| 3 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.7% | 0 |
+| 4 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.6% | 1 |
 | 5 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
 | 6 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.5% | 0 |
 | 7 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.5% | 0 |
@@ -55,7 +55,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#663](https://github.com/mizchi/zust/issues/663) | 0.0% | 1 | `**x` through a Deref impl |
 | T2 | [#306](https://github.com/mizchi/zust/issues/306) | 0.0% | 1 | a trait's methods named like a number's (`checked_mul`) |
 
-No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (2.4%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); the parameter type `…` may not live long enough (it must out… (0.3%); use of moved value: `…` (moved at N:N) (0.3%).
+No issue yet, the next to file: lifetime may not live long enough (`…` must outlive `…`) (0.6%); macro `…` is not supported (0.5%); unsupported expression in constant (0.3%); the parameter type `…` may not live long enough (it must out… (0.3%); use of moved value: `…` (moved at N:N) (0.3%).
 
 <!-- /crate-priorities -->
 
