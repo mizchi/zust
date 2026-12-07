@@ -9630,3 +9630,38 @@ fn part114_lifetime_and_generic_argument_syntax() {
     errors_at("struct S<T>(T);\nstruct Foo<'a> {\n    x: S<'a, isize>,\n    y: &'a (),\n}\nfn main() {}\n", &[(3, "struct takes 0 lifetime arguments but 1 lifetime argument was supplied")], "a struct without lifetimes");
     errors_at("use std::borrow::Cow;\ntrait One<T> { type A; }\ntrait Two<'a, T> { type A; type B; }\nstruct S<'a, T> { a: &'a T }\nstruct W<T, M: One<T, A = ()>>(T, M);\nstruct X<'a, T, M: Two<'a, T, A = (), B = u8>>(&'a T, M);\nstruct Y<'a> { x: S<'a, u8>, y: Cow<'a, str>, z: Box<dyn Fn(&'a u8) + 'a>, w: Vec<Box<S<'a, u8>>> }\nfn f<I: Iterator<Item = u8>>(i: I) -> impl Iterator<Item = u8> { i }\nfn h<'a>(x: &'a u8) -> Vec<S<'a, u8>> {\n    let v: Vec<S<'_, _>> = vec![S { a: x }];\n    v.into_iter().collect::<Vec<S<'a, u8>>>()\n}\nfn main() {}\n", &[], "arguments in order");
 }
+
+#[test]
+fn part115_async_fn_body_against_its_signature() {
+    // (an `async fn`'s body, the closure its future runs, is checked as the fn's: what it returns against the output
+    // as written, of the fn's lifetimes and elision (self/elision/*-async.rs, async-await/issues/issue-63388-1.rs,
+    // async-await/issue-76547.rs), and its type parameters' placeholders as the fn's (`let _: &'static T;`,
+    // async-await/spurious-static-bound-issue-115376.rs). Each as rustc 1.97)
+    errors_at("struct S;\nimpl S {\n    async fn f(self: &S, f: &u32) -> &u32 {\n        f\n    }\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "elided from the receiver");
+    errors_at("async fn g<'a, 'b>(a: &'a u8, b: &'b u8) -> &'a u8 {\n    let _ = a;\n    b\n}\nfn main() {}\n", &[(3, "`'b` must outlive `'a`")], "named lifetimes");
+    errors_at("use std::pin::Pin;\nstruct Foo;\nimpl Foo {\n    async fn a(self: Pin<&Foo>, f: &Foo) -> &Foo { f }\n}\nfn main() {}\n", &[(4, "lifetime may not live long enough")], "a pinned receiver");
+    errors_at("trait Foo {}\nstruct X;\nimpl X {\n    async fn d<'a>(&'a self, foo: &dyn Foo) -> &dyn Foo {\n        foo\n    }\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough")], "a trait object");
+    errors_at("async fn test<T>(_: &u8) {\n    let _: &'static T;\n}\nfn main() {}\n", &[(2, "the parameter type `T` may not live long enough")], "a placeholder");
+    errors_at(r#"use std::fmt::Debug;
+struct S<'a> { d: &'a u32 }
+impl<'a> S<'a> {
+    async fn get(&self) -> &u32 { self.d }
+    async fn data(&self) -> &'a u32 { self.d }
+    async fn pick<'b>(&'b self, _f: &u32) -> &'b u32 { &self.d }
+    async fn new(d: &'a u32) -> Self { S { d } }
+}
+async fn t1<T: 'static>(_: &u8) { let _: &'static T; }
+async fn t2<'a, T: 'a>(x: &'a T) -> &'a T { x }
+async fn t3<'a, 'b: 'a>(a: &'a u8, b: &'b u8) -> &'a u8 { if *a > 0 { a } else { b } }
+async fn t4<T: Debug>(x: T) -> String { format!("{:?}", x) }
+async fn t5(v: &mut Vec<u8>, x: &u8) -> usize { v.push(*x); v.len() }
+async fn t6<'a>(v: &'a [u8], _w: &[u8]) -> Option<&'a u8> { v.first() }
+async fn t7(x: &str, _y: &str) -> String { x.to_string() }
+async fn t8<'a>(x: &'a str, y: &str) -> Vec<&'a str> { let _ = y; x.split(',').collect() }
+async fn t9<T: Clone>(x: &T, _y: &u8) -> T { x.clone() }
+async fn t10<'a, T>(x: &'a Vec<T>, _: &u8) -> impl Iterator<Item = &'a T> { x.iter() }
+async fn t11(a: &u8, b: &u8) -> u8 { let r = async { *a + *b }.await; r }
+async fn t12<'a>(m: &'a std::collections::HashMap<String, String>, k: &str) -> Option<&'a String> { m.get(k) }
+fn main() {}
+"#, &[], "no error");
+}

@@ -1564,6 +1564,10 @@ pub struct CloRg {
     pub lts: Vec<(String, u8)>,
     /// The function's impl's self type and its codes (`Self { .. }` in the closure is of it)
     pub self_tree: Option<(Ty, Vec<u8>)>,
+    /// The closure is an `async fn`'s body: its result is the fn's output, its placeholders the fn's (regionck)
+    pub async_body: bool,
+    /// Those placeholders (an `async fn`'s body): each and its region's code
+    pub ph: Vec<(u32, u8)>,
 }
 
 /// Program::prim_picks: a clone of the program starts it afresh

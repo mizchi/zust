@@ -847,6 +847,16 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
     cx.rg.on = bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled();
     cx.rg.base = body_id;
+    // (an `async fn`'s body, `{ __exr_async(move || { .. }) }` (async_body): its closure's result is the fn's output)
+    if cx.rg.on && clo_rg.is_none() && f.sig.quals.iter().any(|q| q == "async") {
+        if let [crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), _)] = f.block.stmts.as_slice() {
+            if let (crate::parse::Expr::Path(None, p), [c @ crate::parse::Expr::Closure(..)]) = (&**callee, args.as_slice()) {
+                if p.segs.len() == 1 && p.segs[0].name == "__exr_async" {
+                    cx.rg.async_body = c as *const crate::parse::Expr as usize;
+                }
+            }
+        }
+    }
     cx.rg.inst_args = if clo_rg.is_some() { vec![] } else { inst_args.unwrap_or_default() };
     cx.rg.closure = clo_rg;
     cx.rg.force = force_rg;
