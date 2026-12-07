@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796621267618,
+  "lastUpdate": 1796621273608,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -324385,6 +324385,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ab270a83333b9c9b0cde5cf0705dad93c7e77285"
         },
         "date": 1796620576724,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2169,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5994,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d5b126d61f35c191fbda84a1d9eb8db698e995ea",
+          "message": "Evaluate const generic record methods for ICU4X builds (#1239)\n\n* Evaluate const generic record methods and byte-array conversions\n\n* Evaluate array views and direct const constructor initializers\n\n* Resolve named receivers of owned constant methods\n\n* Record native output for the named constant regression\n\n* Preserve executed initializers and types in const methods",
+          "timestamp": "2026-12-07T14:12:09+09:00",
+          "tree_id": "94a4cd6388a22386992ea0fff77778b3ddc3474e",
+          "url": "https://github.com/mizchi/zust/commit/d5b126d61f35c191fbda84a1d9eb8db698e995ea"
+        },
+        "date": 1796621272534,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
