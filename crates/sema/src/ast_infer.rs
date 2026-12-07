@@ -800,6 +800,13 @@ impl Inf<'_> {
         self.prog.variant_by_p(&PPath::of(p), self.self_sid)
     }
 
+    /// A match can unsize a boxed arm to another arm's trait object.
+    fn boxed_trait_arm(&mut self, a: u32, b: u32) -> Option<u32> {
+        let (ar, br) = (self.find(a), self.find(b));
+        let (Some(Shape::Bx(ap)), Some(Shape::Bx(bp))) = (self.shape[ar as usize], self.shape[br as usize]) else { return None };
+        Some(if self.box_object_target(ap, bp)? == ap { a } else { b })
+    }
+
     /// The variants in a match can select the destination of a concrete `From` conversion.
     fn match_into_type(&mut self, mut scrutinee: &Expr, arms: &[crate::parse::Arm], mark: usize) -> Option<Ty> {
         while let Expr::Paren(inner) = scrutinee {
@@ -2773,7 +2780,7 @@ impl Inf<'_> {
                     let known = self.known(ty);
                     self.unify(sv, known);
                 }
-                let r = self.var();
+                let mut r = self.var();
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 for arm in arms {
@@ -2799,7 +2806,11 @@ impl Inf<'_> {
                             _ => None,
                         });
                     }
-                    self.unify(r, next);
+                    if let Some(result) = self.boxed_trait_arm(r, next) {
+                        r = result;
+                    } else {
+                        self.unify(r, next);
+                    }
                     self.scopes.pop();
                 }
                 // The match's common reference is independent of arm order.
