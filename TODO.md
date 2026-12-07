@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 02:59 UTC on `fb17e64`: 212 of 273 crates build (81.0% of their downloads); 1060 errors in 61 packages.
+Survey of 2026-12-07 03:27 UTC on `9a851ef`: 212 of 273 crates build (81.0% of their downloads); 1058 errors in 61 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -27,8 +27,8 @@ Survey of 2026-12-07 02:59 UTC on `fb17e64`: 212 of 273 crates build (81.0% of t
 | 4 | macro `…` is not supported | none yet | 0.8% | 0 |
 | 5 | cannot find struct | none yet | 0.8% | 1 |
 | 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
-| 7 | build: unsupported expression in constant | none yet | 0.8% | 2 |
-| 8 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 0 |
+| 7 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.8% | 0 |
+| 8 | build: unsupported expression in constant | none yet | 0.8% | 2 |
 | 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
 | 10 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.5% | 0 |
 | 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
@@ -47,7 +47,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 4 | prelude: type `___ZcField_0` |
-| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
+| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.3% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.2% | 1 | x86_64 intrinsics zustc lacks |
 | T2 | [#252](https://github.com/mizchi/zust/issues/252) | 0.1% | 1 | macro expansion too deep at a crate's first line |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
