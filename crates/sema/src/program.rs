@@ -2376,17 +2376,26 @@ impl Program {
     fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
+        let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
         // (the crate's `main`, summed up as an ordinary function because it cannot be the entry (ast_summary): an error
         //  when it would be, so not under `--test`. First, as it was when the summary reported it)
-        if need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
+        if native_main {
             for (i, s) in sums[..user.min(sums.len())].iter().enumerate() {
-                if let Some((_, sig)) = s.fns.iter().find(|(n, sig)| n == "main" && !sig.is_main && !sig.export && !sig.is_extern && sig.symbol.starts_with("_xmain")) {
+                if let Some((_, sig)) = s.fns.iter().find(|(n, sig)| {
+                    if n != "main" || sig.is_main || sig.export || sig.is_extern || !sig.symbol.starts_with("_xmain") {
+                        return false;
+                    }
+                    let alias = matches!(&sig.ret, TySyn::Named(name) | TySyn::App(name, _)
+                        if sums.iter().any(|summary| summary.aliases.iter().any(|(alias, _, _)| alias == name)));
+                    let lifetime_params = sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
+                    !alias || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
+                }) {
                     let msg = if sig.symbol.ends_with(".async") {
                         "`main` function is not allowed to be `async` (E0752)"
-                    } else if sig.generics.is_empty() {
-                        "`main` must be `fn main()`"
-                    } else {
+                    } else if !sig.generics.is_empty() || sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                         "`main` cannot be generic"
+                    } else {
+                        "`main` must be `fn main()`"
                     };
                     return Err(format!("{}:1: {msg}", items.get(i).map_or(1, |it| it.line)));
                 }
@@ -3750,6 +3759,17 @@ impl Program {
                     p.resolve_g(&ss.ret, &gnames)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
+                // A written alias is resolved only here. Give it the same entry
+                // point ABI as its return type would have when written directly.
+                let resolved_entry = native_main && ii < user && name == "main"
+                    && !ss.is_main && ss.symbol == "_xmain" && !ss.export && !ss.is_extern;
+                if resolved_entry {
+                    let result = matches!(ret, Ty::Struct(sid) if p.structs[sid as usize].is_enum
+                        && p.structs[sid as usize].base.is_some_and(|base| p.structs[base as usize].name == "Result"));
+                    if ret != Ty::Unit && !result {
+                        return Err(format!("{}:1: `main` must be `fn main()`", it.line));
+                    }
+                }
                 if ss.is_extern && (ret == Ty::Vec(512) || params.contains(&Ty::Vec(512))) {
                     return Err(format!("{}:1: passing or returning a 512-bit vector through a foreign ABI is not supported", it.line));
                 }
@@ -3827,7 +3847,7 @@ impl Program {
                 if ss.track_caller {
                     // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
                     // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
-                    if need_main && ii < user && name == "main" && ss.is_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY)) {
+                    if native_main && ii < user && name == "main" && (ss.is_main || resolved_entry) {
                         return Err(format!("{}:1: `main` function is not allowed to be `#[track_caller]`", it.line));
                     }
                     p.track_caller.insert(p.sigs.len() as u32);
@@ -3835,11 +3855,11 @@ impl Program {
                 p.sigs.push(FnSig {
                     params,
                     ret,
-                    symbol: format!("{}{sym_suffix}", ss.symbol),
+                    symbol: format!("{}{sym_suffix}", if resolved_entry { "main" } else { ss.symbol.as_str() }),
                     is_extern: ss.is_extern,
                     extern_rust: ss.extern_rust,
                     variadic: ss.variadic,
-                    is_main: ss.is_main,
+                    is_main: ss.is_main || resolved_entry,
                     impl_of,
                     has_self: ss.has_self,
                     generics: ss.generics.clone(),
