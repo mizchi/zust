@@ -261,33 +261,29 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k += 1;
             continue;
         }
-        // (`opt.map(Self)` in an impl of a tuple struct: the constructor of the impl's type, as `Self(..)` is. Only
-        // as a call's argument: not `type Output = Self;`. The impls' extents are found once, when one is needed)
-        let self_ty;
-        let name = if name == "Self" && ty.is_empty() {
+        // Resolve `Self::Variant` and the bare tuple struct constructor `Self` against their enclosing impl.
+        let self_variant = ty == "Self";
+        let self_struct = ty.is_empty() && name == "Self";
+        let (ty, name) = if self_variant || self_struct {
             let arg = is_sym(p, b'(') && p >= 1 && toks[p - 1].0 == 0 && !matches!(tok(p - 1), b"fn" | b"Fn" | b"FnMut" | b"FnOnce");
-            let impls = match (arg, &impls) {
-                (false, _) => None,
-                (true, Some(v)) => Some(v),
-                (true, None) => {
-                    impls = Some(impl_extents(s, &toks));
-                    impls.as_ref()
-                }
-            };
-            // (through a type alias, `type T = ST6; impl T { .. }`)
-            self_ty = impls
-                .and_then(|v| v.iter().rev().find(|x| x.0 < k && k < x.1).map(|x| x.2.clone()))
-                .map(|n| if ar.iter().any(|a| a.0.is_empty() && a.1 == n) { n } else { alias_of(s, &toks, &n, false).map_or(n, |(alias, _)| alias.to_owned()) })
-                .unwrap_or_default();
-            if self_ty.is_empty() {
+            if self_struct && !arg {
                 k += 1;
                 continue;
             }
-            self_ty.as_str()
+            let Some((_, _, owner)) = impls.get_or_insert_with(|| impl_extents(s, &toks)).iter().rev().find(|x| x.0 < k && k < x.1) else {
+                k += 1;
+                continue;
+            };
+            let owner = if ar.iter().any(|a| if self_variant { a.0 == *owner } else { a.0.is_empty() && a.1 == *owner }) {
+                owner.as_str()
+            } else {
+                alias_of(s, &toks, owner, false).map_or(owner.as_str(), |(alias, _)| alias)
+            };
+            if self_variant { (owner, name.as_str()) } else { ("", owner) }
         } else {
-            name.as_str()
+            (ty.as_str(), name.as_str())
         };
-        let n = match (ty.as_str(), name) {
+        let n = match (ty, name) {
             ("" | "Option", "Some") | ("" | "Result", "Ok") | ("" | "Result", "Err") => Some(1),
             // Tuple structs only in call argument position (to tell them from type positions like `(u32, Wrapper)`)
             ("", _) => ar
@@ -337,8 +333,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     })
             }),
         };
-        // (Self::V is not rewritten, since its type is not known on the spot)
-        let Some(n) = n.filter(|&n| n > 0 && ty != "Self") else {
+        let Some(n) = n.filter(|&n| n > 0) else {
             k += 1;
             continue;
         };
