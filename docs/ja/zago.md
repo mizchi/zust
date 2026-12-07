@@ -220,8 +220,10 @@ worker は呼び出し位置の span を持つトークン木を受け取り、�
 `thiserror-impl` 2.0.21 の worker は、ユニット構造体と、フィールドを位置や名前でメッセージに
 差し込む構造体や enum を展開できる。ツールチェーンのサーバーを無効にしても実行結果は Cargo と一致し、
 同じ設定でリアルワールドの `errors` ベンチマークも期待どおりの出力になる。
-`serde_derive` 1.0.229 は、借用した `BTreeSet<Name>` を走査する `for` ループを通過した。
-次はフィールドを変換するイテレータと借用した `TokenStream` を同じ `quote!` の反復に渡す箇所で止まる。
+`serde_derive` 1.0.229 は、フィールドのイテレータと借用した `TokenStream` を使う `quote!` の反復、
+借用した集合の `flat_map`、空の `vec![]` を分岐に持つ `match` の結果を借用する箇所を通過した。
+リアルワールドの `derive` ベンチマークは、worker のビルド中に、借用したフィールドを返す
+`&mut dyn Iterator` と `T0` の型が一致しないという診断で止まる。
 `yoke-derive` 0.8.4 は、借用フィールドを持つ構造体の `Yokeable` を展開できる。
 ツールチェーンのサーバーを無効にしても、実行結果は Cargo と一致する。
 `icu_normalizer` 2.4.0 の調査構成も、`yoke-derive` を worker で実行し、
