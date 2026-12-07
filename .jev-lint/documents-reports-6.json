@@ -88,6 +88,14 @@
     "docs_reports_2026-12-06-03-rmeta-design.ja": {
       "path": "docs/ja/reports/2026-12-06-03-rmeta-design.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-07-01-region-check-114.en": {
+      "path": "docs/reports/2026-12-07-01-region-check-114.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-07-01-region-check-114.ja": {
+      "path": "docs/ja/reports/2026-12-07-01-region-check-114.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -210,6 +218,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-06-03-rmeta-design.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-07-01-region-check-114",
+      "topic": "The Japanese file docs/ja/reports/2026-12-07-01-region-check-114.md is a faithful translation of docs/reports/2026-12-07-01-region-check-114.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-07-01-region-check-114.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-07-01-region-check-114.ja"
       }
     }
   ]
