@@ -560,6 +560,13 @@ impl Cx<'_> {
             }
         }
         if !self.needs_drop(t) {
+            if t.is_agg() {
+                // An aggregate value is represented by its address. The clone needs its
+                // own storage so a mutable borrow of it cannot write to the original.
+                let cloned = self.temp_fresh(t);
+                self.copy(cloned, a, t);
+                return Ok(Some((Some(cloned), t)));
+            }
             let p = Place::Mem(a, 0, t);
             return Ok(Some(self.read(p)));
         }
