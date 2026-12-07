@@ -24354,9 +24354,10 @@ impl RandomState {
     pub fn __fixed() -> RandomState {
         RandomState { k0: 0x736f6d6570736575, k1: 0x646f72616e646f6d }
     }
-    // (keys of its own, not drawn: `HashMap::default()` fills its hasher by this, and a map hashes nothing by it.
-    // std draws them, but promises no two states differ, so a program cannot tell)
-    pub fn default() -> RandomState {
+}
+
+impl Default for RandomState {
+    fn default() -> Self {
         RandomState::__fixed()
     }
 }
