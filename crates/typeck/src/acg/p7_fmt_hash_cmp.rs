@@ -1664,16 +1664,22 @@ impl Cx<'_> {
             }
         }
         let arg = &margs[0];
-        let (av, at) = self.operand(arg, Some(Ty::Ref(false, intern(rt))), true)?;
+        let r = Ty::Ref(false, intern(rt));
+        // A slice or str value already carries its reference. Coerce an
+        // argument to that reference before passing its address to the glue.
+        let want = match t {
+            Ty::Ref(_, target @ (Ty::Slice(_) | Ty::Str)) => Ty::Ref(false, target),
+            _ => r,
+        };
+        let (av, at) = self.operand(arg, Some(want), true)?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
         let (aa, at2) = self.ord_addr(av, at);
         if !matches!(at, Ty::Ref(..)) || at2 != rt {
             return err(
                 SP,
-                format!("mismatched types: expected `&{}`, found `{}`", self.prog.tn(rt), self.prog.tn(at)),
+                format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(at)),
             );
         }
-        let r = Ty::Ref(false, intern(rt));
         // (a floating-point partial_cmp is None on NaN)
         if name == "partial_cmp" && rt.is_float() && self.prog.index.contains_key("__exr_pcmp_fl") {
             let ct = clif_ty(rt).unwrap();
