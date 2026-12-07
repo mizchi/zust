@@ -3254,6 +3254,20 @@ impl Cx<'_> {
         use crate::parse::Ty as PTy;
         let (PTy::Path(Some(base), projection), [method]) = (qualifier, path.segs.as_slice()) else { return None };
         let [trait_segment, assoc] = projection.segs.as_slice() else { return None };
+        let signature = self.prog.sigs.get(self.root as usize)?;
+        if signature.generics.is_empty() {
+            return None;
+        }
+        let symbolic = TyEnv {
+            self_ty: signature.self_ty,
+            self_sid: None,
+            params: signature.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
+        };
+        let written = crate::ast_types::tysyn(qualifier, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+        let declared = self.prog.resolve_env_edition(&written, &symbolic, self.edition()).ok()?;
+        if !self.prog.has_param(declared) {
+            return None;
+        }
         let bounds = self.prog.assoc_bounds_of(&trait_segment.name, &assoc.name)?;
         let mut declarations = bounds.iter().filter_map(|bound| {
             self.method_in_bounds(std::slice::from_ref(bound), &method.name)

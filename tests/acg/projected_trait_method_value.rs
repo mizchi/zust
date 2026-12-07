@@ -39,5 +39,6 @@ impl Vector for Test {
 }
 
 fn main() {
-    println!("{} {}", offset::<Test>(Digit(4)), Digit(4).offset());
+    let concrete = <Test as Equality>::Mask::offset;
+    println!("{} {}", offset::<Test>(Digit(4)), concrete(Digit(4)));
 }
