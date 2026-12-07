@@ -4358,9 +4358,7 @@ impl Cx<'_> {
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = cd.moved.get(i).copied().unwrap_or(false)
-                || matches!(t, Ty::Struct(_)) && crate::ast_closure::moves_capture_places(c, std::slice::from_ref(n), &|e, names, _| !names.is_empty() && self.call_moves_capture(e, n))
-                || prog.moved_by_name(t) && crate::ast_closure::gives_away(c, n, &|m| prog.method_takes_self(t, m));
+            let by_move = cd.moved.get(i).copied().unwrap_or(false) || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
             let ct = if by_move { t } else { Ty::Ptr(true, intern(t)) };
             sol[cd.n_parent + i] = Some(ct);

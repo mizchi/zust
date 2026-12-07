@@ -4659,11 +4659,24 @@ impl Cx<'_> {
             if not_send(self.prog, t) {
                 return Err(self.at(*cpos, format!("`{}` cannot be sent between threads safely", self.prog.tn(t))));
             }
-            if !*mv && !crate::ast_closure::moves_capture_by(strip_paren(c), &[n.clone()], &|p, _| borrowck::pat_moves(self.prog, p, t, 0)) {
+            if !*mv
+                && !crate::ast_closure::moves_capture_by(strip_paren(c), std::slice::from_ref(&n), &|p, _| borrowck::pat_moves(self.prog, p, t, 0))
+                && !self.typed_capture_move(strip_paren(c), &n, t)
+            {
                 return Err(self.at(*cpos, format!("closure may outlive the current function, but it borrows `{n}`, which is owned by the current function")));
             }
         }
         Ok(())
+    }
+
+    /// Whether the capture's use moves it once its type is known.
+    pub(crate) fn typed_capture_move(&self, closure: &Expr, name: &String, ty: Ty) -> bool {
+        matches!(ty, Ty::Struct(_))
+            && crate::ast_closure::moves_capture_places(closure, std::slice::from_ref(name), &|expr, names, _| {
+                !names.is_empty() && self.call_moves_capture(expr, name)
+            })
+            || self.prog.moved_by_name(ty)
+                && crate::ast_closure::gives_away(closure, name, &|method| self.prog.method_takes_self(ty, method))
     }
 
     /// std's `AsMut<str>` of `recv.as_mut()`: `recv.as_mut_str()` of a String, `&mut *recv` of a str (through `&mut`
