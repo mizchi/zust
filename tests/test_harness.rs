@@ -136,6 +136,23 @@ fn main_with_parameters() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn main_with_result_alias() {
+    let d = dir("main_with_result_alias");
+    let src = d.join("main.rs");
+    for result in ["Ok(())", r#"Err("alias failure")"#] {
+        std::fs::write(&src, format!("type R<T> = Result<T, &'static str>;\nfn main /* entry */ ()->R<()> {{ {result} }}\n")).unwrap();
+        let z = d.join("zust");
+        let r = d.join("rust");
+        let o = Command::new(ZUSTC).arg("--no-cache").arg(&src).arg("-o").arg(&z).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new("rustc").arg("--edition=2021").arg(&src).arg("-o").arg(&r).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(out(&z, &[]), out(&r, &[]));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `--cfg name` and `--cfg name="value"`, as rustc takes them
 #[test]
 fn cfg_flag() {
