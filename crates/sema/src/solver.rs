@@ -2528,14 +2528,13 @@ impl Solver<'_> {
                 continue;
             }
             let [element] = arguments.as_slice() else { return None };
-            let solution = solution.into_iter().collect::<Option<Vec<_>>>()?;
-            let element = prog.subst(*element, &solution);
-            if prog.has_param(element) {
-                return None;
-            }
+            let element = prog.partial_subst(*element, &solution);
             let element_var = self.known(element) as usize;
             if self.arg_clash(item_shape, (self.shape[element_var], false)) {
                 continue;
+            }
+            if prog.has_param(element) {
+                return None;
             }
             if inferred.is_some_and(|previous| previous != element) {
                 return None;

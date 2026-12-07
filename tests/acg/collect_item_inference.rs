@@ -7,11 +7,18 @@ impl<T, P> FromIterator<Pair<T, P>> for Bag<T, P> {
         Bag(pairs)
     }
 }
-impl<T, P> FromIterator<T> for Bag<T, P> {
-    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+impl<P> FromIterator<u8> for Bag<u8, P> {
+    fn from_iter<I: IntoIterator<Item = u8>>(values: I) -> Self {
         let mut pairs = Vec::new();
         for value in values { pairs.push(Pair::End(value)); }
         Bag(pairs)
+    }
+}
+struct Wrapper<T>(T);
+impl<T, P, X> FromIterator<Wrapper<X>> for Bag<T, P> {
+    fn from_iter<I: IntoIterator<Item = Wrapper<X>>>(values: I) -> Self {
+        for _ in values {}
+        Bag(Vec::new())
     }
 }
 struct Input { bag: Bag<u8, char> }
