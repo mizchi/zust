@@ -3906,7 +3906,11 @@ impl Parser<'_> {
             self.i += 1;
             let p = self.pat()?;
             let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
-            let init = if self.eat_punct("=") { Some(self.expr(true)?) } else { None };
+            let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
+                Some(self.expr(true)?)
+            } else {
+                None
+            };
             let els = if self.eat_ident("else") { Some(self.block()?) } else { None };
             if !macro_capture {
                 self.expect_punct(";")?;

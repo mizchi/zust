@@ -7,6 +7,9 @@ macro_rules! pick {
         if $value { $stmt } else { $other }
     }};
 }
+macro_rules! declaration {
+    ($stmt:stmt => $value:expr) => {{ let _ = stringify!($stmt); $value }};
+}
 fn main() {
     let mut steps = 0;
     tap! {
@@ -20,4 +23,5 @@ fn main() {
     pick!(true, steps *= 2);
     pick!(false, steps += 100);
     println!("{steps}");
+    println!("{} {}", declaration!(let _unused => 5), declaration!(let _typed: u8 => 9));
 }
