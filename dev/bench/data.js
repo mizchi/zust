@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796662282862,
+  "lastUpdate": 1796662288972,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -213340,6 +213340,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 252.836,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c7b07a8b33e7270e5f607a1413d3b060aea54fa",
+          "message": "Run serde derives with the self-hosted proc-macro worker (#1385)\n\n* Keep independent aggregate argument borrows local to calls\n\n* Capture callable arguments by value when the body consumes them\n\n* Record the nested metadata worker build blocker\n\n* Run serde derives with the self-hosted proc-macro worker",
+          "timestamp": "2026-12-08T01:41:36+09:00",
+          "tree_id": "8bd851e1c3d9478a91b9c6a89c7ca683d4e85b84",
+          "url": "https://github.com/mizchi/zust/commit/2c7b07a8b33e7270e5f607a1413d3b060aea54fa"
+        },
+        "date": 1796662288319,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.794,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.455,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.897,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 22.858,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.17,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.657,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.405,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 409.158,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 252.984,
             "unit": "MiB"
           }
         ]
