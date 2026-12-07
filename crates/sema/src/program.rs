@@ -8058,9 +8058,9 @@ impl Program {
             ("Flatten", &[i]) => match item(i) {
                 Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
                 Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
-                u => (id, vec![i, u, item(u)]),
+                u => (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             },
-            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
+            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
             ("Split", &[pat]) if is_split_chars_pattern(pat) => (named("SplitChars")?, vec![pat]),
@@ -12341,12 +12341,15 @@ impl Program {
         self.assoc_of_with(t, name, true)
     }
 
+    pub(crate) fn is_flat_collection(&self, base: u32) -> bool {
+        let base = base as usize;
+        matches!(self.structs[base].name.as_str(), "Vec" | "Option" | "Result")
+            && self.struct_item.get(base).is_some_and(|&item| item >= self.std_items_from)
+    }
+
     fn flat_collection_item(&self, t: Ty) -> Option<Ty> {
         let Ty::Struct(sid) = t else { return None };
-        let base = self.base_of(sid) as usize;
-        if matches!(self.structs[base].name.as_str(), "Vec" | "Option" | "Result")
-            && self.struct_item.get(base).is_some_and(|&item| item >= self.std_items_from)
-        {
+        if self.is_flat_collection(self.base_of(sid)) {
             self.structs[sid as usize].args.first().copied()
         } else {
             None
@@ -12514,7 +12517,8 @@ impl Program {
             if name != "__FlatItem" || tr.is_some_and(|tr| tr != "__Flat") {
                 return None;
             }
-            self.flat_collection_item(t).or_else(|| self.assoc_of_with(t, "Item", std_impls))
+            self.flat_collection_item(t).or_else(|| self.assoc_of_trait(t, "Item", "Iterator"))
+                .or_else(|| self.assoc_of_with(t, "Item", std_impls))
         })
     }
 
