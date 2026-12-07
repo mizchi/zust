@@ -3973,8 +3973,9 @@ impl Program {
                 let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Infer)];
                 v.extend(sm.impl_trait_args.iter().cloned());
                 let mut header = TySyn::Tuple(v);
-                normalize_impl_header(p, &mut header);
-                (header, impl_unification_generics(sm))
+                let generics = impl_unification_generics(sm);
+                normalize_impl_header(p, &mut header, &generics);
+                (header, generics)
             };
             let ((x, gx), (y, gy)) = (key(&sums[a]), key(&sums[b]));
             syn_unify(&x, &gx, &y, &gy, &mut vec![])
@@ -8194,11 +8195,11 @@ impl Program {
         let TySyn::ConstExpr(name) = argument else { return Ok(()) };
         if !is_parameter(name)
             && let Some(&constant) = self.const_index.get(name)
-            && let Some(expected) = self.const_decl_ty(declared).and_then(It::of_ty)
-            && let Some(actual) = It::of_ty(self.consts[constant as usize].ty)
-            && actual != expected
+            && let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int())
+            && let actual = self.consts[constant as usize].ty
+            && actual.is_int() && actual != expected
         {
-            return Err(format!("mismatched types: expected `{}`, found `{}`", expected.name(), actual.name()));
+            return Err(format!("mismatched types: expected `{}`, found `{}`", self.tn(expected), self.tn(actual)));
         }
         Ok(())
     }
@@ -14962,22 +14963,22 @@ pub fn char_lit(s: &str) -> Option<char> {
 }
 
 /// Compare impl headers with the resolved const and collection arguments that method dispatch uses.
-fn normalize_impl_header(p: &Program, ty: &mut TySyn) {
+fn normalize_impl_header(p: &Program, ty: &mut TySyn, generics: &[String]) {
     match ty {
         TySyn::App(_, args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Tuple(args) | TySyn::FnPtr(args) => {
             for arg in args {
-                normalize_impl_header(p, arg);
+                normalize_impl_header(p, arg, generics);
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => {
-            normalize_impl_header(p, inner);
+            normalize_impl_header(p, inner, generics);
         }
-        TySyn::ConstExpr(text) => {
+        TySyn::ConstExpr(text) if !generics.contains(text) => {
             if let Ok(n) = p.const_argument_value(text) {
                 *ty = match Ty::const_argument(n) {
                     Ty::Array(Ty::Unit, length) => TySyn::Array(Box::new(TySyn::Prim(Ty::Unit)), ArrLen::Lit(u64::from(length))),
@@ -15006,7 +15007,7 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         v.extend(sm.impl_trait_args.iter().cloned());
         let gs = impl_unification_generics(sm);
         let mut header = TySyn::Tuple(v);
-        normalize_impl_header(p, &mut header);
+        normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
     let r = dup && {
@@ -15151,7 +15152,7 @@ fn never_a_closure(mut c: &TySyn, sums: &[Summary], user: usize, vars: &[String]
 fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<((bool, String), (bool, TySyn))>) -> bool {
     fn param<'a>(t: &'a TySyn, gs: &[String]) -> Option<&'a str> {
         match t {
-            TySyn::Named(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
+            TySyn::Named(n) | TySyn::ConstExpr(n) if gs.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n) => Some(n),
             _ => None,
         }
     }
@@ -15222,7 +15223,7 @@ fn syn_unify(a: &TySyn, ga: &[String], b: &TySyn, gb: &[String], sub: &mut Vec<(
             return false;
         }
         match t {
-            TySyn::Named(m) if g[st as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m) => {
+            TySyn::Named(m) | TySyn::ConstExpr(m) if param(t, g[st as usize]).is_some() => {
                 if st == sn && m == n {
                     return true;
                 }
@@ -17309,6 +17310,19 @@ mod subst_tests {
         let t2 = Ty::Array(intern(Ty::U8), CONST_LEN_BASE + 1);
         assert_eq!(p.subst(t2, &[Ty::Array(intern(Ty::Unit), 4)]), t2);
         assert_eq!(p.subst(Ty::Array(intern(Ty::U8), CONST_LEN_BASE), &[Ty::Array(intern(Ty::Unit), 4)]), Ty::Array(intern(Ty::U8), 4));
+    }
+
+    #[test]
+    fn braced_const_parameter_unifies_with_a_concrete_argument() {
+        let header = |source: &str| {
+            let file = crate::parse::parse_file(&format!("type Header = {source};")).unwrap();
+            let crate::parse::ItemKind::Type(_, _, _, Some(ty)) = &file.items[0].kind else { unreachable!() };
+            crate::ast_types::tysyn(ty, None).unwrap()
+        };
+        let generic = header("Number<{ N }, { N }>");
+        let generics = ["N".to_string()];
+        assert!(syn_unify(&generic, &generics, &header("Number<3, 3>"), &[], &mut vec![]));
+        assert!(!syn_unify(&generic, &generics, &header("Number<3, 4>"), &[], &mut vec![]));
     }
 
     #[test]
