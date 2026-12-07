@@ -468,11 +468,12 @@ pub struct It {
     pub bits: u32,
     pub signed: bool,
     pub ptr: bool,
+    character: bool,
 }
 
 impl PartialEq for It {
     fn eq(&self, o: &It) -> bool {
-        (self.bits, self.signed) == (o.bits, o.signed)
+        (self.bits, self.signed, self.character) == (o.bits, o.signed, o.character)
     }
 }
 
@@ -480,15 +481,16 @@ impl Eq for It {}
 
 impl std::hash::Hash for It {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        (self.bits, self.signed).hash(h);
+        (self.bits, self.signed, self.character).hash(h);
     }
 }
 
 impl It {
-    pub(crate) const BOOL: It = It { bits: 1, signed: false, ptr: false };
-    pub const U8: It = It { bits: 8, signed: false, ptr: false };
-    pub const U32: It = It { bits: 32, signed: false, ptr: false };
-    pub const I32: It = It { bits: 32, signed: true, ptr: false };
+    pub(crate) const BOOL: It = It { bits: 1, signed: false, ptr: false, character: false };
+    pub const U8: It = It { bits: 8, signed: false, ptr: false, character: false };
+    pub const U32: It = It { bits: 32, signed: false, ptr: false, character: false };
+    pub const I32: It = It { bits: 32, signed: true, ptr: false, character: false };
+    const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
     pub fn of_name(n: &str) -> Option<It> {
         let (bits, signed) = match n {
             "u8" => (8, false),
@@ -503,7 +505,7 @@ impl It {
             "i128" => (128, true),
             _ => return None,
         };
-        Some(It { bits, signed, ptr: n == "usize" || n == "isize" })
+        Some(It { bits, signed, ptr: n == "usize" || n == "isize", character: false })
     }
     pub fn of_ty(t: Ty) -> Option<It> {
         match t {
@@ -524,6 +526,9 @@ impl It {
     }
     /// The type's name, also used as a literal's suffix for integers.
     pub fn name(self) -> &'static str {
+        if self.character {
+            return "char";
+        }
         match (self.bits, self.signed) {
             (1, false) => "bool",
             (8, false) => "u8",
@@ -9112,7 +9117,12 @@ impl Program {
         let e = self.const_initializer(name, &self.consts[ci as usize].expr)?;
         // (evaluated as the declared type: an unsuffixed literal is one (`const M: u8 = !0;` is 255), and
         // `const A: u8 = 255 + 1;` overflows)
-        let decl = It::of_ty(self.consts[ci as usize].ty);
+        let ty = self.consts[ci as usize].ty;
+        let decl = if ty == Ty::Char || ty == Ty::Unit && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char) {
+            Some(It::CHAR)
+        } else {
+            It::of_ty(ty)
+        };
         // (its places are in its initializer's text, not the source's)
         let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
             if e.ends_with("(E0080)") {
@@ -9307,10 +9317,7 @@ impl Program {
             }
         }
         let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
-            .map_err(|error| match error.as_str() {
-                "reference is not a scalar constant" | "character is not a scalar constant" => mismatch.into(),
-                _ => error,
-            })?;
+            .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
         }
@@ -9484,7 +9491,9 @@ impl Program {
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
-            Expr::Lit(t, _) if env.is_some() && t.starts_with('\'') => Err("character is not a scalar constant".into()),
+            Expr::Lit(t, _) if env.is_some() && t.starts_with('\'') => {
+                Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
+            }
             Expr::Lit(t, pos) => {
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
@@ -9517,13 +9526,7 @@ impl Program {
                 if target == "usize" && let Some(v) = self.eval_cast_bool_method(x, depth) {
                     return Ok((v?, it));
                 }
-                let (v, _) = if env.is_some() && it.is_some()
-                    && matches!(strip_parens(x), Expr::Lit(text, _) if text.starts_with('\''))
-                {
-                    self.eval_t(x, depth, None)?
-                } else {
-                    eval(x, depth, None)?
-                };
+                let (v, _) = eval(x, depth, None)?;
                 Ok(match it {
                     Some(it) => (it.wrap(v), Some(it)),
                     None => (v, None),
@@ -9852,7 +9855,11 @@ impl Program {
                         Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty()
                             && let Some(ty) = self.const_reference_type(&p.segs[0].name) =>
                         {
-                            let kind = if ty == Ty::Bool { Some(It::BOOL) } else { It::of_ty(ty) };
+                            let kind = match ty {
+                                Ty::Bool => Some(It::BOOL),
+                                Ty::Char => Some(It::CHAR),
+                                _ => It::of_ty(ty),
+                            };
                             if let Some(kind) = kind {
                                 let (value, _) = self.const_int_t(&p.segs[0].name, depth + 1)?;
                                 return Ok((kind.wrap(value), Some(kind)));
@@ -9868,6 +9875,7 @@ impl Program {
                 }
                 let (v, t) = eval(x, depth, want)?;
                 match (op.as_str(), t) {
+                    ("!" | "-", Some(ty)) if ty == It::CHAR => Err("unsupported operator on a character constant".into()),
                     ("!", Some(ty)) if ty == It::BOOL => boolean(v == 0),
                     ("-", Some(ty)) if ty == It::BOOL => Err("unsupported negation of a boolean constant".into()),
                     // (`-` of a typed value: checked (`-i8::MIN` is E0080); of an unsigned one, an error as rustc's)
@@ -9945,6 +9953,11 @@ impl Program {
                 let common = if shift { ow.or_else(|| self.static_ty(l)) } else { ow.or_else(|| self.static_ty(l)).or_else(|| self.static_ty(r)) };
                 let l0 = eval(l, depth, common)?;
                 let r0 = eval(r, depth, if shift { None } else { common })?;
+                if (l0.1 == Some(It::CHAR) || r0.1 == Some(It::CHAR))
+                    && !(cmp && l0.1 == r0.1)
+                {
+                    return Err("unsupported operator on a character constant".into());
+                }
                 // (an unsuffixed operand is the other's type, evaluated as it: in `!0 & 7u8` the `!0` is a u8's)
                 let mutual = !shift && !matches!(op, "&&" | "||");
                 let l1 = if mutual && l0.1.is_none() && r0.1.is_some() { eval(l, depth, r0.1)? } else { l0 };
@@ -10054,15 +10067,8 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let name = &p.segs[0].name;
-                if env.is_some() {
-                    if self.const_reference_type(name).is_some() {
-                        return Err("reference is not a scalar constant".into());
-                    }
-                    if self.const_index.get(name).is_some_and(|&id| self.consts[id as usize].ty == Ty::Char
-                        || self.early_syn.get(&id).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char))
-                    {
-                        return Err("character is not a scalar constant".into());
-                    }
+                if env.is_some() && self.const_reference_type(name).is_some() {
+                    return Err("reference is not a scalar constant".into());
                 }
                 self.const_int_t(name, depth)
             }
@@ -17268,6 +17274,9 @@ pub(crate) fn typed_lit(v: i128, t: Option<It>, pos: crate::parse::Pos) -> crate
     if t == Some(It::BOOL) {
         let text = if v == 0 { "false" } else { "true" };
         return Expr::Lit(text.to_string(), pos);
+    }
+    if t == Some(It::CHAR) && let Some(character) = u32::try_from(v).ok().and_then(char::from_u32) {
+        return Expr::Lit(format!("{character:?}"), pos);
     }
     let sfx = t.map(|it| it.name()).unwrap_or("");
     // (a u128 past i128::MAX is held as a negative bit pattern: its literal is the unsigned value)
