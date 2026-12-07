@@ -842,7 +842,34 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                     let ps = vp!(x);
                     xs.push(ps);
                 }
-                let ps = simd::lower(&mut b, *sh, *o, &xs, has_fma)?;
+                let ps = match o {
+                    minclif::VOp::X86HalfToFloat | minclif::VOp::X86FloatToHalf(_) => {
+                        if arch != Arch::X86_64 {
+                            return Err("F16C conversions require an x86-64 target".into());
+                        }
+                        let width = sh.bits.bits();
+                        let name = match o {
+                            minclif::VOp::X86HalfToFloat => format!("\u{3}f16c:{width}:extend"),
+                            minclif::VOp::X86FloatToHalf(mode) => format!("\u{3}f16c:{width}:{mode}"),
+                            _ => unreachable!(),
+                        };
+                        let idx = name_of(&name, &mut names);
+                        let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
+                        let sig = b.import_signature(call_signature([types::I64, types::I64].into_iter(), &[]));
+                        let func = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sig, colocated: true, patchable: false });
+                        let input = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16 * xs[0].len() as u32, 4));
+                        let parts = nparts(o.result(*sh));
+                        let output = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16 * parts as u32, 4));
+                        for (i, &value) in xs[0].iter().enumerate() {
+                            b.ins().stack_store(types::I64, value, input, (16 * i) as i32);
+                        }
+                        let src = b.ins().stack_addr(types::I64, input, 0);
+                        let dst = b.ins().stack_addr(types::I64, output, 0);
+                        b.ins().call(func, &[src, dst]);
+                        (0..parts).map(|i| b.ins().stack_load(types::I64, simd::PART, output, (16 * i) as i32)).collect()
+                    }
+                    _ => simd::lower(&mut b, *sh, *o, &xs, has_fma)?,
+                };
                 setp(&mut vals, &mut more, res[0], &ps);
             }
             Op::SymbolAddr(n) => {
@@ -1144,7 +1171,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     let code = ctx.compiled_code().unwrap();
     let mut relocs = vec![];
     let mut data = code.buffer.data().to_vec();
-    // (trampolines that set al: one per callee, after the code)
+    // Local machine-code helpers and variadic trampolines, appended after the function.
     let mut tramps: Vec<(String, u32)> = vec![];
     for r in code.buffer.relocs() {
         let name = match r.target {
@@ -1174,7 +1201,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             Some(callee) if arch == Arch::Aarch64 => callee.to_string(),
             _ => name,
         };
-        if let Some(callee) = name.strip_prefix('\u{2}') {
+        let variadic = name.strip_prefix('\u{2}');
+        let f16c = x86_f16c_thunk(&name);
+        if variadic.is_some() || f16c.is_some() {
             let o = r.offset as usize;
             // (a direct call's rel32, or the address loaded from the GOT (`mov reg, [rip+X]`), made a `lea` of the
             // trampoline as a linker relaxes GOTPCRELX)
@@ -1185,14 +1214,18 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             if got_load {
                 data[o - 2] = 0x8D;
             }
-            let at = match tramps.iter().find(|(n, _)| n == callee) {
+            let at = match tramps.iter().find(|(n, _)| *n == name) {
                 Some(&(_, at)) => at,
                 None => {
                     let at = data.len() as u32;
-                    // mov al, 8; jmp rel32
-                    data.extend_from_slice(&[0xB0, 0x08, 0xE9, 0, 0, 0, 0]);
-                    relocs.push(Reloc { offset: at + 3, name: callee.to_string(), kind: 4, addend: -4 });
-                    tramps.push((callee.to_string(), at));
+                    if let Some(callee) = variadic {
+                        // mov al, 8; jmp rel32
+                        data.extend_from_slice(&[0xB0, 0x08, 0xE9, 0, 0, 0, 0]);
+                        relocs.push(Reloc { offset: at + 3, name: callee.to_string(), kind: 4, addend: -4 });
+                    } else if let Some(thunk) = f16c {
+                        data.extend_from_slice(&thunk);
+                    }
+                    tramps.push((name, at));
                     at
                 }
             };
@@ -1206,4 +1239,30 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     ctx.clear();
     CTXS.with(|c| *c.borrow_mut() = Some((ctx, fctx)));
     Ok((data, relocs, traps))
+}
+
+/// F16C takes the input from rdi and stores the result through rsi. The helper preserves the hardware's
+/// rounding and MXCSR behavior. Cranelift represents a 256-bit vector as two 128-bit values.
+fn x86_f16c_thunk(name: &str) -> Option<Vec<u8>> {
+    let (width, conversion) = name.strip_prefix("\u{3}f16c:")?.split_once(':')?;
+    let wide = match width {
+        "128" => false,
+        "256" => true,
+        _ => return None,
+    };
+    let vex = if wide { 0x7d } else { 0x79 };
+    let mov = if wide { 0xfc } else { 0xf8 };
+    let mut bytes = if conversion == "extend" {
+        // vcvtph2ps (rdi), xmm0/ymm0; vmovups xmm0/ymm0, (rsi)
+        vec![0xc4, 0xe2, vex, 0x13, 0x07, 0xc5, mov, 0x11, 0x06]
+    } else {
+        let mode: u8 = conversion.parse().ok()?;
+        // vmovups (rdi), xmm0/ymm0; vcvtps2ph imm, xmm0/ymm0, xmm0; vmovups xmm0, (rsi)
+        vec![0xc5, mov, 0x10, 0x07, 0xc4, 0xe3, vex, 0x1d, 0xc0, mode, 0xc5, 0xf8, 0x11, 0x06]
+    };
+    if wide {
+        bytes.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    }
+    bytes.push(0xc3); // ret
+    Some(bytes)
 }

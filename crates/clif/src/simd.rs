@@ -340,6 +340,7 @@ fn op128(b: &mut CBuilder, l: Lane, op: VOp, a: &[ir::Value], fma: bool) -> Resu
             }
         }
         VOp::Half(_) | VOp::Concat => return Err(format!("cranelift: {op:?} of a 128-bit vector")),
+        VOp::X86HalfToFloat | VOp::X86FloatToHalf(_) => return Err("cranelift: F16C needs native lowering".into()),
     };
     Ok(canon(b, r))
 }

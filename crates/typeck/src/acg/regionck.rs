@@ -3653,6 +3653,23 @@ impl Cx<'_> {
         }
     }
 
+    /// The same of a method call's lifetime arguments (`0.clone::<'a>()`: method-call-lifetime-args-unresolved)
+    #[cold]
+    pub(crate) fn turbofish_lifetimes(&self, args: &[GArg], sp: Sp) -> super::R<()> {
+        if !self.user_code || self.inline_depth > 0 || self.prog.closures.contains_key(&self.rg.base) {
+            return Ok(());
+        }
+        let declared = self.prog.sigs.get(self.rg.base as usize).and_then(|s| s.regions.as_deref()).map(|r| r.lts.as_slice()).unwrap_or(&[]);
+        let undeclared = args.iter().find_map(|a| match a {
+            GArg::Lifetime(l) if !matches!(l.as_str(), "'static" | "'_") && !l.starts_with("'r#") && !declared.iter().any(|d| d == l) => Some(l),
+            _ => None,
+        });
+        match undeclared {
+            Some(l) => Err(self.at(sp, format!("use of undeclared lifetime name `{l}` (E0261)"))),
+            None => Ok(()),
+        }
+    }
+
     /// A call through `dyn Fn(..)` whose bound writes lifetimes (s: the bound's text): the arguments flow into its
     /// parameters' types, with the regions written there (those it elides are its own)
     pub(crate) fn rg_dyn_fn_args(&mut self, s: &str, args: &[&Expr]) {
@@ -6456,14 +6473,16 @@ impl Cx<'_> {
             let cs: Option<Vec<u8>> = tr.iter().map(|&v| if v == STATIC { Some(R_STATIC) } else if univ.contains(&v) { Some(code(&mut us, v)) } else { None }).collect();
             cs.map(|cs| (t, cs))
         });
+        // (and what the function knows outlives 'static: a placeholder's region of a parameter it bounds by 'static
+        // (`fn remove<S: 'static>(task: &Task<S>) { with(|_| task.id()) }`, with `impl<S: 'static> Task<S>`), which the
+        // closure's call of `Task::id` asks of the capture's `S` (tokio's `LocalOwnedTasks::remove`, #743))
+        let code_of = |us: &[u32], v: u32| if v == STATIC { Some(R_STATIC) } else { us.iter().position(|&x| x == v).map(|i| CLO_U + i as u8) };
         let known = self
             .rg
             .known
             .iter()
-            .filter_map(|&(a, b)| {
-                let (i, j) = (us.iter().position(|&x| x == a)?, us.iter().position(|&x| x == b)?);
-                Some((CLO_U + i as u8, CLO_U + j as u8))
-            })
+            .filter(|&&(a, _)| a != STATIC)
+            .filter_map(|&(a, b)| Some((code_of(&us, a)?, code_of(&us, b)?)))
             .collect();
         (caps, known, lts, self_tree)
     }

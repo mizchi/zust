@@ -898,6 +898,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         // (and `thread_local!`'s, statics written as items: a cfg'd field of an initializer's struct literal, tokio's
         //  `static CONTEXT: Context = const { Context { #[cfg(feature = "rt")] thread_id: .., .. } }`)
         if toks[i].0 == 0 && t(i) != b"cfg" && t(i) != b"thread_local" && t(i + 1) == b"!" && !format_like(t(i)) {
+            // In a condition or after a control-flow keyword, `!` can negate a group of ordinary code.
+            if matches!(t(i), b"if" | b"while" | b"match" | b"in" | b"return" | b"break")
+                && !s[..toks[i].1].ends_with(b"r#")
+            {
+                i += 1;
+                continue;
+            }
             *env |= matches!(t(i), b"env" | b"option_env");
             let g = if t(i + 2) == b"(" || t(i + 2) == b"[" || t(i + 2) == b"{" {
                 Some(i + 2)

@@ -978,46 +978,47 @@ fn may_exit(e: &Expr, depth: u32) -> bool {
 }
 
 /// Whether a value of type t cannot hold a closure (Bk::confined): numbers, strs, references, slices, arrays, tuples and
-/// boxes of such types, the prelude's collections, `Option` and `Result` of them, and the program's structs that have
-/// no type or lifetime parameter. A closure's type, a trait object, a type parameter, a fn pointer or an iterator
-/// adapter may
-pub fn holds_no_closure(prog: &Program, t: Ty, depth: u32) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    match t {
-        // (a raw pointer as a reference: cordyceps' `tail: UnsafeCell<*mut T>`)
-        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) | Ty::Ptr(_, i) => holds_no_closure(prog, *i, depth + 1),
-        Ty::Struct(sid) => {
-            let st = &prog.structs[sid as usize];
-            let base = prog.base_of(sid);
-            let bs = &prog.structs[base as usize];
-            let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
-            let name = bs.name.strip_prefix("__p_").unwrap_or(&bs.name);
-            let container = name.starts_with("#tuple")
-                || (prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"));
-            if container {
-                return st.args.iter().all(|&a| holds_no_closure(prog, a, depth + 1));
+/// boxes of such types, the prelude's collections, `Option` and `Result` of them, and ordinary fields of structs.
+pub(super) fn holds_no_closure(prog: &Program, mut ty: Ty) -> bool {
+    let mut pending = Vec::new();
+    let mut seen = crate::fxhash::FxSet::default();
+    loop {
+        match ty {
+            Ty::Ref(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::Box(inner) | Ty::Ptr(_, inner) => {
+                ty = *inner;
+                continue;
             }
-            // (a type parameter's placeholder: a type the caller gives, never the type of a closure this body makes)
-            if prog.is_placeholder(sid) {
-                return true;
+            Ty::Struct(sid) if !prog.is_placeholder(sid) => {
+                let st = &prog.structs[sid as usize];
+                let base = prog.base_of(sid);
+                if prog.closure_of_struct.contains_key(&base) {
+                    return false;
+                }
+                let bs = &prog.structs[base as usize];
+                let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
+                let name = bs.name.strip_prefix("__p_").unwrap_or(&bs.name);
+                let container = crate::program::is_tuple_name(name)
+                    || (prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"));
+                if container {
+                    if let Some((&first, rest)) = st.args.split_first() {
+                        pending.extend(rest.iter().copied());
+                        ty = first;
+                        continue;
+                    }
+                } else if (!bs.generics.is_empty() || prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()))
+                    && seen.insert(sid)
+                {
+                    // Only walking fields can revisit the same instantiated type.
+                    pending.extend(st.fields.iter().chain(st.variants.iter().flat_map(|v| &v.fields)).map(|f| f.1));
+                }
             }
-            if prog.closure_of_struct.get(&base).is_some() {
-                return false;
-            }
-            // (the program's own or the prelude's, with no parameter that a closure or a borrow could be put in; or with
-            // parameters, whose fields, as this instance has them, cannot hold a closure (`struct Name<'a> { source: &'a
-            // str }`, `Consumer<'a, T> { q: &'a Q<T> }` of a type parameter T, cordyceps' `Consumer { q: self }` with
-            // `MpscQueue<T>`'s `AtomicPtr<T>`, `UnsafeCell<*mut T>` and `NonNull<T>` fields): a borrow of a closure needs
-            // a field that could be one)
-            (bs.generics.is_empty() && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty()))
-                || st.fields.iter().chain(st.variants.iter().flat_map(|v| v.fields.iter())).all(|f| holds_no_closure(prog, f.1, depth + 1))
+            // A type parameter belongs to the caller and cannot name a closure made here.
+            Ty::Struct(_) | Ty::Param(_) | Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => {}
+            ty if ty.is_int() => {}
+            _ => return false,
         }
-        // (a type parameter: the caller's, never the type of a closure this body makes)
-        Ty::Param(_) => true,
-        Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => true,
-        t => t.is_int(),
+        let Some(next) = pending.pop() else { return true };
+        ty = next;
     }
 }
 
@@ -4159,7 +4160,7 @@ impl Cx<'_> {
         let Some((mut p, t)) = self.bk_place(recv) else { return None };
         let sp = err_pos(recv);
         match recv_ty {
-            Ty::Ref(m, _) => {
+            Ty::Ref(m, target) => {
                 let mut t = t;
                 loop {
                     match t {
@@ -4167,7 +4168,7 @@ impl Cx<'_> {
                             p.proj.push(ref_deref(rm));
                             t = Some(*i);
                         }
-                        Some(Ty::Box(i)) => {
+                        Some(Ty::Box(i)) if !matches!(target, Ty::Box(Ty::Dyn(_))) || t != Some(*target) => {
                             p.proj.push(Proj::Deref(true));
                             t = Some(*i);
                         }
@@ -4352,6 +4353,46 @@ impl Cx<'_> {
             // NonNull has no lifetime parameters of its own. Its pointee can still have elided lifetimes.
             slots.strip_prefix(&[R_ELIDED_ADT]).unwrap_or(slots).iter().all(|&code| code <= R_STATIC)
         })
+    }
+
+    /// Whether a call's shared argument borrow is separate from what the call can retain.
+    pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+
+        let callee = match call {
+            // `Clone::clone_from(&mut self, source: &Self)` can copy what `Self` holds. It cannot
+            // store a borrow of `source` itself. With no receiver type yet, rule out any other method.
+            Expr::MethodCall(_, name, generics, args, _) if name == "clone_from" && generics.is_empty() && args.len() == 1 && arg == 0 => {
+                return self.prog.index.get("__exr_clone_from").is_some_and(|&id| self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from))
+                    && !self.prog.user_traits.contains("Clone")
+                    && !self.prog.names.iter().zip(&self.prog.sigs).any(|(symbol, sig)| {
+                        let method = symbol.rsplit("::").next().unwrap_or(symbol).split('#').next().unwrap_or(symbol);
+                        method.trim_start_matches("__ref_") == name
+                            && sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) != Some("Clone")
+                    });
+            }
+            Expr::Call(callee, _) => strip_paren(callee),
+            _ => return false,
+        };
+        let Some(id) = self.fn_item(callee) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+            || sig.is_generic() || self.prog.overloads.contains_key(self.prog.names[id as usize].as_str())
+            || self.prog.item_of[id as usize].is_none_or(|i| i >= self.prog.prelude_from)
+            || sig.ret_from >> 63 != 1 || self.bk_ret_from(id, arg)
+            || !matches!(sig.params.get(arg), Some(Ty::Ref(false, _)))
+        {
+            return false;
+        }
+        let Some(regions) = sig.regions.as_deref() else { return false };
+        let Some(codes) = regions.slots.get(arg) else { return false };
+        let Some(result) = regions.slots.last() else { return false };
+        // An elided parameter lifetime is fresh. Require explicit result regions so no
+        // elided return or omitted lifetime argument can refer to that borrow.
+        let result = || result.iter().copied().filter(|&code| code != R_ELIDED_ADT);
+        codes.first() == Some(&R_ELIDED)
+            && result().all(|code| code <= R_STATIC)
+            && super::regionck::count(self.prog, sig.ret, 0) == Some(result().count())
     }
 
     pub(crate) fn bk_push(&mut self, e: Option<Ev>) {
@@ -5493,7 +5534,7 @@ impl Cx<'_> {
                 // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
                 // not what the closures whose results hold no reference borrow (Bk::confined))
                 let ty = self.bk.locals[l as usize].ty;
-                if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty, 0) {
+                if !self.bk.confined.is_empty() && holds_no_closure(self.prog, ty) {
                     let kept: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
                     self.bk_ev(Ev::Def(l, kept));
                 } else {
@@ -5919,7 +5960,7 @@ impl Cx<'_> {
                 }
                 // (a result that cannot hold a closure (`collect()`'s `Vec<&str>`): not what the closures of the chain
                 // whose results hold no reference borrow (Bk::confined))
-                if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t, 0)) {
+                if out.len() > n0 && !self.bk.confined.is_empty() && self.peek(e).is_some_and(|t| holds_no_closure(self.prog, t)) {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }

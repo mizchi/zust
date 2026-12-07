@@ -1,0 +1,1 @@
+4:1: `Wrapped<T>` cannot be sent between threads safely (E0277)

@@ -508,6 +508,21 @@ impl Solver<'_> {
                                 }
                             }
                         }
+                        // (`&Arc<T>` to `&T`, a struct's `&W` to what it derefs to: a deref coercion between two different
+                        //  structs (or a mismatch, which the lowering reports), not one type. Linked, a local passed to both
+                        //  takes the type of the last call's parameter: `let h = &a; take(h); use_h(h);` with a: Arc<Handle>,
+                        //  `take(&Arc<Handle>)` and `use_h(&Handle)` gave h `&Handle` (tokio's `CurrentThread::shutdown`, #743))
+                        let base = |s: &mut Self, v: u32| -> Option<u32> {
+                            let r = s.find(v);
+                            match s.shape[r as usize] {
+                                Some(Shape::Adt(b, _, _)) => Some(b),
+                                Some(Shape::Known(Ty::Struct(sid))) => Some(s.prog.base_of(sid)),
+                                _ => None,
+                            }
+                        };
+                        if !coerce && let (Some(bx), Some(by)) = (base(self, x), base(self, y)) && bx != by {
+                            return;
+                        }
                         // (`&mut T` を `&T` に渡すのも強制変換: つなぐと、`let x = &mut v; f(x);` (f が `&T` を取る) の
                         //  x が `&T` になり、後の `*x = ..` を `&` 越しの書き込みとしてしまう)
                         if !coerce && ma == mb {
@@ -1026,9 +1041,20 @@ impl Solver<'_> {
                 }
                 // (and `F: Future<Output = R>`, an `async` block's `__AsyncFut<?T>` given: R is its T)
                 let future = is_future_bound(b);
-                if !(b.contains("Item") || future) || !b.contains('=') {
+                if !b.contains('=') {
                     continue;
                 }
+                let tuple_trait = if b.contains("Item") || future {
+                    None
+                } else {
+                    let root = self.find(v);
+                    let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { continue };
+                    let Some((tr, arguments)) = crate::ast_summary::bound_args(b) else { continue };
+                    if !self.prog.is_tuple(base) || !arguments.is_empty() || self.prog.trait_ngen.get(&tr) != Some(&1) {
+                        continue;
+                    }
+                    Some(tr)
+                };
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {
                     let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
                     let w = self.known_g(want, pv);
@@ -1041,6 +1067,8 @@ impl Solver<'_> {
                         self.elem_of(v)
                     } else if future && an == "Output" {
                         self.future_output_var(v)
+                    } else if let Some(tr) = &tuple_trait {
+                        self.tuple_assoc_variable(v, tr, &an)
                     } else {
                         self.assoc_var(v, &an)
                     } {
@@ -1063,6 +1091,37 @@ impl Solver<'_> {
                 }
             }
         }
+    }
+
+    /// A blanket tuple impl can expose an open tuple element through an
+    /// associated type. Use its variable so an equality can fill the element.
+    fn tuple_assoc_variable(&mut self, tuple: u32, trait_name: &str, name: &str) -> Option<u32> {
+        let root = self.find(tuple);
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return None };
+        let prog = self.prog;
+        let mut defs = prog.assocs.iter().filter(|def| {
+            def.name == name && def.trait_name == trait_name && def.ngat == 0
+                && matches!(def.self_ty, Ty::Struct(sid) if prog.base_of(sid) == base)
+        });
+        let def = defs.next()?;
+        if defs.next().is_some() {
+            return None;
+        }
+        let Ty::Struct(sid) = def.self_ty else { return None };
+        let args = &prog.structs[sid as usize].args;
+        let variables = self.adt_vars_of(start, len);
+        if args.len() != variables.len() || args.len() != def.ngen {
+            return None;
+        }
+        let mut bindings = vec![None; def.ngen];
+        for (&arg, variable) in args.iter().zip(variables) {
+            let Ty::Param(parameter) = arg else { return None };
+            let value = bindings.get_mut(parameter as usize)?;
+            if value.replace(variable).is_some() {
+                return None;
+            }
+        }
+        Some(self.known_g(def.value, &mut bindings))
     }
 
     /// 型パラメータに `Fn(A) -> B` の境界があり、渡したのがクロージャなら A / B と単一化する

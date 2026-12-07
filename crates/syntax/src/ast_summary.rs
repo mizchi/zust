@@ -507,14 +507,14 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
 /// `const N: usize = DEFAULT` as `[(); DEFAULT]`), by place; empty when none has one
-fn adt_defaults(g: &Generics, names: &[String]) -> R<Vec<Option<TySyn>>> {
+fn adt_defaults(g: &Generics, names: &[String], self_ty: Option<&TySyn>) -> R<Vec<Option<TySyn>>> {
     if !g.params.iter().any(|p| matches!(p, GParam::Ty(_, _, Some(_)) | GParam::Const(_, _, Some(_)))) {
         return Ok(vec![]);
     }
     let mut v = vec![None; names.len()];
     for p in &g.params {
         let (n, d) = match p {
-            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, None)?),
+            GParam::Ty(n, _, Some(d)) => (n, tysyn(d, self_ty)?),
             // (one zustc cannot read stays without a default: a use that leaves it out is an error, as before)
             GParam::Const(n, _, Some(d)) => match crate::ast_types::const_arg_syn(d) {
                 Ok(t) => (n, t),
@@ -1121,6 +1121,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret: ret,
         symbol: symbol,
         is_extern: is_extern,
+        extern_rust: false,
         variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
@@ -2370,6 +2371,457 @@ pub fn gat_where_unmet(src: &str, theader: &SrcItem, decl: &SrcItem, iheader: &S
     None
 }
 
+/// A trait's generic associated type that its other items use with arguments their signatures relate, without those
+/// bounds on its declaration: rustc asks for them ("missing required bound on `Cursor`", `where Self: 'a` for `fn
+/// cursor(&self) -> Self::Cursor<'_>`, generic-associated-types/issue-70304.rs, self-outlives-lint.rs). As rustc's
+/// check_gat_where_clauses: an item that uses the type (a method's parameters and result, a result's `impl Trait` (an
+/// `async fn`'s future) as an item of its own, another associated type's bounds) requires, of each lifetime argument but
+/// `'static`, the type and lifetime arguments it knows to outlive it, from its where clauses and its parameters' types
+/// (`&'a self`: `Self: 'a`; for another generic associated type, the bounds it requires itself); the type requires what
+/// every item that uses it requires, until none grows. Read by name: what is not followed requires nothing (a use by
+/// another path, a lifetime a binder binds, a type not read whole, an alias), and a name that a trait bound of the
+/// declaration may bound is taken as proven. (line, col, message) of the first such type
+pub fn gat_missing_bounds(src: &str, header: &SrcItem, members: &[&SrcItem], is_alias: &dyn Fn(&str) -> bool, plain_adt: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+    use crate::parse::GArg;
+    let hf = parse_file(&format!("{}}}", src.get(header.start..header.end)?)).ok()?;
+    let ItemKind::Trait(tname, tg, sups, _) = &hf.items.first()?.kind else { return None };
+    fn lts(g: &Generics) -> Vec<String> {
+        g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.clone()) } else { None }).collect()
+    }
+    fn tys(g: &Generics) -> Vec<String> {
+        g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect()
+    }
+    // (the members, and the text of each one's signature, comments blanked)
+    let mut ms: Vec<(Item, String)> = vec![];
+    for it in members {
+        let raw = src.get(it.start..it.end)?;
+        let mut f = crate::parse::parse_trait_member(raw).ok()?;
+        if f.items.len() != 1 {
+            return None;
+        }
+        let item = f.items.pop()?;
+        let text = crate::cfg::blank_comments(raw);
+        let sig = match &item.kind {
+            ItemKind::Fn(..) => text.split('{').next().unwrap_or("").to_string(),
+            ItemKind::Type(..) | ItemKind::Const(..) => text.to_string(),
+            _ => return None,
+        };
+        ms.push((item, sig));
+    }
+    // (the generic associated types: member index, name, own lifetimes and types; one with a const parameter is not read)
+    let gats: Vec<(usize, String, Vec<String>, Vec<String>)> = ms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (it, _))| match &it.kind {
+            ItemKind::Type(n, g, ..) if !g.params.is_empty() && !g.params.iter().any(|p| matches!(p, GParam::Const(..))) => Some((i, n.clone(), lts(g), tys(g))),
+            _ => None,
+        })
+        .collect();
+    if gats.is_empty() {
+        return None;
+    }
+    // (what is declared known: (longer, shorter) by name)
+    fn facts(g: &Generics, k: &mut Vec<(String, String)>) {
+        for p in &g.params {
+            if let GParam::Ty(n, bs, _) = p {
+                k.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((n.clone(), l.clone())) } else { None }));
+            }
+        }
+        for (t, bs) in &g.preds {
+            if let PTy::Path(None, p) = t
+                && let [s] = p.segs.as_slice()
+                && s.args.is_empty()
+            {
+                k.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((s.name.clone(), l.clone())) } else { None }));
+            }
+        }
+    }
+    let (t_lts, t_tys) = (lts(tg), tys(tg));
+    let mut base = vec![];
+    facts(tg, &mut base);
+    base.extend(sups.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some(("Self".to_string(), l.clone())) } else { None }));
+    /// One item's uses of a generic associated type: (the region (None: not followed), the parameter it is given
+    /// for), (the type, the parameter), whether a use is not followed, whether it uses it at all
+    #[derive(Default)]
+    struct Use {
+        lts: Vec<(Option<String>, String)>,
+        tys: Vec<(PTy, String)>,
+        unknown: bool,
+        any: bool,
+    }
+    /// The type (its name, own lifetimes and types), the trait's (its name, lifetimes and types), the lifetimes the
+    /// item names (the trait's and its own), and the lifetime an elided one of the result is (the receiver's)
+    struct Cx {
+        gat: String,
+        own_lts: Vec<String>,
+        own_tys: Vec<String>,
+        tname: String,
+        t_lts: Vec<String>,
+        t_tys: Vec<String>,
+        scope: Vec<String>,
+        self_lt: Option<String>,
+    }
+    fn name_path(n: &str) -> PTy {
+        PTy::Path(None, Path { call_origin: None, global: false, segs: vec![crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: String::new() }], pos: Default::default() })
+    }
+    fn is_name(t: &PTy, n: &str) -> bool {
+        matches!(t, PTy::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == n && p.segs[0].args.is_empty())
+    }
+    // (a use: `Self::G<..>`, or `<Self as Trait<its parameters>>::G<..>`)
+    fn mention(q: Option<&PTy>, p: &Path, cx: &Cx, in_fn: bool, output: bool, u: &mut Use) {
+        u.any = true;
+        let n = p.segs.len();
+        let direct = q.is_none() && !p.global && n == 2 && p.segs[0].name == "Self" && p.segs[0].args.is_empty();
+        let qualified = q.is_some_and(|q| is_name(q, "Self")) && n >= 2 && p.segs[n - 2].name == cx.tname && p.segs[..n - 2].iter().all(|s| s.args.is_empty()) && {
+            let a = &p.segs[n - 2].args;
+            a.len() == cx.t_lts.len() + cx.t_tys.len()
+                && a.iter().zip(cx.t_lts.iter().chain(cx.t_tys.iter())).enumerate().all(|(i, (a, x))| match a {
+                    GArg::Lifetime(l) => i < cx.t_lts.len() && l == x,
+                    GArg::Ty(t) => i >= cx.t_lts.len() && is_name(t, x),
+                    _ => false,
+                })
+        };
+        let args = &p.segs[n - 1].args;
+        let al: Vec<&String> = args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+        let at: Vec<&PTy> = args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+        if !(direct || qualified) || p.segs[n - 1].fn_args.is_some() || args.iter().any(|a| matches!(a, GArg::Bind(..))) || al.len() != cx.own_lts.len() || at.len() != cx.own_tys.len() {
+            u.unknown = true;
+            return;
+        }
+        let mut rs: Vec<(Option<String>, String)> = cx.t_lts.iter().map(|l| (Some(l.clone()), l.clone())).collect();
+        for (l, x) in al.into_iter().zip(cx.own_lts.iter()) {
+            let r = match l.as_str() {
+                "'static" => Some(l.clone()),
+                "'_" => cx.self_lt.clone().filter(|_| output && !in_fn),
+                _ => cx.scope.contains(l).then(|| l.clone()),
+            };
+            rs.push((r, x.clone()));
+        }
+        for r in rs {
+            if !u.lts.contains(&r) {
+                u.lts.push(r);
+            }
+        }
+        let mut ts: Vec<(PTy, String)> = vec![(name_path("Self"), "Self".to_string())];
+        ts.extend(cx.t_tys.iter().map(|t| (name_path(t), t.clone())));
+        ts.extend(at.into_iter().zip(cx.own_tys.iter()).map(|(t, x)| (t.clone(), x.clone())));
+        for (t, x) in ts {
+            let text = crate::parse::ty_text(&t);
+            if !u.tys.iter().any(|(a, b)| *b == x && crate::parse::ty_text(a) == text) {
+                u.tys.push((t, x));
+            }
+        }
+    }
+    // (the uses in t: of the item's own (cur), or of a result's `impl Trait`, an item of its own; a parameter's `impl
+    // Trait` is a type parameter, whose bounds rustc does not read)
+    fn walk(t: &PTy, cx: &Cx, in_fn: bool, output: bool, cur: usize, uses: &mut Vec<Use>, depth: u32) {
+        if depth > 24 {
+            uses[cur].unknown = true;
+            return;
+        }
+        match t {
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    walk(q, cx, in_fn, output, cur, uses, depth + 1);
+                }
+                if p.segs.iter().enumerate().any(|(i, s)| s.name == cx.gat && (i > 0 || q.is_some())) {
+                    if p.segs.last().is_some_and(|s| s.name == cx.gat) {
+                        mention(q.as_deref(), p, cx, in_fn, output, &mut uses[cur]);
+                    } else {
+                        uses[cur].any = true;
+                        uses[cur].unknown = true;
+                    }
+                }
+                // (an `async fn`'s future, `-> impl Future<Output = T>`: an item of its own)
+                let mut at = cur;
+                if q.is_none() && output && !in_fn && p.segs.len() == 1 && p.segs[0].name == "__AsyncFut" {
+                    uses.push(Use::default());
+                    at = uses.len() - 1;
+                }
+                walk_args(p, cx, in_fn, output, at, uses, depth);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, cx, in_fn, output, cur, uses, depth + 1),
+            PTy::Tuple(ts) => {
+                for t in ts {
+                    walk(t, cx, in_fn, output, cur, uses, depth + 1);
+                }
+            }
+            PTy::Fn(ps, r) => {
+                for t in ps.iter().chain(std::iter::once(&**r)) {
+                    walk(t, cx, true, output, cur, uses, depth + 1);
+                }
+            }
+            PTy::Dyn(bs) | PTy::Impl(bs) => {
+                if matches!(t, PTy::Impl(_)) {
+                    if !output || in_fn {
+                        return;
+                    }
+                    uses.push(Use::default());
+                }
+                let at = if matches!(t, PTy::Impl(_)) { uses.len() - 1 } else { cur };
+                for b in bs {
+                    if let Bound::Trait(_, p) = b {
+                        walk_args(p, cx, in_fn, output, at, uses, depth);
+                    }
+                }
+            }
+            PTy::Macro(_) => uses[cur].unknown = true,
+            _ => {}
+        }
+    }
+    fn walk_args(p: &Path, cx: &Cx, in_fn: bool, output: bool, cur: usize, uses: &mut Vec<Use>, depth: u32) {
+        for s in &p.segs {
+            for a in &s.args {
+                if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                    walk(t, cx, in_fn, output, cur, uses, depth + 1);
+                }
+            }
+            if let Some((ps, r)) = &s.fn_args {
+                for t in ps.iter().chain(r.as_deref()) {
+                    walk(t, cx, true, output, cur, uses, depth + 1);
+                }
+            }
+        }
+    }
+    // (the paths named g in what the item writes, to tell that every use is read: its text names g as often)
+    fn count(t: &PTy, g: &str) -> usize {
+        let mut ns = vec![];
+        crate::wf::names(t, &mut ns);
+        ns.iter().filter(|n| *n == g).count()
+    }
+    fn count_bounds(bs: &[Bound], g: &str) -> usize {
+        bs.iter().map(|b| if let Bound::Trait(_, p) = b { count(&PTy::Path(None, p.clone()), g) } else { 0 }).sum()
+    }
+    fn count_generics(gs: &Generics, g: &str) -> usize {
+        let ps: usize = gs.params.iter().map(|p| if let GParam::Ty(_, b, d) = p { count_bounds(b, g) + d.as_ref().map_or(0, |d| count(d, g)) } else { 0 }).sum();
+        ps + gs.preds.iter().map(|(t, b)| count(t, g) + count_bounds(b, g)).sum::<usize>()
+    }
+    fn text_count(text: &str, g: &str) -> usize {
+        let b = text.as_bytes();
+        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+        text.match_indices(g).filter(|&(i, _)| (i == 0 || !id(b[i - 1])) && b.get(i + g.len()).is_none_or(|&c| !id(c))).count()
+    }
+    // (the lifetimes and type parameters t is made of; false: a part is not read)
+    fn comps(t: &PTy, scope: &[String], tps: &[String], out: &mut Vec<String>, is_alias: &dyn Fn(&str) -> bool, plain_adt: &dyn Fn(&str) -> Option<bool>, depth: u32) -> bool {
+        const PRIMS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"];
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            PTy::Ref(Some(l), _, i) if l == "'static" || scope.contains(l) => {
+                out.push(l.clone());
+                comps(i, scope, tps, out, is_alias, plain_adt, depth + 1)
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => comps(i, scope, tps, out, is_alias, plain_adt, depth + 1),
+            PTy::Tuple(ts) => ts.iter().all(|t| comps(t, scope, tps, out, is_alias, plain_adt, depth + 1)),
+            PTy::Never => true,
+            PTy::Path(None, p) if !p.global && !p.segs.is_empty() => {
+                let last = &p.segs[p.segs.len() - 1];
+                if p.segs.len() == 1 && last.args.is_empty() && last.fn_args.is_none() {
+                    if tps.contains(&last.name) {
+                        out.push(last.name.clone());
+                        return true;
+                    }
+                    if PRIMS.contains(&last.name.as_str()) {
+                        return true;
+                    }
+                }
+                // (a struct or enum of the program with no lifetime parameter, or one of std's the program does not
+                // define, whose arguments are its parts)
+                let plain = plain_adt(&last.name).unwrap_or_else(|| crate::wf::PLAIN_ADTS.contains(&last.name.as_str()));
+                if tps.contains(&p.segs[0].name) || p.segs[0].name == "Self" || p.segs[..p.segs.len() - 1].iter().any(|s| !s.args.is_empty()) || last.fn_args.is_some() || is_alias(&last.name) || !plain {
+                    return false;
+                }
+                last.args.iter().all(|a| match a {
+                    GArg::Ty(t) => comps(t, scope, tps, out, is_alias, plain_adt, depth + 1),
+                    GArg::Const(_) => true,
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+    // (what a parameter's type implies, being well formed: of `&'a T`, that T's parts outlive 'a)
+    fn implied(t: &PTy, scope: &[String], tps: &[String], k: &mut Vec<(String, String)>, is_alias: &dyn Fn(&str) -> bool, plain_adt: &dyn Fn(&str) -> Option<bool>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match t {
+            PTy::Ref(l, _, i) => {
+                if let Some(l) = l.as_ref().filter(|l| *l == "'static" || scope.contains(l)) {
+                    let mut cs = vec![];
+                    if comps(i, scope, tps, &mut cs, is_alias, plain_adt, 0) {
+                        k.extend(cs.into_iter().map(|c| (c, l.clone())));
+                    }
+                }
+                implied(i, scope, tps, k, is_alias, plain_adt, depth + 1);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => implied(i, scope, tps, k, is_alias, plain_adt, depth + 1),
+            PTy::Tuple(ts) => {
+                for t in ts {
+                    implied(t, scope, tps, k, is_alias, plain_adt, depth + 1);
+                }
+            }
+            PTy::Path(None, p) if !p.segs.last().is_some_and(|s| is_alias(&s.name)) => {
+                for s in &p.segs {
+                    for a in &s.args {
+                        if let GArg::Ty(t) = a {
+                            implied(t, scope, tps, k, is_alias, plain_adt, depth + 1);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn outlives(k: &[(String, String)], a: &str, b: &str) -> bool {
+        crate::wf::Known { pairs: k.to_vec(), ..Default::default() }.outlives(a, b)
+    }
+    // (what item j requires of the type g, in g's parameters: a set for each item among its uses, none if it uses
+    // none of them)
+    let required = |g: &(usize, String, Vec<String>, Vec<String>), j: usize, req: &[Vec<(String, String)>]| -> Vec<Vec<(String, String)>> {
+        let (it, sig) = &ms[j];
+        let (hg, recv, params, ret, bs, v): (&Generics, Option<&PTy>, Vec<&PTy>, Option<&PTy>, &[Bound], Option<&PTy>) = match &it.kind {
+            ItemKind::Fn(fs, _) => (&fs.generics, fs.recv_ty.as_ref(), fs.params.iter().map(|(_, t)| t).collect(), fs.ret.as_ref(), &[], None),
+            ItemKind::Type(_, hg, bs, v) => (hg, None, vec![], None, bs.as_slice(), v.as_ref()),
+            _ => return vec![],
+        };
+        let mut scope = t_lts.clone();
+        scope.extend(lts(hg));
+        let mut tps = vec!["Self".to_string()];
+        tps.extend(t_tys.iter().cloned().chain(tys(hg)));
+        let mut k = base.clone();
+        facts(hg, &mut k);
+        k.extend(req[j].iter().cloned());
+        // (`&self`, `&'a mut self`, `self: &'a Self`: Self outlives its lifetime, which an elided one of the result is)
+        let mut self_lt = None;
+        match recv {
+            Some(PTy::Ref(l, _, i)) if is_name(i, "Self") => {
+                let l = l.clone().filter(|l| l != "'_").unwrap_or_else(|| "'#self".to_string());
+                k.push(("Self".to_string(), l.clone()));
+                self_lt = Some(l);
+            }
+            Some(t) => implied(t, &scope, &tps, &mut k, is_alias, plain_adt, 0),
+            None => {}
+        }
+        for t in &params {
+            implied(t, &scope, &tps, &mut k, is_alias, plain_adt, 0);
+        }
+        let cx = Cx { gat: g.1.clone(), own_lts: g.2.clone(), own_tys: g.3.clone(), tname: tname.clone(), t_lts: t_lts.clone(), t_tys: t_tys.clone(), scope: scope.clone(), self_lt: self_lt.clone() };
+        let mut uses = vec![Use::default()];
+        for t in recv.into_iter().chain(params.iter().copied()) {
+            walk(t, &cx, false, false, 0, &mut uses, 0);
+        }
+        if let Some(r) = ret {
+            walk(r, &cx, false, true, 0, &mut uses, 0);
+        }
+        for b in bs {
+            if let Bound::Trait(_, p) = b {
+                walk_args(p, &cx, false, false, 0, &mut uses, 0);
+            }
+        }
+        // (a use in what is not read here (a where clause, a bound the parser drops) may be one rustc reads: then the
+        // item requires nothing)
+        let n = recv.into_iter().chain(params.iter().copied()).chain(ret).chain(v).map(|t| count(t, &g.1)).sum::<usize>() + count_bounds(bs, &g.1) + count_generics(hg, &g.1);
+        if text_count(sig, &g.1) != n {
+            return vec![vec![]];
+        }
+        scope.extend(self_lt);
+        let mut sets = vec![];
+        for u in uses.iter().filter(|u| u.any) {
+            let mut s: Vec<(String, String)> = vec![];
+            for (r, rp) in u.lts.iter().filter(|_| !u.unknown) {
+                let Some(r) = r.as_deref().filter(|r| *r != "'static") else { continue };
+                for (t, tp) in &u.tys {
+                    let mut cs = vec![];
+                    if comps(t, &scope, &tps, &mut cs, is_alias, plain_adt, 0) && cs.iter().all(|c| outlives(&k, c, r)) && !s.contains(&(tp.clone(), rp.clone())) {
+                        s.push((tp.clone(), rp.clone()));
+                    }
+                }
+                for (r2, rp2) in &u.lts {
+                    let Some(r2) = r2.as_deref().filter(|r2| *r2 != "'static" && *r2 != r) else { continue };
+                    if outlives(&k, r, r2) && !s.contains(&(rp.clone(), rp2.clone())) {
+                        s.push((rp.clone(), rp2.clone()));
+                    }
+                }
+            }
+            sets.push(s);
+        }
+        sets
+    };
+    // (each type requires what all the items that use it require, until none grows)
+    let mut req: Vec<Vec<(String, String)>> = vec![vec![]; ms.len()];
+    for _ in 0..16 {
+        let mut grew = false;
+        for g in &gats {
+            let mut all: Option<Vec<(String, String)>> = None;
+            for j in (0..ms.len()).filter(|&j| j != g.0) {
+                for s in required(g, j, &req) {
+                    match &mut all {
+                        Some(a) => a.retain(|x| s.contains(x)),
+                        None => all = Some(s),
+                    }
+                }
+            }
+            for x in all.unwrap_or_default() {
+                if !req[g.0].contains(&x) {
+                    req[g.0].push(x);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // (what the declaration proves: the trait's bounds and its own; a name that a trait bound may bound is taken as
+    // proven (`trait Tr: Any`))
+    fn vague_of(subj: &PTy, bs: &[Bound], vague: &mut Vec<String>) {
+        let simple = matches!(subj, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty());
+        for b in bs {
+            let plain = match b {
+                Bound::Trait(maybe, p) => *maybe || (p.segs.last().is_some_and(|s| !crate::wf::may_bound_self(&s.name)) && !p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Lifetime(_))))),
+                Bound::Lifetime(_) => simple,
+            };
+            if !plain {
+                crate::wf::names(subj, vague);
+                if let Bound::Trait(_, p) = b {
+                    crate::wf::names(&PTy::Path(None, p.clone()), vague);
+                }
+            }
+        }
+    }
+    for g in &gats {
+        let ItemKind::Type(_, gg, ..) = &ms[g.0].0.kind else { continue };
+        if req[g.0].is_empty() {
+            continue;
+        }
+        let mut k = base.clone();
+        facts(gg, &mut k);
+        let mut vague: Vec<String> = vec![];
+        vague_of(&name_path("Self"), sups, &mut vague);
+        for gs in [tg, gg] {
+            for p in &gs.params {
+                if let GParam::Ty(n, bs, _) = p {
+                    vague_of(&name_path(n), bs, &mut vague);
+                }
+            }
+            for (t, bs) in &gs.preds {
+                vague_of(t, bs, &mut vague);
+            }
+        }
+        let unmet = req[g.0].iter().filter(|(a, b)| !vague.contains(a) && !vague.contains(b) && !outlives(&k, a, b)).count();
+        if unmet == 0 {
+            continue;
+        }
+        let line = members[g.0].line + (ms[g.0].0.line as usize).max(1) - 1;
+        let col = src.lines().nth(line - 1).and_then(|l| l.find("type")).map_or(1, |c| c + 1);
+        let s = if unmet > 1 { "s" } else { "" };
+        return Some((line, col, format!("missing required bound{s} on `{}`", g.1)));
+    }
+    None
+}
+
 /// The lifetime bounds a generic associated type's declaration gives it by its own lifetimes (`type Item<'a>: 'a;`),
 /// as `'g0` for the first of them, which the program's summaries do not keep (assoc_value_unmet reads them)
 pub fn gat_own_lifetime_bounds(member: &str) -> Vec<String> {
@@ -2401,6 +2853,146 @@ fn has_dyn_syn(t: &PTy) -> bool {
         PTy::Path(_, p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) if has_dyn_syn(t)))),
         _ => false,
     }
+}
+
+/// rustc's inference of a struct's or enum's outlives requirements from its fields does not end when a field names the
+/// type itself with a projection of a parameter that a lifetime parameter bounds (`next: Box<List<'a, T::Tail>>` beside
+/// `node: &'a T`, or `T: 'a` declared): each round asks it of a longer projection, `T::Tail: 'a`, `T::Tail::Tail: 'a`
+/// .. ("overflow computing implied lifetime bounds for `List`", implied-bounds/overflow.rs). `\u{3}line\u{3}msg`
+fn implied_overflow(item: &Item, sn: &str, g: &Generics, tys: &[&PTy]) -> Option<String> {
+    use crate::parse::GArg;
+    // (most types have no lifetime and type parameters both: nothing allocated for them)
+    if !g.params.iter().any(|p| matches!(p, GParam::Lifetime(_))) || !g.params.iter().any(|p| matches!(p, GParam::Ty(..))) {
+        return None;
+    }
+    let lts: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l) } else { None }).collect();
+    let tps: Vec<&String> = g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n) } else { None }).collect();
+    // (the uses of the type itself in the fields, with all their arguments: `List<'a, T::Tail>`)
+    fn uses<'t>(t: &'t PTy, sn: &str, out: &mut Vec<&'t [GArg]>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match t {
+            PTy::Path(q, p) => {
+                if let Some(q) = q {
+                    uses(q, sn, out, depth + 1);
+                }
+                if q.is_none() && !p.global && p.segs.len() == 1 && p.segs[0].name == sn {
+                    out.push(&p.segs[0].args);
+                }
+                uses_path(p, sn, out, depth);
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => uses(i, sn, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| uses(t, sn, out, depth + 1)),
+            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| uses(t, sn, out, depth + 1)),
+            PTy::Dyn(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { uses_path(p, sn, out, depth) }),
+            _ => {}
+        }
+    }
+    fn uses_path<'t>(p: &'t Path, sn: &str, out: &mut Vec<&'t [GArg]>, depth: u32) {
+        for s in &p.segs {
+            for a in &s.args {
+                if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                    uses(t, sn, out, depth + 1);
+                }
+            }
+            for t in s.fn_args.iter().flat_map(|(ps, r)| ps.iter().chain(r.as_deref())) {
+                uses(t, sn, out, depth + 1);
+            }
+        }
+    }
+    let mut us = vec![];
+    for t in tys {
+        uses(t, sn, &mut us, 0);
+    }
+    if us.is_empty() {
+        return None;
+    }
+    // (the parameters a lifetime parameter bounds: declared, or as the fields' references (`&'a T`, `&'a [T]`)
+    // imply. Of T's parts: T itself, or an argument of one of std's plain types (`Option<T>`; not an alias's, which
+    // may drop it))
+    fn std_plain(p: &Path) -> bool {
+        p.segs.last().is_some_and(|s| crate::wf::PLAIN_ADTS.contains(&s.name.as_str())) && p.segs[..p.segs.len() - 1].iter().all(|s| s.args.is_empty())
+    }
+    fn part(t: &PTy, n: &str, tps: &[&String], depth: u32) -> bool {
+        depth < 16
+            && match t {
+                PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => p.segs[0].name == n,
+                PTy::Path(None, p) => std_plain(p) && p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if part(t, n, tps, depth + 1)))),
+                PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => part(i, n, tps, depth + 1),
+                PTy::Tuple(ts) => ts.iter().any(|t| part(t, n, tps, depth + 1)),
+                _ => false,
+            }
+    }
+    fn refs<'t>(t: &'t PTy, out: &mut Vec<(&'t String, &'t PTy)>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match t {
+            PTy::Ref(l, _, i) => {
+                if let Some(l) = l {
+                    out.push((l, &**i));
+                }
+                refs(i, out, depth + 1);
+            }
+            PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => refs(i, out, depth + 1),
+            PTy::Tuple(ts) => ts.iter().for_each(|t| refs(t, out, depth + 1)),
+            PTy::Fn(ps, r) => ps.iter().chain(std::iter::once(&**r)).for_each(|t| refs(t, out, depth + 1)),
+            PTy::Path(_, p) => refs_path(p, out, depth),
+            PTy::Dyn(bs) => bs.iter().for_each(|b| if let Bound::Trait(_, p) = b { refs_path(p, out, depth) }),
+            _ => {}
+        }
+    }
+    fn refs_path<'t>(p: &'t Path, out: &mut Vec<(&'t String, &'t PTy)>, depth: u32) {
+        for s in &p.segs {
+            for a in &s.args {
+                if let GArg::Ty(t) = a {
+                    refs(t, out, depth + 1);
+                }
+            }
+            for t in s.fn_args.iter().flat_map(|(ps, r)| ps.iter().chain(r.as_deref())) {
+                refs(t, out, depth + 1);
+            }
+        }
+    }
+    let mut rs = vec![];
+    for t in tys {
+        refs(t, &mut rs, 0);
+    }
+    let mut bounded: Vec<(usize, usize)> = vec![];
+    for (i, n) in tps.iter().enumerate() {
+        for (j, l) in lts.iter().enumerate() {
+            let declared = g.params.iter().any(|p| matches!(p, GParam::Ty(x, bs, _) if x == *n && bs.iter().any(|b| matches!(b, Bound::Lifetime(y) if y == *l))))
+                || g.preds.iter().any(|(t, bs)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == **n && p.segs[0].args.is_empty()) && bs.iter().any(|b| matches!(b, Bound::Lifetime(y) if y == *l)));
+            if declared || rs.iter().any(|&(r, t)| r == *l && part(t, n.as_str(), &tps, 0)) {
+                bounded.push((i, j));
+            }
+        }
+    }
+    // (a projection of the parameter itself, `T::Tail`, `<T as Tr>::Tail`, or in a path's arguments: `Vec<T::Tail>`)
+    fn proj_of(t: &PTy, n: &str, tps: &[&String], depth: u32) -> bool {
+        depth < 16
+            && match t {
+                PTy::Path(Some(q), _) => part(q, n, tps, 0) || proj_of(q, n, tps, depth + 1),
+                PTy::Path(None, p) if p.segs.len() >= 2 && p.segs[0].name == n && p.segs[0].args.is_empty() => true,
+                PTy::Path(None, p) => std_plain(p) && p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if proj_of(t, n, tps, depth + 1)))),
+                PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => proj_of(i, n, tps, depth + 1),
+                PTy::Tuple(ts) => ts.iter().any(|t| proj_of(t, n, tps, depth + 1)),
+                _ => false,
+            }
+    }
+    for args in us {
+        let al: Vec<&String> = args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l) } else { None }).collect();
+        let at: Vec<&PTy> = args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+        if al.len() != lts.len() || at.len() != tps.len() || args.iter().any(|a| matches!(a, GArg::Bind(..))) {
+            continue;
+        }
+        // (the bounding lifetime given another of the type's own, not 'static (which is not inferred))
+        if bounded.iter().any(|&(i, j)| lts.contains(&al[j]) && proj_of(at[i], tps[i].as_str(), &tps, 0)) {
+            return Some(format!("\u{3}{}\u{3}overflow computing implied lifetime bounds for `{sn}`", item.line.max(1)));
+        }
+    }
+    None
 }
 
 /// A field `&'static T` needs `T: 'static` declared (it is not inferred, E0310): `\u{3}line\u{3}msg`
@@ -2909,7 +3501,7 @@ fn read_bound_args(s: &str, lt: usize) -> Option<(String, Vec<TySyn>)> {
     let mut args = Vec::new();
     for a in &last.args {
         match a {
-            crate::parse::GArg::Ty(t) => args.push(tysyn(t, None).ok()?),
+            crate::parse::GArg::Ty(t) => args.push(tysyn(t, Some(&TySyn::Named("Self".into()))).ok()?),
             // (a const argument as impl headers keep it (`Tr<2>`): not left out, or `Tr<1>`'s impl would answer)
             crate::parse::GArg::Const(e) => args.push(crate::ast_types::const_arg_syn(e).ok()?),
             _ => {}
@@ -3920,7 +4512,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Use(_) => {}
         ItemKind::Const(n, Some(t), Some(_)) => summarize_const(item, owner, &mut sm, n, t)?,
         ItemKind::Static(m, n, t, _) => summarize_static(item, &mut sm, m, n, t)?,
-        ItemKind::Extern(items) => summarize_extern(&mut sm, items)?,
+        ItemKind::Extern(items, rust_abi) => summarize_extern(&mut sm, items, *rust_abi)?,
         ItemKind::Enum(sn, g, vars) => summarize_enum(item, &mut sm, sn, g, vars)?,
         ItemKind::Struct(sn, g, fields) | ItemKind::Union(sn, g, fields) => summarize_struct(item, &mut sm, sn, g, fields)?,
         _ => return err("unsupported item"),
@@ -4120,7 +4712,7 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     }
     // (the defaults of its parameters, `type Result<T, E = Error>`, in adt_defaults, which an alias's summary does not
     // use otherwise: a use may leave them out, `Result<()>`)
-    sm.adt_defaults = adt_defaults(g, &names)?;
+    sm.adt_defaults = adt_defaults(g, &names, None)?;
     sm.aliases.push((n.clone(), names, tysyn(t, None)?));
     let own: Vec<&str> = g.params.iter().filter_map(|p| if let GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
     if !own.is_empty() {
@@ -4205,6 +4797,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }).flat_map(|(_, bs)| bs));
     let mut self_outlives = vec![];
     let mut sup = vec![];
+    let mut auto_supers = vec![];
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
@@ -4217,6 +4810,11 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
                 self_outlives.push(i.to_string());
             }
         } else if let Bound::Trait(false, p) = b {
+            if let Some(name) = p.segs.last().map(|segment| segment.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync"))
+                && !auto_supers.iter().any(|existing| existing == name)
+            {
+                auto_supers.push(name.to_string());
+            }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
             if matches!(p.segs.last().map(|s| s.name.as_str()), Some("Copy" | "Clone")) && from_where {
                 msup.push(p.segs.last().unwrap().name.clone());
@@ -4263,6 +4861,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
         }
     }
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
+    let trait_parameters: Vec<_> = sm.trait_generics.iter().map(|(name, _)| name.clone()).collect();
+    sm.adt_defaults = adt_defaults(g, &trait_parameters, Some(&TySyn::Named("Self".into())))?;
     hdr_assoc_preds(g, &mut sm.assoc_bounds);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
@@ -4293,6 +4893,9 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     if !sup.is_empty() {
         sm.trait_generics.push(("#supers".to_string(), sup));
+    }
+    if !auto_supers.is_empty() {
+        sm.trait_generics.push(("#auto_supers".to_string(), auto_supers));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
@@ -4645,9 +5248,28 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
     Ok(())
 }
 
+/// Whether text holds name as a word of its own (not part of a longer identifier)
+fn names_word(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(word) && !text[i + name.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Store a const fn's body and parameter types for the evaluator.
 fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver: bool) {
-    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") {
+    // (a fn generic over types whose body names none of them is one value for every argument: parking_lot's `const fn
+    // const_mutex<T>(val: T) -> Mutex<T> { Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT, val) }`, of tokio's
+    // `static ORPHAN_QUEUE`, #743)
+    let type_params: Option<Vec<&str>> = fs.generics.params.iter().map(|g| match g {
+        GParam::Lifetime(_) => Some(""),
+        GParam::Ty(n, _, None) => Some(n.as_str()),
+        _ => None,
+    }).collect();
+    // (and each is in the signature, so a call determines it: not `const fn foo<T>() -> isize`, whose `foo()` is E0282)
+    let in_signature = |n: &str| fs.params.iter().any(|(_, t)| crate::regions::mentions_ty(t, n)) || fs.ret.as_ref().is_some_and(|t| crate::regions::mentions_ty(t, n));
+    let body_free_of_params = type_params.as_ref().is_some_and(|ns| ns.iter().filter(|n| !n.is_empty()).all(|n| !names_word(&item.init_text, n) && in_signature(n)));
+    if item.init_text.is_empty() || !fs.generics.params.is_empty() && !name.ends_with("#const-generic") && !body_free_of_params {
         return;
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
@@ -4674,7 +5296,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     if receiver {
         ps.insert(0, "self".to_string());
     }
-    let pts = fs.params.iter().map(|(_, t)| tn(t)).collect();
+    let pts = fs.params.iter().map(|(_, t)| tn(t)).map(|t| if type_params.as_ref().is_some_and(|ns| ns.contains(&t.as_str())) { String::new() } else { t }).collect();
     sm.const_fn_tys.push((name.to_string(), pts, fs.ret.as_ref().map_or(String::new(), tn)));
     sm.const_fns.push((name.to_string(), ps, item.init_text.clone()));
 }
@@ -4836,7 +5458,7 @@ fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
 }
 
 /// [`summarize`] of an `extern` block's fns and statics
-fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
+fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
     // (E0428: two foreign items of one name in the value namespace, at the second's start, its `pub` included)
     let mut names: Vec<&str> = vec![];
     for fi in items {
@@ -4894,6 +5516,7 @@ fn summarize_extern(sm: &mut Summary, items: &Vec<Item>) -> R<()> {
         }
         // (an error at the fn's line in the block)
         let mut sig = parse_sig(fs, true, false, None).map_err(|e| if e.starts_with(|c: char| c.is_ascii_digit()) { e } else { format!("{}:1: {e}", fi.line) })?;
+        sig.extern_rust = rust_abi;
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
         }
@@ -4913,7 +5536,12 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 Fields::Unit => {}
             }
         }
-        sm.adt_err = adt_checks(&item.attrs, g, &tys, false, vars.len()).err().or_else(|| static_fields(g, &tys));
+        // (rustc's inference of outlives requirements, which stops at an overflow, comes before the parameters' uses)
+        sm.adt_err = match adt_checks(&item.attrs, g, &tys, false, vars.len()) {
+            Err(e) if !e.ends_with("is never used") => Some(e),
+            r => implied_overflow(item, sn, g, &tys).or(r.err()),
+        }
+        .or_else(|| static_fields(g, &tys));
         if let Some(e) = sm.adt_err.clone().filter(|e| e.ends_with("(E0106)")) {
             sm.adt_err = Some(format!("\u{1}&\u{1}{e}"));
         }
@@ -4931,7 +5559,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         }
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
@@ -5042,7 +5670,12 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
             return err("tuple unions are not allowed");
         }
         // (PhantomData itself is the one type whose parameter needs no use)
-        sm.adt_err = adt_checks(&item.attrs, g, &tys, union, tys.len()).err().or_else(|| static_fields(g, &tys));
+        // (rustc's inference of outlives requirements, which stops at an overflow, comes before the parameters' uses)
+        sm.adt_err = match adt_checks(&item.attrs, g, &tys, union, tys.len()) {
+            Err(e) if !e.ends_with("is never used") => Some(e),
+            r => implied_overflow(item, sn, g, &tys).or(r.err()),
+        }
+        .or_else(|| static_fields(g, &tys));
         // (an unsized element: at its field's line, which the driver finds by the field's name)
         // (an undeclared lifetime: at the line it is first written on)
         if let Some(e) = sm.adt_err.as_ref().filter(|e| e.ends_with("(E0261)")) {
@@ -5075,7 +5708,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         sm.reprs.push((sn.clone(), r));
     }
     sm.adt_generics = adt_params(g)?;
-    sm.adt_defaults = adt_defaults(g, &sm.adt_generics)?;
+    sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
@@ -5109,8 +5742,68 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     Ok(())
 }
 
+/// The name of a trait's method (its member's text) whose result has an `impl Trait` in it, or that is an `async
+/// fn`: an impl's result there is the value of a hidden associated type of the trait (unconstrained-lt)
+pub fn rpitit_method(text: &str) -> Option<String> {
+    let f = crate::parse::parse_trait_member(text).ok()?;
+    let Some(Item { kind: ItemKind::Fn(fs, _), .. }) = f.items.first() else { return None };
+    (fs.quals.iter().any(|q| q == "async") || fs.ret.as_ref().is_some_and(nested_impl)).then(|| fs.name.clone())
+}
+
+/// The lifetime of `free` (the impl's lifetime parameters nothing constrains, RImplSyn::free) that the result of an
+/// impl's method (its member's text) of one of `names` (rpitit_method's) captures: one it names (`fn test() -> &'a
+/// ()`), else the first when it is an `impl Trait` or an `async fn`'s, which capture every lifetime in scope
+pub fn rpitit_captured<'f>(text: &str, names: &[String], free: &'f [String]) -> Option<&'f str> {
+    let f = parse_file(text).ok()?;
+    let Some(Item { kind: ItemKind::Fn(fs, Some(_)), .. }) = f.items.first() else { return None };
+    if !names.contains(&fs.name) {
+        return None;
+    }
+    if fs.quals.iter().any(|q| q == "async") || fs.ret.as_ref().is_some_and(nested_impl) {
+        return free.first().map(String::as_str);
+    }
+    let mut used = vec![];
+    named_lifetimes_deep(fs.ret.as_ref()?, &mut used, 0);
+    free.iter().find(|l| used.contains(l)).map(String::as_str)
+}
+
 /// Parses and summarizes one lexer item (front.rs's parse_and_summarize)
+/// The std marker traits that take no arguments, whose names a `<` right after makes E0107 in a bound (Summary::marker_args)
+pub const MARKER_TRAITS: [&str; 5] = ["Copy", "Send", "Sync", "Sized", "Unpin"];
+
+/// Summary::marker_args of an item's text: a fn's signature (not its body, where no bound is written), any other item
+/// whole. One pass over its bytes, at each `<` after a name's last letter (they end in `y`, `d`, `c` or `n`)
+pub fn marker_args(text: &str, in_fn: bool) -> u8 {
+    let b = text.as_bytes();
+    let at = |k: usize, j: usize| b[..k].ends_with(MARKER_TRAITS[j].as_bytes()) as u8;
+    let mut m = 0;
+    for k in 1..b.len() {
+        match b[k] {
+            b'{' if in_fn => break,
+            // (`Option<` and `Vec<`, common, end in one of the letters too)
+            b'<' => {
+                m |= match b[k - 1] {
+                    b'y' => at(k, 0),
+                    b'd' => at(k, 1) << 1 | at(k, 3) << 3,
+                    b'c' => at(k, 2) << 2,
+                    b'n' => at(k, 4) << 4,
+                    _ => 0,
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
 pub fn parse_and_summarize(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
+    let mut sm = summarize_item(src, it, owner)?;
+    let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
+    sm.marker_args = marker_args(&src[it.start..it.end], in_fn);
+    Ok(sm)
+}
+
+fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> {
     let text = &src[it.start..it.end];
     if let LexKind::InnerAttr = it.kind {
         return Ok(Summary::default());
@@ -5274,6 +5967,31 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
 /// Header predicates on a type other than a generic parameter.
 /// `owner_of` carries these predicates to the members of the impl or trait.
 fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+    fn parameter_projection(t: &PTy, is_parameter: &impl Fn(&str) -> bool) -> bool {
+        let PTy::Path(base, path) = t else { return false };
+        match base {
+            Some(base) => parameter_projection(base, is_parameter),
+            None => !path.global && matches!(path.segs.as_slice(), [parameter] | [parameter, _] if is_parameter(&parameter.name))
+                && path.segs.iter().all(|segment| segment.args.is_empty() && segment.fn_args.is_none()),
+        }
+    }
+    fn subject_text(t: &PTy) -> String {
+        if let PTy::Path(Some(base), path) = t {
+            let mut owner = path.clone();
+            if let Some(member) = owner.segs.pop() {
+                let mut member_path = path.clone();
+                member_path.segs = vec![member];
+                member_path.global = false;
+                let owner = crate::parse::path_text(&owner);
+                let member = crate::parse::path_text(&member_path);
+                if owner.is_empty() {
+                    return format!("<{}>::{member}", subject_text(base));
+                }
+                return format!("<{} as {owner}>::{member}", subject_text(base));
+            }
+        }
+        crate::parse::ty_text(t)
+    }
     let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
     for (t, bs) in &g.preds {
         // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
@@ -5289,10 +6007,8 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
                 String::new()
             }
             PTy::Path(Some(q), p) => {
-                let PTy::Path(None, qp) = &**q else { continue };
-                // (`<A as Tr>::X`, or of a parameter's associated type, `<A::Item as Tr>::X`)
-                let ([a] | [a, _], [.., tr, x]) = (qp.segs.as_slice(), p.segs.as_slice()) else { continue };
-                if qp.global || qp.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) || !param(&a.name) || !x.args.is_empty() || x.fn_args.is_some() {
+                let [.., tr, x] = p.segs.as_slice() else { continue };
+                if !parameter_projection(q, &param) || !x.args.is_empty() || x.fn_args.is_some() {
                     continue;
                 }
                 tr.name.clone()
@@ -5303,12 +6019,12 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         if names.is_empty() {
             continue;
         }
-        out.push((crate::parse::ty_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
+        out.push((subject_text(t), tr, std::iter::once("#hdr".to_string()).chain(names).collect()));
     }
 }
 
 /// Owner::preds from a header's summary (hdr_assoc_preds)
-fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, tr, bs) in &hs.assoc_bounds {
         if bs.first().is_none_or(|b| b != "#hdr") {

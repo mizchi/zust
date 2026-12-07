@@ -177,6 +177,45 @@ pub fn macros_of(src: &str) -> Macros {
     m
 }
 
+pub(crate) struct DeriveEntry {
+    pub name: String,
+    pub function: String,
+}
+
+/// Lower derive declarations to ordinary functions and retain their exported names for dispatch.
+pub(crate) fn worker_input(src: &str) -> Result<(String, Vec<DeriveEntry>), String> {
+    let tk = Toks::new(src);
+    let mut removes = vec![];
+    let mut entries: Vec<DeriveEntry> = vec![];
+    for k in 0..tk.t.len() {
+        if (tk.text(k), tk.text(k + 1), tk.text(k + 2), tk.text(k + 3)) != ("#", "[", "proc_macro_derive", "(") {
+            continue;
+        }
+        let end = tk.close_of(k + 1);
+        let Some((name, _)) = tk.name(k + 4) else { return Err("derive is missing its exported name".into()) };
+        let mut f = end + 1;
+        while tk.text(f) == "#" && tk.text(f + 1) == "[" {
+            f = tk.close_of(f + 1) + 1;
+        }
+        if tk.text(f) == "pub" {
+            f += 1;
+        }
+        if tk.text(f) != "fn" || !tk.ident(f + 1) || entries.iter().any(|entry| entry.name == name) {
+            return Err(format!("cannot lower derive `{name}` to a worker function"));
+        }
+        entries.push(DeriveEntry { name, function: tk.text(f + 1).to_string() });
+        removes.push(tk.t[k].1..tk.t[end].2);
+    }
+    if entries.is_empty() {
+        return Err("the experimental worker requires at least one derive".into());
+    }
+    let mut lowered = src.to_string();
+    for range in removes.into_iter().rev() {
+        lowered.replace_range(range, "");
+    }
+    Ok((lowered, entries))
+}
+
 /// The stub library: a `compile_error!` macro for each function-like macro
 pub fn stub_text(pkg: &str, m: &Macros) -> String {
     let mut s = format!("// (zago: `{pkg}` is a proc-macro crate, which cannot run yet: mizchi/zust#29)\n");

@@ -23,6 +23,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::sync::Mutex;
 
+mod worker;
+pub use worker::{Artifact, Workers};
+
 /// What every expansion starts with: a comment, so the preprocessing knows that a line holds a proc macro's output
 /// (lexer::hoist_nested_items looks for items nested in bodies there, not only at the start of indented lines)
 pub const MARK: &str = crate::lexer::PM_MARK;
@@ -36,11 +39,11 @@ pub enum Kind {
 }
 
 /// A proc-macro crate a crate can use (directly, or through a library that re-exports its macros)
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Lib {
     /// its crate name (`wasm_bindgen_macro`)
     pub name: String,
-    pub dylib: PathBuf,
+    backend: worker::Backend,
     /// its macros, as the server lists them
     pub macros: Vec<(String, Kind)>,
     /// the libraries that re-export them: (the library, the name it gives, the macro's own name), `*` for a glob
@@ -179,12 +182,16 @@ pub fn load(name: &str, dylib: &Path) -> Result<Lib, String> {
     );
     let mut g = LISTED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, r)) = g.iter().find(|(k, _)| *k == key) {
-        return r.clone().map(|macros| Lib { name: name.to_string(), dylib: dylib.to_path_buf(), macros, via: vec![], named: true });
+        return r.clone().map(|macros| dylib_lib(name, dylib, macros));
     }
     let r = list(dylib);
     g.retain(|(k, _)| k.0 != key.0);
     g.push((key, r.clone()));
-    r.map(|macros| Lib { name: name.to_string(), dylib: dylib.to_path_buf(), macros, via: vec![], named: true })
+    r.map(|macros| dylib_lib(name, dylib, macros))
+}
+
+fn dylib_lib(name: &str, dylib: &Path, macros: Vec<(String, Kind)>) -> Lib {
+    Lib { name: name.into(), backend: worker::Backend::Dylib(dylib.into()), macros, via: vec![], named: true }
 }
 
 fn list(dylib: &Path) -> Result<Vec<(String, Kind)>, String> {
@@ -210,6 +217,15 @@ fn list(dylib: &Path) -> Result<Vec<(String, Kind)>, String> {
 /// One expansion: the macro `name` of `lib` on `body` (and `attr`, an attribute's arguments), in the crate whose
 /// compile-time environment is `env`. The output, as source text on one line
 pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
+    let out = match &lib.backend {
+        worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?,
+        worker::Backend::Worker(w) => w.lock().unwrap_or_else(|e| e.into_inner()).expand(name, body, env)?,
+    };
+    crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(format!("{MARK} {out}"))
+}
+
+fn expand_dylib(dylib: &Path, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<String, String> {
     let version = server_version()?;
     let parse = |s: &str| TokenStream::from_str(s).map_err(|e| format!("the input of `{name}` cannot be read as tokens: {e}"));
     let body_ft = flat(parse(body)?, version);
@@ -222,7 +238,7 @@ pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(Str
         Some((_, d)) => js(d),
         None => "null".into(),
     };
-    let lib_path = js(&lib.dylib.display().to_string());
+    let lib_path = js(&dylib.display().to_string());
     let req = format!(
         "{{\"ExpandMacro\":{{\"lib\":{lib_path},\"env\":[{}],\"current_dir\":{cwd},\"macro_body\":{body_ft},\"macro_name\":{},\"attributes\":{attr_ft},\"has_global_spans\":{{\"def_site\":0,\"call_site\":0,\"mixed_site\":0}}}}}}",
         envs.join(","),
@@ -237,9 +253,7 @@ pub fn expand(lib: &Lib, name: &str, attr: Option<&str>, body: &str, env: &[(Str
     let ok = res.get("Ok").ok_or_else(|| format!("the proc-macro server's answer to ExpandMacro: {r:?}"))?;
     // (ExpandMacroExtended: {tree, span_data_table})
     let ft = ok.get("tree").unwrap_or(ok);
-    let out = unflat(ft, v)?;
-    crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
-    Ok(format!("{MARK} {out}"))
+    unflat(ft, v)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1295,7 +1309,7 @@ mod tests {
     fn uses_are_found_by_name() {
         let libs = vec![Lib {
             name: "pm".into(),
-            dylib: PathBuf::new(),
+            backend: worker::Backend::Dylib(PathBuf::new()),
             macros: vec![("route".into(), Kind::Attr), ("Error".into(), Kind::Derive), ("html".into(), Kind::Bang)],
             via: vec![],
             named: true,
@@ -1313,8 +1327,8 @@ mod tests {
         assert_eq!(s.resolve(&["html"], Kind::Bang).map(|x| x.1), Some("html".into()));
         // (two crates with one macro's name: the one the `use` names)
         let two = vec![
-            Lib { name: "a".into(), dylib: PathBuf::from("a"), macros: vec![("make".into(), Kind::Bang)], via: vec![], named: true },
-            Lib { name: "b".into(), dylib: PathBuf::from("b"), macros: vec![("make".into(), Kind::Bang)], via: vec![], named: true },
+            dylib_lib("a", Path::new("a"), vec![("make".into(), Kind::Bang)]),
+            dylib_lib("b", Path::new("b"), vec![("make".into(), Kind::Bang)]),
         ];
         let src = "use b::make;\n";
         let toks = crate::lexer::tokenize(src.as_bytes());
@@ -1347,7 +1361,7 @@ mod tests {
             assert_eq!(s6.resolve(&["make"], Kind::Bang).map(|x| x.0.name.clone()).as_deref(), Some(want), "{src}");
         }
         // (a renamed re-export is the macro it names, before one of the new name: `pub use pm::make as run;`)
-        let mut pm = vec![Lib { name: "pm".into(), dylib: PathBuf::new(), macros: vec![("make".into(), Kind::Bang), ("run".into(), Kind::Bang)], via: vec![], named: true }];
+        let mut pm = vec![dylib_lib("pm", Path::new(""), vec![("make".into(), Kind::Bang), ("run".into(), Kind::Bang)])];
         note_reexports(&mut pm, "re", &pub_uses("pub use pm::make as run;\n"));
         let toks = crate::lexer::tokenize(b"");
         let s7 = Scope::new(&pm, b"", &toks);

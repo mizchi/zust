@@ -717,6 +717,12 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// Check an auto supertrait with the predicates declared by its impl header.
+    pub fn holds_auto_with(&self, p: &Program, t: Ty, name: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
+        let cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: true, norm_depth: 0 };
+        cx.auto_goal(t, name, predicates)
+    }
+
     /// A goal of a trait of the program's whose binder binds lifetime arguments (`for<'tcx> F: Foo<'tcx>`; `own`: the
     /// callee's lifetimes, which it does not bind) of a type parameter's placeholder, against its bounds and their
     /// supertraits all the way up: Some(the goal as rustc shows it) where a bound has the trait but none is general
@@ -1041,6 +1047,13 @@ impl TraitDb {
         pr.args = Some(args);
         let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
+    }
+
+    /// Fill holes in a trait bound by a unique impl whose predicates can be proved.
+    /// A forwarding impl can determine its argument from a more specific predicate.
+    pub fn infer_bound_args(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut cx = Cx { db: self, p, stack: vec![], steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
+        cx.infer_bound_args(subject, name, args, 8).ok().flatten()
     }
 
     pub fn holds_in(&self, p: &Program, t: Ty, b: &str, gn: &[&str], inst: &[Ty]) -> Ans {
@@ -1706,6 +1719,95 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    fn infer_bound_args(&mut self, subject: Ty, name: &str, args: &[Ty], depth: u32) -> Result<Option<Vec<Ty>>, ()> {
+        if depth == 0 || !ground(self.p, subject, 0) || self.steps >= 128 {
+            return Err(());
+        }
+        self.steps += 1;
+        if let Ty::Struct(id) = subject
+            && let Some(bounds) = &self.p.structs[id as usize].placeholder
+            && bounds.iter().any(|bound| self.p.bound_implies(bound, &[name], false, 0))
+        {
+            // An open goal may be satisfied by the caller's environment even
+            // when no impl clause can provide an argument for it.
+            return Err(());
+        }
+        let Some(clauses) = self.db.clauses.get(name) else { return Ok(None) };
+        let mut found = None;
+        for clause in clauses {
+            let mut sol = vec![None; clause.n];
+            if !mtch(self.p, clause.self_ty.ok_or(())?, subject, &mut sol, false, 0) {
+                continue;
+            }
+            let head = clause.args.as_ref().ok_or(())?;
+            if head.len() != args.len() || !head.iter().zip(args).all(|(&formal, &actual)| {
+                !ground(self.p, actual, 0) || mtch(self.p, formal, actual, &mut sol, false, 0)
+            }) {
+                continue;
+            }
+            let mut shapes = sol.clone();
+            if !head.iter().zip(args).all(|(&formal, &actual)| constrain_open_arg(self.p, formal, actual, &mut shapes)) {
+                continue;
+            }
+            for (value, shape) in sol.iter_mut().zip(&shapes) {
+                if let Some(ty) = shape.filter(|&t| ground(self.p, t, 0)) {
+                    *value = Some(ty);
+                }
+            }
+            if !clause.exact || !clause.where_ok {
+                return Err(());
+            }
+
+            let mut excluded = false;
+            for pred in &clause.body {
+                // Ground predicates can rule out an otherwise matching candidate.
+                let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
+                let Some(formals) = pred.args.as_ref() else { continue };
+                let partial: Vec<_> = sol.iter().zip(&shapes)
+                    .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
+                    .collect();
+                let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
+                if actual.iter().all(|&t| ground(self.p, t, 0)) {
+                    let mut bound = pred.clone();
+                    bound.ty = subject;
+                    bound.args = Some(actual);
+                    bound.eqs.clear();
+                    let result = self.solve_pred(FUEL, &bound);
+                    if result == Ans::No {
+                        excluded = true;
+                        break;
+                    }
+                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1)? {
+                    if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
+                        excluded = true;
+                        break;
+                    }
+                } else {
+                    excluded = true;
+                    break;
+                }
+            }
+            if excluded {
+                continue;
+            }
+            let concrete = head.iter().map(|&t| self.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>().ok_or(())?;
+            if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
+                continue;
+            }
+            let result = self.body(FUEL, clause, &sol);
+            match result {
+                Ans::No => continue,
+                Ans::Overflow => return Err(()),
+                Ans::Yes => {}
+            }
+            if found.as_ref().is_some_and(|answer| *answer != concrete) {
+                return Err(());
+            }
+            found = Some(concrete);
+        }
+        Ok(found)
+    }
+
     fn solve(&mut self, fuel: u32, t: Ty, tr: &str, raw: &str, args: Option<&[Ty]>) -> Ans {
         self.steps += 1;
         if fuel == 0 || self.steps > BUDGET {
@@ -1716,7 +1818,7 @@ impl Cx<'_> {
             return Ans::Overflow;
         }
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
-            return self.auto_goal(t, tr);
+            return self.auto_goal(t, tr, &[]);
         }
         if !self.db.user.contains(tr) {
             if let Some(bs) = self.rigid_bounds(t) {
@@ -1751,11 +1853,25 @@ impl Cx<'_> {
         let mut rigid = false;
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.p.structs[sid as usize].placeholder {
-                if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
+                if self.strict && self.rigid_env {
+                    if bs.iter().any(|b| self.p.bound_implies(b, &[tr], false, 0)) {
+                        // A matching trait name is enough for a marker trait. Keep
+                        // parameterized supertraits open until their arguments are proved.
+                        return if args.is_none_or(|a| a.is_empty())
+                            && self.db.clauses.get(tr).is_none_or(|clauses| clauses.iter().all(|clause| clause.args.as_ref().is_some_and(Vec::is_empty)))
+                        {
+                            Ans::Yes
+                        } else {
+                            Ans::Overflow
+                        };
+                    }
+                } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
                 }
                 // (an impl's parameter whose bounds are all known: they are the whole environment)
-                rigid = !(self.rigid_env && bs.iter().all(|b| self.known(b)));
+                rigid = !(self.rigid_env && bs.iter().all(|b| {
+                    self.known(b) || self.strict && self.known_associated_bindings(t, b)
+                }));
             }
         }
         if let Ty::Dyn(d) = t {
@@ -2076,26 +2192,44 @@ impl Cx<'_> {
     /// `implements` judges, written without arguments or bindings
     fn known(&self, b: &str) -> bool {
         let b = b.trim();
-        !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b) || matches!(b, "Sized" | "Send" | "Sync"))
+        !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b) || matches!(b, "Sized" | "Send" | "Sync" | "?Sized"))
+    }
+
+    fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
+        if !bound.contains('=') {
+            return false;
+        }
+        pred_of(self.p, subject, bound, &[]).is_some_and(|bound| {
+            self.db.user.contains(&bound.tr)
+                && bound.args.is_some_and(|args| args.is_empty())
+                && bound.eqs_read
+                && bound.eqs.iter().all(|(name, ty)| {
+                    self.p.assoc_bounds_of(&bound.tr, name).is_some()
+                        && (ty.is_int() || ty.is_float() || matches!(ty, Ty::Char | Ty::Bool | Ty::Unit))
+                })
+        })
     }
 
     /// An auto trait (Send, Sync): coinductive, `csolve` of Coinductive.lean over the structural rules as clauses
     /// (a struct is Send when its fields are; a type that comes back round holds). A placeholder has it only by its
     /// bounds; what the rules here do not cover is `Overflow`
-    fn auto_goal(&self, t: Ty, tr: &str) -> Ans {
+    fn auto_goal(&self, t: Ty, tr: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let mut stack = vec![];
-        self.auto_rec(t, tr == "Sync", &mut stack, 0)
+        self.auto_rec(t, tr == "Sync", predicates, &mut stack, 0)
     }
 
-    fn auto_rec(&self, t: Ty, sync: bool, stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
         let tr = if sync { "Sync" } else { "Send" };
         if depth > 24 {
             return Ans::Overflow;
         }
+        if predicates.iter().any(|(ty, bounds)| *ty == t && bounds.iter().any(|bound| self.db.gives_auto(self.p, bound, tr) == Some(true))) {
+            return Ans::Yes;
+        }
         let all = |cx: &Self, ts: &[(Ty, bool)], stack: &mut Vec<(Ty, bool)>| {
             let mut r = Ans::Yes;
             for &(x, sy) in ts {
-                r = r.and(cx.auto_rec(x, sy, stack, depth + 1));
+                r = r.and(cx.auto_rec(x, sy, predicates, stack, depth + 1));
                 if r == Ans::No {
                     break;
                 }
@@ -2105,8 +2239,8 @@ impl Cx<'_> {
         match t {
             Ty::Ptr(..) => Ans::No,
             // (`&T: Send` needs `T: Sync`; `&mut T: Send` needs `T: Send`; both are Sync when T is)
-            Ty::Ref(m, i) => self.auto_rec(*i, sync || !m, stack, depth + 1),
-            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.auto_rec(*i, sync, stack, depth + 1),
+            Ty::Ref(m, i) => self.auto_rec(*i, sync || !m, predicates, stack, depth + 1),
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.auto_rec(*i, sync, predicates, stack, depth + 1),
             Ty::Param(_) | Ty::Assoc(_) => Ans::Overflow,
             // (an auto trait the object is written with, or one its trait gives: else not, as rustc's (it may hold any
             // type of its trait); a std trait zustc does not know the supertraits of is left open)
@@ -2280,6 +2414,41 @@ thread_local! {
 /// One-way matching of a pattern (an impl's head, over its parameters) against a ground type: `mtch` of the model.
 /// Exact: references and pointers agree in mutability, arrays in length, other types are equal. A part of the pattern
 /// zustc cannot match exactly (an associated type) matches anything: the head is weakened, never strengthened
+fn constrain_open_arg(p: &Program, formal: Ty, actual: Ty, shapes: &mut [Option<Ty>]) -> bool {
+    if actual == Ty::Param(crate::program::HOLE) {
+        return true;
+    }
+    match (formal, actual) {
+        (Ty::Param(i), _) => {
+            let Some(slot) = shapes.get_mut(i as usize) else { return true };
+            match *slot {
+                None => *slot = Some(actual),
+                Some(known) if known == actual || p.fits_holes(actual, known, 0) => {}
+                Some(known) if p.fits_holes(known, actual, 0) => *slot = Some(actual),
+                Some(known) if ground(p, actual, 0) || ground(p, known, 0) => return false,
+                Some(_) => {}
+            }
+            true
+        }
+        (Ty::Struct(a), Ty::Struct(b)) => {
+            if a == b {
+                return true;
+            }
+            let (a, b) = (&p.structs[a as usize], &p.structs[b as usize]);
+            a.base.is_some() && a.base == b.base && a.args.len() == b.args.len() && a.args.iter().zip(&b.args)
+                .all(|(&x, &y)| constrain_open_arg(p, x, y, shapes))
+        }
+        (Ty::Ref(a, x), Ty::Ref(b, y)) | (Ty::Ptr(a, x), Ty::Ptr(b, y)) => {
+            a == b && constrain_open_arg(p, *x, *y, shapes)
+        }
+        (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) | (Ty::Array(x, _), Ty::Array(y, _)) => {
+            constrain_open_arg(p, *x, *y, shapes)
+        }
+        (Ty::Assoc(_), _) | (Ty::Fn(_), Ty::Fn(_)) => true,
+        _ => formal == actual,
+    }
+}
+
 pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, depth: u32) -> bool {
     if depth > 64 {
         return true;
