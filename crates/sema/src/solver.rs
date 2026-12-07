@@ -387,6 +387,12 @@ impl Solver<'_> {
             (_, Some(Shape::Known(Ty::Dyn(bound)))) => (y, xr, bound),
             _ => return None,
         };
+        // A bare inference variable, such as the pointee of Box<impl Trait>,
+        // can itself be the trait object. Let unification fill that hole.
+        let source_index = source as usize;
+        if self.shape[source_index].is_none() && !self.int_lit[source_index] && !self.float_lit[source_index] {
+            return None;
+        }
         if matches!(self.shape[source as usize], Some(Shape::Clo(..))) {
             self.unify(source, target);
         }

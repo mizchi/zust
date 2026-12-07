@@ -2,6 +2,11 @@ fn boxed(n: u8) -> Box<dyn Iterator<Item = u8>> {
     Box::new(std::iter::once(n))
 }
 
+fn boxed_opaque() -> Box<impl std::fmt::Debug + ?Sized> {
+    let value: Box<dyn std::fmt::Debug> = Box::new([7]);
+    value
+}
+
 fn main() {
     let first: Vec<u8> = [true, false]
         .into_iter()
@@ -18,4 +23,5 @@ fn main() {
         })
         .collect();
     println!("{first:?} {second:?}");
+    println!("{:?}", boxed_opaque());
 }
