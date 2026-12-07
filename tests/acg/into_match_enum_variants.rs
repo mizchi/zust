@@ -53,7 +53,32 @@ fn inherent(value: &Choice) -> u16 {
     }
 }
 
+struct Source;
+
+enum Parsed<T> {
+    Payload(T),
+}
+
+impl From<Source> for Parsed<u8> {
+    fn from(_: Source) -> Self {
+        Self::Payload(1)
+    }
+}
+
+impl<T> From<Source> for Parsed<Option<T>> {
+    fn from(_: Source) -> Self {
+        Self::Payload(None)
+    }
+}
+
+fn use_generic_conversion() -> bool {
+    match Source.into() {
+        Parsed::<Option<u16>>::Payload(value) => value.is_none(),
+    }
+}
+
 fn main() {
     println!("{} {}", convert("abc"), convert(""));
     println!("{}", inherent(&Choice(7)));
+    println!("{}", use_generic_conversion());
 }

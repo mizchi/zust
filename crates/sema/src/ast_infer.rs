@@ -841,14 +841,24 @@ impl Inf<'_> {
         if matches!(source, Ty::Struct(sid) if family(sid) == enum_id) {
             return None;
         }
-        let mut targets = prog.fns_named("from")?.iter().filter_map(|&id| {
+        let mut found = None;
+        for &id in prog.fns_named("from")? {
             let sig = &prog.sigs[id as usize];
-            let Ty::Struct(sid) = sig.ret else { return None };
-            (!sig.is_generic() && sig.impl_trait.as_deref() == Some("From") && sig.self_ty == Some(sig.ret)
-                && sig.params == [source] && family(sid) == enum_id).then_some(sig.ret)
-        });
-        let target = targets.next()?;
-        targets.all(|ty| ty == target).then_some(target)
+            let (Ty::Struct(sid), [input]) = (sig.ret, sig.params.as_slice()) else { continue };
+            if sig.impl_trait.as_deref() != Some("From") || sig.self_ty != Some(sig.ret) || family(sid) != enum_id {
+                continue;
+            }
+            if sig.is_generic() && prog.match_ty_exact(*input, source, &mut vec![None; sig.generics.len()]) {
+                return None;
+            }
+            if *input == source {
+                if found.is_some_and(|other| other != sig.ret) {
+                    return None;
+                }
+                found = Some(sig.ret);
+            }
+        }
+        found
     }
 
     /// A variant of the value's enum that a fn's `use E::*` brings in over a type of that name the module imports
