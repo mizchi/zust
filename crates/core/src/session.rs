@@ -3663,6 +3663,10 @@ impl Session {
                 }
             }
         }
+        // (E0310: a trait's method whose opaque result writes `&'static impl Tr`, trait_static_nested_opaque)
+        if !prog.tdb.user.is_empty() && let Some(e) = trait_static_nested_opaque(&src, &items, &sums, user) {
+            return Err(e);
+        }
         // (E0277: a trait's method that names `<Self as Tr>::X` needs `Self: Tr`: the trait itself, one of its
         // supertraits (all the way up), or the method's own `where Self: Tr`; a trait of the program's)
         if !prog.tdb.user.is_empty() {
@@ -14722,6 +14726,127 @@ impl<'a> TraitMembers<'a> {
         }
         TraitMembers { traits, names, by_header: FxMap::default() }
     }
+}
+
+/// E0310: a trait's method whose result is an opaque type (an `async fn`'s future, a written `impl Future<Output = ..>`,
+/// an `impl Trait`) with `&'static impl Tr` in its output or its bounds' arguments: the nested `impl Tr` is an
+/// associated type that captures `Self`, which must outlive 'static where the outer opaque type's bounds are checked,
+/// out of reach of the signature's implied bounds (`async fn foo() -> &'static impl T;`,
+/// impl-trait/in-trait/async-and-ret-ref.rs). Only where nothing may give `Self: 'static` or `impl Tr: 'static`: the
+/// trait's supertraits, Tr and the bounds on Self are std's traits that require nothing of Self (wf::may_bound_self)
+/// or the program's with only those, and no parameter but a plain receiver names `Self` or writes `'static`
+fn trait_static_nested_opaque(src: &str, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
+    use crate::lexer::ItemKind as K;
+    use crate::parse::{Bound, GArg, Generics, ItemKind as P, Ty as T};
+    use crate::types::{TySyn, OPAQUE_FROM, OPAQUE_NESTED};
+    let user = user.min(items.len()).min(sums.len());
+    // (the gate: a trait's method with an opaque result (nested in its type, or the whole of it) whose text writes
+    // `'static`)
+    let opaque = |s: &crate::types::SigSyn| matches!(&s.ret, TySyn::App(n, _) if n == OPAQUE_NESTED) || s.ret_from & (OPAQUE_FROM | 1 << 63) == OPAQUE_FROM;
+    let cands: Vec<usize> = (0..user)
+        .filter(|&ii| {
+            let K::TraitMember(h) = items[ii].kind else { return false };
+            (h as usize) < user && sums[ii].fns.iter().any(|(_, s)| opaque(s)) && src.get(items[ii].start..items[ii].end).is_some_and(|t| t.contains("'static"))
+        })
+        .collect();
+    if cands.is_empty() {
+        return None;
+    }
+    // (a trait header's generics and supertraits; one with no members is a whole item)
+    let parse_header = |k: usize| -> Option<(Generics, Vec<Bound>)> {
+        let text = src.get(items[k].start..items[k].end)?.trim_end();
+        let f = crate::parse::parse_file(&format!("{text}}}")).or_else(|_| crate::parse::parse_file(text)).ok()?;
+        match f.items.into_iter().next()?.kind {
+            P::Trait(_, g, sup, _) => Some((g, sup)),
+            _ => None,
+        }
+    };
+    // (a trait that requires nothing of Self's lifetimes: std's of wf::may_bound_self, or the program's whose
+    // supertraits and bounds on Self are such)
+    fn plain(name: &str, cx: &dyn Fn(usize) -> Option<(Generics, Vec<Bound>)>, items: &[SrcItem], sums: &[Summary], depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let mut own = false;
+        for k in 0..items.len().min(sums.len()) {
+            if items[k].kind != K::TraitHeader || !sums[k].trait_decl.as_deref().is_some_and(|d| d.rsplit("::").next() == Some(name)) {
+                continue;
+            }
+            own = true;
+            let Some((g, sup)) = cx(k) else { return false };
+            let on_self = g.preds.iter().filter(|(t, _)| crate::parse::ty_text(t).contains("Self")).flat_map(|(_, bs)| bs);
+            if !sup.iter().chain(on_self).all(|b| bound_plain(b, cx, items, sums, depth + 1)) {
+                return false;
+            }
+        }
+        own || !crate::wf::may_bound_self(name)
+    }
+    fn bound_plain(b: &Bound, cx: &dyn Fn(usize) -> Option<(Generics, Vec<Bound>)>, items: &[SrcItem], sums: &[Summary], depth: u32) -> bool {
+        match b {
+            Bound::Trait(_, p) => p.segs.last().is_some_and(|s| s.name != "use" && plain(&s.name, cx, items, sums, depth)),
+            Bound::Lifetime(_) => false,
+        }
+    }
+    // (the bounds of a `&'static impl Tr` in t, inside the outer opaque type: its output, or its bounds' arguments)
+    fn find<'t>(t: &'t T, inside: bool, depth: u32) -> Option<&'t [Bound]> {
+        let args = |p: &'t crate::parse::Path, inside: bool| {
+            p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+                GArg::Ty(t) | GArg::Bind(_, t) => find(t, inside, depth + 1),
+                _ => None,
+            })
+        };
+        match t {
+            _ if depth > 16 => None,
+            T::Ref(Some(l), _, i) if inside && l == "'static" => match &**i {
+                T::Impl(bs) => Some(bs),
+                i => find(i, inside, depth + 1),
+            },
+            T::Ref(_, _, i) | T::Ptr(_, i) | T::Slice(i) | T::Array(i, _) => find(i, inside, depth + 1),
+            T::Tuple(ts) => ts.iter().find_map(|t| find(t, inside, depth + 1)),
+            // (an `async fn`'s future, or a written `impl Future<Output = ..>`, kept as `__AsyncFut<..>`)
+            T::Path(None, p) => args(p, inside || matches!(p.segs.as_slice(), [s] if s.name == "__AsyncFut")),
+            T::Impl(bs) => bs.iter().find_map(|b| match b {
+                Bound::Trait(_, p) => args(p, true),
+                Bound::Lifetime(_) => None,
+            }),
+            _ => None,
+        }
+    }
+    let cx = |k: usize| parse_header(k);
+    for ii in cands {
+        let K::TraitMember(h) = items[ii].kind else { continue };
+        let (Some(head), Some(raw)) = (src.get(items[h as usize].start..items[h as usize].end), src.get(items[ii].start..items[ii].end)) else { continue };
+        let Ok(f) = crate::parse::parse_file(&format!("{}\n{raw}\n}}", head.trim_end())) else { continue };
+        let Some(P::Trait(_, tg, tsup, members)) = f.items.into_iter().next().map(|it| it.kind) else { continue };
+        let Some(sig) = members.iter().find_map(|m| if let P::Fn(sig, _) = &m.kind { Some(sig) } else { None }) else { continue };
+        let Some(bs) = sig.ret.as_ref().and_then(|t| find(t, false, 0)) else { continue };
+        let names_self = |t: &T| crate::parse::ty_text(t).contains("Self");
+        let writes_static = |t: &T| crate::parse::ty_text(t).contains("'static");
+        let plain_recv = sig.recv_ty.as_ref().is_none_or(|r| {
+            let inner = if let T::Ref(_, _, i) = r { &**i } else { r };
+            !writes_static(r) && matches!(inner, T::Path(None, p) if matches!(p.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty()))
+        });
+        let on_self = |g: &Generics| g.preds.iter().filter(|(t, _)| names_self(t)).flat_map(|(_, bs)| bs).cloned().collect::<Vec<_>>();
+        let plain_all = |bs: &[Bound]| bs.iter().all(|b| bound_plain(b, &cx, &items[..user], &sums[..user], 0));
+        if !plain_recv
+            || sig.params.iter().any(|(_, t)| names_self(t) || writes_static(t))
+            || !plain_all(bs)
+            || !plain_all(&tsup)
+            || !plain_all(&on_self(&tg))
+            || !plain_all(&on_self(&sig.generics))
+        {
+            continue;
+        }
+        // (at the result's type, after `->`)
+        let at = raw.find("->").map_or(0, |k| k + 2);
+        let at = at + raw[at..].len() - raw[at..].trim_start().len();
+        let line_start = |text: &str| text.rfind('\n').map_or(0, |k| k + 1);
+        let before = &raw[..at];
+        let line = items[ii].line + before.matches('\n').count();
+        let col = 1 + if before.contains('\n') { at - line_start(before) } else { items[ii].start - line_start(&src[..items[ii].start]) + at };
+        return Some(format!("{line}:{col}: the associated type `{}` may not live long enough (E0310)", crate::parse::ty_text(&T::Impl(bs.to_vec()))));
+    }
+    None
 }
 
 /// A projection from this impl in its own applicability conditions would
