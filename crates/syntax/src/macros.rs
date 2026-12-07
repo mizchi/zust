@@ -3632,6 +3632,103 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
     expand_with_crate_root(src, cfg, pms, None)
 }
 
+/// Expand file-level macro calls that can name an external module through a
+/// metavariable. Module loading needs the concrete declaration before the rest
+/// of the crate is expanded.
+pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    if !src.contains("macro_rules")
+        || !src.match_indices("mod").any(|(offset, keyword)| {
+            crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
+        })
+    {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let (close, depth) = brackets(bytes, &tokens);
+    let token = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, b)| &bytes[a..b]);
+    let mut definitions = Vec::new();
+    let mut callers = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if depth[i] != 0 {
+            i += 1;
+            continue;
+        }
+        if token(i) == b"macro_rules" && token(i + 1) == b"!"
+            && let Some(&end) = close.get(i + 3).filter(|&&end| end != usize::MAX)
+        {
+            let names_module = (i + 4..end).any(|j| {
+                token(j) == b"mod" && token(j + 1) == b"$" && token(j + 3) == b";"
+            });
+            let callees = (i + 4..end).filter(|&j| token(j + 1) == b"!" && close[j + 2] != usize::MAX)
+                .map(token).collect::<Vec<_>>();
+            definitions.push((token(i + 2), tokens[i].1, tokens[end].2, names_module, callees));
+            i = end + 1;
+        } else if tokens[i].0 == 0 && token(i + 1) == b"!" && close[i + 2] != usize::MAX
+            && (i == 0 || matches!(token(i - 1), b";" | b"}" | b"]"))
+        {
+            let end = close[i + 2];
+            let last = if token(end + 1) == b";" { end + 1 } else { end };
+            callers.push((token(i), tokens[i].1, tokens[last].2));
+            i = last + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let mut names: Vec<_> = definitions.iter().filter_map(|(name, _, _, emits, _)| emits.then_some(*name)).collect();
+    if names.is_empty() {
+        return None;
+    }
+    loop {
+        let previous = names.len();
+        for &(name, _, _, _, ref called) in &definitions {
+            if !names.contains(&name) && called.iter().any(|callee| names.contains(callee)) {
+                names.push(name);
+            }
+        }
+        if names.len() == previous {
+            break;
+        }
+    }
+    let mut output = None::<String>;
+    for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
+        if !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start) {
+            continue;
+        }
+        // Keep the definitions in the file for its ordinary, workspace-wide
+        // expansion. Only replace this invocation and keep its original lines.
+        let mut isolated = String::new();
+        for &(_, at, end, _, _) in definitions.iter().filter(|(_, at, ..)| *at < start) {
+            isolated.push_str(&src[at..end]);
+            isolated.push('\n');
+        }
+        const MARKER: &str = "const __zust_file_module_marker: () = ();";
+        isolated.push_str(MARKER);
+        isolated.push('\n');
+        isolated.push_str(&src[start..end]);
+        let Ok(Some(expanded)) = expand_with(&isolated, Some(cfg), &[]) else { continue };
+        let Some((_, replacement)) = expanded.split_once(MARKER) else { continue };
+        let replacement = replacement.strip_prefix('\n').unwrap_or(replacement).trim_end();
+        // Leave alternate arms for normal expansion if they produced no file declaration.
+        let generated = replacement.as_bytes();
+        if !crate::lexer::tokenize(generated).windows(3).any(|parts| {
+            &generated[parts[0].1..parts[0].2] == b"mod" && parts[1].0 == 0
+                && &generated[parts[2].1..parts[2].2] == b";"
+        }) {
+            continue;
+        }
+        let lines = src[start..end].bytes().filter(|&c| c == b'\n').count();
+        let emitted_lines = replacement.bytes().filter(|&c| c == b'\n').count();
+        if emitted_lines > lines {
+            continue;
+        }
+        let replacement = format!("{replacement}{}", "\n".repeat(lines - emitted_lines));
+        output.get_or_insert_with(|| src.to_owned()).replace_range(start..end, &replacement);
+    }
+    output
+}
+
 /// Workspace libraries are expanded inside their generated outer module.
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,

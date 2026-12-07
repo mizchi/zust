@@ -390,6 +390,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         Ok(None) => {}
         Err(e) => return Err(format!("{display}: {e}")),
     }
+    if let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
+        changed = Some(expanded);
+    }
     let src: &str = changed.as_deref().unwrap_or(&raw);
     // (the root's `extern crate` items keep their places before the first byte an expansion changed)
     if let Some(c) = configured {
@@ -1223,6 +1226,43 @@ fn main() {}
         let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
         assert!(src.contains("pub const C: u8 = 1;"), "{src}");
         assert!(!src.contains("mod child;"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_modules_from_nested_macro_metavariables() {
+        let main = r#"
+macro_rules! bindings {
+    ($name:ident) => {
+        mod $name;
+        use $name::VALUE;
+    };
+}
+macro_rules! platform {
+    ($enabled:meta, $name:ident) => {
+        #[cfg($enabled)]
+        bindings!($name);
+    };
+}
+platform!(any(), missing);
+platform!(
+    all(),
+    supplied
+);
+fn main() {}
+"#;
+        let dir = tmp_crate("nested_file_module_meta", &[
+            ("main.rs", main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let (src, map) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("pub const VALUE: u8 = 42"), "{src}");
+        assert!(src.contains("mod $name;"), "{src}");
+        let main_line = 1 + super::line_count(&src[..src.find("fn main").unwrap()]);
+        let original_main_line = 1 + super::line_count(&main[..main.find("fn main").unwrap()]);
+        assert_eq!(map.locate(main_line), ("src/main.rs", original_main_line));
+        let definition = 1 + super::line_count(&src[..src.find("pub const VALUE: u8 = 42").unwrap()]);
+        assert_eq!(map.locate(definition), ("src/supplied.rs", 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
