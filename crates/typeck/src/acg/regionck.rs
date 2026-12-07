@@ -5870,9 +5870,19 @@ impl Cx<'_> {
         inputs.dedup();
         let one = if inputs.len() == 1 { Some(inputs[0]) } else { None };
         let n = sig0.params.len();
+        // (a result `impl Trait` that captures no argument's lifetime, by the defining fn's edition (SigSyn::ret_from):
+        // the regions its hidden type does not take from the type arguments are 'static, which its definition is
+        // checked to hold (Rg::static_opaque), not the argument's. `fn table(k: &Kind) -> impl Iterator<Item = u8>`
+        // over a `&'static [u8]` of edition 2021, regex-syntax's `ascii_class`)
+        let rf = sig0.ret_from;
+        let opaque_none = !prelude && rf >> 63 & 1 == 0 && rf & crate::types::OPAQUE_FROM != 0 && {
+            let m = if prog.edition_of_fn(id) >= 2024 { rf } else { rf >> 31 };
+            m & ((1 << 31) - 1) == 0
+        };
         // (the prelude writes no lifetimes: a method of it taking `&self` returns a borrow of self, as std's do;
         // what else its results borrow is not known)
         let rtr = rg.instantiate(prog, sig0.ret, codes(n), &lts, &targs, &mut |me| match (prelude, other_self && self_r.is_none(), self_r, one) {
+            _ if opaque_none => STATIC,
             (true, _, Some(v), _) => v,
             (false, false, Some(v), _) | (false, false, None, Some(v)) => v,
             _ => me.var(),
