@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796607242587,
+  "lastUpdate": 1796607247585,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -319191,6 +319191,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/760f14b266f565b191d85f2aad8dde35ab76e8af"
         },
         "date": 1796606570951,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2168,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.45,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1658,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5993,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4e8c0fd1ee0850f8be57b9f0a64e30585dc2b7e9",
+          "message": "Resolve associated functions through chained type aliases (#1227)",
+          "timestamp": "2026-12-07T10:24:45+09:00",
+          "tree_id": "c63222076d098cb5ea3c7f45be7baf9dad530433",
+          "url": "https://github.com/mizchi/zust/commit/4e8c0fd1ee0850f8be57b9f0a64e30585dc2b7e9"
+        },
+        "date": 1796607246717,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
