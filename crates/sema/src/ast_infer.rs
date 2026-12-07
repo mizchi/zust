@@ -5047,6 +5047,13 @@ impl Inf<'_> {
         let mut hops = 0;
         while callee.is_none() && hops < 4 {
             let Some(s0) = sid else { break };
+            // Vec's built-in methods and slice coercions are resolved from the vector below.
+            let base = self.prog.base_of(s0);
+            if self.is_vec(base)
+                && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+            {
+                break;
+            }
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
