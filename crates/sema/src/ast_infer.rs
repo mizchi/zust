@@ -1846,7 +1846,9 @@ impl Inf<'_> {
                             if !self.s.collects.is_empty() && matches!(call, Some(Expr::MethodCall(_, m, _, _, _)) if m == "collect") {
                                 self.s.ready_collects();
                             }
-                            if self.prog.has_param(t) { v } else { k }
+                            // A slice binding keeps the written slice shape even when its element type is inferred
+                            // from an initializer that borrows an array or Vec.
+                            if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
                         }
                         // (and `let v = it.collect::<Vec<_>>();`, whose turbofish writes the type the same way)
                         None => {

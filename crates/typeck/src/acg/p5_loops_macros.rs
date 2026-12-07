@@ -1696,6 +1696,8 @@ impl Cx<'_> {
         let span = SP;
         let mut elem = match expected {
             Some(Ty::Struct(sid)) => self.vec_fields(sid).map(|f| f.2),
+            // When the Vec is borrowed as a slice, its element type is the slice's element type.
+            Some(Ty::Slice(e)) if !has_hole(self.prog, *e) => Some(*e),
             _ => None,
         };
         let body = self.macro_args_of(g).and_then(|args| args.first().copied())
