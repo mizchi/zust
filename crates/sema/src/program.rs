@@ -2924,10 +2924,10 @@ impl Program {
                 }
                 if let AdtShape::Struct(fs) = &shape
                     && let Some((_, last)) = fs.last()
-                    && (!sm.adt_unsized.is_empty()
-                        || sm.adt_generics.is_empty() && !p.unions.contains(name)
-                            && matches!(last, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_) | TySyn::Named(_) | TySyn::App(..)))
+                    && !p.unions.contains(name)
+                    && matches!(last, TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_) | TySyn::Named(_) | TySyn::App(..))
                 {
+                    // A generic record can be unsized even when all its parameters are sized.
                     p.tail_syn.insert(sdefs.len() as u32, (sm.adt_generics.clone(), last.clone()));
                 }
                 sdefs.push((ii, name.clone(), shape, sm.adt_generics.clone()));
