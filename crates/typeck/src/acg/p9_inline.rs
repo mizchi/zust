@@ -73,6 +73,8 @@ impl<'p> Cx<'p> {
         if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
         }
+        let flat_result = super::flat_result_body(self.prog, body_id, sig, f);
+        let f = flat_result.as_ref().unwrap_or(f);
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
@@ -98,7 +100,8 @@ impl<'p> Cx<'p> {
         let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
-        let cached = self.inl.inferred.lock().unwrap().get(&target).cloned();
+        // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
+        let cached = if flat_result.is_none() { self.inl.inferred.lock().unwrap().get(&target).cloned() } else { None };
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
@@ -108,8 +111,13 @@ impl<'p> Cx<'p> {
                     // Compile the callee at its own source location.
                     return Ok(None);
                 }
-                // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
-                self.inl.inferred.lock().unwrap().entry(target).or_insert((lets, std::sync::Arc::new(margs), texts)).clone()
+                let inferred = (lets, std::sync::Arc::new(margs), texts);
+                if flat_result.is_some() {
+                    inferred
+                } else {
+                    // (the entry already there, if another thread inferred the callee meanwhile: the one the cache keeps)
+                    self.inl.inferred.lock().unwrap().entry(target).or_insert(inferred).clone()
+                }
             }
         };
         self.inlined += 1;

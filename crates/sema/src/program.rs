@@ -5947,8 +5947,8 @@ impl Program {
                             .iter()
                             .all(|f| self.implements(f.1, tr)))
             }
-            // The inside of flat_map / flatten: an iterator also fits
-            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" && self.implements(t, "Iterator") => true,
+            // The prelude flattens either a collection or an iterator.
+            Ty::Struct(_) | Ty::Box(_) if tr == "__Flat" => self.flat_collection_item(t).is_some() || self.implements(t, "Iterator"),
             // Tuples: when every element implements it (as core's impls do)
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
@@ -8066,9 +8066,9 @@ impl Program {
             ("Flatten", &[i]) => match item(i) {
                 Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
                 Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
-                u => (id, vec![i, u, item(u)]),
+                u => (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             },
-            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, item(u)]),
+            ("FlatMap", &[i, u, f]) => (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(u))]),
             ("Split", &[Ty::Char]) => (id, vec![]),
             ("Split", &[Ty::Ref(_, Ty::Str)]) => (named("SplitStr")?, vec![]),
             ("Split", &[pat]) if is_split_chars_pattern(pat) => (named("SplitChars")?, vec![pat]),
@@ -12349,6 +12349,21 @@ impl Program {
         self.assoc_of_with(t, name, true)
     }
 
+    pub(crate) fn is_flat_collection(&self, base: u32) -> bool {
+        let base = base as usize;
+        matches!(self.structs[base].name.as_str(), "Vec" | "Option" | "Result")
+            && self.struct_item.get(base).is_some_and(|&item| item >= self.std_items_from)
+    }
+
+    fn flat_collection_item(&self, t: Ty) -> Option<Ty> {
+        let Ty::Struct(sid) = t else { return None };
+        if self.is_flat_collection(self.base_of(sid)) {
+            self.structs[sid as usize].args.first().copied()
+        } else {
+            None
+        }
+    }
+
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
@@ -12509,7 +12524,13 @@ impl Program {
                 }
             }
         }
-        qualified.or_else(|| self.assoc_of0(t, name, std_impls))
+        qualified.or_else(|| self.assoc_of0(t, name, std_impls)).or_else(|| {
+            if name != "__FlatItem" || tr.is_some_and(|tr| tr != "__Flat") {
+                return None;
+            }
+            self.flat_collection_item(t).or_else(|| self.assoc_of_trait(t, "Item", "Iterator"))
+                .or_else(|| self.assoc_of_with(t, "Item", std_impls))
+        })
     }
 
     fn assoc_of_gat(&self, t: Ty, member: &str, tr: Option<&str>, trait_args: usize) -> Option<Ty> {
