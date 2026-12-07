@@ -17,7 +17,7 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 09:30 UTC on `ab3c69b`: 227 of 273 crates build (86.4% of their downloads); 929 errors in 48 packages.
+Survey of 2026-12-07 09:45 UTC on `b9c5d70`: 227 of 273 crates build (86.4% of their downloads); 929 errors in 48 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -44,10 +44,10 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.7% | 1 | value paths zustc cannot resolve |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.6% | 1 | E0277: std impls the prelude lacks, found as a bound |
-| T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 5 | prelude: type `___ZcField_0` |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.3% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.1% | 1 | false E0277 from recursive impls (typenum) |
+| T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.1% | 3 | prelude: value `parser` |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.1% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
