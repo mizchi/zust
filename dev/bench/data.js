@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796653096658,
+  "lastUpdate": 1796653104272,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -210376,6 +210376,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 246.691,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35",
+          "message": "Add opt-in self-hosted derive proc-macro workers (#1313)\n\n* Add opt-in self-hosted derive proc-macro workers\n\n* Update talk notes with proc-macro results and UI trends\n\n* Pair the Japanese talk notes with an English translation\n\n* Keep struct update divergence through typed field temporaries\n\n* Update the talk with the 229-build crate survey\n\n* Add rustc output fixtures for the new compatibility probes\n\n* Avoid repeated inference and allocation in compatibility paths\n\n* Look up exact trait names before scanning associated bounds\n\n* Keep iterator vtable slots out of unrelated trait-object builds\n\n* Find iterator object evidence with one source scan\n\n* Skip redundant macro and pattern work in edit builds\n\nReuse the local names collected from a macro rule, skip looking for renamed captures when its arguments have no hygiene suffix, and infer the scrutinee only for patterns that bind names. Scan for the first ASCII character before comparing source-level path names.\n\n* Reuse the prelude byte index for source path checks\n\nCheck matching offsets in source order through the existing byte index. Keep the ASCII character search for small sources where the index is unavailable.\n\n* Keep the Tekitalk manuscript in its public gist\n\n* Cover named-field thiserror derives in the self-hosted worker",
+          "timestamp": "2026-12-07T23:00:33+09:00",
+          "tree_id": "fc874e8422a0ea743fcb444e3538f80609ead7da",
+          "url": "https://github.com/mizchi/zust/commit/5a7d6c0f7d8ef0766e0d9ce1e823a2a9eda5ef35"
+        },
+        "date": 1796653102928,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.315,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.532,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.272,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 34.157,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 17.667,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.749,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 494.352,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 228.832,
             "unit": "MiB"
           }
         ]
