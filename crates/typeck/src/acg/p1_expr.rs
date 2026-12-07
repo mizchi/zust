@@ -1735,15 +1735,7 @@ impl Cx<'_> {
                     None => self.block(b, expected),
                 };
                 self.unsafe_ok -= *uns as u32;
-                // (a value that holds what the block's locals hold (bk_block_value), used here, after them: a match's
-                // scrutinee, a receiver, an argument. Not one a statement discards)
-                let key = b as *const crate::parse::Block as usize;
-                if self.bk_on() && self.bk.stmt_block != key {
-                    if let Some(&t) = self.bk.block_val.get(&key) {
-                        self.bk_ev(borrowck::Ev::Acc(borrowck::BPlace { local: t, proj: vec![] }, borrowck::Acc::Read, borrowck::pos(e)));
-                        self.bk.src(borrowck::Src::Local(t));
-                    }
-                }
+                self.bk_use_block_value(b, e);
                 r
             }
             // (`[a, a]` after `let a = foo;` (foo generic): the fn foo)
@@ -3856,6 +3848,19 @@ impl Cx<'_> {
         Ok((Some(a), Ty::Ref(m, intern(t))))
     }
 
+    fn bk_use_block_value(&mut self, block: &crate::parse::Block, expr: &Expr) {
+        // A block value can carry borrows from its locals when it is used after they are dropped.
+        let key = block as *const crate::parse::Block as usize;
+        if self.bk_on() && self.bk.stmt_block != key
+            && let Some(&local) = self.bk.block_val.get(&key)
+        {
+            self.bk_ev(borrowck::Ev::Acc(
+                borrowck::BPlace { local, proj: vec![] }, borrowck::Acc::Read, borrowck::pos(expr),
+            ));
+            self.bk.src(borrowck::Src::Local(local));
+        }
+    }
+
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Struct(path, ..) = e {
             self.rg_written_on(path);
@@ -4024,12 +4029,15 @@ impl Cx<'_> {
                 }
                 stmts.push(crate::parse::Stmt::Expr(Expr::Struct(path.clone(), nfields, Some(base.clone())), false));
                 let ne: &Expr = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
-                if let Expr::Block(_, _, block) = ne {
-                    for (i, ty) in hints {
-                        self.lets.insert(crate::ast_infer::stmt_key(&block.stmts[i]), ty);
-                    }
+                let Expr::Block(_, _, block) = ne else { unreachable!() };
+                for (i, ty) in hints {
+                    self.lets.insert(crate::ast_infer::stmt_key(&block.stmts[i]), ty);
                 }
-                return self.expr(ne, expected);
+                // An initializer that diverges makes the struct update diverge even
+                // though the synthetic tail still has to be type checked.
+                let result = self.lower_block(block, expected, true);
+                self.bk_use_block_value(block, ne);
+                return result;
             }
         }
         if let Some(base) = rest {
