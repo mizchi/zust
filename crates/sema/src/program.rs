@@ -8190,7 +8190,7 @@ impl Program {
         Ok(v as u64)
     }
 
-    fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
+    pub fn check_named_const_argument(&self, argument: &TySyn, declared: &str, is_parameter: &dyn Fn(&str) -> bool) -> R<()> {
         let TySyn::ConstExpr(name) = argument else { return Ok(()) };
         if !is_parameter(name)
             && let Some(&constant) = self.const_index.get(name)

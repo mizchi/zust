@@ -6295,6 +6295,14 @@ impl Cx<'_> {
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
                         let ts = crate::ast_types::const_arg_syn(e).or_else(|er| err(SP, er))?;
+                        if let Some((_, bounds)) = sig.generics.get(first + i) {
+                            let declared = bounds.iter()
+                                .find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))
+                                .unwrap_or("usize");
+                            self.prog.check_named_const_argument(&ts, declared, &|name| {
+                                self.env.params.iter().any(|(parameter, _)| parameter == name)
+                            }).or_else(|er| err(SP, er))?;
+                        }
                         self.resolve_body_ty(&ts).or_else(|er| err(SP, er))?
                     }
                     _ => return err(SP, "only type arguments are supported"),

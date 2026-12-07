@@ -15,6 +15,10 @@ fn take<T: Tag<{ -1 }>>(v: T) -> u8 {
     v.code()
 }
 
+fn id<const N: i128>() -> i128 {
+    N
+}
+
 fn main() {
-    println!("{}", take(Value::<{ WIDE }>));
+    println!("{} {}", take(Value::<{ WIDE }>), id::<{ BELOW }>());
 }
