@@ -130,6 +130,8 @@ fn simd_errors() {
         ("let a = _mm_set1_epi32(1); let _ = _mm_extract_epi32::<BIG>(a); } const BIG: usize = 4294967297; fn f() {", "too large"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_dp_ps::<256>(a, a);", "out of range"),
         ("let a = _mm_set1_ps(1.0); let _ = _mm_cmp_ps::<32>(a, a);", "out of range"),
+        ("let a = _mm_set1_ps(1.0); let _ = unsafe { _mm_cvtps_ph::<5>(a) };", "out of range (0..=4)"),
+        ("let a = _mm256_set1_ps(1.0); let _ = unsafe { _mm256_cvtps_ph::<7>(a) };", "out of range (0..=4)"),
         ("let t = [0i32; 8]; let i = _mm_set1_epi32(0); let _ = unsafe { _mm_i32gather_epi32::<3>(t.as_ptr(), i) };", "scale"),
         ("let _ = core::arch::wasm32::_mm_set1_ps(1.0);", "_mm_set1_ps"),
         ("let _ = core::x86_64::arch::_mm_set1_ps(1.0);", "_mm_set1_ps"),
