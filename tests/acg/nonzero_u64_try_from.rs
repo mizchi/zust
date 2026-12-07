@@ -2,6 +2,14 @@ use std::num::{NonZero, NonZeroI16, NonZeroU64, TryFromIntError};
 
 type Conversion = <NonZeroU64 as TryFrom<u64>>::Error;
 
+mod platform {
+    pub type ErrorCode = std::num::NonZeroI32;
+}
+
+type ErrorCode = platform::ErrorCode;
+type BitMask = std::num::NonZeroU16;
+const PERMISSION_DENIED: ErrorCode = unsafe { ErrorCode::new_unchecked(-13) };
+
 fn convert(input: u64) -> Result<NonZeroU64, Conversion> {
     input.try_into()
 }
@@ -15,4 +23,6 @@ fn main() {
     let as_generic: NonZero<u64> = NonZeroU64::new(255).unwrap();
     println!("{} {:x} {}", as_alias.get(), as_generic, NonZero::<u64>::new(0).is_none());
     println!("{} {:?}", NonZeroU64::MAX, NonZero::new(9u32));
+    println!("{} {} {}", PERMISSION_DENIED.get(), BitMask::new(65530u16).unwrap().get(),
+        ErrorCode::new(0).is_none());
 }
