@@ -8674,6 +8674,15 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
                     method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
                 });
+            // A concrete result that cannot store the callable keeps any loans
+            // from its output, but does not keep a borrow made only to capture a local.
+            let callback_output = self.bk_on() && !top_ref && !ref_result
+                && fb.is_some() && matches!(strip_paren(a), Expr::Closure(..))
+                && !store_args.contains(&(i + skip))
+                && !self.bk_ret_from(id, i + skip)
+                && sig0.ret_from & crate::types::OPAQUE_FROM == 0
+                && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0))
+                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol), 0);
             // A callback result that consists only of its output cannot carry
             // the context a standard future borrow uses while polling.
             let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
@@ -8684,7 +8693,7 @@ impl Cx<'_> {
             } else {
                 None
             };
-            if top_ref || hold || ref_result || apart || fallback || poll_context.is_some() {
+            if top_ref || hold || ref_result || apart || fallback || callback_output || poll_context.is_some() {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -8715,7 +8724,7 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart || fallback || poll_context.is_some() {
+            if apart || fallback || callback_output || poll_context.is_some() {
                 let srcs = self.bk_frame_end_quiet();
                 if !apart {
                     if let Some((_, pin, future)) = poll_context {
