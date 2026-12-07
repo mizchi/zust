@@ -18733,6 +18733,9 @@ impl NonZero<u8> {
     pub const fn new(n: u8) -> Option<NonZeroU8> {
         if n == 0 { None } else { Some(NonZero(n)) }
     }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
+    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -18748,6 +18751,9 @@ impl NonZero<u16> {
     pub const BITS: u32 = u16::BITS;
     pub const fn new(n: u16) -> Option<NonZeroU16> {
         if n == 0 { None } else { Some(NonZero(n)) }
+    }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
     }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
@@ -18765,6 +18771,9 @@ impl NonZero<u32> {
     pub const fn new(n: u32) -> Option<NonZeroU32> {
         if n == 0 { None } else { Some(NonZero(n)) }
     }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
+    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -18780,6 +18789,9 @@ impl NonZero<u64> {
     pub const BITS: u32 = u64::BITS;
     pub const fn new(n: u64) -> Option<NonZeroU64> {
         if n == 0 { None } else { Some(NonZero(n)) }
+    }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
     }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
@@ -18797,6 +18809,9 @@ impl NonZero<u128> {
     pub const fn new(n: u128) -> Option<NonZeroU128> {
         if n == 0 { None } else { Some(NonZero(n)) }
     }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
+    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -18812,6 +18827,9 @@ impl NonZero<usize> {
     pub const BITS: u32 = usize::BITS;
     pub const fn new(n: usize) -> Option<NonZeroUsize> {
         if n == 0 { None } else { Some(NonZero(n)) }
+    }
+    pub const fn ilog2(self) -> u32 {
+        self.0.ilog2()
     }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()

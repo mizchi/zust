@@ -1124,6 +1124,17 @@ impl Cx<'_> {
             return err(SP, "cannot reverse an unbounded range");
         }
         let hint = self.peek(lo_e).or_else(|| end.as_ref().and_then(|h| self.peek(h)));
+        // An unsuffixed start is side-effect free and can take the type of the end
+        // once the end is lowered, even if inference had defaulted both to i32.
+        let end_value = if matches!(hint, None | Some(Ty::I32)) && super::p2_call::is_unsuffixed_int_lit(lo_e) {
+            end.as_deref().filter(|hi| !super::p2_call::is_unsuffixed_int_lit(hi)).map(|hi| self.expr(hi, hint)).transpose()?
+        } else {
+            None
+        };
+        if end_value.is_some_and(|(_, ty)| ty == Ty::Never) {
+            return Ok((None, Ty::Never));
+        }
+        let hint = end_value.map(|(_, ty)| ty).filter(|ty| ty.is_int()).or(hint);
         let (lo, lt) = self.expr(lo_e, hint)?;
         if !lt.is_int() && lt != Ty::Char {
             return err(SP, "range bounds must be integers");
@@ -1131,7 +1142,10 @@ impl Cx<'_> {
         let lo = lo.unwrap();
         let (hi, inclusive) = match end {
             Some(hi_e) => {
-                let (hi, ht) = self.expr(hi_e, Some(lt))?;
+                let (hi, ht) = match end_value {
+                    Some(value) => value,
+                    None => self.expr(hi_e, Some(lt))?,
+                };
                 self.same(SP, ht, lt)?;
                 (hi.unwrap(), *closed)
             }

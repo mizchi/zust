@@ -7470,7 +7470,8 @@ impl Cx<'_> {
                             || self.trait_candidate(&format!("{}::from", ts.name), "From").is_some()
                             || self.prog.prim_from_is_std(&ts.name)
                         {
-                            if let Some(a) = self.peek(x).filter(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
+                            let source = self.peek_syn(strip_paren(x)).or_else(|| self.peek(x));
+                            if let Some(a) = source.filter(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
                                 // (not `f32::from(3.14)`: an unsuffixed float literal falls back to f32 there, which rustc accepts;
                                 // `f32::from(1f64)` is E0277)
                                 if !crate::program::prim_from(a, t) && !(t == Ty::F32 && a == Ty::F64 && super::p2_call::is_float_lit(x)) {
