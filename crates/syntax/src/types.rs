@@ -45,10 +45,8 @@ pub enum Ty {
     Param(u8),
     /// `[T; N]` (an aggregate type handled as a value)
     Array(&'static Ty, u32),
-    /// A const generic argument that does not fit in the array-length encoding.
-    ConstArg(u64),
-    /// A const generic argument wider than 64 bits, interned to keep `Ty` compact.
-    WideConstArg(&'static u128),
+    /// A const generic argument beyond the array-length encoding, interned to keep `Ty` compact.
+    ConstArg(&'static u128),
     /// `[T]` (unsized; appears only as the pointee of `&[T]`)
     Slice(&'static Ty),
     /// `str` (unsized; appears only as the pointee of `&str`)
@@ -83,29 +81,31 @@ pub fn intern_assoc(a: AssocTy) -> &'static AssocTy {
     r
 }
 
+#[cold]
+fn intern_const_argument(value: u128) -> &'static u128 {
+    static TABLE: OnceLock<Mutex<HashSet<&'static u128>>> = OnceLock::new();
+    let mut table = TABLE.get_or_init(|| Mutex::new(HashSet::default())).lock().unwrap();
+    if let Some(&value) = table.get(&value) {
+        return value;
+    }
+    let value: &'static u128 = Box::leak(Box::new(value));
+    table.insert(value);
+    value
+}
+
 impl Ty {
     pub fn const_argument(value: u128) -> Self {
         if value < u128::from(CONST_LEN_BASE) {
             Self::Array(intern(Self::Unit), value as u32)
-        } else if let Ok(value) = u64::try_from(value) {
-            Self::ConstArg(value)
         } else {
-            static TABLE: OnceLock<Mutex<HashSet<&'static u128>>> = OnceLock::new();
-            let mut table = TABLE.get_or_init(|| Mutex::new(HashSet::default())).lock().unwrap();
-            if let Some(&value) = table.get(&value) {
-                return Self::WideConstArg(value);
-            }
-            let value: &'static u128 = Box::leak(Box::new(value));
-            table.insert(value);
-            Self::WideConstArg(value)
+            Self::ConstArg(intern_const_argument(value))
         }
     }
 
     pub fn const_argument_bits(self) -> Option<u128> {
         match self {
             Self::Array(Self::Unit, value) if value < CONST_LEN_BASE => Some(u128::from(value)),
-            Self::ConstArg(value) => Some(u128::from(value)),
-            Self::WideConstArg(value) => Some(*value),
+            Self::ConstArg(value) => Some(*value),
             _ => None,
         }
     }
@@ -274,7 +274,7 @@ impl Ty {
             | Ty::Slice(_)
             | Ty::Str
             | Ty::Dyn(_)
-            | Ty::Assoc(_) | Ty::ConstArg(_) | Ty::WideConstArg(_) => 0,
+            | Ty::Assoc(_) | Ty::ConstArg(_) => 0,
         }
     }
 }

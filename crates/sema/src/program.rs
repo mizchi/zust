@@ -5591,12 +5591,12 @@ impl Program {
             let b = self.base_of(sid);
             // (`#[derive(Default)]` on an enum takes its `#[default]` unit variant: no bound on the arguments)
             if b != sid && !(tr == "Default" && self.structs[b as usize].is_enum) && self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr)) && self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) {
-                return self.structs[sid as usize].args.iter().all(|&a| matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_) | Ty::WideConstArg(_)) || self.has_param(a) || self.implements(a, tr));
+                return self.structs[sid as usize].args.iter().all(|&a| matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || self.implements(a, tr));
             }
         }
         // Const arguments are encoded as array lengths when they fit.
         if tr == CONST_GENERIC || tr.strip_prefix(CONST_GENERIC).is_some_and(|r| r.starts_with(':')) {
-            return matches!(t, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_) | Ty::WideConstArg(_));
+            return matches!(t, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_));
         }
         // The built-in AsRef<str> / AsRef<[T]> (strings, Vec, arrays, slices and references to them)
         if tr.starts_with("AsRef") && tr.contains('<') {
@@ -14132,7 +14132,7 @@ impl Program {
             t if t.is_fat() => (16, 8),
             // (an unsized tail has size 0 and the element's alignment: the tail of `S<[T]>` sits where `S<[T; N]>`'s does)
             Ty::Slice(e) => (0, self.size_align(*e).1),
-            Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) | Ty::WideConstArg(_) => (0, 1),
+            Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) => (0, 1),
             t => (t.bits() / 8, t.bits() / 8),
         }
     }
@@ -14192,7 +14192,6 @@ impl Program {
             Ty::Ptr(true, i) => format!("*mut {}", self.tn(*i)),
             Ty::Array(i, n) => format!("[{}; {n}]", self.tn(*i)),
             Ty::ConstArg(n) => n.to_string(),
-            Ty::WideConstArg(n) => n.to_string(),
             Ty::Slice(i) => format!("[{}]", self.tn(*i)),
             Ty::Str => "str".into(),
             Ty::Dyn(s) => format!("dyn {}", self.dyn_shown(s, true).replace(" (", "(").replace("( ", "(").replace(" )", ")")),
@@ -14295,8 +14294,10 @@ impl Program {
                 }
             }
             Ty::Vec(b) => h.add(&(112u8, b)),
-            Ty::ConstArg(n) => h.add(&(113u8, n)),
-            Ty::WideConstArg(n) => h.add(&(114u8, *n)),
+            Ty::ConstArg(n) => match u64::try_from(*n) {
+                Ok(n) => h.add(&(113u8, n)),
+                Err(_) => h.add(&(114u8, *n)),
+            },
             t => h.add(&ty_code(t)),
         }
     }

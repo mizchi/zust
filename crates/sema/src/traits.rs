@@ -1387,7 +1387,6 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
         S::Prim(Ty::Unit) => "()".into(),
         S::Prim(Ty::Never) => "!".into(),
         S::Prim(Ty::ConstArg(n)) => n.to_string(),
-        S::Prim(Ty::WideConstArg(n)) => n.to_string(),
         S::Prim(p) => format!("{p:?}").to_lowercase(),
         S::Str => "str".into(),
         S::Infer => "_".into(),

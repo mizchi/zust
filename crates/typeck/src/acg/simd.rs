@@ -124,10 +124,7 @@ impl Cx<'_> {
                     // `[(); 1]` has the same value)
                     Ty::Array(e, n) if *e == Ty::Unit && self.const_param(&p.segs[0].name) => return Ok(n),
                     Ty::ConstArg(n) if self.const_param(&p.segs[0].name) => {
-                        return u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1));
-                    }
-                    Ty::WideConstArg(_) if self.const_param(&p.segs[0].name) => {
-                        return err(SP, format!("`{name}`: const argument {} is too large", k + 1));
+                        return u32::try_from(*n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1));
                     }
                     _ => return err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
                 }
@@ -149,8 +146,7 @@ impl Cx<'_> {
         }
         match self.resolve_body_ty(&ts).or_else(|er| err(SP, er))? {
             Ty::Array(_, n) => Ok(n),
-            Ty::ConstArg(n) => u32::try_from(n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1)),
-            Ty::WideConstArg(_) => err(SP, format!("`{name}`: const argument {} is too large", k + 1)),
+            Ty::ConstArg(n) => u32::try_from(*n).map_err(|_| format!("`{name}`: const argument {} is too large", k + 1)),
             _ => err(SP, format!("`{name}`: const argument {} is not a constant", k + 1)),
         }
     }
