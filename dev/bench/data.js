@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796621261411,
+  "lastUpdate": 1796621267618,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -268801,6 +268801,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ab270a83333b9c9b0cde5cf0705dad93c7e77285"
         },
         "date": 1796620571325,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 77.419,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.304,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.295,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d5b126d61f35c191fbda84a1d9eb8db698e995ea",
+          "message": "Evaluate const generic record methods for ICU4X builds (#1239)\n\n* Evaluate const generic record methods and byte-array conversions\n\n* Evaluate array views and direct const constructor initializers\n\n* Resolve named receivers of owned constant methods\n\n* Record native output for the named constant regression\n\n* Preserve executed initializers and types in const methods",
+          "timestamp": "2026-12-07T14:12:09+09:00",
+          "tree_id": "94a4cd6388a22386992ea0fff77778b3ddc3474e",
+          "url": "https://github.com/mizchi/zust/commit/d5b126d61f35c191fbda84a1d9eb8db698e995ea"
+        },
+        "date": 1796621266561,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
