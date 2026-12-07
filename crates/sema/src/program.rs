@@ -9285,6 +9285,9 @@ impl Program {
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
                 let it = It::of_name(&target);
+                if it.is_none() && crate::ast_consteval::PROMOTING_REFERENCE.get() {
+                    return Err("noninteger scalar cast needs ordinary constant lowering".into());
+                }
                 if target == "usize" && let Some(v) = self.eval_cast_bool_method(x, depth) {
                     return Ok((v?, it));
                 }

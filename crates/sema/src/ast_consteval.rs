@@ -146,7 +146,7 @@ pub fn eval_src(prog: &Program, src: &str, ty: Ty) -> R<DataVal> {
 }
 
 thread_local! {
-    static PROMOTING_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PROMOTING_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A promotion can fall back to lowering if a constructor lacks a constant implementation.

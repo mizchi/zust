@@ -152,6 +152,10 @@ struct Pointer {
 
 const POINTER: &Pointer = &Pointer { bytes: &0x1234u16 as *const u16 as *const u8 };
 
+type Rounded = f32;
+
+const ROUNDED: &Bits = &Bits { widened: ((16_777_217u32 as Rounded) as u32 - 16_777_215) as u16 };
+
 fn main() {
     let first = get::<Marker>();
     let octets = octets();
@@ -171,4 +175,5 @@ fn main() {
     }
     let bytes = unsafe { core::slice::from_raw_parts(POINTER.bytes, 2) };
     println!("{bytes:?}");
+    println!("{}", ROUNDED.widened);
 }
