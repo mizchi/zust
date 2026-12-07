@@ -17,21 +17,21 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-07 04:21 UTC on `b1223b2`: 215 of 273 crates build (81.9% of their downloads); 1065 errors in 59 packages.
+Survey of 2026-12-07 04:44 UTC on `27691be`: 214 of 273 crates build (81.6% of their downloads); 1056 errors in 59 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 1.8% | 1 |
 | 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.5% | 0 |
 | 3 | build: unsupported expression in constant | none yet | 1.1% | 3 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 0 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 0 |
 | 5 | cannot find struct | none yet | 0.9% | 1 |
 | 6 | value paths zustc cannot resolve | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 0 |
 | 7 | macro `…` is not supported | none yet | 0.8% | 0 |
 | 8 | E0277: std impls the prelude lacks, found as a bound | [#661](https://github.com/mizchi/zust/issues/661) | 0.7% | 0 |
 | 9 | a macro call in item position | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 |
 | 10 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.5% | 0 |
-| 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 0 |
+| 11 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | [#254](https://github.com/mizchi/zust/issues/254) | 0.5% | 0 |
 | 12 | lifetime may not live long enough (`…` must outlive `…`) | none yet | 0.4% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
@@ -40,15 +40,15 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T1 | [#256](https://github.com/mizchi/zust/issues/256) | 1.8% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.5% | 1 | mismatched types (to sort by cause) |
-| T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.0% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
+| T1 | [#659](https://github.com/mizchi/zust/issues/659) | 1.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 | T2 | [#265](https://github.com/mizchi/zust/issues/265) | 0.8% | 1 | value paths zustc cannot resolve |
 | T2 | [#661](https://github.com/mizchi/zust/issues/661) | 0.7% | 1 | E0277: std impls the prelude lacks, found as a bound |
 | T2 | [#667](https://github.com/mizchi/zust/issues/667) | 0.6% | 1 | a macro call in item position |
-| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.4% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
+| T2 | [#254](https://github.com/mizchi/zust/issues/254) | 0.5% | 1 | a crate's own item zustc cannot find (resolution, cfg, a macro's outpu… |
 | T2 | [#260](https://github.com/mizchi/zust/issues/260) | 0.3% | 1 | `missing generics for` a type used without its parameters |
 | T2 | [#250](https://github.com/mizchi/zust/issues/250) | 0.3% | 4 | prelude: type `___ZcField_0` |
-| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#666](https://github.com/mizchi/zust/issues/666) | 0.2% | 1 | x86_64 intrinsics zustc lacks |
+| T2 | [#660](https://github.com/mizchi/zust/issues/660) | 0.2% | 1 | false E0277 from recursive impls (typenum) |
 | T2 | [#252](https://github.com/mizchi/zust/issues/252) | 0.1% | 1 | macro expansion too deep at a crate's first line |
 | T2 | [#301](https://github.com/mizchi/zust/issues/301) | 0.1% | 1 | deref coercion through a program's own `Deref` impl |
 | T2 | [#304](https://github.com/mizchi/zust/issues/304) | 0.1% | 1 | prelude: std signatures narrower than std's (`Command::new`, `splitn`,… |
