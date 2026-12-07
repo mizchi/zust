@@ -9307,7 +9307,10 @@ impl Program {
             }
         }
         let (value, actual) = self.eval_t_in(expression, depth, (kind != It::BOOL).then_some(kind), types)
-            .map_err(|error| if error == "reference is not a scalar constant" { mismatch.into() } else { error })?;
+            .map_err(|error| match error.as_str() {
+                "reference is not a scalar constant" | "character is not a scalar constant" => mismatch.into(),
+                _ => error,
+            })?;
         if (kind == It::BOOL && actual != Some(It::BOOL)) || actual.is_some_and(|actual| actual.name() != kind.name()) {
             return Err(mismatch.into());
         }
@@ -9481,6 +9484,7 @@ impl Program {
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
+            Expr::Lit(t, _) if env.is_some() && t.starts_with('\'') => Err("character is not a scalar constant".into()),
             Expr::Lit(t, pos) => {
                 let v = lit_int(t).ok_or("not an integer constant")?;
                 // (a suffix that is a type's: `255u8`, `1_i64`; not a float's)
@@ -9513,7 +9517,13 @@ impl Program {
                 if target == "usize" && let Some(v) = self.eval_cast_bool_method(x, depth) {
                     return Ok((v?, it));
                 }
-                let (v, _) = eval(x, depth, None)?;
+                let (v, _) = if env.is_some() && it.is_some()
+                    && matches!(strip_parens(x), Expr::Lit(text, _) if text.starts_with('\''))
+                {
+                    self.eval_t(x, depth, None)?
+                } else {
+                    eval(x, depth, None)?
+                };
                 Ok(match it {
                     Some(it) => (it.wrap(v), Some(it)),
                     None => (v, None),
@@ -10044,8 +10054,15 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let name = &p.segs[0].name;
-                if env.is_some() && self.const_reference_type(name).is_some() {
-                    return Err("reference is not a scalar constant".into());
+                if env.is_some() {
+                    if self.const_reference_type(name).is_some() {
+                        return Err("reference is not a scalar constant".into());
+                    }
+                    if self.const_index.get(name).is_some_and(|&id| self.consts[id as usize].ty == Ty::Char
+                        || self.early_syn.get(&id).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char))
+                    {
+                        return Err("character is not a scalar constant".into());
+                    }
                 }
                 self.const_int_t(name, depth)
             }
