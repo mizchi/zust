@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796630061139,
+  "lastUpdate": 1796630067556,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -329579,6 +329579,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7632d8c552122130a39b8c90b020d822d2908d2a"
         },
         "date": 1796629512606,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2169,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1659,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.15,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5994,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a244cf83d0d690bf5b237caa4836cf94c40aa429",
+          "message": "Keep borrowed predicates out of iterator item loans (#1271)\n\n* Keep borrowed predicates out of iterator item loans\n\n* Handle predicates with placeholder input lifetimes",
+          "timestamp": "2026-12-07T16:42:34+09:00",
+          "tree_id": "b5e48b2330b63310cd941d130b444ad3d7335eab",
+          "url": "https://github.com/mizchi/zust/commit/a244cf83d0d690bf5b237caa4836cf94c40aa429"
+        },
+        "date": 1796630066390,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
