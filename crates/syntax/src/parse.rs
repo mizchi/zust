@@ -1148,6 +1148,7 @@ pub struct Item {
     pub vis: bool,
     pub kind: ItemKind,
     pub line: u32,
+    pub col: u32,
     /// The token text of a const / static's initializer expression (spaced the same as proc_macro2's display)
     pub init_text: String,
     /// Index of the unit variant selected by derive(Default).
@@ -4506,7 +4507,7 @@ impl Parser<'_> {
     pub fn item(&mut self) -> R<Item> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
-        let line = self.tok(0).map(|t| t.line).unwrap_or(0);
+        let (line, col) = self.tok(0).map(|t| (t.line, t.col)).unwrap_or_default();
         let vis = self.vis()?;
         self.init_text = String::new();
         let derive_default = if self.is_ident("enum") && !self.fragment {
@@ -4537,7 +4538,7 @@ impl Parser<'_> {
         let trait_member = std::mem::take(&mut self.trait_member);
         let kind = self.item_kind(derive_default, &mut enum_default, trait_member)?;
         let init_text = std::mem::take(&mut self.init_text);
-        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, init_text: init_text, enum_default })
+        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default })
     }
 
     fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, trait_member: bool) -> R<ItemKind> {

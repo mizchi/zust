@@ -1,6 +1,56 @@
 
 pub struct PanicInfo {
-    _private: u8,
+    _location: *const u8,
+}
+
+impl PanicInfo {
+    pub fn location(&self) -> Option<&Location<'static>> {
+        if self._location.is_null() { None } else { Some(unsafe { &*(self._location as *const Location<'static>) }) }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "pthread_once"]
+    fn __exr_panic_pthread_once(once: *mut i32, init: fn()) -> i32;
+}
+
+static mut __EXR_PANIC_CALLER_ONCE: i32 = 0;
+static mut __EXR_PANIC_CALLER_KEY: u32 = u32::MAX;
+
+extern "C" fn __exr_init_panic_caller() {
+    let mut key = 0u32;
+    if unsafe { __exr_pthread_key_create(&mut key as *mut u32, 0usize as *const u8) } == 0 {
+        unsafe { __EXR_PANIC_CALLER_KEY = key; }
+    }
+}
+
+// Consumed on entry to the tracked function so an indirect call within that function cannot reuse it.
+fn __exr_swap_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        if __exr_panic_pthread_once(&raw mut __EXR_PANIC_CALLER_ONCE, __exr_init_panic_caller) != 0 {
+            return 0usize as *mut u8;
+        }
+        let key = __EXR_PANIC_CALLER_KEY;
+        if key == u32::MAX {
+            return 0usize as *mut u8;
+        }
+        let old = __exr_pthread_getspecific(key);
+        if __exr_pthread_setspecific(key, location) != 0 {
+            __exr_abort();
+        }
+        old
+    }
+}
+
+// The wasm backend uses unshared linear memory.
+static mut __EXR_WASM_PANIC_CALLER: *mut u8 = 0usize as *mut u8;
+
+fn __exr_swap_wasm_panic_caller(location: *mut u8) -> *mut u8 {
+    unsafe {
+        let old = __EXR_WASM_PANIC_CALLER;
+        __EXR_WASM_PANIC_CALLER = location;
+        old
+    }
 }
 
 unsafe extern "C" {

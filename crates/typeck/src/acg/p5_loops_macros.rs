@@ -1536,7 +1536,7 @@ impl Cx<'_> {
         self.b.set_cold_block(pb);
         self.b.ins().brif(cond, pb, &[], cont, &[]);
         self.b.switch_to_block(pb);
-        self.panic_call();
+        self.panic_call(span);
         self.b.switch_to_block(cont);
     }
 
@@ -1614,20 +1614,78 @@ impl Cx<'_> {
         self.b.iconst_value(v)
     }
 
+    pub(crate) fn custom_panic_caller_helper(&self) -> Option<u32> {
+        if self.prog.panic_handler.is_none() { return None; }
+        let name = if self.prog.target.is_wasm() { "__exr_swap_wasm_panic_caller" } else { "__exr_swap_panic_caller" };
+        self.prog.index.get(name).copied()
+    }
+
+    pub(crate) fn swap_custom_panic_caller(&mut self, location: Value) -> Option<Value> {
+        let id = self.custom_panic_caller_helper()?;
+        let f = self.fref(id, &self.prog.sigs[id as usize]);
+        let call = self.b.ins().call(f, &[location]);
+        self.b.inst_results(call).first().copied()
+    }
+
     /// Panics: calls the `#[panic_handler]` if there is one (it does not return), and traps otherwise
-    pub(crate) fn panic_call(&mut self) -> V {
+    pub(crate) fn panic_call(&mut self, span: Sp) -> V {
         if let Some(h) = self.prog.panic_handler {
             let sig = self.prog.sigs[h as usize].clone();
             let info_ty = match sig.params.first() {
                 Some(Ty::Ref(_, t)) => **t,
                 _ => Ty::U8,
             };
-            let info = self.temp(info_ty);
+            let info = if let Ty::Struct(sid) = info_ty
+                && self.prog.struct_item.get(sid as usize).is_some_and(|&item| item >= self.prog.std_items_from)
+                && let Some((Ty::Ptr(..), offset)) = self.prog.field(sid, "_location")
+            {
+                if let Some(location) = self.panic_location(span) {
+                    let info = self.temp(info_ty);
+                    self.b.ins().store(mf(), location, info, offset as i32);
+                    info
+                } else {
+                    self.data_addr(vec![0; self.prog.size_align(info_ty).0 as usize])
+                }
+            } else {
+                self.temp(info_ty)
+            };
             let f = self.fref(h, &sig);
             self.b.ins().call(f, &[info]);
         }
         self.b.ins().trap(TrapCode::unwrap_user(3));
         self.dead()
+    }
+
+    /// Store the source location for a custom panic handler that has access to PanicInfo::location.
+    pub(crate) fn panic_location(&mut self, span: Sp) -> Option<Value> {
+        let Some((caller, declaration)) = self.custom_panic_caller else { return self.lexical_panic_location(span) };
+        // A call through an ordinary function pointer erases tracking and uses the function's declaration.
+        let fallback = self.lexical_panic_location(declaration).or_else(|| self.lexical_panic_location(span));
+        let Some(fallback) = fallback else { return Some(caller) };
+        let present = self.b.ins().icmp_imm(IntCC::NotEqual, caller, 0);
+        Some(self.b.ins().select(present, caller, fallback))
+    }
+
+    fn lexical_panic_location(&mut self, span: Sp) -> Option<Value> {
+        if span.line == 0 || !self.prog.index.contains_key("PanicInfo::location") { return None; }
+        let source = self.prog.panic_source.as_ref()?;
+        let (combined_line, column) = self.origin.diagnostic_pos(span);
+        if combined_line > source.own_lines { return None; }
+        let (file, line) = source.map.locate(combined_line);
+        let column = source.map.fix_col(combined_line, column);
+        let &loc = self.prog.struct_index.get("Location")?;
+        let (file_ty, file_off) = self.prog.field(loc, "file")?;
+        let (_, line_off) = self.prog.field(loc, "line")?;
+        let (_, column_off) = self.prog.field(loc, "column")?;
+        let place = self.temp(Ty::Struct(loc));
+        let file = self.str_const(file);
+        let dst = self.b.ins().iadd_imm(place, i64::from(file_off));
+        self.copy(dst, file, file_ty);
+        let line = self.b.ins().iconst(types::I32, i64::from(line));
+        let column = self.b.ins().iconst(types::I32, i64::from(column));
+        self.b.ins().store(mf(), line, place, line_off as i32);
+        self.b.ins().store(mf(), column, place, column_off as i32);
+        Some(place)
     }
 
     /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
@@ -1917,7 +1975,7 @@ impl Cx<'_> {
                     self.b.ins().trap(code);
                     return Ok(self.dead());
                 }
-                Ok(self.panic_call())
+                Ok(self.panic_call(self.mstart))
             }
             "assert" | "debug_assert" => {
                 let args = self.macro_args(p, g)?;
@@ -2428,17 +2486,20 @@ impl Cx<'_> {
             self.b.ins().trapz(cond, code);
             return;
         }
-        self.panic_unless(cond);
+        self.panic_unless_with_span(cond, span);
     }
 
     /// Panics if cond is false
     pub(crate) fn panic_unless(&mut self, cond: Value) {
+        self.panic_unless_with_span(cond, SP);
+    }
+
+    fn panic_unless_with_span(&mut self, cond: Value, span: Sp) {
         let ok = self.b.create_block();
         let bad = self.b.create_block();
         self.b.ins().brif(cond, ok, &[], bad, &[]);
         self.b.switch_to_block(bad);
-        self.panic_call();
-        self.b.ins().trap(TrapCode::unwrap_user(3));
+        self.panic_call(span);
         self.b.switch_to_block(ok);
     }
 

@@ -43,6 +43,7 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
             quals: vec![],
         },
         block: Block { stmts, spos: Default::default() },
+        declaration: SP,
     }
 }
 
@@ -5439,10 +5440,18 @@ impl Cx<'_> {
             }
         }
         let sr = self.b.import_signature(clif_sig(&sig));
-        if let Indirect::Vtable { caller: Some(pos), .. } = callee {
-            let (line, column) = self.loc(pos);
-            self.store_tc_caller(((line as i64) << 16) | column as i64);
-        }
+        let previous = if let Indirect::Vtable { caller: Some(pos), .. } = callee {
+            if self.custom_panic_caller_helper().is_some() {
+                let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+                self.swap_custom_panic_caller(location)
+            } else {
+                let (line, column) = self.loc(pos);
+                self.store_tc_caller(((line as i64) << 16) | column as i64);
+                None
+            }
+        } else {
+            None
+        };
         let call = if has_fat(&sig) {
             let args = self.abi_args(&sig, &cv);
             self.b.ins().call_indirect(sr, fp, &args)
@@ -5453,6 +5462,9 @@ impl Cx<'_> {
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
+        }
+        if let Some(location) = previous {
+            self.swap_custom_panic_caller(location);
         }
         if let Some(a) = sret {
             return Ok((Some(a), ret));
@@ -5916,7 +5928,8 @@ impl Cx<'_> {
                 }
             }
         }
-        let caller = (self.prog.panic_handler.is_none() && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
+        let caller = ((self.prog.panic_handler.is_none() || self.custom_panic_caller_helper().is_some())
+            && self.prog.track_caller.contains(&decls[idx])).then_some(span.at);
         let r = self.indirect_call(
             Indirect::Vtable { object: fat, index: idx, caller, pinned: pin.is_some() },
             &ps, ret, &args, SP,
