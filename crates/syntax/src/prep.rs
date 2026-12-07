@@ -410,22 +410,28 @@ fn chunk_range(src: &str, from: usize, to: usize, init: Levels) -> (Vec<(usize, 
     let mut mod_name: Vec<u8> = vec![];
     let mut want_name = false;
     let mut saw_fn = false;
+    // (Where the line of the last boundary asked about was read up to, where it starts, and whether anything but
+    // white space comes in it before that: from the line of `from`, which can start before it)
+    let line_start = s[..from].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+    let mut line = (from, line_start, s[line_start..from].iter().any(|&c| c != b' ' && c != b'\t' && c != b'\r'));
     let mut k = 0;
     while k < toks.len() {
         let (kind, a, b) = toks[k];
         let lvl = levels[levels.len() - 1];
         if at_b && prev_ok && pd == 0 && depth == lvl.0 && k > 0 {
-            // (If only whitespace lies from the line start to this token, the line start is a boundary)
-            let mut ls = a;
-            while ls > 0 && s[ls - 1] != b'\n' {
-                ls -= 1;
-            }
-            let mut blank = true;
-            for &c in &s[ls..a] {
-                if c != b' ' && c != b'\t' && c != b'\r' {
-                    blank = false;
+            // (If only whitespace lies from the line start to this token, the line start is a boundary. Read back
+            // from the token to its line's start, but not past the last token asked about: what lies before it on
+            // the line is known. A line of many items, as a macro's expansion makes one, is read once, not back from
+            // each of them)
+            let (read, mut i, mut nonblank) = (line.0, a, false);
+            while i > read && s[i - 1] != b'\n' {
+                if s[i - 1] != b' ' && s[i - 1] != b'\t' && s[i - 1] != b'\r' {
+                    nonblank = true;
                 }
+                i -= 1;
             }
+            line = if i > read { (a, i, nonblank) } else { (a, line.1, line.2 || nonblank) };
+            let (ls, blank) = (line.1, !line.2);
             if blank && ls > out[out.len() - 1].0 {
                 out.push((ls, lvl.1, levels.clone()));
             }
@@ -1280,23 +1286,29 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
         let (l0, l1) = (lines[j], lines[j + 1]);
         let a = line_start(l0);
         let e = if l1 >= total { body_end } else { line_start(l1) };
-        let mut c = ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![] };
-        for (line, t) in &tail {
-            if *line >= l0 && *line < l1 {
-                // (Not used if a moved item runs past the end of the chunk)
-                if *line + count_nl(t.as_bytes()) >= l1 {
-                    return None;
-                }
-                c.pieces.push((*line - l0, t.clone()));
-            }
+        outs.push(Some(ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![] }));
+    }
+    // (The moved items and the column fixes go to the chunk whose lines hold them, found by its first line: in their
+    // order, as each chunk read all of them before)
+    let chunk_of = |l: usize| -> Option<usize> {
+        let j = lines.partition_point(|&x| x <= l).checked_sub(1)?;
+        (j + 1 < lines.len() && l < lines[j + 1]).then_some(j)
+    };
+    for (line, t) in &tail {
+        let Some(j) = chunk_of(*line) else { continue };
+        let Some(c) = outs[j].as_mut() else { continue };
+        // (Not used if a moved item runs past the end of the chunk)
+        if *line + count_nl(t.as_bytes()) >= lines[j + 1] {
+            return None;
         }
-        for &(fl, col, cum) in fix {
-            let l = fl as usize - 1;
-            if l >= l0 && l < l1 {
-                c.fix.push(((l - l0) as u32, col, cum));
-            }
+        c.pieces.push((*line - lines[j], t.clone()));
+    }
+    for &(fl, col, cum) in fix {
+        let l = fl as usize - 1;
+        let Some(j) = chunk_of(l) else { continue };
+        if let Some(c) = outs[j].as_mut() {
+            c.fix.push(((l - lines[j]) as u32, col, cum));
         }
-        outs.push(Some(c));
     }
     Some(outs)
 }
@@ -2134,6 +2146,43 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
 
 #[cfg(test)]
 mod tests {
+    /// chunk_range: a chunk starts at the start of a line that holds nothing but white space before the item, also
+    /// on a line of several items and after a chunk that starts in the middle of a line; cutting again from any
+    /// chunk start gives the chunks from there, for the repository's test programs too
+    #[test]
+    fn chunk_range_starts_at_blank_line_starts() {
+        let src = "fn a() {}\nfn b() {} fn c() {}\n  struct D;\nmod m { fn e() {} fn f() {}\n    fn g() {}\n}\n\t\r const H: u8 = 0; static I: u8 = 0;\n";
+        let (v, end) = super::chunk_range(src, 0, src.len(), vec![(0, super::FNV0)]);
+        let starts: Vec<usize> = v.iter().map(|c| c.0).collect();
+        let at = |t: &str| src.find(t).unwrap();
+        let line_of = |t: &str| src[..at(t)].rfind('\n').map_or(0, |p| p + 1);
+        assert_eq!(starts, vec![0, line_of("fn b"), line_of("struct D"), line_of("mod m"), line_of("fn g"), line_of("}\n\t"), line_of("const H")]);
+        assert_eq!(end, Some(vec![(0, super::FNV0)]));
+        let mut texts = vec![src.to_string(), "x".repeat(10) + &" fn k() {}".repeat(500)];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+        let mut dirs = vec![root];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && texts.len() < 400 {
+                    texts.extend(std::fs::read_to_string(&p).ok());
+                }
+            }
+        }
+        for text in &texts {
+            let (v, end) = super::chunk_range(text, 0, text.len(), vec![(0, super::FNV0)]);
+            for (j, c) in v.iter().enumerate() {
+                let line_start = text[..c.0].rfind('\n').map_or(0, |p| p + 1);
+                assert_eq!(line_start, c.0, "a chunk starts at a line start");
+                let (w, e) = super::chunk_range(text, c.0, text.len(), c.2.clone());
+                assert_eq!(w, v[j..], "cut again from {}", c.0);
+                assert_eq!(e, end);
+            }
+        }
+    }
+
     /// std_renames renames the code's paths, spaced or not, and no literal's or comment's text, with a `use` of the
     /// module or without one (`println!("fmt :: Write")` printed `fmt :: __FWr`)
     #[test]
