@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796642199690,
+  "lastUpdate": 1796642205754,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -278625,6 +278625,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/26454da61e39f70c9731bf0b55d2fbea4d23cea1"
         },
         "date": 1796641506750,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 94.604,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8fdf62d011355963f34cdb36ddb3476bc2580006",
+          "message": "Resolve inherited associated types with supertrait arguments (#1309)\n\n* Resolve inherited associated types with supertrait arguments\n\n* Substitute Self in inherited supertrait argument types\n\n* Preserve written supertrait arguments through projection lookup",
+          "timestamp": "2026-12-07T20:05:20+09:00",
+          "tree_id": "79ddccd1fb74ce959a254b2a3758acb4a689ffe2",
+          "url": "https://github.com/mizchi/zust/commit/8fdf62d011355963f34cdb36ddb3476bc2580006"
+        },
+        "date": 1796642204869,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
