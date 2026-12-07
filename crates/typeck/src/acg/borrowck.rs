@@ -979,17 +979,16 @@ fn may_exit(e: &Expr, depth: u32) -> bool {
 
 /// Whether a value of type t cannot hold a closure (Bk::confined): numbers, strs, references, slices, arrays, tuples and
 /// boxes of such types, the prelude's collections, `Option` and `Result` of them, and ordinary fields of structs.
-pub(super) fn holds_no_closure(prog: &Program, t: Ty) -> bool {
-    let mut pending = vec![t];
+pub(super) fn holds_no_closure(prog: &Program, mut ty: Ty) -> bool {
+    let mut pending = Vec::new();
     let mut seen = crate::fxhash::FxSet::default();
-    while let Some(ty) = pending.pop() {
+    loop {
         match ty {
-            Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) | Ty::Box(i) | Ty::Ptr(_, i) => pending.push(*i),
-            Ty::Struct(sid) => {
-                // Each instantiated type has the same fields wherever it is reached.
-                if !seen.insert(sid) || prog.is_placeholder(sid) {
-                    continue;
-                }
+            Ty::Ref(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::Box(inner) | Ty::Ptr(_, inner) => {
+                ty = *inner;
+                continue;
+            }
+            Ty::Struct(sid) if !prog.is_placeholder(sid) => {
                 let st = &prog.structs[sid as usize];
                 let base = prog.base_of(sid);
                 if prog.closure_of_struct.contains_key(&base) {
@@ -1001,18 +1000,26 @@ pub(super) fn holds_no_closure(prog: &Program, t: Ty) -> bool {
                 let container = name.starts_with("#tuple")
                     || (prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"));
                 if container {
-                    pending.extend(st.args.iter().copied());
-                } else if !bs.generics.is_empty() || prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()) {
+                    if let Some((&first, rest)) = st.args.split_first() {
+                        pending.extend(rest.iter().copied());
+                        ty = first;
+                        continue;
+                    }
+                } else if (!bs.generics.is_empty() || prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()))
+                    && seen.insert(sid)
+                {
+                    // Only walking fields can revisit the same instantiated type.
                     pending.extend(st.fields.iter().chain(st.variants.iter().flat_map(|v| &v.fields)).map(|f| f.1));
                 }
             }
             // A type parameter belongs to the caller and cannot name a closure made here.
-            Ty::Param(_) | Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => {}
+            Ty::Struct(_) | Ty::Param(_) | Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => {}
             ty if ty.is_int() => {}
             _ => return false,
         }
+        let Some(next) = pending.pop() else { return true };
+        ty = next;
     }
-    true
 }
 
 /// Whether a trait object's text says it holds no reference: its principal trait is `Any` (`'static` by its

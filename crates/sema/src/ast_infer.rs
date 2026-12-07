@@ -4990,9 +4990,10 @@ impl Inf<'_> {
         }
         let r = self.expr(recv);
         let mut rv = self.deref_expr(r);
-        let (boxed, _) = self.auto_deref(r, None);
-        let recv_root = self.find(boxed);
-        if matches!(self.shape[recv_root as usize], Some(Shape::Bx(_) | Shape::Known(Ty::Box(_))))
+        let mut root = self.find(rv);
+        let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
+            .then(|| self.auto_deref(r, None).0);
+        if let Some(boxed) = boxed
             && let Some(t @ Ty::Box(Ty::Dyn(_))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
             && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
@@ -5003,7 +5004,6 @@ impl Inf<'_> {
             self.turbofish = None;
             return result;
         }
-        let mut root = self.find(rv);
         if n == "replace" && let [value] = args
             && let Some(Shape::Ptr(true, elem)) = self.shape[root as usize]
         {
