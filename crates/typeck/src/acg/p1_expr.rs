@@ -4434,6 +4434,13 @@ impl Cx<'_> {
                         }
                     }
                 } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                    let predicate = match (c, pslots.as_slice()) {
+                        (Expr::Closure(_, inputs, _, body, _), [(0, slot)]) => match inputs.as_slice() {
+                            [(Pat::Ident(false, _, name, None), _)] => self.closure_borrowed_predicate(body, name, args[*slot]),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     // (a result that may hold a reference: not one to a capture of a type that holds none, which the
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
                     for ln in ls {
@@ -4449,6 +4456,10 @@ impl Cx<'_> {
                         }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        if fs.is_empty() && predicate == Some(name.as_str()) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
@@ -4809,6 +4820,35 @@ impl Cx<'_> {
         let ((gc, gs, gy), (wc, ws, wy)) = (dyn_norm(got), dyn_norm(want));
         let gives = |a: &str| gc.is_some_and(|c| self.prog.tdb.gives_auto(self.prog, c, a) == Some(true));
         gc == wc && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
+    }
+
+    /// A captured predicate used only as a method argument cannot be borrowed by the
+    /// result when the signature keeps the predicate apart from the returned data.
+    fn closure_borrowed_predicate<'a>(&self, body: &'a Expr, parameter: &str, ty: Ty) -> Option<&'a str> {
+        let Expr::MethodCall(receiver, method, generics, arguments, _) = strip_paren(body) else { return None };
+        let Expr::Path(None, receiver) = strip_paren(receiver) else { return None };
+        if ident_of(receiver) != Some(parameter) || !generics.is_empty() {
+            return None;
+        }
+        let [argument] = arguments.as_slice() else { return None };
+        let Expr::Ref(_, captured) = strip_paren(argument) else { return None };
+        let Expr::Path(None, captured) = strip_paren(captured) else { return None };
+        let Ty::Ref(mutable, Ty::Struct(owner)) = ty else { return None };
+        let id = self.prog.self_method_at(*owner, method, Some(mutable))?;
+        let sig = &self.prog.sigs[id as usize];
+        let [Ty::Ref(..), Ty::Param(predicate)] = sig.params.as_slice() else { return None };
+        if sig.impl_trait.is_some()
+            || self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || self.bk_ret_from(id, 1)
+            || self.prog.ret_names_param(id, *predicate)
+        {
+            return None;
+        }
+        let (_, bounds) = sig.generics.get(*predicate as usize)?;
+        let predicate = bounds.iter().filter_map(|bound| crate::ast_summary::parse_fn_bound(bound))
+            .any(|(_, _, result)| matches!(result, crate::types::TySyn::Prim(Ty::Bool)));
+        predicate.then(|| ident_of(captured)).flatten()
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.

@@ -1,0 +1,1 @@
+10:24: closure may outlive the current function, but it borrows `predicate`, which is owned by the current function (E0373)
