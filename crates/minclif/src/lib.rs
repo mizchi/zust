@@ -2123,6 +2123,16 @@ impl Emitter {
         self.result(t)
     }
 
+    /// Atomically invert the bits at the supplied x86-64 memory address.
+    pub fn atomic_not(&mut self, t: Type, addr: Value) {
+        self.load_rax(addr);
+        let (p, w) = Self::atomic_width(t);
+        self.emit(&[0xF0]);
+        self.emit(p);
+        self.emit(w);
+        self.emit(if t == Type::I8 { &[0xF6, 0x10] } else { &[0xF7, 0x10] }); // lock not [rax]
+    }
+
     pub fn fence(&mut self) {
         self.emit(&[0x0F, 0xAE, 0xF0]); // mfence
     }
@@ -3384,6 +3394,12 @@ impl FunctionBuilder {
         self.res.push(vec![r.0]);
         r
     }
+    pub fn atomic_not(&mut self, t: Type, addr: Value) {
+        self.dry.op = self.ops.len() as u32;
+        self.ops.push(Op::AtomicNot(t, addr));
+        self.dry.atomic_not(t, addr);
+        self.res.push(vec![]);
+    }
     pub fn fence(&mut self) {
         self.dry.op = self.ops.len() as u32;
         self.ops.push(Op::Fence);
@@ -4059,6 +4075,9 @@ pub fn from_recording(rec: &zust_ir::Recorder) -> (FunctionBuilder, Vec<u32>) {
                 let r = fb.atomic_cas(mv(&vm, *f0), mv(&vm, *f1), mv(&vm, *f2));
                 put(&mut vm, out[0], r.0);
             }
+            Op::AtomicNot(t, addr) => {
+                fb.atomic_not(*t, mv(&vm, *addr));
+            }
             Op::Fence => {
                 fb.fence();
             }
@@ -4481,6 +4500,9 @@ fn replay(e: &mut Emitter, op: &Op) {
         }
         Op::AtomicCas(f0, f1, f2) => {
             let _ = e.atomic_cas(*f0, *f1, *f2);
+        }
+        Op::AtomicNot(t, addr) => {
+            e.atomic_not(*t, *addr);
         }
         Op::Fence => {
             e.fence();

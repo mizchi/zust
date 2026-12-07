@@ -15,10 +15,35 @@ pub const NS_VTABLE: u32 = 3;
 pub(crate) use crate::macro_text::lit_macro_text;
 use crate::macro_text::{macro_arg_texts, split_top, strip_delims, tokens_text};
 
-struct AsmOperand {
+pub(super) struct AsmOperand {
     name: Option<String>,
     inout: bool,
-    value: Expr,
+    pub(super) value: Expr,
+}
+
+pub(super) enum AsmEffect {
+    Barrier,
+    LockedNot(clif::Type),
+}
+
+/// The type of an x86 `lock not` memory operand addressed by the macro's only register.
+fn asm_locked_not(template: &str) -> Option<clif::Type> {
+    let mut words = template.split_ascii_whitespace();
+    if words.next()? != "lock" || words.next()? != "not" {
+        return None;
+    }
+    let ty = match words.next()? {
+        "byte" => types::I8,
+        "word" => types::I16,
+        "dword" => types::I32,
+        "qword" => types::I64,
+        _ => return None,
+    };
+    if words.next()? != "ptr" {
+        return None;
+    }
+    let register = words.next()?.strip_prefix("[{")?.strip_suffix("}]")?;
+    (words.next().is_none() && !register.contains(['{', '}', ':'])).then_some(ty)
 }
 
 /// Whether each register operand is mentioned by a template placeholder. Escaped braces are literal text.
@@ -61,11 +86,12 @@ fn asm_operands_used(templates: &[String], operands: &[AsmOperand]) -> Option<()
     used.iter().all(|&v| v).then_some(())
 }
 
-/// The grammar for comment-only assembly with `reg` inputs and tied register outputs.
-fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> {
+/// Parse supported inline assembly with `reg` inputs and tied register outputs.
+pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, Vec<AsmOperand>)> {
     let inner = strip_delims(g)?;
     let parts = split_top(inner, ",")?;
     let mut templates = vec![];
+    let mut effect = AsmEffect::Barrier;
     let mut operands: Vec<AsmOperand> = vec![];
     let mut options = vec![];
     let mut offset = g.find(inner)?;
@@ -85,6 +111,14 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
         {
             if template_done {
                 return None;
+            }
+            if let Some(ty) = asm_locked_not(&template) {
+                if !templates.is_empty() {
+                    return None;
+                }
+                effect = AsmEffect::LockedNot(ty);
+                templates.push(template);
+                continue;
             }
             let mut rest = template.trim();
             while !rest.is_empty() {
@@ -146,7 +180,13 @@ fn asm_of_comments(g: &str, base: crate::parse::Pos) -> Option<Vec<AsmOperand>> 
         return None;
     }
     asm_operands_used(&templates, &operands)?;
-    Some(operands)
+    if matches!(effect, AsmEffect::LockedNot(_))
+        && (templates.len() != 1 || !matches!(operands.as_slice(), [operand] if !operand.inout)
+            || options.iter().any(|x| x == "nomem" || x == "readonly"))
+    {
+        return None;
+    }
+    Some((effect, operands))
 }
 
 /// The text of `stringify!(tokens)` / `concat!("a", 1, 'c', true, stringify!(x))`, unquoted
@@ -2045,7 +2085,7 @@ impl Cx<'_> {
                 Ok((Some(v), Ty::Bool))
             }
             "asm" => {
-                let Some(operands) = asm_of_comments(g, self.mbase) else {
+                let Some((effect, operands)) = parse_asm(g, self.mbase) else {
                     return err(self.mstart, "macro `asm!` is not supported");
                 };
                 if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
@@ -2054,6 +2094,25 @@ impl Cx<'_> {
                 if self.const_fn || self.const_initializer {
                     let place = if self.const_fn { "constant functions" } else { "constant initializers" };
                     return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
+                }
+                if let AsmEffect::LockedNot(width) = effect {
+                    if self.prog.aarch64 {
+                        return err(self.mstart, "`lock not` inline assembly requires x86-64");
+                    }
+                    let mut operands = operands.into_iter();
+                    let operand = operands.next().expect("locked not has one input");
+                    let e: &Expr = self.keep_expr(operand.value);
+                    let (address, ty) = self.expr(e, None)?;
+                    if ty == Ty::Never {
+                        return Ok((None, Ty::Never));
+                    }
+                    let address_type = ty.is_int() && ty.bits() == 64
+                        || matches!(ty, Ty::Ptr(_, inner) | Ty::Ref(_, inner) if !inner.is_fat());
+                    let Some(address) = address.filter(|_| address_type) else {
+                        return err(self.mstart, format!("cannot use value of type `{}` as an x86-64 assembly address", self.prog.tn(ty)));
+                    };
+                    self.b.ins().atomic_not(width, address);
+                    return Ok((None, Ty::Unit));
                 }
                 let mut outputs = vec![];
                 for operand in operands {

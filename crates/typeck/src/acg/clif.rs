@@ -652,6 +652,9 @@ impl Ins<'_> {
     pub fn atomic_cas(mut self, a: Value, expected: Value, new: Value) -> Value {
         self.m().atomic_cas(a, expected, new)
     }
+    pub fn atomic_not(mut self, ty: Type, a: Value) {
+        self.m().atomic_not(ty, a)
+    }
     pub fn fence(mut self) {
         self.m().fence()
     }
