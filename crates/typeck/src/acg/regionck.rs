@@ -2722,6 +2722,12 @@ impl Cx<'_> {
                             let r = if d == "'static" { Some(STATIC) } else { d[1..].parse::<usize>().ok().and_then(|i| regs.get(i).copied()) };
                             known.extend(r);
                         }
+                        if !known.contains(&STATIC) && !prog.trait_self_outlives.is_empty()
+                            && decl.iter().filter(|bound| !bound.starts_with("'"))
+                                .any(|bound| bound_self_static(prog, &mut rg.self_static, bound))
+                        {
+                            known.push(STATIC);
+                        }
                         let key = format!("{pname}::{name}");
                         for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
                             if *tp == key {
