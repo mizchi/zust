@@ -8,7 +8,7 @@ type HashSet<K> = crate::fxhash::FxSet<K>;
 use std::sync::Mutex;
 
 use crate::fxhash::{FxMap, FxSet};
-use crate::lexer::SrcItem;
+use crate::lexer::{ItemKind, SrcItem};
 use crate::types::*;
 use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
@@ -2134,6 +2134,63 @@ fn rebase_aliased(sm: &mut Summary, map: &FxMap<String, String>) {
     }
 }
 
+/// The dispatch owner and reference levels hidden by an alias in a trait impl.
+struct ReferenceImplAlias {
+    written_owner: String,
+    owner: String,
+    self_ty: TySyn,
+    added_refs: usize,
+    blanket: bool,
+}
+
+impl ReferenceImplAlias {
+    fn rebase_member(&self, summary: &mut Summary) {
+        let prefix = "__ref_".repeat(self.added_refs);
+        let old_symbol_prefix = format!("_x{}.", self.written_owner);
+        let symbol_prefix = format!("{old_symbol_prefix}{}.", self.owner);
+        let rebase_symbol = |sig: &mut SigSyn| {
+            if !sig.export && let Some(suffix) = sig.symbol.strip_prefix(&old_symbol_prefix) {
+                sig.symbol = format!("{symbol_prefix}{suffix}");
+            }
+        };
+        for (name, sig) in &mut summary.fns {
+            if sig.impl_of.as_deref() != Some(self.written_owner.as_str()) {
+                continue;
+            }
+            sig.impl_of = Some(self.owner.clone());
+            // One generic alias may name references to several different dispatch owners.
+            rebase_symbol(sig);
+            if let Some(member) = self.member_name(name) {
+                let refs = if member.starts_with('<') { "" } else { &prefix };
+                if self.blanket {
+                    let method = member.rsplit("::").next().unwrap_or(member);
+                    summary.ref_impl_fns.push(method.to_string());
+                    // The syntax summary could not inspect this as a forwarding reference impl.
+                    if sig.has_self {
+                        summary.ref_impl_bad.push(method.to_string());
+                    }
+                }
+                *name = format!("{}::{refs}{member}", self.owner);
+            }
+        }
+        for closure in &mut summary.closures {
+            rebase_symbol(&mut closure.sig);
+            if closure.sig.impl_of.as_deref() == Some(self.written_owner.as_str()) {
+                closure.sig.impl_of = Some(self.owner.clone());
+            }
+        }
+        for (name, ..) in &mut summary.consts {
+            if let Some(member) = self.member_name(name) {
+                *name = format!("{}::{member}", self.owner);
+            }
+        }
+    }
+
+    fn member_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix(&self.written_owner)?.strip_prefix("::")
+    }
+}
+
 
 thread_local! {
     /// The item whose body is being compiled, for blanket_method's choice by the traits in scope there
@@ -2351,6 +2408,68 @@ impl Program {
             }
         }
         None
+    }
+
+    /// Expand aliases along the reference chain. Leave the layout of the original signature's region slots intact.
+    fn expand_impl_reference(&self, ty: &TySyn, generics: &[(String, Vec<String>)], fuel: u8) -> Option<TySyn> {
+        if fuel == 0 {
+            return None;
+        }
+        let (name, args) = match ty {
+            TySyn::Ref(mutable, inner) => {
+                let inner = self.expand_impl_reference(inner, generics, fuel - 1)?;
+                return Some(TySyn::Ref(*mutable, Box::new(inner)));
+            }
+            TySyn::Named(name) if !generics.iter().any(|g| g.0 == *name) => (name, &[][..]),
+            TySyn::App(name, args) => (name, args.as_slice()),
+            _ => return Some(ty.clone()),
+        };
+        let Some((parameters, body)) = self.aliases.get(name) else { return Some(ty.clone()) };
+        let args = if args.len() < parameters.len() {
+            let defaults = self.alias_defaults.get(name)?;
+            let mut filled = args.to_vec();
+            for default in defaults.get(args.len()..parameters.len())? {
+                filled.push(subst_tysyn(default.as_ref()?, &parameters[..filled.len()], &filled));
+            }
+            filled
+        } else if args.len() == parameters.len() {
+            args.to_vec()
+        } else {
+            return None;
+        };
+        self.expand_impl_reference(&subst_tysyn(body, parameters, &args), generics, fuel - 1)
+    }
+
+    fn reference_impl_alias(&self, summary: &Summary, written_owner: &str) -> Option<ReferenceImplAlias> {
+        summary.impl_trait.as_ref()?;
+        let written = summary.impl_self_ty.as_ref()?;
+        fn peel(mut ty: &TySyn) -> (usize, &TySyn) {
+            let mut depth = 0;
+            while let TySyn::Ref(_, inner) = ty {
+                ty = inner;
+                depth += 1;
+            }
+            (depth, ty)
+        }
+        let self_ty = self.expand_impl_reference(written, &summary.impl_generics, 32)?;
+        let (depth, base) = peel(&self_ty);
+        let added_refs = depth.checked_sub(peel(written).0).filter(|&n| n != 0)?;
+        let owner = match base {
+            TySyn::App(n, args) if n == "Cow" && matches!(args.as_slice(), [TySyn::Str]) => "__CowStr".to_string(),
+            TySyn::Named(n) | TySyn::App(n, _) => n.clone(),
+            TySyn::Prim(Ty::Unit) => "#tuple0".to_string(),
+            TySyn::Prim(ty) => format!("{ty:?}").to_lowercase(),
+            TySyn::Tuple(parts) => format!("#tuple{}", parts.len()),
+            TySyn::Str => "str".to_string(),
+            TySyn::Array(..) => "__array".to_string(),
+            TySyn::Slice(_) => "__slice".to_string(),
+            TySyn::Ptr(..) => "__ptr".to_string(),
+            TySyn::FnPtr(_) => "__fnptr".to_string(),
+            TySyn::Dyn(bound) => format!("__dyn_{}", bound.split(['<', '+']).next()?.trim()),
+            _ => return None,
+        };
+        let blanket = depth == 1 && summary.impl_generics.iter().any(|g| g.0 == owner);
+        Some(ReferenceImplAlias { written_owner: written_owner.to_string(), owner, self_ty, added_refs, blanket })
     }
 
     pub fn build(items: &[SrcItem], sums: &mut [Summary]) -> R<Program> {
@@ -2729,17 +2848,34 @@ impl Program {
             }
         }
         // (`type Alias = Foo<'static>; impl Alias { .. }`: the impl's items belong to the aliased type)
-        let alias_owner: FxMap<String, String> = if p.aliases.is_empty() {
-            FxMap::default()
-        } else {
-            sums.iter()
-                .filter_map(|sm| sm.impl_self.as_ref())
-                .filter_map(|n| p.alias_base(n).map(|b| (n.clone(), b)))
-                .collect()
-        };
-        if !alias_owner.is_empty() {
-            for (ii, sm) in sums_mut.iter_mut().enumerate() {
-                if names_aliased(sm, &alias_owner) {
+        let mut alias_owner = FxMap::default();
+        let mut reference_aliases = FxMap::default();
+        if !p.aliases.is_empty() {
+            for (ii, (item, sm)) in items.iter().zip(sums).enumerate() {
+                let Some(owner) = sm.impl_self.as_ref().filter(|n| p.aliases.contains_key(n.as_str())) else { continue };
+                if item.kind == ItemKind::ImplHeader
+                    && let Some(alias) = p.reference_impl_alias(sm, owner)
+                {
+                    reference_aliases.insert(ii, alias);
+                } else if let Some(base) = p.alias_base(owner) {
+                    alias_owner.insert(owner.clone(), base);
+                }
+            }
+        }
+        if !alias_owner.is_empty() || !reference_aliases.is_empty() {
+            for (ii, (item, sm)) in items.iter().zip(sums_mut.iter_mut()).enumerate() {
+                if let Some(alias) = reference_aliases.get(&ii) {
+                    saved.push((ii, sm.clone()));
+                    sm.impl_self = Some(alias.owner.clone());
+                    sm.impl_self_ty = Some(alias.self_ty.clone());
+                } else if let ItemKind::ImplMember(header) = item.kind
+                    && let Some(alias) = reference_aliases.get(&(header as usize))
+                {
+                    if !sm.fns.is_empty() || !sm.closures.is_empty() || !sm.consts.is_empty() {
+                        saved.push((ii, sm.clone()));
+                        alias.rebase_member(sm);
+                    }
+                } else if !alias_owner.is_empty() && names_aliased(sm, &alias_owner) {
                     saved.push((ii, sm.clone()));
                     rebase_aliased(sm, &alias_owner);
                 }
