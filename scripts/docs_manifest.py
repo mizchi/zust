@@ -5,25 +5,20 @@ usage: python3 scripts/docs_manifest.py          rewrites the manifests
        python3 scripts/docs_manifest.py --check  checks that the pairs are complete and the manifests are up to date (writes nothing)
 
 Pairs: CONTRIBUTING.md / CONTRIBUTING.ja.md, docs/X.md / docs/ja/X.md (README.md is English only)
-(docs/reports/ included). The Japanese Tekitalk manuscript keeps its original path.
-A jev-lint manifest holds up to 100 files, so the reports are written separately.
+(docs/reports/ included). A jev-lint manifest holds up to 100 files, so the reports are written separately.
 """
 import glob, json, os, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, ".jev-lint")
 REPORTS_PER_MANIFEST = 40
-TALK_PAIR = ("docs/reports/tekitalk.en.md", "docs/reports/tekitalk.md")
 
 
 def pairs():
     """The (English, Japanese) pairs, and the files without a counterpart"""
     out, missing = [], []
-    top = [("CONTRIBUTING.md", "CONTRIBUTING.ja.md"), TALK_PAIR]
-    en_docs = sorted(
-        p for p in glob.glob("docs/**/*.md", root_dir=ROOT, recursive=True)
-        if not p.startswith("docs/ja/") and p not in TALK_PAIR
-    )
+    top = [("CONTRIBUTING.md", "CONTRIBUTING.ja.md")]
+    en_docs = sorted(p for p in glob.glob("docs/**/*.md", root_dir=ROOT, recursive=True) if not p.startswith("docs/ja/"))
     ja_docs = sorted(glob.glob("docs/ja/**/*.md", root_dir=ROOT, recursive=True))
     for en in en_docs:
         top.append((en, "docs/ja/" + en[len("docs/"):]))
