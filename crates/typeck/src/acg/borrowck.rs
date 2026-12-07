@@ -1044,6 +1044,13 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
             Ty::Dyn(n) => !static_dyn_text(n),
             Ty::Param(_) => true,
             Ty::Struct(sid) => {
+                let base = prog.base_of(sid) as usize;
+                // NonNull is a raw pointer even when its pointee contains references.
+                if crate::prelude::unrenamed(&prog.structs[base].name) == "NonNull"
+                    && prog.struct_item.get(base).is_some_and(|&item| item >= prog.std_items_from)
+                {
+                    return false;
+                }
                 // (a recursive type: what it holds is what the rest of it holds)
                 if seen.contains(&sid) {
                     return false;
