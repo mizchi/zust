@@ -4979,7 +4979,8 @@ impl Cx<'_> {
                 // Keep the index projection so autoderef distinguishes assigning
                 // an owned element from writing through a captured reference.
                 let writes_owned = if matches!(strip_paren(l), Expr::Index(..)) {
-                    borrowck::root_local(l) == Some(n) && self.bk_place(l).is_some_and(|(p, _)| p.owned_len_pub() == p.proj.len())
+                    let capture = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc));
+                    self.bk_place(l).is_some_and(|(p, _)| capture == Some(&p.local) && p.owned_len_pub() == p.proj.len())
                 } else {
                     owned(l)
                 };
