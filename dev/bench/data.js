@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796666745538,
+  "lastUpdate": 1796666752043,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -214252,6 +214252,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 248.207,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26d3e57c3da39a38d6e242809e0054183ea2e85b",
+          "message": "Support token construction and generated proc-macro declarations (#1395)\n\n* Support token construction in self-hosted proc macros\n\n* Expose the worker token iterator and extension APIs\n\n* Collect worker exports after expanding declaration templates",
+          "timestamp": "2026-12-08T02:43:58+09:00",
+          "tree_id": "e3bceb50b519d165466f159c8efa70bc0281ad31",
+          "url": "https://github.com/mizchi/zust/commit/26d3e57c3da39a38d6e242809e0054183ea2e85b"
+        },
+        "date": 1796666751126,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.023,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.529,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.134,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 26.84,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.942,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.56,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.436,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 482.203,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 252.449,
             "unit": "MiB"
           }
         ]
