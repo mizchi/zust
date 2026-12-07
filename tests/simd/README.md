@@ -32,6 +32,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 | float | `add`, `sub`, `mul`, `div`, `sqrt`, `min`, `max`, `and`, `or`, `xor`, `andnot`, `cmpeq` .. `cmpge`, `cmp::<_CMP_*>` (all 32 predicates), `blendv`, `fmadd` / `fmsub` / `fnmadd` / `fnmsub`, `movemask`, `cvtss_f32` / `cvtsd_f64` |
 | integer | `add`, `sub`, `mullo`, `adds` / `subs` (`epi` / `epu`), `avg_epu8` / `16`, `min` / `max` (`epi` / `epu`), `abs`, `and` / `or` / `xor` / `andnot`, `cmpeq`, `cmpgt`, `cmplt`, `slli` / `srli` / `srai::<N>`, `blendv_epi8`, `packs` / `packus`, `madd_epi16`, `movemask_epi8`, `testz`, `extract::<N>`, `cvtsi128_si32` / `si64` |
 | conversions | `cvtepi32_ps`, `cvtepi32_pd`, `cvtps_pd`, `cvtpd_ps`, `cvttps_epi32`, `cvtps_epi32`, `cvtepi8_epi16` .. `cvtepu32_epi64` |
+| F16C | `cvtph_ps` and `cvtps_ph::<_MM_FROUND_*>` for four or eight lanes, including MXCSR rounding |
 | halves | `cast*` (between lane types, to the low half, from a half: zero-extended), `zext*`, `extractf128` / `extracti128::<N>`, `insertf128` / `inserti128::<N>` |
 | shuffles by an immediate | `shuffle_ps` / `_pd` / `_epi32`, `shufflelo` / `shufflehi_epi16`, `unpacklo` / `unpackhi` (every lane type), `movehl_ps` / `movelh_ps`, `moveldup` / `movehdup_ps`, `movedup_pd`, `alignr_epi8`, `blend_ps` / `_pd` / `_epi16` / `_epi32`, `bslli` / `bsrli` / `slli_si128` / `srli_si128` (and `_epi128` / `_si256`), `permute_ps` / `_pd`, `permute2f128` / `permute2x128`, `permute4x64_epi64` / `_pd`, `broadcastss` / `sd` / `b` / `w` / `d` / `q` / `si128` |
 | shuffles by a vector | `shuffle_epi8` (pshufb), `permutevar_ps` / `_pd`, `permutevar8x32_epi32` / `_ps` |
@@ -52,7 +53,7 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES, F16C, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and CRC instructions, AES, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
 and evaluates its pointer argument. The backends ignore the cache hint. Selected AVX-512 integer operations work on four 128-bit parts, including
 unaligned load and store, XOR, construction, and extraction. Carry-less multiplication forms an independent
 polynomial product in each 128-bit lane at all three widths. The gathers and
