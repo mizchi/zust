@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796638365875,
+  "lastUpdate": 1796638371753,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -334031,6 +334031,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/57ac52389f775d4b6878103f628cdef66a59aa02"
         },
         "date": 1796637758288,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.35,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2171,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1660,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.17,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 5995,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8e99d02adbb129f215a154288c59dde9dece0d36",
+          "message": "Support named reverse slice chunk iterators (#1302)\n\n* Support reverse slice chunk iterators\n\n* Load reverse slice iterators for inferred calls\n\n* Use mutable dereference for reverse chunk methods",
+          "timestamp": "2026-12-07T18:58:58+09:00",
+          "tree_id": "49d23d6696434494f95154119e368052d1730f86",
+          "url": "https://github.com/mizchi/zust/commit/8e99d02adbb129f215a154288c59dde9dece0d36"
+        },
+        "date": 1796638370966,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
