@@ -549,6 +549,11 @@ impl Cx<'_> {
                 let (base, inner) = self.for_temp_base(r)?;
                 Some((base, Expr::MethodCall(Box::new(inner), name.clone(), tf.clone(), vec![], *sp)))
             }
+            // A borrowed result of `?` needs its temporary typed before choosing IntoIterator.
+            Expr::Ref(mutable, inner) if matches!(strip_paren(inner), Expr::Try(_)) => {
+                let (base, inner) = self.for_temp_base(inner)?;
+                Some((base, Expr::Ref(*mutable, Box::new(inner))))
+            }
             // (`for a in addr.to_socket_addrs()?` with a method whose result is not known before the call is made (a
             // trait's method of a slice or a number, `impl ToSocketAddrs for &[SocketAddr]`): the value goes to the
             // local first, and the loop is by what the local then is, an iterator or a sequence)
