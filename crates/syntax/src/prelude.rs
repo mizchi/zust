@@ -2774,7 +2774,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["from_str", "FromStr"]);
     }
     if need.contains("flat_map") || need.contains("flatten") {
-        need.extend(["__flat_prep", "__flat_next", "__Flat", "__flat_mark", "reverse", "pop", "take"]);
+        need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
     }
     // (flatten over a sequence of references becomes `flat_map(|x| x.iter())`)
     if need.contains("flatten") {

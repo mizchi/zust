@@ -3667,14 +3667,14 @@ pub trait Iterator {
     }
     fn flat_map<U, B, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U, B>
     where
-        U: __Flat<Item = B>,
+        U: __Flat<__FlatItem = B>,
     {
         FlatMap { iter: self, f: f, cur: None }
     }
     fn flatten<U, B>(self) -> Flatten<Self, U, B>
     where
         Self: Iterator<Item = U>,
-        U: __Flat<Item = B>,
+        U: __Flat<__FlatItem = B>,
     {
         Flatten { iter: self, cur: None }
     }
@@ -4483,21 +4483,9 @@ impl<I: Iterator + ?Sized> Iterator for Box<I> {
     }
 }
 
-// flat_map / flatten: 中身 (Vec / Option / イテレータ) を順に回す。IntoIterator の代わりに __Flat
+// flat_map / flatten: 中身 (Vec / Option / Result / イテレータ) を順に回す。IntoIterator の代わりに __Flat
 pub trait __Flat {
-    type Item;
-    fn __flat_mark(&self) {}
-}
-
-// (impl はメソッドから選ばれるので印のメソッドを持たせる)
-impl<T> __Flat for Vec<T> {
-    type Item = T;
-    fn __flat_mark(&self) {}
-}
-
-impl<T> __Flat for Option<T> {
-    type Item = T;
-    fn __flat_mark(&self) {}
+    type __FlatItem;
 }
 
 pub struct FlatMap<I, F, U, B> {
