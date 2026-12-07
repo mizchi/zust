@@ -1754,6 +1754,15 @@ impl Inf<'_> {
                     t = Some(*i);
                 }
                 let root = self.find(v);
+                if let Some(length) = self.len_vars.get(&root).copied()
+                    && !elems.iter().any(|pattern| {
+                        matches!(pattern, Pat::Rest)
+                            || matches!(pattern, Pat::Ident(_, _, _, Some(rest)) if matches!(&**rest, Pat::Rest))
+                    })
+                {
+                    let fixed = self.known(Ty::Array(intern(Ty::Unit), elems.len() as u32));
+                    self.unify(length, fixed);
+                }
                 let elem = match (t, self.shape[root as usize]) {
                     (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     (_, Some(Shape::Slc(e)) | Some(Shape::Arr(e, _))) => e,
