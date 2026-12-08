@@ -8094,6 +8094,22 @@ impl Cx<'_> {
                     if let Some(t) = xt.filter(|&t| prelude_named(t)) {
                         return self.expr(x, Some(t));
                     }
+                    if !p.global && ty.name == "Cow"
+                        && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.std_struct_name(sid) == "Cow")
+                        && xt.is_some_and(|t| match t {
+                            Ty::Ref(false, Ty::Str) => true,
+                            Ty::Struct(sid) | Ty::Ref(false, &Ty::Struct(sid)) => self.std_struct_name(sid) == "String",
+                            _ => false,
+                        })
+                        && self.prog.index.contains_key("__CowStr::from")
+                    {
+                        // The prelude represents the text Cow separately from the slice Cow.
+                        let mut path = p.clone();
+                        path.segs[0].name = "__CowStr".into();
+                        path.segs[0].text = "__CowStr".into();
+                        let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                        return self.expr(call, expected);
+                    }
                 }
             }
         }
