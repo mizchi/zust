@@ -49,8 +49,6 @@ pub struct SrcItem {
     pub idents: Vec<(u32, u32)>,
     /// Whether the item contains a decimal floating-point literal.
     pub float_literal: bool,
-    /// An uppercase identifier of at least four bytes before an angle bracket.
-    pub uppercase_before_angle: bool,
     pub kind: ItemKind,
 }
 
@@ -281,7 +279,6 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
     // Collect doc comment spans for out-of-line validation after splitting.
     let mut docs: Vec<(usize, usize)> = Vec::new();
     let mut float_literal = false;
-    let mut uppercase_before_angle = false;
     while i < n {
         let c = s[i];
         // 空白
@@ -454,23 +451,8 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             b'(' | b'[' | b'{' => depth += 1,
             // (generic arguments in an item's head may hold a block: `fn f() -> Foo<{ N }> {` /
             // `impl X for Foo<{ N }> {` do not end at the block's `}`)
-            b'<' | b'>' => {
-                if depth == base && !semi_only {
-                    if c == b'<' {
-                        angle += 1;
-                    } else if !(start > 0 && matches!(s[start - 1], b'-' | b'=')) {
-                        angle -= 1;
-                    }
-                }
-                if !uppercase_before_angle
-                    && let Some(&(a, z)) = st.cur.as_ref().unwrap().2.last()
-                    && z - a >= 4
-                {
-                    let word = &s[a as usize..z as usize];
-                    let word = word.strip_prefix(b"r#").unwrap_or(word);
-                    uppercase_before_angle = word[0].is_ascii_uppercase();
-                }
-            }
+            b'<' if depth == base && !semi_only => angle += 1,
+            b'>' if depth == base && !semi_only && !(start > 0 && matches!(s[start - 1], b'-' | b'=')) => angle -= 1,
             b')' | b']' | b'}' => {
                 depth -= 1;
                 if depth < 0 {
@@ -529,11 +511,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 hash: h.finish(),
                 idents,
                 float_literal,
-                uppercase_before_angle,
                 kind,
             });
             float_literal = false;
-            uppercase_before_angle = false;
         }
     }
     // (E0585: out of line, so the loop above compiles as it did)

@@ -495,7 +495,10 @@ pub(super) fn check(
     external: &[bool],
     marks: &[(usize, usize)],
 ) -> Option<String> {
-    if prog.user_traits.is_empty() && !items.iter().any(|item| item.uppercase_before_angle) {
+    // Each entry in STANDARD contains D, I or F.
+    if prog.user_traits.is_empty()
+        && memchr::memchr3(b'D', b'I', b'F', original.as_bytes()).is_none()
+    {
         return None;
     }
     let mut checker = None;

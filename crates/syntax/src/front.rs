@@ -23,7 +23,7 @@ pub struct FrontMemo {
 }
 
 fn clone_item(it: &SrcItem) -> SrcItem {
-    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, idents: it.idents.clone(), float_literal: it.float_literal, uppercase_before_angle: it.uppercase_before_angle, kind: it.kind }
+    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, idents: it.idents.clone(), float_literal: it.float_literal, kind: it.kind }
 }
 
 fn same_items(a: &[SrcItem], b: &[SrcItem]) -> bool {
