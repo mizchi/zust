@@ -1454,6 +1454,32 @@ fn unreachable_code_in_expressions() {
     assert_eq!(first(ok), None);
 }
 
+#[test]
+fn unreachable_code_tracks_never_calls_and_scoped_levels() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("#![deny(unreachable_code)]\nfn stop() -> ! { loop {} }\nfn main() {\n    stop();\n    println!();\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nfn main() {\n    let stop = || -> ! { loop {} };\n    stop();\n    println!();\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nasync fn f() {\n    stop().await;\n    println!();\n}\nfn main() {}", 5, "unreachable statement"),
+        ("fn main() {\n    #[deny(unreachable_code)]\n    loop {\n        break;\n        println!();\n    }\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nfn main() {\n    while {return} {\n        println!();\n    }\n}", 3, "unreachable block"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "#![deny(unreachable_code)]\nfn stop() -> ! { loop {} }\nfn main() { let stop = || 1; stop(); println!(); }",
+        "#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nfn main() { let _future = stop(); println!(); }",
+        "#![deny(unreachable_code)]\n#[allow(unreachable_code)] mod m { pub fn f() { return; println!(); } }\nfn main() { m::f(); }",
+        "#![deny(unreachable_code)]\nfn main() { 'outer: loop { loop { break 'outer; } } println!(); }",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
 /// `#![deny(unused_variables)]` beyond `let`: a `match` arm's binding its guard and body never read (an or-pattern's
 /// names once), a closure's parameter its body never reads, a `for` loop's binding the body never reads
 #[test]

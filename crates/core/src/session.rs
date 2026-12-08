@@ -32,6 +32,7 @@ mod dyncompat;
 mod ffi;
 mod lifetimes;
 mod parens;
+mod unreachable;
 mod receiver;
 mod sized_bounds;
 #[cfg(feature = "build")]
@@ -2682,27 +2683,12 @@ impl Session {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
-        // (unreachable_code: a statement after one that diverges)
-        if deny_unreachable_code && self.ctx.lib.is_none() {
-            // (the source as written, as flattening blanks a `mod process {` header: `mod`, any space, `process`)
-            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            let b0 = src0.as_bytes();
-            let user_process = src0.match_indices("process").any(|(i, _)| {
-                let before = src0[..i].trim_end();
-                i > before.len() && before.ends_with("mod") && !b0.get(i + 7).is_some_and(|&c| word(c)) && !before[..before.len() - 3].bytes().last().is_some_and(word)
-            });
-            for it in &items[..user_src] {
-                let text = src.get(it.start..it.end).unwrap_or("");
-                if !text.contains("fn ") || text.contains("allow(unreachable") || text.contains("#[cfg") {
-                    continue;
-                }
-                let Ok(Some(f)) = parse_fn(&src, it) else { continue };
-                if let Some((p, what)) = first_unreachable(&f.block, user_process) {
-                    if p.line > 0 {
-                        return Err(format!("{}:{}: unreachable {what}", it.line + p.line as usize - 1, p.col + 1));
-                    }
-                }
-            }
+        if self.ctx.lib.is_none()
+            && (deny_unreachable_code || (has_attrs && src0.contains("unreachable_code"))
+                || (item_attrs && src[..own_end].contains("unreachable_code")))
+            && let Some(error) = unreachable::first_error(&src[..own_end], own_src0, &items[..user_src], &marks, &cfg)
+        {
+            return Err(error);
         }
         // (improper_ctypes in an `extern "C"` block's or fn's signature)
         if deny_ctypes.0 || deny_ctypes.1 {
@@ -6536,129 +6522,6 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
         }
     }
     None
-}
-
-thread_local! {
-    /// (first_unreachable: the program has a module named `process`, so `process::exit` may not be std's)
-    static USER_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `#![deny(unreachable_code)]`: the first statement of a block after one that always diverges (`return`,
-/// `break`, `continue`, `panic!` and its kin, a `loop` with no `break`), and whether it is a statement or the
-/// block's value
-fn first_unreachable(b: &crate::parse::Block, user_process: bool) -> Option<(crate::parse::Pos, &'static str)> {
-    use crate::parse::{Expr, Stmt};
-    USER_PROCESS.with(|c| c.set(user_process));
-    fn diverges(e: &Expr) -> bool {
-        match e {
-            Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
-            Expr::Macro(p, _, _) => matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "unreachable" | "todo" | "unimplemented")),
-            Expr::Loop(_, body) => !format!("{body:?}").contains("Break("),
-            Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::Cast(x, _) | Expr::Field(x, _, _) => diverges(x),
-            // (an operand or an argument that diverges: evaluated first, the rest never runs; not the right of `&&` /
-            // `||`, which may not run)
-            Expr::Binary(op, l, r, _) => diverges(l) || (!matches!(op.as_str(), "&&" | "||") && diverges(r)),
-            Expr::Call(f, args) => diverges(f) || args.iter().any(diverges) || matches!(&**f, Expr::Path(None, p) if p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == "process" && matches!(p.segs[p.segs.len() - 1].name.as_str(), "exit" | "abort")
-                && ((p.segs.len() >= 3 && p.segs[p.segs.len() - 3].name == "std") || !USER_PROCESS.with(|c| c.get()))),
-            Expr::MethodCall(r, _, _, args, _) => diverges(r) || args.iter().any(diverges),
-            // (both branches; a `match` with no arm (on an empty enum) or whose every arm diverges)
-            Expr::If(c, t, Some(els)) => diverges(c) || (block_diverges(t) && diverges(els)),
-            Expr::If(c, _, None) => diverges(c),
-            Expr::Match(x, arms) => diverges(x) || arms.iter().all(|a| diverges(&a.body)),
-            Expr::Block(None, false, b) => block_diverges(b),
-            _ => false,
-        }
-    }
-    fn block_diverges(b: &crate::parse::Block) -> bool {
-        b.stmts.iter().any(|s| match s {
-            Stmt::Expr(e, _) => diverges(e),
-            Stmt::Let(_, _, Some(e), None, _) => diverges(e),
-            _ => false,
-        })
-    }
-    fn block(b: &crate::parse::Block) -> Option<(crate::parse::Pos, &'static str)> {
-        let n = b.stmts.len();
-        for (i, s) in b.stmts.iter().enumerate() {
-            let e = match s {
-                Stmt::Expr(e, _) => Some(e),
-                Stmt::Let(_, _, Some(e), _, _) => Some(e),
-                _ => None,
-            };
-            if let Some(e) = e {
-                if let Some(r) = inner(e) {
-                    return Some(r);
-                }
-            }
-            let div = match s {
-                Stmt::Expr(e, _) => diverges(e),
-                Stmt::Let(_, _, Some(e), None, _) => diverges(e),
-                _ => false,
-            };
-            if div {
-                // (the next statement that is not an item)
-                for (j, t) in b.stmts.iter().enumerate().skip(i + 1) {
-                    match t {
-                        Stmt::Item(_) => continue,
-                        Stmt::Let(_, _, _, _, p) => return Some((*p, "statement")),
-                        Stmt::Expr(e, semi) => {
-                            let what = if !*semi && j + 1 == n { "expression" } else { "statement" };
-                            return Some((acg::expr_start(e), what));
-                        }
-                    }
-                }
-                return None;
-            }
-        }
-        None
-    }
-    fn inner(e: &Expr) -> Option<(crate::parse::Pos, &'static str)> {
-        // (the arguments after one that diverges are unreachable expressions; when the last one diverges, the call)
-        let args = |all: &[&Expr], call: crate::parse::Pos| -> Option<(crate::parse::Pos, &'static str)> {
-            for (i, a) in all.iter().enumerate() {
-                if let Some(r) = inner(a) {
-                    return Some(r);
-                }
-                if diverges(a) {
-                    return Some(match all.get(i + 1) {
-                        Some(next) => (acg::expr_start(next), "expression"),
-                        None => (call, "call"),
-                    });
-                }
-            }
-            None
-        };
-        match e {
-            Expr::Block(_, _, b) | Expr::Loop(_, b) => block(b),
-            Expr::If(c, t, els) => inner(c).or_else(|| block(t)).or_else(|| els.as_deref().and_then(inner)),
-            Expr::While(_, c, b) => inner(c).or_else(|| block(b)),
-            Expr::For(_, _, x, b) => inner(x).or_else(|| block(b)),
-            Expr::Call(f, xs) => {
-                let all: Vec<&Expr> = std::iter::once(&**f).chain(xs.iter()).collect();
-                args(&all, acg::expr_start(e))
-            }
-            Expr::MethodCall(r, _, _, xs, sp) => {
-                let all: Vec<&Expr> = std::iter::once(&**r).chain(xs.iter()).collect();
-                args(&all, sp.start)
-            }
-            // (an operand that diverges: the right is never evaluated, or (the right diverging) the operation)
-            Expr::Binary(op, l, r, sp) => {
-                if let Some(x) = inner(l) {
-                    return Some(x);
-                }
-                if diverges(l) {
-                    return Some((acg::expr_start(r), "expression"));
-                }
-                if let Some(x) = inner(r) {
-                    return Some(x);
-                }
-                (!matches!(op.as_str(), "&&" | "||") && diverges(r)).then_some((sp.start, "expression"))
-            }
-            Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::Cast(x, _) | Expr::Field(x, _, _) => inner(x),
-            Expr::Match(x, arms) => inner(x).or_else(|| arms.iter().find_map(|a| inner(&a.body))),
-            _ => None,
-        }
-    }
-    block(b)
 }
 
 /// "malformed `X` attribute input" (E0539 / E0565): a built-in attribute of a fixed shape written in another one.
