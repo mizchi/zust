@@ -640,6 +640,46 @@ fn zustc_proc_macro_worker_runs_serde_derive() {
 }
 
 #[test]
+fn zustc_proc_macro_worker_runs_pin_project() {
+    let sc = Scratch::new("proc-macro-worker-pin-project");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npin-project = \"=1.2.0\"\n[workspace]\n"),
+        ("src/main.rs", r#"
+use pin_project::pin_project;
+use std::pin::Pin;
+
+#[pin_project]
+struct Payload {
+    #[pin]
+    inner: u32,
+    label: u32,
+}
+
+fn main() {
+    let mut payload = Payload { inner: 40, label: 6 };
+    let fields = Pin::new(&mut payload).project();
+    *fields.inner.get_mut() += 2;
+    *fields.label += 1;
+    println!("{} {}", payload.inner, payload.label);
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let cargo_target = sc.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "42 7\n");
+
+    let args = ["run", "--offline", "-j1", "--experimental-proc-macro", "pin-project-internal", "--build-script-compiler", "zustc", "--time"];
+    let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
+    assert!(ok && err.contains("proc-macro worker pin_project_internal built by zustc"), "{err}");
+    assert!(err.contains("expanded pin_project") && err.contains("expanded __PinProjectInternalDerive"), "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_futures_join() {
     let sc = Scratch::new("proc-macro-worker-futures-join");
     sc.write(&[
