@@ -415,6 +415,26 @@ impl<'a> Runner<'a> {
         art.get(&pm).cloned().ok_or_else(|| format!("`{}` was not built", self.g.pkgs[pm.0].m.name))
     }
 
+    pub(crate) fn into_proc_macro_fallbacks(self) -> impl Fn(Node) -> zust_core::pm::DylibFallback + use<> {
+        let graph = self.g.clone();
+        let resolution = self.r.clone();
+        let outputs = self.done;
+        let target = self.target.clone();
+        let host = self.host.clone();
+        let out = self.out;
+        let (release, compiler, jobs, verbose, time) = (self.release, self.compiler, self.jobs, self.verbose, self.time);
+        let build = std::sync::Arc::new(move |node| {
+            let mut runner = Runner::new(&graph, &resolution, &target, &host, out.clone(), release, compiler, jobs, verbose);
+            runner.done = outputs.clone();
+            runner.time = time;
+            runner.proc_macro_dylib(node)
+        });
+        move |node| {
+            let build = build.clone();
+            zust_core::pm::DylibFallback::new(move || build(node))
+        }
+    }
+
     /// The host libraries of several proc-macro crates at once (their build scripts first): one graph, built in waves
     pub fn prebuild_proc_macros(&mut self, pms: &[Node]) -> R<()> {
         let closure = self.normal_closure(pms.iter().copied());
@@ -470,6 +490,7 @@ impl<'a> Runner<'a> {
     fn host_libs_rustc(&self, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<BTreeMap<Node, PathBuf>> {
         let deps_dir = self.out.join("build").join("deps");
         mkdir(&deps_dir)?;
+        let _lock = lock_file(&deps_dir.join(".rustc-lock"))?;
         let mut art: BTreeMap<Node, PathBuf> = BTreeMap::new();
         // (in waves: those whose dependencies are built, at once, up to the jobs; rustc's processes run side by side)
         let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)).max(1);
