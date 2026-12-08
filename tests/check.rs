@@ -687,25 +687,6 @@ fn trait_object_alias_needs_indirection_in_a_return_type() {
 }
 
 #[test]
-fn patterns_cannot_bind_over_constants_or_constructors() {
-    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
-    for (source, line, message) in [
-        ("struct wrapped(u8);\nfn main() {\n    let wrapped = 1;\n}", 3, "let bindings cannot shadow tuple structs"),
-        ("struct wrapped(u8);\nfn main() {\n    let (wrapped, _) = (1, 2);\n}", 3, "let bindings cannot shadow tuple structs"),
-        ("const C: u8 = 2;\nfn main() {\n    match 1u8 {\n        mut C => (),\n        _ => (),\n    }\n}", 4, "match bindings cannot shadow constants"),
-        ("fn main() {\n    match Some(1) {\n        None @ _ => (),\n    }\n}", 3, "match bindings cannot shadow unit variants"),
-        ("static value: u8 = 1;\nfn f(value: u8) {}\nfn main() {}", 2, "function parameters cannot shadow statics"),
-    ] {
-        let diagnostics = check(source);
-        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
-    }
-    let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-}
-
-#[test]
 fn array_lengths_check_const_constructor_literals_before_wrapping() {
     let source = r#"
 struct Word<T>(T);
@@ -2724,6 +2705,25 @@ fn unresolved_imports() {
     assert_eq!(check(2021, src), at(5, "`self` in paths can only be used in start position or last position (E0433)"), "self_in_middle");
     // (2015: a path from the crate root, whose `main` is a fn)
     assert_eq!(check(2015, "use main::bar;\nfn main() {}\n"), at(1, "unresolved import `main` (E0432)"), "from_root_2015");
+}
+
+#[test]
+fn patterns_cannot_bind_over_constants_or_constructors() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct wrapped(u8);\nfn main() {\n    let wrapped = 1;\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("struct wrapped(u8);\nfn main() {\n    let (wrapped, _) = (1, 2);\n}", 3, "let bindings cannot shadow tuple structs"),
+        ("const C: u8 = 2;\nfn main() {\n    match 1u8 {\n        mut C => (),\n        _ => (),\n    }\n}", 4, "match bindings cannot shadow constants"),
+        ("fn main() {\n    match Some(1) {\n        None @ _ => (),\n    }\n}", 3, "match bindings cannot shadow unit variants"),
+        ("static value: u8 = 1;\nfn f(value: u8) {}\nfn main() {}", 2, "function parameters cannot shadow statics"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(message)), "{diagnostics:?}");
+    }
+    let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
