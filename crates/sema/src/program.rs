@@ -1033,6 +1033,9 @@ pub struct Program {
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
     pub prim_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
+    /// (method_named_traits), for self_method_at
+    pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// When the program implements a trait for `()`: the traits declared at the top level of its root
     /// (lexer::root_traits), whose methods a `()` receiver's method call takes; else empty
     pub unit_traits: Vec<String>,
@@ -2326,6 +2329,15 @@ impl Program {
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
     fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
+        self.hidden_traits(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
+    }
+
+    /// Which of traits (bits of their positions, the first 64) the module of the item being compiled surely does not
+    /// have in scope, by the scopes of table (made from names() the first time)
+    fn hidden_traits<'a>(
+        &self, table: &std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>, names: impl FnOnce() -> Vec<String>,
+        traits: impl Iterator<Item = &'a str>,
+    ) -> u64 {
         if self.own_src.is_empty() {
             return 0;
         }
@@ -2333,8 +2345,8 @@ impl Program {
         if line == 0 || line > self.own_last_line {
             return 0;
         }
-        let (names, scopes) = self.prim_trait_scopes.get_or_init(|| {
-            let names = self.prim_named_traits();
+        let (names, scopes) = table.get_or_init(|| {
+            let names = names();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_scopes(&self.own_src, None, &refs) };
             (names, scopes)
@@ -2346,13 +2358,34 @@ impl Program {
             return 0;
         }
         let mut out = 0u64;
-        for (i, (tr, _)) in traits.iter().enumerate().take(64) {
-            let short = tr.rsplit("::").next().unwrap_or(tr);
-            let short = short.rsplit("__").next().unwrap_or(short);
+        for (i, tr) in traits.enumerate().take(64) {
+            let short = trait_short_name(tr);
             if names.iter().take(63).position(|n| n == short).is_some_and(|b| bits & 1 << b == 0) {
                 out |= 1 << i;
             }
         }
+        out
+    }
+
+    /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
+    /// `S::into_iter(&self)`), by their own names, whose impl gives a type a method taking `self` beside an inherent
+    /// method of the name taking `self` (`impl Pow<u8> for BigUint`'s `pow` beside `BigUint::pow(&self, u32)`)
+    fn method_named_traits(&self) -> Vec<String> {
+        let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+        let mut out: Vec<String> = vec![];
+        for group in self.overloads.values() {
+            let with_self = || group.iter().map(|&c| &self.sigs[c as usize]).filter(|sig| sig.has_self);
+            if !with_self().any(|sig| sig.impl_trait.is_none()) {
+                continue;
+            }
+            for tr in with_self().filter_map(|sig| sig.impl_trait.as_deref()) {
+                let short = trait_short_name(tr);
+                if declared.contains(short) && !out.iter().any(|o| o == short) {
+                    out.push(short.to_string());
+                }
+            }
+        }
+        out.sort();
         out
     }
 
@@ -2362,8 +2395,7 @@ impl Program {
         self.user_trait_methods("");
         let mut out: Vec<String> = vec![];
         for (tr, _) in self.user_methods.get().into_iter().flat_map(|m| m.values()).flatten() {
-            let short = tr.rsplit("::").next().unwrap_or(tr);
-            let short = short.rsplit("__").next().unwrap_or(short);
+            let short = trait_short_name(tr);
             if !short.is_empty() && !out.iter().any(|o| o == short) {
                 out.push(short.to_string());
             }
@@ -2744,6 +2776,7 @@ impl Program {
             own_src: String::new(),
             own_last_line: 0,
             prim_trait_scopes: Default::default(),
+            method_trait_scopes: Default::default(),
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
@@ -15310,9 +15343,18 @@ impl Program {
             })
         };
         let inherent_self = group.iter().any(|&c| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none());
+        // (nor one of a trait the module of the call surely does not have in scope (hidden_traits), as rustc's probe
+        // passes over it: `b.pow(5)` of num-bigint's `BigUint::pow(&self, u32)` in a crate that does not import
+        // num-traits' `Pow`, whose `impl Pow<u8> for BigUint` takes `self`)
+        let hidden = if inherent_self && !self.own_src.is_empty() {
+            self.hidden_traits(&self.method_trait_scopes, || self.method_named_traits(), group.iter().map(|&c| self.sigs[c as usize].impl_trait.as_deref().unwrap_or("")))
+        } else {
+            0
+        };
+        let out_of_scope = |c: u32| group.iter().position(|&g| g == c).is_some_and(|i| i < 64 && hidden & 1 << i != 0);
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
-            if inherent_self && std_op(c) {
+            if inherent_self && (std_op(c) || out_of_scope(c)) {
                 return (4, true);
             }
             let step = match (sig.params.first(), wrap) {
@@ -18455,4 +18497,12 @@ mod subst_tests {
         }
         assert_eq!(p.const_usize("2usize.pow(3)"), Ok(8));
     }
+}
+
+/// A trait's own name, without its path, its crate's flattening prefix or its arguments (`num_traits__pow__Pow<u8>` is
+/// `Pow`)
+fn trait_short_name(tr: &str) -> &str {
+    let tr = tr.split('<').next().unwrap_or(tr).trim();
+    let tr = tr.rsplit("::").next().unwrap_or(tr);
+    tr.rsplit("__").next().unwrap_or(tr)
 }
