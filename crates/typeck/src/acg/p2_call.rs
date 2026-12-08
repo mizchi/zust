@@ -9302,6 +9302,13 @@ impl Cx<'_> {
                     }
                 }
             }
+            if fb.is_none() && exp.is_none() && matches!(strip_paren(a), Expr::Closure(..))
+                && let Some(result) = result_hint
+                && let Some(Ty::Fn(hint)) = self.projected_callable_hint(&sig0, pt, result)
+            {
+                // The projection fixes the signature of a capturing closure without coercing it to a fn pointer.
+                self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
+            }
             let ref_self = hold_ref_self && i == 0;
             let pointee = if self.bk_on() {
                 let actual = strip_paren(a);
