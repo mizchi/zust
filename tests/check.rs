@@ -86,6 +86,34 @@ fn main() {}
 }
 
 #[test]
+fn foreign_signatures_check_value_layouts_and_fat_pointers() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(concat!(
+        "#![deny(improper_ctypes)]\n",
+        "struct Inner(u32);\n",
+        "#[repr(C)] struct Outer(Inner);\n",
+        "type Alias = Outer;\n",
+        "unsafe extern \"C\" { fn receive(value: Alias); }\n",
+        "fn main() {}\n",
+    ));
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("type `Inner`, which is not FFI-safe")), "{diagnostics:?}");
+
+    let diagnostics = check("#![deny(improper_ctypes_definitions)]\nextern \"C\" fn receive(_: *const [u8]) {}\nfn main() {}\n");
+    assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("type `[u8]`, which is not FFI-safe")), "{diagnostics:?}");
+
+    let diagnostics = check(concat!(
+        "#![deny(improper_ctypes, improper_ctypes_definitions)]\n",
+        "#[repr(C)] struct Node { next: *const Node, value: u8 }\n",
+        "struct RustOnly(u8);\n",
+        "unsafe extern \"C\" { fn use_node(_: *const Node); }\n",
+        "extern \"C\" fn opaque(_: *const RustOnly) {}\n",
+        "#[expect(improper_ctypes_definitions)] extern \"C\" fn suppressed(_: &[u8]) {}\n",
+        "fn main() {}\n",
+    ));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
