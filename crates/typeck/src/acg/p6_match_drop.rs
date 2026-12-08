@@ -2685,7 +2685,14 @@ impl Cx<'_> {
         self.b.ins().stack_store(zero, tail, FOR_TAIL_START);
         self.b.ins().stack_store(len, tail, FOR_TAIL_END);
         self.b.ins().stack_store(if heap { ptr } else { zero }, tail, FOR_TAIL_ALLOCATION);
-        self.own_local(Loc::ForTail(tail), elem, true);
+        if heap && !self.needs_drop(elem) {
+            // (a buffer taken from a Vec of elements with no drop: only the buffer is freed)
+            let flag = self.new_flag(true);
+            let depth = self.scopes.len() - 1;
+            self.owned.push(Owned { loc: Loc::ForTail(tail), ty: elem, flag, depth, off: 0, extendable: true });
+        } else {
+            self.own_local(Loc::ForTail(tail), elem, true);
+        }
         tail
     }
 

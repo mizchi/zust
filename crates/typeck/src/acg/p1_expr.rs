@@ -2240,6 +2240,12 @@ impl Cx<'_> {
                 // (a value of a type that holds no references carries no loans: `self.i = I::new(buf);`)
                 let srcs = if self.bk_on() && !self.bk_ty(t).1 { vec![] } else { srcs };
                 self.bk_assign(left, &srcs);
+                if self.const_fn && self.bk_on()
+                    && let Expr::Path(None, path) = strip_paren(left)
+                    && let Some(name) = ident_of(path)
+                {
+                    self.bk_const_variant(name, right, self.bk_const_move_source(right));
+                }
                 self.rg_assign(left, right);
                 // (`p = ptr::null_mut()` into a `*const T`: `*mut T` coerces to `*const T`)
                 let rt = match (rt, t) {

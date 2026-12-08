@@ -2517,23 +2517,61 @@ impl Parser<'_> {
     // ------------------------------------------------ Patterns
 
     fn pat(&mut self) -> R<Pat> {
-        self.eat_punct("|");
+        self.pat_with_rest(false, false)
+    }
+
+    fn pat_with_rest(&mut self, allow_rest: bool, allow_bound_rest: bool) -> R<Pat> {
+        let leading_bar = self.eat_punct("|");
+        let first_token = self.i;
         let p0 = self.pos();
         let first = self.pat_one()?;
         if !self.is_punct("|") || self.punct_at(0, "||") {
+            self.check_rest_pattern(&first, first_token, allow_rest && !leading_bar, allow_bound_rest && !leading_bar)?;
             self.no_double_binding(&first)?;
             return Ok(first);
         }
+        self.check_rest_pattern(&first, first_token, false, false)?;
         let mut v = vec![first];
         let mut at = vec![p0];
         while self.is_punct("|") && !self.punct_at(0, "||") {
             self.i += 1;
+            let first_token = self.i;
             at.push(self.pos());
-            v.push(self.pat_one()?);
+            let alternative = self.pat_one()?;
+            self.check_rest_pattern(&alternative, first_token, false, false)?;
+            v.push(alternative);
         }
         let p = Pat::Or(v, at);
         self.no_double_binding(&p)?;
         Ok(p)
+    }
+
+    /// A sequence allows a direct rest. A slice also allows a binding of that rest.
+    fn check_rest_pattern(&self, pat: &Pat, first: usize, allow_rest: bool, allow_bound_rest: bool) -> R<()> {
+        if self.fragment {
+            return Ok(());
+        }
+        let mut inner = pat;
+        while let Pat::Ident(_, _, _, Some(sub)) | Pat::Ref(_, sub) = inner {
+            inner = sub;
+        }
+        if !matches!(inner, Pat::Rest) || allow_rest && matches!(pat, Pat::Rest)
+            || allow_bound_rest && matches!(pat, Pat::Ident(_, _, _, Some(sub)) if matches!(**sub, Pat::Rest))
+        {
+            return Ok(());
+        }
+        Err(self.rest_pattern_error(first, "`..` patterns are not allowed here"))
+    }
+
+    #[cold]
+    fn rest_pattern_error(&self, first: usize, message: &str) -> String {
+        let at = (first..self.i).find(|&i| {
+            self.toks[i].kind == TokKind::Punct && self.toks[i].text == "." && self.toks[i].joint
+                && self.toks.get(i + 1).is_some_and(|token| token.text == ".")
+        }).unwrap_or(first);
+        let t = &self.toks[at];
+        let at = self.shift(t.line, t.col);
+        format!("{}:{}: {message}", at.line, at.col + 1)
     }
 
     /// E0416: a name bound twice in one pattern (`(x, x)`); the alternatives of `|` bind the same names
@@ -2554,30 +2592,41 @@ impl Parser<'_> {
 
     /// A closure parameter (`|` is used as the delimiter, so no or-patterns are taken)
     fn pat_no_or(&mut self) -> R<Pat> {
-        self.pat_one()
+        let start = self.i;
+        let pat = self.pat_one()?;
+        self.check_rest_pattern(&pat, start, false, false)?;
+        Ok(pat)
     }
 
-    fn pat_list(&mut self, close: &str) -> R<Vec<Pat>> {
+    fn pat_list(&mut self, kind: &str) -> R<(Vec<Pat>, bool)> {
+        let slice = kind == "slice";
         let mut v = Vec::new();
+        let mut has_rest = false;
+        let mut comma = false;
         while !self.is_close() {
-            let p = self.pat()?;
-            // (`[a @ 3.., ..]`: a nightly feature)
-            if !self.fragment && close == "]" {
-                let sub = match &p {
-                    Pat::Ident(_, _, _, Some(b)) => &**b,
+            let start = self.i;
+            let p = self.pat_with_rest(true, slice)?;
+            if !self.fragment {
+                let rest = match &p {
+                    Pat::Ident(_, _, _, Some(b)) if slice => &**b,
                     p => p,
                 };
-                if matches!(sub, Pat::Range(Some(_), None, _)) {
+                if matches!(rest, Pat::Rest) && std::mem::replace(&mut has_rest, true) {
+                    return Err(self.rest_pattern_error(start, &format!("`..` can only be used once per {kind} pattern")));
+                }
+                // (`[a @ 3.., ..]`: a nightly feature)
+                if slice && matches!(rest, Pat::Range(Some(_), None, _)) {
                     return Err(self.err("`X..` patterns in slices are experimental"));
                 }
             }
             v.push(p);
-            if !self.eat_punct(",") {
+            comma = self.eat_punct(",");
+            if !comma {
                 break;
             }
         }
-        self.expect_close(close)?;
-        Ok(v)
+        self.expect_close(if slice { "]" } else { ")" })?;
+        Ok((v, comma))
     }
 
     fn pat_range_end(&mut self) -> R<Option<Box<Expr>>> {
@@ -2694,17 +2743,8 @@ impl Parser<'_> {
                 self.expect_close(")")?;
                 return Ok(p);
             }
-            let mut v = Vec::new();
-            let mut comma = false;
-            while !self.is_close() {
-                v.push(self.pat()?);
-                comma = self.eat_punct(",");
-                if !comma {
-                    break;
-                }
-            }
-            self.expect_close(")")?;
-            if v.len() == 1 && !comma {
+            let (mut v, comma) = self.pat_list("tuple")?;
+            if v.len() == 1 && !comma && !matches!(v[0], Pat::Rest) {
                 let pattern = v.pop().unwrap();
                 if self.parens.is_some() {
                     let prev = |n| open.checked_sub(n).map_or("", |i| self.toks[i].text.as_str());
@@ -2730,7 +2770,7 @@ impl Parser<'_> {
         }
         if self.is_open("[") {
             self.i += 1;
-            return Ok(Pat::Slice(self.pat_list("]")?));
+            return Ok(Pat::Slice(self.pat_list("slice")?.0));
         }
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) || self.is_punct("-") {
             return Ok(Pat::Lit(Box::new(self.pat_lit_expr()?)));
@@ -2765,7 +2805,7 @@ impl Parser<'_> {
         }
         if self.is_open("(") {
             self.i += 1;
-            return Ok(Pat::TupleStruct(path, self.pat_list(")")?));
+            return Ok(Pat::TupleStruct(path, self.pat_list("tuple struct")?.0));
         }
         if self.is_open("{") {
             self.i += 1;
@@ -4667,6 +4707,9 @@ impl Parser<'_> {
                 self.i += 1;
             } else if self.is_ident("safe") && (self.peek_ident(1, "fn") || self.peek_ident(1, "static")) {
                 // (`unsafe extern { safe fn f(); }`)
+                if self.in_extern {
+                    quals.push("safe".to_string());
+                }
                 self.i += 1;
             } else if self.is_ident("async") && !self.peek_is(1, "{") {
                 quals.push("async".to_string());

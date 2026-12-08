@@ -2,6 +2,44 @@
 use zustc::{Options, Session};
 
 #[test]
+fn const_drop_checks_live_values() {
+    let check = |body| {
+        let preamble = "struct Resource; impl Drop for Resource { fn drop(&mut self) {} }";
+        Session::new(Options::default()).check(&format!("{preamble}\n{body}\nfn main() {{}}"))
+    };
+    for source in [
+        "const fn consume(_: Box<u32>) {}",
+        "const VALUE: Resource = { let mut value = Resource; value = Resource; value };",
+        "const VALUE: i32 = (Resource, 2).1;",
+        "const VALUE: () = { let value = Some(Resource); let _other = value; };",
+        "const VALUE: Option<Resource> = { let mut never_returned = Some(Resource); let mut returned = None; let mut i = 0; loop { returned = never_returned; never_returned = None; i += 1; if i == 5 { break returned; } } };",
+        "const fn shadow() { let value = Some(Resource); let value = value; }",
+        "const fn reassign() { let mut value = Some(Resource); value = value; }",
+        "const fn partial() -> Resource { let pair = (Resource, Resource); pair.0 }",
+        "const fn fields() -> (Resource, Resource) { let pair = (Resource, Resource); let first = pair.0; let second = pair.1; (first, second) }",
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("E0493"), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "const fn identity(value: Resource) -> Resource { value }",
+        "const VALUE: Resource = { let value; value = Resource; value };",
+        "const VALUE: () = { let value: Option<Resource> = None; let _other = value; };",
+        "const fn shadow() { let value: Option<Resource> = None; let value = value; }",
+        "const fn reassign() { let mut value: Option<Resource> = None; value = value; }",
+        "const VALUE: &i32 = &(Resource, 2).1;",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    let enum_drop = check("enum E { A } impl Drop for E { fn drop(&mut self) {} } const VALUE: u32 = (E::A, 2).1;");
+    assert_eq!(enum_drop.len(), 1, "{enum_drop:?}");
+    assert!(enum_drop[0].msg.contains("destructor of `E`"), "{enum_drop:?}");
+}
+
+#[test]
 fn doc_attributes_validate_aliases_and_follow_lint_levels() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     for source in [
@@ -30,6 +68,23 @@ fn doc_attributes_validate_aliases_and_follow_lint_levels() {
 }
 
 #[test]
+fn no_mangle_checks_the_configuration_and_item_name() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("#[no_mangle]\npub const NUMBER: usize = 1;\nfn main() {}", 1, "const items should never be `#[no_mangle]`"),
+        ("#[no_mangle]\npub fn obrázek() {}\nfn main() {}", 2, "requires ASCII identifier"),
+        ("#![no_std]\n#![no_main]\n#[unsafe(no_mangle)]\n#[panic_handler]\nfn fail(_: &core::panic::PanicInfo) -> ! { loop {} }", 3, "cannot be used on internal language items"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let allowed = "#![deny(unused_attributes)]\n#[allow(no_mangle_const_items)] mod m { #[no_mangle] pub const NUMBER: usize = 1; }\n#[cfg(any())] #[no_mangle] pub fn obrázek() {}\n#[no_mangle] pub const fn valid() {}\nfn main() {}";
+    assert!(check(allowed).is_empty(), "{allowed}");
+}
+
+#[test]
 fn extern_items_are_parsed_before_configuration() {
     let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     for (source, line, message) in [
@@ -43,6 +98,43 @@ fn extern_items_are_parsed_before_configuration() {
     }
     let diagnostics = check("fn main() {}\nextern \"C\" { #[cfg(any())] static X: u8; }");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn extern_items_require_an_unsafe_block_for_safety_qualifiers() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for item in ["unsafe fn foreign();", "safe fn foreign();", "safe static FOREIGN: i32;"] {
+        let diagnostics = check(&format!("extern \"C\" {{\n    {item}\n}}\nfn main() {{}}"));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains("cannot have safety qualifiers"), "{diagnostics:?}");
+    }
+    let diagnostics = check("unsafe extern \"C\" { safe fn foreign(); }\nfn main() { foreign(); }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let configured = "#[cfg(any())] extern \"C\" { unsafe fn foreign(); }\nextern \"C\" { #[cfg(any())] safe fn ignored(); static PTR: unsafe extern \"C\" fn(); }\nfn main() {}";
+    let diagnostics = check(configured);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn extern_block_safety_respects_edition_and_lint_scope() {
+    let check = |edition, source| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let compatibility = "#![deny(rust_2024_compatibility)]\n#[allow(missing_unsafe_on_extern)]\nextern \"C\" {}\nextern \"C\" {}\nfn main() {}";
+    let unsafe_code = "#![deny(unsafe_code)]\n#[allow(unsafe_code)]\nunsafe extern \"C\" {}\nunsafe extern \"C\" {}\nfn main() {}";
+    for (edition, source, line, message) in [
+        (2021, compatibility, 4, "missing_unsafe_on_extern"),
+        (2024, compatibility, 3, "extern blocks must be unsafe"),
+        (2021, unsafe_code, 4, "usage of an `unsafe extern` block"),
+    ] {
+        let diagnostics = check(edition, source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    assert!(check(2021, "extern \"C\" {}\nfn main() {}").is_empty());
+    assert!(check(2024, "unsafe extern \"C\" {}\nfn main() {}").is_empty());
+    let allowed = "#![deny(unsafe_code)]\n#[allow(unsafe_code)] mod ffi { unsafe extern \"C\" {} }\nunsafe extern \"C\" { #![allow(unsafe_code)] fn other(); }\nfn main() {}";
+    assert!(check(2024, allowed).is_empty());
 }
 
 #[test]
@@ -1362,6 +1454,32 @@ fn unreachable_code_in_expressions() {
     assert_eq!(first(ok), None);
 }
 
+#[test]
+fn unreachable_code_tracks_never_calls_and_scoped_levels() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("#![deny(unreachable_code)]\nfn stop() -> ! { loop {} }\nfn main() {\n    stop();\n    println!();\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nfn main() {\n    let stop = || -> ! { loop {} };\n    stop();\n    println!();\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nasync fn f() {\n    stop().await;\n    println!();\n}\nfn main() {}", 5, "unreachable statement"),
+        ("fn main() {\n    #[deny(unreachable_code)]\n    loop {\n        break;\n        println!();\n    }\n}", 5, "unreachable statement"),
+        ("#![deny(unreachable_code)]\nfn main() {\n    while {return} {\n        println!();\n    }\n}", 3, "unreachable block"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "#![deny(unreachable_code)]\nfn stop() -> ! { loop {} }\nfn main() { let stop = || 1; stop(); println!(); }",
+        "#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nfn main() { let _future = stop(); println!(); }",
+        "#![deny(unreachable_code)]\n#[allow(unreachable_code)] mod m { pub fn f() { return; println!(); } }\nfn main() { m::f(); }",
+        "#![deny(unreachable_code)]\nfn main() { 'outer: loop { loop { break 'outer; } } println!(); }",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
 /// `#![deny(unused_variables)]` beyond `let`: a `match` arm's binding its guard and body never read (an or-pattern's
 /// names once), a closure's parameter its body never reads, a `for` loop's binding the body never reads
 #[test]
@@ -2458,6 +2576,19 @@ fn attributes_at_crate_level_and_misplaced() {
     assert_eq!(first("#[macro_use]\nmacro_rules! foo {\n    () => {};\n}\nfn main() {}\n"), None, "macro_def_not_denied");
     // (a warned one is an error where `unused_attributes` is denied)
     assert_eq!(first("#![deny(unused_attributes)]\n#[cold]\nstruct S;\nfn main() {}\n"), at(2, "the `cold` attribute cannot be used on structs"), "denied");
+}
+
+#[test]
+fn global_allocator_inside_configured_attribute() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A: std::alloc::System = std::alloc::System;\nfn main() {}\n";
+    assert!(session.check(valid).is_empty());
+
+    let invalid = "#[cfg_attr(all(), allow(dead_code), global_allocator)]\nstatic A:\n    u64 = 0;\nfn main() {}\n";
+    let diagnostics = session.check(invalid);
+    let first = &diagnostics[0];
+    assert_eq!((first.line, first.col), (3, 5));
+    assert_eq!(first.msg, "the trait bound `u64: GlobalAlloc` is not satisfied (E0277)");
 }
 
 #[test]
@@ -7717,4 +7848,24 @@ fn check_memo_sees_a_changed_impl_trait_result_bound() {
         }
         assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("lifetime may not live long enough")), "keep {keep}");
     }
+}
+
+#[test]
+fn rest_patterns_are_checked_in_their_enclosing_pattern() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("fn main() { let [a @ ..,\n b @ ..] = [1, 2]; }", 2, "once per slice pattern"),
+        ("fn main() { let (..,\n ..) = (1, 2); }", 2, "once per tuple pattern"),
+        ("struct Pair(i32, i32);\nfn main() { let Pair(..,\n ..) = Pair(1, 2); }", 3, "once per tuple struct pattern"),
+        ("fn main() { let &.. = &0; }", 1, "`..` patterns are not allowed here"),
+        ("fn main() { let (x @ ..,) = (0,); }", 1, "`..` patterns are not allowed here"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let valid = "fn main() { let (..) = (0, 1); let [first, rest @ ..] = [0, 1]; let ((..), ..) = ((0, 1), 2); }";
+    assert!(check(valid).is_empty(), "{valid}");
+    assert!(check("#[cfg(any())] fn disabled() { let (.., ..) = (0, 1); } fn main() {}").is_empty());
 }

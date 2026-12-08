@@ -1,0 +1,377 @@
+//! Reachability of statements and subexpressions under the `unreachable_code` lint.
+
+use super::{SrcItem, item_pos, own_line, parens, parse_fn};
+use crate::acg::strip_paren;
+use crate::ast_closure::pat_binds_name_pub;
+use crate::fxhash::FxMap;
+use crate::lexer::ItemKind;
+use crate::parse::{Block, Expr, GArg, Pat, Pos, Stmt, Ty, expr_pos};
+
+const LINT: &str = "unreachable_code";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Never,
+    AwaitNever,
+}
+
+#[cold]
+pub(super) fn first_error(
+    src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)], cfg: &crate::cfg::CfgSet,
+) -> Option<String> {
+    let configured = crate::cfg::strip(original, cfg);
+    let written = configured.as_deref().unwrap_or(original);
+    let levels = parens::crate_levels_in_group(src, LINT, "unused", (1, false));
+    let inherited = parens::levels_around(written, 0, LINT, false).unwrap_or_default();
+    let local = parens::levels_around(src, 0, LINT, false).unwrap_or_default();
+    let written_lines: Vec<_> = std::iter::once(0).chain(written.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    // A crate can define its own `process::exit` with an ordinary return type.
+    let user_process = original.match_indices("process").any(|(at, _)| {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let before = original[..at].trim_end();
+        at > before.len() && before.strip_suffix("mod").is_some_and(|prefix| !prefix.ends_with(ident))
+            && !original[at + 7..].starts_with(ident)
+    });
+    let functions: Vec<_> = items.iter().filter_map(|item| {
+        let text = src.get(item.start..item.end)?;
+        text.contains("fn").then_some(())?;
+        parse_fn(src, item).ok().flatten().map(|function| (item, function))
+    }).collect();
+    let mut calls = FxMap::default();
+    for (item, function) in &functions {
+        if item.kind != ItemKind::Normal {
+            continue;
+        }
+        let result = match &function.sig.ret {
+            Some(Ty::Never) => Some(Call::Never),
+            Some(Ty::Path(None, path)) if function.sig.quals.iter().any(|qualifier| qualifier == "async")
+                && matches!(path.segs.as_slice(), [segment] if segment.name == "__AsyncFut"
+                    && matches!(segment.args.as_slice(), [GArg::Ty(Ty::Never)])) => Some(Call::AwaitNever),
+            _ => None,
+        };
+        calls.entry(function.sig.name.as_str()).and_modify(|old| *old = None).or_insert(result);
+    }
+    for (item, function) in &functions {
+        if !own_line(marks, written_lines.len(), item.line) {
+            continue;
+        }
+        let text = &src[item.start..item.end];
+        let body_start = |block: &Block, fallback| block_opening(text, block).unwrap_or(fallback);
+        let accepts = |pos: Pos| {
+            let offset = offset_at(text, pos)?;
+            let (row, col) = item_pos(src, written, marks, item, offset);
+            let mut level = levels;
+            if let Some(&start) = row.checked_sub(1).and_then(|index| written_lines.get(index)) {
+                let content = written[start..].split('\n').next().unwrap_or_default();
+                let offset = content.char_indices().nth(col.saturating_sub(1)).map_or(content.len(), |(i, _)| i);
+                parens::apply_surrounding(&mut level, &inherited, start + offset);
+            }
+            parens::apply_surrounding(&mut level, &local, item.start + offset);
+            parens::denied(level).then_some((row, col))
+        };
+        let mut walker = Walker {
+            calls: &calls,
+            bindings: function.sig.params.iter().map(|(pat, ty)| (pat, never_function(pat, ty))).collect(),
+            targets: Vec::new(),
+            user_process,
+            accepts: &accepts,
+            body_start: &body_start,
+            diagnostic: None,
+        };
+        walker.block(&function.block);
+        if let Some(error) = walker.diagnostic {
+            return Some(error);
+        }
+    }
+    None
+}
+
+fn never_function(pat: &Pat, ty: &Ty) -> bool {
+    matches!(pat, Pat::Ident(false, _, _, None)) && matches!(ty, Ty::Fn(_, output) if matches!(**output, Ty::Never))
+}
+
+fn offset_at(text: &str, pos: Pos) -> Option<usize> {
+    let line = pos.line.checked_sub(1)? as usize;
+    let start = if line == 0 { 0 } else { text.match_indices('\n').nth(line - 1)?.0 + 1 };
+    let line_text = text[start..].split('\n').next()?;
+    Some(start + line_text.char_indices().nth(pos.col as usize).map_or(line_text.len(), |(i, _)| i))
+}
+
+fn block_opening(text: &str, block: &Block) -> Option<Pos> {
+    let first = block.spos.get(0).or_else(|| match block.stmts.first()? {
+        Stmt::Let(.., pos) => Some(*pos),
+        Stmt::Expr(expr, _) => Some(expr_pos(expr)),
+        Stmt::Item(item) => Some(Pos { line: item.line, col: item.col }),
+    })?;
+    if block.stmts.is_empty() {
+        return Some(first);
+    }
+    // The AST stores statement starts sparsely. Recover the containing brace
+    // only for a body that the lint needs to point at.
+    let prefix = &text[..offset_at(text, first)?];
+    let mut opens = Vec::new();
+    for (_, start, end) in crate::lexer::tokenize(prefix.as_bytes()) {
+        match &prefix[start..end] {
+            "{" => opens.push(start),
+            "}" => { opens.pop(); }
+            _ => {}
+        }
+    }
+    Some(crate::parse::pos_at(text, opens.pop()?, Pos { line: 1, col: 0 }))
+}
+
+struct Target<'a> {
+    label: Option<&'a str>,
+    unlabelled: bool,
+    exits: bool,
+}
+
+struct Walker<'a> {
+    calls: &'a FxMap<&'a str, Option<Call>>,
+    bindings: Vec<(&'a Pat, bool)>,
+    targets: Vec<Target<'a>>,
+    user_process: bool,
+    accepts: &'a dyn Fn(Pos) -> Option<(usize, usize)>,
+    body_start: &'a dyn Fn(&Block, Pos) -> Pos,
+    diagnostic: Option<String>,
+}
+
+impl<'a> Walker<'a> {
+    fn emit(&mut self, pos: Pos, what: &str) {
+        if self.diagnostic.is_none() && let Some((line, col)) = (self.accepts)(pos) {
+            self.diagnostic = Some(format!("{line}:{col}: unreachable {what}"));
+        }
+    }
+
+    fn block(&mut self, block: &'a Block) -> bool {
+        let start = self.bindings.len();
+        let mut diverged = false;
+        for (i, statement) in block.stmts.iter().enumerate() {
+            if matches!(statement, Stmt::Item(_)) {
+                continue;
+            }
+            if diverged {
+                let (pos, what) = match statement {
+                    Stmt::Let(.., pos) => (*pos, "statement"),
+                    Stmt::Expr(expr, semi) => {
+                        let pos = expr_pos(expr);
+                        let what = if !semi && i + 1 == block.stmts.len() { "expression" } else { "statement" };
+                        (if pos.line == 0 { block.spos.get(i).unwrap_or(pos) } else { pos }, what)
+                    }
+                    Stmt::Item(_) => unreachable!(),
+                };
+                self.emit(pos, what);
+                break;
+            }
+            diverged = match statement {
+                Stmt::Expr(expr, _) => self.expr(expr),
+                Stmt::Let(pat, ty, value, otherwise, _) => {
+                    let end = value.as_ref().is_some_and(|value| self.expr(value));
+                    if !end && let Some(otherwise) = otherwise {
+                        self.block(otherwise);
+                    }
+                    let never = ty.as_ref().is_some_and(|ty| never_function(pat, ty))
+                        || matches!(pat, Pat::Ident(false, false, _, None))
+                            && matches!(value.as_ref().map(strip_paren), Some(Expr::Closure(_, _, Some(ty), ..)) if matches!(**ty, Ty::Never));
+                    self.bindings.push((pat, never));
+                    end
+                }
+                Stmt::Item(_) => unreachable!(),
+            };
+        }
+        self.bindings.truncate(start);
+        diverged
+    }
+
+    fn call_kind(&self, callee: &Expr) -> Option<Call> {
+        let Expr::Path(None, path) = strip_paren(callee) else { return None };
+        let segments = &path.segs;
+        if let [name] = segments.as_slice() && !path.global {
+            if let Some((_, never)) = self.bindings.iter().rev().find(|(pat, _)| pat_binds_name_pub(pat, &name.name)) {
+                return never.then_some(Call::Never);
+            }
+            return self.calls.get(name.name.as_str()).copied().flatten();
+        }
+        if let [root, name] = segments.as_slice() && !path.global && root.name == "crate" {
+            return self.calls.get(name.name.as_str()).copied().flatten();
+        }
+        if segments.last().is_some_and(|name| matches!(name.name.as_str(), "exit" | "abort")) {
+            match segments.as_slice() {
+                [prefix, module, _] if prefix.name == "std" && module.name == "process" => return Some(Call::Never),
+                [module, _] if !path.global && !self.user_process && module.name == "process" => return Some(Call::Never),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn then_pattern(&mut self, cond: &'a Expr) {
+        match strip_paren(cond) {
+            Expr::Let(pat, _) => self.bindings.push((pat, false)),
+            Expr::Binary(op, lhs, rhs, _) if op == "&&" => {
+                self.then_pattern(lhs);
+                self.then_pattern(rhs);
+            }
+            _ => {}
+        }
+    }
+
+    fn break_from(&mut self, label: Option<&str>) {
+        let mut targets = self.targets.iter_mut().rev();
+        let target = match label {
+            Some(label) => targets.find(|target| target.label == Some(label)),
+            None => targets.find(|target| target.unlabelled),
+        };
+        if let Some(target) = target {
+            target.exits = true;
+        }
+    }
+
+    fn target(&mut self, label: Option<&'a str>, unlabelled: bool, block: &'a Block) -> (bool, bool) {
+        self.targets.push(Target { label, unlabelled, exits: false });
+        let end = self.block(block);
+        (end, self.targets.pop().unwrap().exits)
+    }
+
+    fn sequence(&mut self, mut children: impl Iterator<Item = &'a Expr>, at: Pos, operation: &str) -> bool {
+        while let Some(child) = children.next() {
+            if self.expr(child) {
+                if let Some(next) = children.next() {
+                    self.emit(expr_pos(next), "expression");
+                } else {
+                    self.emit(at, operation);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn expr(&mut self, expr: &'a Expr) -> bool {
+        match expr {
+            Expr::Return(value, at) | Expr::Break(_, value, at) => {
+                if value.as_deref().is_some_and(|value| self.expr(value)) {
+                    self.emit(*at, "expression");
+                } else if let Expr::Break(label, ..) = expr {
+                    self.break_from(label.as_deref());
+                }
+                true
+            }
+            Expr::Continue(..) => true,
+            Expr::Macro(path, _, _) => path.segs.last().is_some_and(|seg| {
+                matches!(seg.name.as_str(), "panic" | "unreachable" | "todo" | "unimplemented")
+            }),
+            Expr::Closure(_, params, _, body, _) => {
+                let start = self.bindings.len();
+                self.bindings.extend(params.iter().map(|(pat, ty)| (pat, ty.as_ref().is_some_and(|ty| never_function(pat, ty)))));
+                let targets = std::mem::take(&mut self.targets);
+                self.expr(body);
+                self.targets = targets;
+                self.bindings.truncate(start);
+                false
+            }
+            Expr::Block(Some(label), _, block) => {
+                let (end, exits) = self.target(Some(label), false, block);
+                end && !exits
+            }
+            Expr::Block(None, _, block) | Expr::Const(block) => self.block(block),
+            Expr::Loop(label, block) => !self.target(label.as_deref(), true, block).1,
+            Expr::If(cond, then, otherwise) => {
+                if self.expr(cond) {
+                    self.emit((self.body_start)(then, expr_pos(cond)), "block in `if` or `while` expression");
+                    return true;
+                }
+                let start = self.bindings.len();
+                self.then_pattern(cond);
+                let end_then = self.block(then);
+                self.bindings.truncate(start);
+                let end_else = otherwise.as_deref().is_some_and(|otherwise| self.expr(otherwise));
+                end_then && end_else
+            }
+            Expr::While(label, cond, block) => {
+                self.targets.push(Target { label: label.as_deref(), unlabelled: false, exits: false });
+                if self.expr(cond) {
+                    let exits = self.targets.pop().unwrap().exits;
+                    self.emit((self.body_start)(block, expr_pos(cond)), "block in `if` or `while` expression");
+                    return !exits;
+                }
+                self.targets.last_mut().unwrap().unlabelled = true;
+                let start = self.bindings.len();
+                self.then_pattern(cond);
+                self.block(block);
+                self.bindings.truncate(start);
+                self.targets.pop();
+                false
+            }
+            Expr::For(label, pat, iter, block) => {
+                if self.expr(iter) {
+                    return true;
+                }
+                self.bindings.push((pat, false));
+                self.target(label.as_deref(), true, block);
+                self.bindings.pop();
+                false
+            }
+            Expr::Match(scrutinee, arms) => {
+                if self.expr(scrutinee) {
+                    if let Some(arm) = arms.first() {
+                        self.emit(arm.pos, "arm");
+                    }
+                    return true;
+                }
+                let mut ends = true;
+                for arm in arms {
+                    self.bindings.push((&arm.pat, false));
+                    let guard_ends = arm.guard.as_ref().is_some_and(|guard| self.expr(guard));
+                    if guard_ends {
+                        self.emit(expr_pos(&arm.body), "expression");
+                    } else {
+                        ends &= self.expr(&arm.body);
+                    }
+                    self.bindings.pop();
+                }
+                ends
+            }
+            Expr::Call(callee, args) => self.sequence(std::iter::once(&**callee).chain(args), expr_pos(expr), "call")
+                || self.call_kind(callee) == Some(Call::Never),
+            Expr::MethodCall(receiver, _, _, args, span) => {
+                self.sequence(std::iter::once(&**receiver).chain(args), span.start, "call")
+            }
+            Expr::Unary(op, value, _) if op == "await" => self.expr(value)
+                || matches!(strip_paren(value), Expr::Call(callee, _) if self.call_kind(callee) == Some(Call::AwaitNever)),
+            Expr::Paren(value) | Expr::Let(_, value) | Expr::Unary(_, value, _) | Expr::Ref(_, value)
+            | Expr::RawRef(_, value) | Expr::Cast(value, _) | Expr::Field(value, _, _) | Expr::Try(value) => self.expr(value),
+            Expr::Binary(op, lhs, rhs, _) if matches!(op.as_str(), "&&" | "||") => {
+                if self.expr(lhs) {
+                    self.emit(expr_pos(rhs), "expression");
+                    true
+                } else {
+                    let start = self.bindings.len();
+                    if op == "&&" { self.then_pattern(lhs); }
+                    self.expr(rhs);
+                    self.bindings.truncate(start);
+                    false
+                }
+            }
+            Expr::Binary(_, lhs, rhs, span) | Expr::Index(lhs, rhs, span) => {
+                self.sequence([&**lhs, &**rhs].into_iter(), span.start, "expression")
+            }
+            Expr::AssignOp(_, lhs, rhs, span) => {
+                // Compound assignment's operand order depends on whether it is
+                // overloaded. Either operand can prevent the assignment itself.
+                let lhs_ends = self.expr(lhs);
+                let rhs_ends = self.expr(rhs);
+                if lhs_ends || rhs_ends {
+                    self.emit(span.start, "expression");
+                }
+                lhs_ends || rhs_ends
+            }
+            Expr::Assign(lhs, rhs) => self.sequence([&**rhs, &**lhs].into_iter(), expr_pos(lhs), "expression"),
+            Expr::Tuple(values) | Expr::Array(values) => self.sequence(values.iter(), expr_pos(expr), "expression"),
+            Expr::Repeat(value, _) => self.expr(value),
+            Expr::Range(lo, hi, _) => self.sequence(lo.iter().chain(hi).map(Box::as_ref), expr_pos(expr), "expression"),
+            Expr::Struct(_, fields, base) => self.sequence(fields.iter().map(|(_, value)| value).chain(base.as_deref()), expr_pos(expr), "expression"),
+            _ => false,
+        }
+    }
+}
