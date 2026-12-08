@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796735920470,
+  "lastUpdate": 1796735926994,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -372986,6 +372986,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/cdd07fbcb310eae175491bd478e8ff9bf3451fa4"
         },
         "date": 1796735156651,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.91,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6050,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "791f33de1a54b4aa976bc1b30cc323a564333878",
+          "message": "Evaluate array layout from typed function items in const initializers (#1533)\n\nResolve layout helper callbacks and validate the count before evaluation. Match the count against the callback signature, load dependencies for forward type layouts, and accept explicit Rust ABI qualifiers. Cover valid and invalid calls in the native compiler tests.",
+          "timestamp": "2026-12-08T22:08:13+09:00",
+          "tree_id": "a8f581569c6db99890a8c6c987ad7a294181a8fb",
+          "url": "https://github.com/mizchi/zust/commit/791f33de1a54b4aa976bc1b30cc323a564333878"
+        },
+        "date": 1796735925984,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
