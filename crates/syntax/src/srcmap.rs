@@ -396,6 +396,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         Ok(None) => {}
         Err(e) => return Err(format!("{display}: {e}")),
     }
+    if directives && let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
+        changed = Some(expanded);
+    }
     let src: &str = changed.as_deref().unwrap_or(&raw);
     // (the root's `extern crate` items keep their places before the first byte an expansion changed)
     if let Some(c) = configured {
@@ -1250,6 +1253,104 @@ fn main() {}
         assert!(src.contains("pub const C: u8 = 1;"), "{src}");
         assert!(!src.contains("mod child;"), "{src}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_modules_from_nested_macro_metavariables() {
+        let main = r#"
+macro_rules! bindings {
+    ($name:ident) => {
+        mod $name;
+        use $name::VALUE;
+    };
+}
+macro_rules! platform {
+    ($enabled:meta, $name:ident) => {
+        #[cfg($enabled)]
+        bindings!($name);
+    };
+}
+platform!(any(), missing);
+platform!(
+    all(),
+    supplied
+);
+fn main() {}
+"#;
+        let dir = tmp_crate("nested_file_module_meta", &[
+            ("main.rs", main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let (src, map) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        assert!(src.contains("pub const VALUE: u8 = 42"), "{src}");
+        assert!(src.contains("mod $name;"), "{src}");
+        let main_line = 1 + super::line_count(&src[..src.find("fn main").unwrap()]);
+        let original_main_line = 1 + super::line_count(&main[..main.find("fn main").unwrap()]);
+        assert_eq!(map.locate(main_line), ("src/main.rs", original_main_line));
+        let definition = 1 + super::line_count(&src[..src.find("pub const VALUE: u8 = 42").unwrap()]);
+        assert_eq!(map.locate(definition), ("src/supplied.rs", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_macro_output_is_left_for_ordinary_expansion() {
+        let main = r#"
+macro_rules! load {
+    ($name:ident) => {
+        mod $name;
+        macro_rules! value {
+            () => { $name::VALUE };
+        }
+        const COLUMN: u32 = column!();
+        const MODULE: &str = module_path!();
+    };
+}
+    load!(supplied);
+fn main() { println!("{} {}", value!(), COLUMN); }
+"#;
+        assert!(crate::macros::expand_file_module_calls(main, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn file_module_macro_keeps_following_tokens_at_their_columns() {
+        let invocation = "load!(supplied); const COLUMN: u32 = column!();";
+        let main = format!("macro_rules! load {{ ($name:ident) => {{ mod $name; }} }}\n{invocation}\n");
+        let dir = tmp_crate("file_module_macro_columns", &[
+            ("main.rs", &main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        let line = src.lines().find(|line| line.contains("const COLUMN")).unwrap();
+        assert_eq!(line.find("column!()"), invocation.find("column!()"), "{src}");
+        assert!(src.contains("pub const VALUE: u8 = 42"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_module_macro_sees_preceding_generated_macros() {
+        let main = r#"
+macro_rules! setup { () => { macro_rules! expose { ($module:ident) => { pub use $module::VALUE; }; } }; }
+macro_rules! load { ($name:ident) => { mod $name; expose!($name); }; }
+setup!();
+load!(supplied);
+"#;
+        let dir = tmp_crate("file_module_macro_scope", &[
+            ("main.rs", main),
+            ("supplied.rs", "pub const VALUE: u8 = 42;\n"),
+        ]);
+        let (src, _) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default()).unwrap();
+        let norm = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(norm.contains("pub use supplied :: VALUE"), "{norm}");
+        assert!(norm.contains("pub const VALUE: u8 = 42"), "{norm}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_module_discovery_defers_to_macro_use_imports() {
+        for attribute in ["macro_use", "r#macro_use", "cfg_attr(all(), r#macro_use)"] {
+            let main = format!("#[{attribute}] mod helpers;\nmacro_rules! load {{ ($name:ident) => {{ mod $name; export!($name); }}; }}\nload!(supplied);\n");
+            assert!(crate::macros::expand_file_module_calls(&main, &Default::default()).is_none(), "{attribute}");
+        }
     }
 
     #[test]

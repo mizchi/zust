@@ -3862,6 +3862,149 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
     expand_with_crate_root(src, cfg, pms, None)
 }
 
+/// Expand file-level macro calls that can name an external module through a
+/// metavariable. Module loading needs the concrete declaration before the rest
+/// of the crate is expanded.
+pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    if !src.contains('$') || !src.contains("macro_rules")
+        || !src.match_indices("mod").any(|(offset, keyword)| {
+            crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
+        })
+    {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let macro_use_at = tokens.iter().find_map(|&(_, start, end)| {
+        matches!(&bytes[start..end], b"macro_use" | b"r#macro_use").then_some(start)
+    });
+    let (close, depth) = brackets(bytes, &tokens);
+    let token = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, b)| &bytes[a..b]);
+    let mut definitions = Vec::new();
+    let mut callers = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if depth[i] != 0 {
+            i += 1;
+            continue;
+        }
+        if token(i) == b"macro_rules" && token(i + 1) == b"!"
+            && let Some(&end) = close.get(i + 3).filter(|&&end| end != usize::MAX)
+        {
+            let names_module = (i + 4..end).any(|j| {
+                token(j) == b"mod" && token(j + 1) == b"$" && token(j + 3) == b";"
+            });
+            let callees = (i + 4..end).filter(|&j| token(j + 1) == b"!" && close[j + 2] != usize::MAX)
+                .map(token).collect::<Vec<_>>();
+            definitions.push((token(i + 2), tokens[i].1, names_module, callees));
+            i = end + 1;
+        } else if tokens[i].0 == 0 && token(i + 1) == b"!" && close[i + 2] != usize::MAX
+            && (i == 0 || matches!(token(i - 1), b";" | b"}" | b"]"))
+        {
+            let end = close[i + 2];
+            let last = if token(end + 1) == b";" { end + 1 } else { end };
+            callers.push((token(i), tokens[i].1, tokens[last].2));
+            i = last + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let mut names: Vec<_> = definitions.iter().filter_map(|(name, _, emits, _)| emits.then_some(*name)).collect();
+    if names.is_empty() {
+        return None;
+    }
+    loop {
+        let previous = names.len();
+        for &(name, _, _, ref called) in &definitions {
+            if !names.contains(&name) && called.iter().any(|callee| names.contains(callee)) {
+                names.push(name);
+            }
+        }
+        if names.len() == previous {
+            break;
+        }
+    }
+    // The isolated source has no enclosing module or workspace source map.
+    let probe_cfg = crate::cfg::CfgSet {
+        crate_name: None,
+        source_files: None,
+        source_lines: vec![],
+        builtin_reexports: vec![],
+        macro_editions: vec![],
+        macro_reexports: vec![],
+        ..cfg.clone()
+    };
+    let mut output = None::<String>;
+    for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
+        if macro_use_at.is_some_and(|at| at < start)
+            || !definitions.iter().any(|(defined, at, ..)| *defined == name && *at < start)
+        {
+            continue;
+        }
+        // Replay the preceding items so invocations that define or shadow macros
+        // establish the same textual scope. Only the selected invocation is replaced.
+        let mut isolated = src[..start].to_owned();
+        isolated.push('\n');
+        const MARKER: &str = "const __zust_file_module_marker: () = ();";
+        isolated.push_str(MARKER);
+        isolated.push('\n');
+        isolated.push_str(&src[start..end]);
+        let joined = join_macro_rules_bang(&isolated);
+        let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
+        let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
+        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
+        EXPORTED.with(|current| *current.borrow_mut() = exports);
+        BAD_DEF.with(|bad| bad.set(bad_definition));
+        let Ok((Some(expanded), _)) = expanded else { continue };
+        let Some((_, replacement)) = expanded.rsplit_once(MARKER) else { continue };
+        let replacement = replacement.trim_start().trim_end();
+        if !file_module_items(replacement) {
+            continue;
+        }
+        let invocation = &src[start..end];
+        let lines = invocation.bytes().filter(|&c| c == b'\n').count();
+        let emitted_lines = replacement.bytes().filter(|&c| c == b'\n').count();
+        if emitted_lines > lines {
+            continue;
+        }
+        let mut replacement = format!("{replacement}{}", "\n".repeat(lines - emitted_lines));
+        let suffix = src[end..].split('\n').next().unwrap_or("");
+        if !crate::lexer::tokenize(suffix.as_bytes()).is_empty() {
+            let last_width = |text: &str| text.rsplit('\n').next().unwrap_or("").chars().count();
+            let Some(padding) = last_width(invocation).checked_sub(last_width(&replacement)) else {
+                // A larger expansion would move source tokens on the same line.
+                continue;
+            };
+            replacement.extend(std::iter::repeat_n(' ', padding));
+        }
+        output.get_or_insert_with(|| src.to_owned()).replace_range(start..end, &replacement);
+    }
+    output
+}
+
+/// The discovery result can be loaded before normal expansion when it only
+/// introduces modules and imports. Other generated items still need their
+/// ordinary macro bindings and origins.
+fn file_module_items(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |&(_, start, end): &(u8, usize, usize)| &bytes[start..end];
+    let mut found = false;
+    for item in tokens.split_inclusive(|token| text(token) == b";") {
+        let item = if item.first().is_some_and(|token| text(token) == b"pub") { &item[1..] } else { item };
+        let Some((kind, rest)) = item.split_first() else { return false };
+        if rest.last().is_none_or(|token| text(token) != b";") {
+            return false;
+        }
+        match text(kind) {
+            b"mod" if rest.len() == 2 && rest[0].0 == 0 => found = true,
+            b"use" if rest.len() > 1 && !rest.iter().any(|token| text(token) == b"!") => {}
+            _ => return false,
+        }
+    }
+    found
+}
+
 /// Workspace libraries are expanded inside their generated outer module.
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,
@@ -3904,9 +4047,9 @@ fn expand_with_alias_hint(
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
-        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports)
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None)
             .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
-        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports),
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None),
     };
     expanded.map_err(|error| macro_expansion_error(src, error))
 }
@@ -3963,6 +4106,7 @@ fn concat_argument_expansion(body: &str) -> bool {
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
+    module_discovery_marker: Option<&str>,
 ) -> Result<(Option<String>, bool), String> {
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
@@ -4082,6 +4226,12 @@ fn expand_joined(
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && text.contains("macro_rules") {
+            if module_discovery_marker
+                .and_then(|marker| text.rsplit_once(marker))
+                .is_some_and(|(_, emitted)| emitted.contains("macro_rules"))
+            {
+                return Ok((None, may_have_std_aliases));
+            }
             origins.rename_forwarded(&mut text, src, crate_module);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut())?);
