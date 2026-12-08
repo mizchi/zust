@@ -2043,10 +2043,15 @@ impl Cx<'_> {
                 let explicit = *by_ref || *mutable || sub.is_some();
                 if self.lookup(name).is_none() {
                     if let Some(&ci) = self.prog.const_index.get(name) {
-                        if self.prog.consts[ci as usize].stat.is_some() { return Some("statics"); }
-                        if explicit { return Some("constants"); }
+                        let constant = &self.prog.consts[ci as usize];
+                        if constant.item < self.prog.prelude_from {
+                            if constant.stat.is_some() { return Some("statics"); }
+                            if explicit { return Some("constants"); }
+                        }
                     }
-                    if let Some(&sid) = self.prog.struct_index.get(name) {
+                    if let Some(&sid) = self.prog.struct_index.get(name)
+                        && self.prog.struct_item.get(sid as usize).is_some_and(|&item| item < self.prog.prelude_from)
+                    {
                         let definition = &self.prog.structs[sid as usize];
                         if !definition.is_enum && definition.fields.first().is_some_and(|field| field.0 == "0") {
                             return Some("tuple structs");

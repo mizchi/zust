@@ -701,6 +701,8 @@ fn patterns_cannot_bind_over_constants_or_constructors() {
     }
     let diagnostics = check("struct record { field: u8 }\nconst C: u8 = 1;\nfn main() { let record = 1; match record { C => (), _ => () } }");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check("fn main() { let mut PhantomData = 1; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
