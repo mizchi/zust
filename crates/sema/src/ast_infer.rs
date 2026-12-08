@@ -365,8 +365,7 @@ struct Inf<'p> {
     /// Unsuffixed integer receivers and the result variables of their Into calls.
     int_into_conversions: Vec<(u32, u32)>,
     extend_map_items: Vec<(u32, u32)>,
-    /// A Result's `?` in a fn whose error type is known: (the operand's error variable, the fn's). Where nothing else
-    /// gives the operand's, it is the fn's (finish_try_errs)
+    /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
@@ -714,7 +713,6 @@ fn infer_block(
             _ => break,
         }
     }
-    s.finish_gen_fns();
     for (dst, error) in std::mem::take(&mut s.char_try_into) {
         if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
             if let Some(&id) = s.prog.struct_index.get(name) {
@@ -723,15 +721,8 @@ fn infer_block(
             }
         }
     }
-    // (a `?` whose operand's error type nothing else gave, `missing_field("x")?` of `fn missing_field<V, E: Error>(..)
-    // -> Result<V, E>` (serde's derives): the fn's own error type, by the reflexive `From` that rustc finds as the one
-    // impl there)
-    for (ev, rv) in std::mem::take(&mut s.try_errs) {
-        let r = s.find(ev);
-        if s.shape[r as usize].is_none() && !s.int_lit[r as usize] && !s.float_lit[r as usize] {
-            s.unify(ev, rv);
-        }
-    }
+    s.finish_try_errs();
+    s.finish_gen_fns();
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -1566,6 +1557,53 @@ impl Inf<'_> {
                 self.unify(receiver, known);
             }
         }
+    }
+
+    fn finish_try_errs(&mut self) {
+        for (error, result_error) in std::mem::take(&mut self.try_errs) {
+            let root = self.find(error) as usize;
+            let shape = self.shape[root];
+            match shape {
+                // Preserve the default for an unconstrained error, such as serde's
+                // `missing_field("x")?` inside a function returning `Result<V, E>`.
+                None if !self.int_lit[root] && !self.float_lit[root] => self.unify(error, result_error),
+                Some(Shape::Adt(..)) if self.resolve(error).is_none() => {
+                    if let Some(dest) = self.resolve(result_error)
+                        && let Some(source) = self.try_error_source(error, dest)
+                    {
+                        let known = self.known(source);
+                        self.unify(error, known);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Select the only source of the conversion performed by `?` that fits
+    /// the partially known operand error type.
+    fn try_error_source(&mut self, error: u32, dest: Ty) -> Option<Ty> {
+        let prog = self.prog;
+        if prog.has_param(dest) || prog.user_traits.contains("From") {
+            return None;
+        }
+        let mut choice = self.fits(error, dest, 0).then_some(dest);
+        for &(target, ref inputs, count) in prog.impl_targs.get("From").into_iter().flatten() {
+            let &[source] = inputs.as_slice() else { continue };
+            let mut args = vec![None; count];
+            if !prog.match_ty_exact(target, dest, &mut args) {
+                continue;
+            }
+            let source = prog.partial_subst(source, &args);
+            if !self.fits(error, source, 0) {
+                continue;
+            }
+            if prog.has_param(source) || choice.is_some_and(|chosen| chosen != source) {
+                return None;
+            }
+            choice = Some(source);
+        }
+        choice
     }
 
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
