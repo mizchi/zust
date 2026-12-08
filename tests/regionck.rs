@@ -3543,9 +3543,10 @@ fn part17_review2() {
     // (a struct whose `deref_mut` gives itself: E0055, not a `&mut self` method through it)
     let d = check("use std::ops::{Deref, DerefMut};\nstruct S;\nimpl Deref for S { type Target = S; fn deref(&self) -> &S { self } }\nimpl DerefMut for S { fn deref_mut(&mut self) -> &mut S { self } }\nfn main() {\n    let mut s = S;\n    s.reverse();\n}\n");
     assert!(d.len() == 1 && d[0].1.contains("E0055"), "{d:?}");
-    // (two blanket impls of a generic trait: not told apart, so neither is taken)
+    // (two blanket impls of a generic trait: told apart by the trait's arguments the object type names, `A<u16>`,
+    // as rustc does (it prints 16))
     let d = check("trait A<X> { fn get(&self) -> i32; }\nimpl<T> A<u8> for T { fn get(&self) -> i32 { 8 } }\nimpl<T> A<u16> for T { fn get(&self) -> i32 { 16 } }\nfn f(x: &dyn A<u16>) -> i32 { x.get() }\nfn main() {\n    let v = 5u8;\n    let r = &v;\n    println!(\"{}\", f(&r));\n}\n");
-    assert!(d.len() == 1 && d[0].1.contains("has no implementation"), "{d:?}");
+    assert!(d.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -3553,9 +3554,10 @@ fn part17_review3() {
     // (what a `PeekMut`'s `deref_mut` gives borrows the guard: dropping the guard while it is written is E0505)
     let d = check("use std::collections::BinaryHeap;\nuse std::ops::DerefMut;\nfn main() {\n    let mut heap = BinaryHeap::from(vec![1, 5, 3]);\n    let mut g = heap.peek_mut().unwrap();\n    let r = g.deref_mut();\n    drop(g);\n    *r = 0;\n    println!(\"{:?}\", heap.peek());\n}\n");
     assert!(d.len() == 1 && d[0].0 == 7, "{d:?}");
-    // (two blanket impls of a generic trait that override its default: not told apart, so not the default either)
+    // (two blanket impls of a generic trait that override its default: the one the object type's arguments name, not
+    // the default (rustc prints 16))
     let d = check("trait A<X> { fn get(&self) -> i32 { 0 } }\nimpl<T> A<u8> for T { fn get(&self) -> i32 { 8 } }\nimpl<T> A<u16> for T { fn get(&self) -> i32 { 16 } }\nfn f(x: &dyn A<u16>) -> i32 { x.get() }\nfn main() {\n    let v = 5u8;\n    let r = &v;\n    println!(\"{}\", f(&r));\n}\n");
-    assert!(d.len() == 1 && d[0].1.contains("has no implementation"), "{d:?}");
+    assert!(d.is_empty(), "{d:?}");
     // (`&g` of a guard where a `&mut T` is expected: a shared borrow, no coercion makes it mutable (E0308))
     let d = check("use std::cell::RefCell;\nfn main() {\n    let c = RefCell::new(1);\n    let mut g2 = c.borrow_mut();\n    let r2: &mut i32 = &g2;\n    *r2 = 2;\n}\n");
     assert!(d.len() == 1 && d[0].0 == 5 && d[0].1.contains("mismatched types"), "{d:?}");

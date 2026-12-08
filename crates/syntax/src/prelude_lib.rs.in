@@ -15941,6 +15941,17 @@ impl<T> Bound<T> {
     }
 }
 
+// (std's `Bound<&T>::cloned`: `range.start_bound().cloned()`)
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
 // Normalize slice indexing bounds after evaluating the slice and its bound pair.
 fn __exr_slice_bound_pair(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> (usize, usize) {
     let start = match bounds.0 {
@@ -16032,6 +16043,28 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
 pub trait RangeBounds<T> {
     fn start_bound(&self) -> Bound<&T>;
     fn end_bound(&self) -> Bound<&T>;
+    // (std's, by T's own order: the item past the start bound and before the end one)
+    fn contains(&self, item: &T) -> bool where T: PartialOrd {
+        (match self.start_bound() {
+            Bound::Included(s) => *s <= *item,
+            Bound::Excluded(s) => *s < *item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(e) => *item <= *e,
+            Bound::Excluded(e) => *item < *e,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+// (a pair of bounds as a range, `(Bound::Included(1), Bound::Unbounded)`)
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
 }
 
 impl<T> RangeBounds<T> for Range<T> {

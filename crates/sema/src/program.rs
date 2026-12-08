@@ -800,6 +800,8 @@ pub struct Program {
     /// the future that its parameter is. Beside assocs and not in AssocDef: few impls have one, and the lookup walks
     /// them all
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
+    /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
+    assoc_iter_item_bounds: FxMap<u32, Vec<u8>>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -1088,7 +1090,7 @@ pub struct Program {
     /// a generic trait's impls: trait → (self type, the trait's arguments, both with the impl's parameters as
     /// `Param(i)`, and their number) (`impl Getter<isize> for isize`: a default method's T for an isize receiver)
     pub impl_targs: FxMap<String, Vec<(Ty, Vec<Ty>, usize)>>,
-    /// Of those, the (trait, self type) whose header's trait path writes a lifetime (SigSyn::impl_trait_lts)
+    /// Of those, the (trait, self type) whose header's trait path or self type writes a lifetime (SigSyn::impl_trait_lts)
     pub impl_targs_lts: HashSet<(String, Ty)>,
     /// The bounds of each impl_targs entry's generic parameters, in the same order (`impl<T: Marker> From<W<T>> for
     /// J`: `[["Marker"]]`)
@@ -1242,6 +1244,8 @@ fn declared_const_param(bounds: &[String]) -> Option<&str> {
 
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
 pub type AssocRegions = (Vec<u8>, Vec<u8>, Vec<(u8, u8)>, Vec<u8>);
+
+pub(crate) const ITERATOR_ITEM: &str = "#tr:Iterator:Item";
 
 /// `impl<..> Trait for S<..> { type Name = Value; }`
 #[derive(Clone)]
@@ -2554,6 +2558,7 @@ impl Program {
             std_items_from: user as u32,
             unwind_safe: None,
             assoc_param_fn_bounds: FxMap::default(),
+            assoc_iter_item_bounds: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
@@ -3288,6 +3293,7 @@ impl Program {
                     if !param_fn_bounds.is_empty() {
                         p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                     }
+                    p.note_iterator_item_bounds(items, sums, ii, &gn);
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -3359,6 +3365,7 @@ impl Program {
                 if !param_fn_bounds.is_empty() {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
+                p.note_iterator_item_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
                 early.push((ii, k));
@@ -3611,6 +3618,7 @@ impl Program {
                 if !param_fn_bounds.is_empty() {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
+                p.note_iterator_item_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
             }
@@ -13000,6 +13008,9 @@ impl Program {
         if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
             self.solve_param_fn_bounds(a, &mut sol);
         }
+        if !self.assoc_iter_item_bounds.is_empty() {
+            self.solve_iterator_item(a, &mut sol);
+        }
         let args = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
         Some(self.subst(a.value, &args))
     }
@@ -13283,6 +13294,9 @@ impl Program {
                 if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
                     self.solve_param_fn_bounds(a, &mut sol);
                 }
+                if !self.assoc_iter_item_bounds.is_empty() {
+                    self.solve_iterator_item(a, &mut sol);
+                }
                 let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
                     // (a parameter only a where clause says, `impl<I, T, E> De for Seq<I, E> where I: Iterator<Item =
                     // T>` (serde's SeqDeserializer): the value is known where neither it nor the trait's arguments
@@ -13325,6 +13339,58 @@ impl Program {
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
             _ => None,
         }
+    }
+
+    fn note_iterator_item_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
+        let Some(def) = self.assocs.last() else { return };
+        let Ty::Param(output) = def.value else { return };
+        if def.name != "Item" || def.trait_name != "Iterator" || self.names_param(def.self_ty, output) {
+            return;
+        }
+        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
+        let mut inputs = Vec::new();
+        for (name, bounds) in &sums[header as usize].impl_generics {
+            let Some(index) = names.iter().position(|candidate| candidate == name) else { continue };
+            if !self.names_param(def.self_ty, index as u8) {
+                continue;
+            }
+            if bounds.iter().any(|bound| {
+                bound.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Iterator"))
+                    && crate::ast_summary::assoc_bindings(bound).iter().any(|(name, ty)| {
+                        name == "Item" && self.resolve_g(ty, names).ok() == Some(def.value)
+                    })
+            }) {
+                inputs.push(index as u8);
+            }
+        }
+        if !inputs.is_empty() {
+            self.assoc_iter_item_bounds.insert(self.assocs.len() as u32 - 1, inputs);
+        }
+    }
+
+    pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[u8] {
+        if self.assoc_iter_item_bounds.is_empty() {
+            return &[];
+        }
+        let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assoc_iter_item_bounds.get(&(at as u32)).map_or(&[], Vec::as_slice)
+    }
+
+    fn solve_iterator_item(&self, def: &AssocDef, solution: &mut [Option<Ty>]) {
+        let Ty::Param(output) = def.value else { return };
+        if solution.get(output as usize) != Some(&None) {
+            return;
+        }
+        let mut item = None;
+        for &input in self.iterator_item_bounds(def) {
+            let Some(ty) = solution[input as usize] else { return };
+            let Some(found) = self.assoc_of(ty, ITERATOR_ITEM) else { return };
+            if item.is_some_and(|previous| previous != found) {
+                return;
+            }
+            item = Some(found);
+        }
+        solution[output as usize] = item;
     }
 
     /// assoc_of0's value of a matched impl whose self type leaves parameters open: known when the value names none

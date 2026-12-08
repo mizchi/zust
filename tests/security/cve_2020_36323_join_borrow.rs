@@ -1,10 +1,10 @@
 //! CVE-2020-36323 (std, fixed in 1.52.0): `[S]::join` for `S: Borrow<str>` measured the parts, then borrowed them
 //! again to copy; a Borrow impl that answered a longer string the second time made join expose uninitialized bytes.
 //! Here each borrow answers a different string: join must give a valid String of what it copied (or panic).
-//! Not applicable yet: zustc has no `join` over a type of the program's that is `Borrow<str>`, so the build is rejected; when it builds, this case fails
-//! and must become a test of the behavior above.
+//! (rustc's build panics: the second borrow is longer than the length it measured. zustc's join borrows each part
+//! once and joins those `&str`s, so it gives the valid "a,a,a".)
 //@ cve: CVE-2020-36323
-//@ expect: unsupported
+//@ expect: safe
 use std::borrow::Borrow;
 use std::cell::Cell;
 struct Flip(Cell<u32>);
