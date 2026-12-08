@@ -13797,6 +13797,10 @@ impl Program {
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
     pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+        // An array's item is known before its IntoIter adapter is selected.
+        if name == "Item" && let Ty::Array(element, _) = t {
+            return Some(*element);
+        }
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {
