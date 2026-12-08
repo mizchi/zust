@@ -23,6 +23,7 @@ pub type R<T> = Result<T, String>;
 
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
+mod bodies;
 mod build;
 mod dead;
 mod dyncompat;
@@ -994,6 +995,13 @@ pub struct CrateCtx {
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
     pub dep_editions: Vec<u16>,
+    /// A workspace build that records the dependency bodies it leaves out (session/bodies.rs): the fingerprints of the
+    /// dependencies' interface texts, in `dep_ranges`' order (None: one whose bodies are not left out)
+    pub dep_fps: Option<Vec<Option<Key>>>,
+    /// How many dependency bodies its source leaves out
+    pub bodies_dropped: usize,
+    /// The record its codegen makes of the dependency bodies no compiled fn reached
+    body_record: Option<bodies::BodyRecord>,
 }
 
 /// ビルドの結果
@@ -1004,6 +1012,10 @@ pub struct BuildReport {
     pub fns_hit: usize,
     pub object_bytes: usize,
     pub linked: bool,
+    /// Dependency fn bodies left out of the crate's source (session/bodies.rs)
+    pub bodies_dropped: usize,
+    /// Whether a body it left out was needed, and the crate was built again with every body
+    pub bodies_retried: bool,
 }
 
 // (read / write は std と同じ名前の libc の関数。ポインタを *mut u8 で受ける: zustc でもコンパイルできるように)

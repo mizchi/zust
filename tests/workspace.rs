@@ -2385,3 +2385,56 @@ fn main() {
     assert_eq!(want, "31 41 41 41 41\n");
     assert_eq!(got, want);
 }
+
+/// The dependency bodies a crate's build reached none of are left out of its next build (session/bodies.rs): the
+/// output is the same; a body it then needs makes it build again with every body, and an error of its own is
+/// still the one shown
+#[test]
+fn unreached_dependency_bodies_are_left_out() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_dropped_bodies_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    let app = dir.join("app.rs");
+    let target = dir.join("target");
+    std::fs::write(&workspace, "lib helper helper.rs\nbin app app.rs helper\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), r#"
+pub fn twice<T: Clone>(x: T) -> (T, T) { (x.clone(), x) }
+pub fn thrice<T: Clone + std::fmt::Debug>(x: T) -> String {
+    format!("{:?}{:?}{:?}", x.clone(), x.clone(), x)
+}
+pub fn opaque<T: Clone>(x: T) -> impl Iterator<Item = T> { std::iter::repeat(x).take(2) }
+pub struct Wrap<T>(pub T);
+impl<T: std::fmt::Display> Wrap<T> {
+    pub fn show(&self) -> String { format!("<{}>", self.0) }
+    pub fn unused(&self) -> String { format!("[{}]", self.0) }
+}
+"#).unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    // (each build in a session of its own, as zago's are)
+    let build = |src: &str| {
+        std::fs::write(&app, src).unwrap();
+        let mut session = Session::new(Options::default());
+        session.build_workspace(&crates, &target).map(|rep| rep.crates.into_iter().find(|(n, _)| n == "app").unwrap().1)
+    };
+    let v1 = "fn main() { let (a, b) = helper::twice(1u8); println!(\"{a} {b} {}\", helper::Wrap(3).show()); }\n";
+    let r = build(v1).unwrap();
+    assert_eq!(r.bodies_dropped, 0, "{r:?}");
+    let r = build(&format!("{v1}// edited\n")).unwrap();
+    assert!(r.bodies_dropped >= 2 && !r.bodies_retried, "{r:?}");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "1 1 <3>\n");
+    // (a fn whose body the last build left out)
+    let v2 = "fn main() { println!(\"{} {}\", helper::thrice(7u8), helper::Wrap('x').unused()); }\n";
+    let r = build(v2).unwrap();
+    assert!(r.bodies_retried, "{r:?}");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x]\n");
+    let r = build(&format!("{v2}// edited\n")).unwrap();
+    assert!(r.bodies_dropped >= 1 && !r.bodies_retried, "{r:?}");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "777 [x]\n");
+    // (an error of the crate's own code: the one shown is the build's with every body)
+    let e = build("fn main() { let x: u8 = helper::thrice(7u8); println!(\"{x}\"); }\n").unwrap_err();
+    assert!(e.contains("app.rs:1:") && !e.contains("__zust_dropped_body"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
