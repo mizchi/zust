@@ -2194,8 +2194,19 @@ impl Inf<'_> {
         let skip = if has_receiver || sig.self_ty.is_some() || sig.impl_of.is_some() {
             named.clone().count().saturating_sub(args.clone().count())
         } else { usize::from(sig.trait_of.is_some()) };
+        let prog = self.prog;
         Some(named.skip(skip).zip(args).filter_map(|(i, a)| match a {
-            GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => Some((i, self.ty_var(t))),
+            GArg::Ty(t) if crate::ast_types::bool_arg(t).is_none() => {
+                let v = self.ty_var(t);
+                // (the prelude's `partition`: the turbofish writes `Vec<X>`, the parameter is X)
+                if prog.sigs[id as usize].generics[i].0 == "__VecElem" && let Some(&vb) = prog.struct_index.get("Vec") {
+                    let e = self.var();
+                    let ve = self.adt(vb, vec![e]);
+                    self.unify(v, ve);
+                    return Some((i, e));
+                }
+                Some((i, v))
+            }
             _ => None,
         }).collect())
     }

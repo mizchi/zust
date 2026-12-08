@@ -4071,11 +4071,12 @@ pub trait Iterator {
         None
     }
     // (要素が `&T` で受け手が `Vec<T>` なら中身を写す: codegen が `__push_auto` を push か push(*x) にする)
-    fn partition<T, F: FnMut(&Self::Item) -> bool>(self, f: F) -> (Vec<T>, Vec<T>) {
+    // (`__VecElem`: a turbofish writes the collection, `partition::<Vec<u32>, _>`, which gives its element)
+    fn partition<__VecElem, F: FnMut(&Self::Item) -> bool>(self, f: F) -> (Vec<__VecElem>, Vec<__VecElem>) {
         let mut it = self;
         let mut f = f;
-        let mut a: Vec<T> = Vec::new();
-        let mut b: Vec<T> = Vec::new();
+        let mut a: Vec<__VecElem> = Vec::new();
+        let mut b: Vec<__VecElem> = Vec::new();
         while let Some(x) = it.next() {
             if f(&x) {
                 a.__push_auto(x);

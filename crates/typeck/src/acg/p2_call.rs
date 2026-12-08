@@ -6880,6 +6880,13 @@ impl Cx<'_> {
                     }
                     _ => return err(SP, "only type arguments are supported"),
                 };
+                // (the prelude's `partition`: the turbofish writes `Vec<X>`, the parameter is X)
+                let ty = match ty {
+                    Ty::Struct(sid) if sig.generics.get(first + i).is_some_and(|g| g.0 == "__VecElem")
+                        && self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" =>
+                        self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Param(crate::program::HOLE)),
+                    _ => ty,
+                };
                 if let Some(slot) = sol.get_mut(first + i) {
                     // `_` は推論に任せる。`Vec<_>` のように一部だけ `_` なら穴として持つ
                     *slot = (ty != Ty::Param(crate::program::HOLE)).then_some(ty);
