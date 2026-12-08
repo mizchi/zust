@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796732999594,
+  "lastUpdate": 1796733006725,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -371502,6 +371502,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a7b15c34b087c4b1d0fb6fbdf8ad39da3ae22b81"
         },
         "date": 1796732376476,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.82,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6043,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d902119908d3ba1d4cc7545d87b85a9fe31265d1",
+          "message": "Evaluate named const transmute into byte storage (#1520)\n\n* Evaluate named const transmute into byte storage\n\n* Keep const storage transmutes out of the ordinary write path",
+          "timestamp": "2026-12-08T21:13:44+09:00",
+          "tree_id": "65bb1dc4e6350b724cd81623eaffc1b6998245a4",
+          "url": "https://github.com/mizchi/zust/commit/d902119908d3ba1d4cc7545d87b85a9fe31265d1"
+        },
+        "date": 1796733005761,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
