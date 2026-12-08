@@ -13,40 +13,48 @@ pub(super) fn check(
 ) -> Option<String> {
     let mut traits = FxMap::default();
     let mut targets = FxSet::default();
-    for (name, index) in &prog.struct_index {
-        if prog.const_param_tys.contains_key(index) {
+    let mut has_local_parameters = false;
+    // Consult summaries first so ordinary crates avoid scanning and reparsing item text.
+    for (i, summary) in sums.iter().take(user).enumerate() {
+        if external.get(i) == Some(&true) {
+            continue;
+        }
+        let has_const = |params: &Parameters| params.iter().any(|(_, bounds)| declaration(bounds).is_some());
+        if let Some(name) = &summary.trait_decl && has_const(&summary.trait_generics) {
+            traits.insert(name.as_str(), summary.trait_generics.as_slice());
             targets.insert(name.as_str());
         }
+        if has_const(&summary.adt_bounds) {
+            has_local_parameters = true;
+            targets.extend(summary.structs.iter().map(|(name, _)| name.as_str()));
+            targets.extend(summary.enums.iter().map(|(name, _)| name.as_str()));
+        }
+        if has_const(&summary.impl_generics) {
+            has_local_parameters = true;
+        }
+        targets.extend(summary.fns.iter().filter(|(_, sig)| has_const(&sig.generics)).map(|(name, _)| name.as_str()));
     }
-    for summary in &sums[..user.min(sums.len())] {
-        if let Some(name) = &summary.trait_decl
-            && summary.trait_generics.iter().any(|(_, bounds)| declaration(bounds).is_some())
-        {
-            traits.insert(name.as_str(), summary.trait_generics.as_slice());
-            targets.insert(name);
-        }
-        for (name, sig) in &summary.fns {
-            if sig.generics.iter().any(|(_, bounds)| declaration(bounds).is_some()) {
-                targets.insert(name);
-            }
-        }
+    if !has_local_parameters && targets.is_empty() {
+        return None;
     }
     for (i, item) in items.iter().take(user).enumerate() {
         if external.get(i) == Some(&true) {
             continue;
         }
         let source = &src[item.start..item.end];
-        let array_syntax = source.find('[').is_some_and(|at| source[at + 1..].contains(';'));
         let generic_syntax = source.contains('<') && item.idents.iter().any(|&(start, end)| {
             src.get(start as usize..end as usize).is_some_and(|name| targets.contains(name))
         });
-        if !array_syntax && !generic_syntax && !source.contains("const ") {
+        let enclosing = || const_generic_parameters(i, item, sums);
+        let may_use_parameter = (source.contains('[') || source.contains('<'))
+            && enclosing().any(|(_, bounds)| declaration(bounds).is_some());
+        if !generic_syntax && !may_use_parameter {
             continue;
         }
         // Monomorphic bodies already check const arguments during lowering.
         let generic_body = matches!(item.kind, ItemKind::TraitMember(_))
-            || const_generic_parameters(i, item, sums).any(|(name, _)| !name.starts_with('#'));
-        let params = const_generic_parameters(i, item, sums)
+            || enclosing().any(|(name, _)| !name.starts_with('#'));
+        let params = enclosing()
             .filter_map(|(name, bounds)| Some((name.as_str(), primitive(prog, declaration(bounds)?)?)))
             .collect();
         let parsed = match item.kind {
