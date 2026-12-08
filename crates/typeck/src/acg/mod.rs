@@ -3306,6 +3306,8 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        // (not a closure's body, whose result type, unwritten, is inferred: it may be a closure of its own)
+        self.bk.ret_data = !self.prog.closures.contains_key(&self.rg.base) && f.sig.ret.as_ref().is_none_or(|t| ret_holds_data(t, &sig.generics, false));
         if self.user_code && self.prog.sigs[self.root as usize].is_generic()
             && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
             && let Some(message) = self.prog.opaque_callable_error(sig.ret, ret, &self.env)
@@ -6431,5 +6433,26 @@ mod tests {
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'b")]), original);
         let renamed = dyn_ty("Outer<'c, for<'b> fn(&'b u8, &'c u8)>");
         assert_eq!(dyn_call_result(&prog, original, &[("'a", "'c")]), renamed);
+    }
+}
+
+/// A result type that holds by value no closure, trait object, `impl Trait`, `Self` or type parameter, and no reference
+/// behind a reference (where `&b` of a captured `b: &str` could be): behind one reference, a type of the same kind (a
+/// local closure there would be a borrow of a local of its own); a path of a type with no lifetime argument, of
+/// arguments of this kind
+fn ret_holds_data(t: &crate::parse::Ty, generics: &[(String, Vec<String>)], behind: bool) -> bool {
+    use crate::parse::{GArg, Ty as PT};
+    match t {
+        PT::Ref(_, _, e) | PT::Ptr(_, e) => !behind && ret_holds_data(e, generics, true),
+        PT::Fn(..) | PT::Never => true,
+        PT::Slice(e) | PT::Array(e, _) => ret_holds_data(e, generics, behind),
+        PT::Tuple(es) => es.iter().all(|e| ret_holds_data(e, generics, behind)),
+        PT::Path(None, p) => {
+            let Some(last) = p.segs.last() else { return false };
+            !(p.segs.len() == 1 && (last.name == "Self" || generics.iter().any(|g| g.0 == last.name)))
+                && last.fn_args.is_none()
+                && p.segs.iter().all(|s| s.args.iter().all(|a| matches!(a, GArg::Ty(t) if ret_holds_data(t, generics, behind))))
+        }
+        _ => false,
     }
 }
