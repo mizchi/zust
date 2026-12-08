@@ -2625,6 +2625,20 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
     r
 }
 
+// (`Vec<Cow<str>>::join`, of a receiver that is no place: `xs.iter().map(..).collect::<Vec<_>>().join(" ")` (clap_builder))
+fn __exr_join_cowstr<G>(s: &[__CowStr], sep: &str) -> String {
+    let mut r = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if i > 0 {
+            r.push_str(sep);
+        }
+        r.push_str(&*s[i]);
+        i += 1;
+    }
+    r
+}
+
 fn __exr_join_string<G>(s: &[String], sep: &str) -> String {
     let mut r = String::new();
     let mut i = 0;
@@ -10991,12 +11005,23 @@ impl PathBuf {
     pub fn into_os_string(self) -> String {
         self.s
     }
+    // (`Box<Path>` is a `Box<str>` here)
+    pub fn into_boxed_path(self) -> Box<str> {
+        self.s.into_boxed_str()
+    }
 }
 
 // (`os_string.into_string()`: OsString is the prelude's String, UTF-8 already)
 impl String {
     pub fn into_string(self) -> Result<String, String> {
         Ok(self)
+    }
+    // (OsString's own, which a path names as a value: `iter.map(OsString::as_os_str)` (clap_builder))
+    pub fn as_os_str(&self) -> &str {
+        self.as_str()
+    }
+    pub fn into_boxed_os_str(self) -> Box<str> {
+        self.into_boxed_str()
     }
 }
 

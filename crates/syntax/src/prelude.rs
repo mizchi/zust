@@ -2929,7 +2929,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("join") || need.contains("concat") {
         need.extend(["__exr_join_str", "__exr_join_string"]);
         if need.contains("join") && need.contains("Cow") {
-            need.extend(["__exr_join_cow", "__exr_clone"]);
+            need.extend(["__exr_join_cow", "__exr_clone", "__exr_join_cowstr"]);
         }
         if need.contains("concat") {
             need.insert("__exr_concat_vec");
