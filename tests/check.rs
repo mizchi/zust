@@ -8056,3 +8056,22 @@ fn rest_patterns_are_checked_in_their_enclosing_pattern() {
     assert!(check(valid).is_empty(), "{valid}");
     assert!(check("#[cfg(any())] fn disabled() { let (.., ..) = (0, 1); } fn main() {}").is_empty());
 }
+
+#[test]
+fn const_arguments_keep_their_types_before_instantiation() {
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("struct S<const N: u8>([u8;\n    N]);\nfn main() {}", 2, "the constant `N` is not of type `usize`"),
+        ("trait Object<'a, const N: usize> {}\nfn f<const B: bool>(_: &dyn Object<'static, B>) {}\nfn main() {}", 2, "the constant `B` is not of type `usize`"),
+        ("fn f<const N: u8>() {}\nfn g<T>() {\n    f::<{ true }>();\n}\nfn main() {}", 3, "expected `u8`, found `bool`"),
+        ("struct S<T, const N: u8>(T);\nfn f<const N: usize>(_: S<(), N>) {}\nfn main() {}", 2, "the constant `N` is not of type `u8`"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+    let source = "type Size = usize;\nstruct S<const N: Size>([u8; N]);\ntrait Switch<const B: bool> {}\nfn f<const B: bool>(_: &dyn Switch<B>) {}\nfn g<const N: u8>() {}\nfn h<T>() { g::<{ 1u8 }>(); }\nfn main() {}";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+}
