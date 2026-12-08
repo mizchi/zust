@@ -5985,6 +5985,14 @@ impl Program {
         }
         // (`Box<T>` is Clone / PartialEq / Eq / PartialOrd / Ord / Debug / Display / Hash / Default when T is)
         if let Ty::Box(i) = t {
+            // (`Box<str>` / `Box<[T]>` too, which std clones and defaults by their contents: an unsized type is neither
+            // itself (clap_builder's `impl ValueParserFactory for Box<str>`, whose parser's values are Clone)
+            match (*i, tr) {
+                (Ty::Str, "Clone" | "Default") => return true,
+                (Ty::Slice(e), "Clone") => return self.implements(*e, tr),
+                (Ty::Slice(_), "Default") => return true,
+                _ => {}
+            }
             if matches!(tr, "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Default") {
                 return self.implements(*i, tr);
             }

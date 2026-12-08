@@ -5195,7 +5195,20 @@ impl Cx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str, via: &str, tr: &str) -> Option<(u32, Ty)> {
         let target = match gargs {
-            [GArg::Ty(t)] => self.parse_ty(t).ok(),
+            // (a collection of one parameter written with a hole, `collect::<FlatSet<_>>()` (clap_builder): of the
+            // iterator's Item)
+            [GArg::Ty(t)] => self.parse_ty(t).ok().and_then(|t| {
+                let Ty::Struct(s) = t else { return Some(t) };
+                let st = &self.prog.structs[s as usize];
+                if !has_hole(self.prog, t) {
+                    return Some(t);
+                }
+                if !matches!(st.args.as_slice(), [Ty::Param(crate::program::HOLE)]) {
+                    return None;
+                }
+                let item = self.peek(recv).and_then(|r| self.prog.assoc_of(r, "Item")).filter(|&i| !has_hole(self.prog, i) && !self.prog.has_param(i))?;
+                self.prog.instantiate(self.prog.base_of(s), vec![item]).ok().map(Ty::Struct)
+            }),
             [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
             _ => None,
         }?;
