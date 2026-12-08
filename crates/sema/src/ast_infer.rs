@@ -4101,16 +4101,13 @@ impl Inf<'_> {
                         return result;
                     }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);
-                    // (`Cow::Borrowed(s)` / `Cow::Owned(s)` of a `&str` / `String`: prelude's `__CowStr`, as the
-                    // code generator reads it; prelude's `Cow<T>` stands for `Cow<[T]>`)
-                    if let (Some(&cow), Some(&cs), Some(&(_, x))) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"), xs.first()) {
-                        if self.prog.base_of(sid) == cow {
-                            let string = self.prog.struct_index.get("String").copied();
-                            if matches!(self.resolve(x), Some(Ty::Ref(_, Ty::Str))) || self.resolve(x).is_some_and(|t| Some(t) == string.map(Ty::Struct)) {
-                                return self.adt_ctor(cs, Some(vi), xs);
-                            }
-                        }
-                    }
+                    let sid = if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(sid)) {
+                        xs.first().and_then(|&(_, arg)| self.resolve(arg))
+                            .and_then(|arg| self.prog.cow_variant_from_arg(sid, vi, expected_type, arg))
+                            .unwrap_or(sid)
+                    } else {
+                        sid
+                    };
                     let v = self.adt_ctor(sid, Some(vi), xs);
                     // A variant selected through Self constructs the enclosing impl's
                     // instance, even when its fields do not use every type parameter.

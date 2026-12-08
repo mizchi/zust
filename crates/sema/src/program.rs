@@ -12039,6 +12039,27 @@ impl Program {
         matches!(self.structs[target_base as usize].name.as_str(), "__CowStr" | "__CowSized").then_some(target)
     }
 
+    /// Select the standard Cow's representation from its constructor argument.
+    pub fn cow_variant_from_arg(&self, constructor: u32, variant: usize, expected: Option<Ty>, argument: Ty) -> Option<u32> {
+        let base = self.base_of(constructor);
+        if !self.is_prelude_cow_slice(base)
+            || expected.is_some_and(|ty| matches!(ty, Ty::Struct(id) if id != base && self.base_of(id) == base && !self.has_param(ty)))
+        {
+            return None;
+        }
+        match argument {
+            Ty::Ref(_, Ty::Str) => self.struct_index.get("__CowStr").copied(),
+            Ty::Struct(id) if self.struct_index.get("String") == Some(&id) => self.struct_index.get("__CowStr").copied(),
+            Ty::Ref(_, borrowed)
+                if self.structs[base as usize].variants[variant].name == "Borrowed"
+                    && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>
+            {
+                self.instantiate(*self.struct_index.get("__CowSized")?, vec![*borrowed]).ok()
+            }
+            _ => None,
+        }
+    }
+
     fn is_prelude_cow_slice(&self, base: u32) -> bool {
         self.struct_index.get("Cow") == Some(&base)
             && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
