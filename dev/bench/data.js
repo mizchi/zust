@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796731602110,
+  "lastUpdate": 1796731609822,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -228160,6 +228160,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 257.672,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5a57edf4deb6effeda7663fd2aef5c973fad8b3",
+          "message": "Default to zustc proc-macro workers for Linux x86-64 debug builds (#1519)\n\n* Use owned array iterator types during collect overload selection\n\n* Resolve blanket associated functions through the caller bound\n\n* Default to zustc proc-macro workers for Linux x86-64 debug builds\n\n* Reuse proc-macro workers before loading their sources\n\n* Render proc-macro worker output without FlatTree JSON\n\n* Restore missing stubs for cached nested proc macros",
+          "timestamp": "2026-12-08T20:55:17+09:00",
+          "tree_id": "03a4d8f87d9794b94c9531f7ccc2f55cfad45823",
+          "url": "https://github.com/mizchi/zust/commit/b5a57edf4deb6effeda7663fd2aef5c973fad8b3"
+        },
+        "date": 1796731608584,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.079,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.51,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.39,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 38.78,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.368,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.606,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.36,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 499.463,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 256.664,
             "unit": "MiB"
           }
         ]
