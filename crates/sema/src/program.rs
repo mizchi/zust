@@ -3683,7 +3683,7 @@ impl Program {
                     // (a projection `C::M` stays an error: its type is not the hole a use could fill)
                     Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
                     Ok(_) if hole_ok && names_param() => Ty::Param(HOLE),
-                    r => r.map_err(|e| p.const_decl_type_error(t, it.line, e))?,
+                    r => r.map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?,
                 };
                 if let crate::lexer::ItemKind::ImplMember(h) = it.kind {
                     let hs = &sums[h as usize];
@@ -3716,7 +3716,7 @@ impl Program {
                 if anon_const(n) {
                     continue;
                 }
-                p.consts[k].ty = p.resolve(t).map_err(|e| p.const_decl_type_error(t, it.line, e))?;
+                p.consts[k].ty = p.resolve(t).map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?;
                 k += 1;
             }
         }
@@ -8615,9 +8615,9 @@ impl Program {
                             let written = crate::parse::rewrite_tokens(c, &mut |i, tokens| {
                                 (tokens[i].text == "Self").then(|| name.clone())
                             });
-                            self.const_usize(written.as_deref().unwrap_or(c))?
+                            self.const_array_size(written.as_deref().unwrap_or(c))?
                         }
-                        _ => self.const_usize(c)?,
+                        _ => self.const_array_size(c)?,
                     },
                 };
                 Ty::Array(intern(r(inner)?), n as u32)
@@ -8863,20 +8863,27 @@ impl Program {
     }
 
     #[cold]
-    fn const_decl_type_error(&self, ty: &TySyn, line: usize, error: String) -> String {
+    fn array_decl_type_error(&self, ty: &TySyn, line: usize, part: &str, error: String) -> String {
         if let TySyn::Array(_, ArrLen::Const(length)) = ty {
             let local = if error.ends_with("(E0080)") {
-                self.const_error_origin(|| self.const_usize(length).err())
+                self.const_error_origin(|| self.const_array_size(length).err())
                     .is_some_and(|(cause, origin)| cause == error && origin.is_none())
             } else {
                 error.starts_with("mismatched types:")
-                    && self.const_usize(length).is_err_and(|cause| cause == error)
+                    && self.const_array_size(length).is_err_and(|cause| cause == error)
             };
             if local {
-                return format!("{line}:1: \u{6}array length\u{6}{error}");
+                return format!("{line}:1: \u{6}{part}\u{6}{error}");
             }
         }
         format!("{line}:1: {error}")
+    }
+
+    fn const_array_size(&self, name: &str) -> R<u64> {
+        if let Some(&constant) = self.const_index.get(name) {
+            self.check_const_type(constant, Ty::Usize)?;
+        }
+        self.const_usize(name)
     }
 
     pub fn const_usize(&self, name: &str) -> R<u64> {
@@ -8948,6 +8955,10 @@ impl Program {
         let Some(expected) = self.const_decl_ty(declared).filter(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char)) else {
             return Ok(());
         };
+        self.check_const_type(constant, expected)
+    }
+
+    fn check_const_type(&self, constant: u32, expected: Ty) -> R<()> {
         let resolved = self.consts[constant as usize].ty;
         // Layout can resolve a const argument before the constant's declared type is available.
         // Use the declaration in that case without resolving types that themselves require layout.
@@ -12330,7 +12341,7 @@ impl Program {
         let constant = candidates.iter().map(|&index| &self.consts[index as usize]).find(|constant| {
             items[constant.item as usize].kind == crate::lexer::ItemKind::ImplMember(header)
         })?;
-        Some(self.const_usize(&constant.name))
+        Some(self.const_array_size(&constant.name))
     }
 
     fn relayout_instances(&mut self) {
@@ -14897,13 +14908,19 @@ impl Program {
             }
         }
         let edition = self.edition_of_item(*ii, self.edition);
-        let res = |this: &Program, fs: &[(String, TySyn)]| -> R<Vec<(String, Ty)>> {
+        let res = |this: &Program, fs: &[(String, TySyn)], variant: Option<&str>| -> R<Vec<(String, Ty)>> {
             fs.iter()
                 .map(|(n, t)| {
                     Ok((
                         n.clone(),
                         this.resolve_g_edition(t, &gnames, edition)
-                            .map_err(|e| format!("{line}:1: {e}"))?,
+                            .map_err(|e| {
+                                let part = match variant {
+                                    Some(v) => format!("array length in variant {v} {n}"),
+                                    None => format!("array length in field {n}"),
+                                };
+                                this.array_decl_type_error(t, line, &part, e)
+                            })?,
                     ))
                 })
                 .collect()
@@ -14911,7 +14928,7 @@ impl Program {
         let generic = !generics.is_empty();
         match shape {
             AdtShape::Struct(fields) => {
-                let fs = res(self, fields)?;
+                let fs = res(self, fields, None)?;
                 if generic {
                     self.structs.get_mut(id).fields =
                         fs.into_iter().map(|(n, t)| (n, t, 0)).collect();
@@ -15002,7 +15019,7 @@ impl Program {
                 };
                 let mut rv = vec![];
                 for (v, d) in vs.iter().zip(discrs) {
-                    rv.push((v.name.clone(), v.kind, res(self, &v.fields)?, d));
+                    rv.push((v.name.clone(), v.kind, res(self, &v.fields, Some(&v.name))?, d));
                 }
                 if generic {
                     let sd = self.structs.get_mut(id);

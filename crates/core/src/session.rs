@@ -13136,12 +13136,29 @@ fn scope_end(b: &[u8], mut i: usize) -> usize {
 /// Where a part of a fn's signature starts in its item's text, as rustc points at it: `f` the signature (after the
 /// attributes), `p{i}` the `i`th parameter (a receiver itself, another parameter's type), `r` the result's type
 fn sig_part(text: &str, part: &str) -> Option<usize> {
-    if part == "array length" || part.starts_with("discriminant ") {
-        use crate::parse::{ItemKind, Ty};
+    if part.starts_with("array length") || part.starts_with("discriminant ") {
+        use crate::parse::{Fields, ItemKind, Ty};
+        fn field_length<'a>(fields: &'a Fields, name: &str) -> Option<&'a Expr> {
+            let ty = match fields {
+                Fields::Named(fields) => &fields.iter().find(|(field, _)| field == name)?.1,
+                Fields::Tuple(fields) => fields.get(name.parse::<usize>().ok()?)?,
+                Fields::Unit => return None,
+            };
+            let Ty::Array(_, length) = ty else { return None };
+            Some(length)
+        }
         let file = crate::parse::parse_file(text).ok()?;
         let [item] = file.items.as_slice() else { return None };
         let expression = match (&item.kind, part) {
             (ItemKind::Const(_, Some(Ty::Array(_, len)), _) | ItemKind::Static(_, _, Ty::Array(_, len), _), "array length") => len.as_ref(),
+            (ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields), part) => {
+                field_length(fields, part.strip_prefix("array length in field ")?)?
+            }
+            (ItemKind::Enum(_, _, variants), part) if let Some(field) = part.strip_prefix("array length in variant ") => {
+                let (variant, field) = field.split_once(' ')?;
+                let (_, fields, _) = variants.iter().find(|(name, _, _)| name == variant)?;
+                field_length(fields, field)?
+            }
             (ItemKind::Enum(_, _, variants), part) => {
                 let variant = part.strip_prefix("discriminant ")?;
                 let (_, _, discriminant) = variants.iter().find(|(name, _, _)| name == variant)?;
