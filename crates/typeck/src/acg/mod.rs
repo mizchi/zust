@@ -3994,11 +3994,12 @@ impl Cx<'_> {
             found
         }
         // (`let V(s) = cap else { .. };` with cap held by value by the closure: `let t = cap;` first, as for match)
+        let macro_edition = blk.spos.edition();
         if !self.caps.is_empty()
             && blk.stmts.iter().any(|st| matches!(st, Stmt::Let(pat, _, Some(init), els, ..) if (!is_simple_let(pat) || els.is_some()) && self.takes_capture(init, &[pat])))
         {
             let mut stmts = vec![];
-            let mut spos = crate::parse::Spos::default();
+            let mut spos = crate::parse::Spos::with_edition(vec![], macro_edition);
             for (k, st) in blk.stmts.iter().enumerate() {
                 let assignment = blk.spos.is_assignment(k);
                 match st {
@@ -4022,8 +4023,8 @@ impl Cx<'_> {
             return self.block_stmts(nb, expected, propagate_divergence);
         }
         self.scopes.push(vec![]);
-        // (before edition 2024, the tail's temporaries outlive the block's locals: dropped after them, at the block's end.
-        // A plain block that is another's tail still drops them at its own end, where rustc leaves them to the outer one)
+        let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
+        // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
         let mut diverged = false;
         let mut result: V = (None, Ty::Unit);
@@ -4681,7 +4682,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, None);
-                        if self.edition() >= 2024 {
+                        if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4713,8 +4714,8 @@ impl Cx<'_> {
                     let ext0 = self.bk.direct.len();
                     // (edition 2024: a block's tail is a statement of its own for its temporaries, which go away at
                     // the end of the block (`{ String::new().as_str() }.len()` is E0716). Not the function's body)
-                    if !*semi && last && self.edition() >= 2024 && self.bk_on() && self.bk.tail != e as *const Expr as usize {
-                        if let e @ (Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
+                    if !*semi && last && narrow_tail && self.bk_on() && self.bk.tail != e as *const Expr as usize {
+                        if let e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
                             borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
                         }
                     }
@@ -4734,7 +4735,7 @@ impl Cx<'_> {
                     }
                     let watch = if last && !*semi { self.bk_watch_tail(e) } else { (vec![], self.bk.watch_at.len()) };
                     // (edition 2024: what the block's value holds, for its temporaries' end below)
-                    let tail24 = !*semi && last && self.edition() >= 2024 && self.bk_on() && !tail;
+                    let tail24 = !*semi && last && narrow_tail && self.bk_on() && !tail;
                     if tail24 {
                         self.bk_frame();
                     }
@@ -4818,7 +4819,7 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, exp);
-                        if self.edition() >= 2024 {
+                        if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
                             tail_t0 = Some(t0);
@@ -4881,7 +4882,7 @@ impl Cx<'_> {
             self.bk_temps_end(bk_mark);
         }
         // (edition 2024: the tail expression's temporaries go away at the end of the block, before its locals)
-        if self.edition() >= 2024 {
+        if narrow_tail {
             // (a reference the block's value is, or holds, into one of them, is used after:
             // `{ String::new().as_str() }.len()`, `{ (String::new().as_str(),) }.0.len()` are E0716)
             let held = match (blk.stmts.last(), result.1) {
@@ -4902,7 +4903,9 @@ impl Cx<'_> {
             }
         }
         self.pop_scope();
-        if let Some(t0) = tail_t0 {
+        // A tail emitted by an older macro can borrow its temporaries through
+        // the containing expression. Keep their drop flags with that statement.
+        if macro_edition.is_none() && let Some(t0) = tail_t0 {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;

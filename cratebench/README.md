@@ -52,11 +52,14 @@ vendor/ のクレート自身のテスト (lib・bin・tests/。doc テストは
   - `errors`: thiserror + anyhow。エラーの enum、`?` と `From`、`context`、ソースの連鎖
   - `async`: tokio::sync + futures。async fn、チャネル、Mutex、select、ストリームのコンビネータ
   - `service`: 上のすべてに regex・chrono・tracing・indexmap を加えた、5 ファイルのサービス
-- `bench/realworld.py`: `python3 bench/realworld.py [名前..] [--no-valgrind] [--no-cargo] [--rustc]` (リポジトリの根で、
-  `cargo build --release -p zustc -p zago` の後。初回はクレートを crates.io から取るのでネットワークが要る)。
-  アプリごとに、cold・no-op・edit-app (`fn main` の先頭に 1 行)・edit-type (derive の付いた型に doc コメント) の
-  ビルドの時間と命令数 (cachegrind、プロセスごと)、edit-app のフェーズの内訳を出す。同じシナリオを cargo (rustc の
-  debug プロファイル、インクリメンタル) でも計り、zago の時間との比を出す (`--no-cargo` で省く)
+- `bench/realworld.py`: `python3 bench/realworld.py [名前..] [--no-valgrind] [--tools cargo,blaze,forge] [--no-cargo]
+  [--rustc]` (リポジトリの根で、`cargo build --release -p zustc -p zago` の後。初回はクレートを crates.io から取るので
+  ネットワークが要る)。アプリごとに、cold・no-op・edit-app (`fn main` の先頭に 1 行)・edit-type (derive の付いた型に
+  doc コメント) のビルドの時間と命令数 (cachegrind、プロセスごと)、edit-app のフェーズの内訳を出す。同じシナリオを
+  ほかのビルドツールでも計り、時間・プログラムの出力・zago の時間との比を並べる。ツールは cargo (rustc の debug
+  プロファイル、インクリメンタル)、blaze (indexable-inc/blaze、デーモンが常駐する cargo の代わり)、forge
+  (0xtlt/forge、LLVM の代わりに forge のコード生成を使う cargo) で、既定は cargo と、入っている blaze・forge
+  (`$BLAZE` / `$FORGE`、PATH、forge は `~/.forge/bin` からも探す)。`--no-cargo` で cargo を省く
 
 zustc がまだビルドできない書き方は、アプリの側で避けてある (その箇所のコメントにイシューの番号)。
 

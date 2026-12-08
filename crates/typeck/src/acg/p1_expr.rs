@@ -937,6 +937,21 @@ impl Cx<'_> {
         seq && base.is_some_and(|t| self.prog.index_method(t, kt, "index").is_some())
     }
 
+    /// A field reached through an overloaded dereference of an owned place.
+    fn deref_field_root(&self, e: &Expr) -> Option<u32> {
+        let Expr::Field(base, field, _) = strip_paren(e) else { return None };
+        let mut ty = self.peek(base)?;
+        while let Ty::Box(inner) = ty {
+            ty = *inner;
+        }
+        let Ty::Struct(sid) = ty else { return None };
+        if self.prog.field(sid, field).is_some() || self.prog.method(sid, "deref").is_none() {
+            return None;
+        }
+        let (place, _) = self.bk_place(base)?;
+        (place.owned_len_pub() == place.proj.len()).then_some(place.local)
+    }
+
     /// The base of a field access: finds the struct's address with auto-deref
     pub(crate) fn struct_base(&mut self, base: &Expr) -> R<(Value, i32, u32)> {
         // (`BAR.0` with a `const BAR` that needs dropping: the value is a temporary, dropped after the statement)
@@ -945,13 +960,20 @@ impl Cx<'_> {
                 let c = &self.prog.consts[c as usize];
                 c.stat.is_none() && self.needs_drop(c.ty)
             });
-        let mut p = if is_place_expr(base) && !const_tmp {
+        // In `guard.lock.raw`, evaluating the shared reference field copies it out.
+        // The borrow used to reach that field ends before borrowing `raw`.
+        let copy_ref = !self.bk.place_mut
+            && self.bk_on()
+            && matches!(strip_paren(base), Expr::Field(..))
+            && matches!(self.peek(base), Some(Ty::Ref(false, _)))
+            && self.deref_field_root(base).is_some();
+        let mut p = if is_place_expr(base) && !const_tmp && !copy_ref {
             self.place(base)?
         } else {
             // (a temporary whose drop may use what it borrows (`D(&*v).0` with `impl Drop for D`): it holds its loans
             // until it is dropped, at the end of the statement (a loop's: after the loop, a `while let`'s scrutinee's:
             // with the iteration), E0502 for `for x in D(&*v).0.iter() { v.push(*x); }`)
-            let watch = self.bk_on() && self.bk.level >= 2 && self.user_code;
+            let watch = !copy_ref && self.bk_on() && self.bk.level >= 2 && self.user_code;
             if watch {
                 self.bk_frame();
             }
@@ -1253,22 +1275,12 @@ impl Cx<'_> {
                 // (syn's `input.step(|cursor| { let mut cursor = *cursor; .. })`))
                 // (and a field copied out through an overloaded deref the field access makes (`unerased._object.error.inner`
                 // with `error: ManuallyDrop<Error>`, anyhow's context_chain_drop_rest): what the place's local holds)
-                if let Expr::Field(x, f, _) = strip_paren(e) {
-                    // (through the Boxes the place owns first: `b.p` with `b: Box<ManuallyDrop<E>>`)
-                    let mut xt = self.peek(x);
-                    while let Some(Ty::Box(i)) = xt {
-                        xt = Some(*i);
-                    }
-                    let via_deref = matches!(xt, Some(Ty::Struct(sid)) if self.prog.field(sid, f).is_none() && self.prog.method(sid, "deref").is_some());
-                    if via_deref && self.bk_ty(*t).0 {
-                        if let Some((bp, _)) = self.bk_place(x).filter(|(bp, _)| bp.owned_len_pub() == bp.proj.len()) {
-                            let refs = self.bk.locals[bp.local as usize].refs;
-                            if let Some(f) = self.bk.frames.last_mut() {
-                                f.truncate(k);
-                                if refs {
-                                    f.push(borrowck::Src::Local(bp.local));
-                                }
-                            }
+                if let Some(local) = self.deref_field_root(e) && self.bk_ty(*t).0 {
+                    let refs = self.bk.locals[local as usize].refs;
+                    if let Some(f) = self.bk.frames.last_mut() {
+                        f.truncate(k);
+                        if refs {
+                            f.push(borrowck::Src::Local(local));
                         }
                     }
                 }
@@ -4959,14 +4971,28 @@ impl Cx<'_> {
     /// The first assignment to, `&mut` of, or `&mut self` method call of what the capture n itself holds (not through a
     /// reference it holds: `t.0.0 = x` with `t.0: &mut S` mutates no part of t): where, whether an assignment
     fn owned_mutation(&self, e: &Expr, n: &str) -> Option<(Sp, bool)> {
-        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && !matches!(t, Some(Ty::Ref(..))));
+        // (not a place reached through a reference the capture holds, `*r = 1` of r: `&mut i32`; the capture itself
+        // is one, `&mut r` / `r = ..`, E0596 / E0594 as for any binding not declared `mut`)
+        let owned = |l: &Expr| self.bk_rooted_at_pub(strip_paren(l), n).is_some_and(|(p, t)| p.owned_len_pub() == p.proj.len() && (p.proj.is_empty() || !matches!(t, Some(Ty::Ref(..)))));
         match e {
             Expr::Assign(l, _) | Expr::AssignOp(_, l, _, _) => {
-                let mut b: &Expr = l;
-                while let Expr::Index(x, _, _) = strip_paren(b) {
-                    b = x;
-                }
-                if owned(b) {
+                // Keep the index projection so autoderef distinguishes assigning
+                // an owned element from writing through a captured reference.
+                let writes_owned = if matches!(strip_paren(l), Expr::Index(..)) {
+                    let capture = self.lookup(n).and_then(|(loc, _)| self.bk.by_loc.get(&loc));
+                    let mut indexed = &**l;
+                    loop {
+                        if let Some((p, t)) = self.bk_place(indexed) {
+                            let through_reference = !std::ptr::eq(indexed, &**l) && matches!(t, Some(Ty::Ref(..)));
+                            break capture == Some(&p.local) && p.owned_len_pub() == p.proj.len() && !through_reference;
+                        }
+                        let Expr::Index(base, _, _) = strip_paren(indexed) else { break false };
+                        indexed = base;
+                    }
+                } else {
+                    owned(l)
+                };
+                if writes_owned {
                     return Some((borrowck::pos(e), true));
                 }
             }
