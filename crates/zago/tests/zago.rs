@@ -406,7 +406,7 @@ fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
 #[worker::add(5)]
 fn base() -> u32 { 7 }
 
-#[worker::attr]
+#[worker::main]
 fn kept() -> u32 { 1 }
 
 #[derive(worker::Value)]
@@ -491,7 +491,7 @@ macro_rules! passthrough_attribute {
     };
 }
 
-passthrough_attribute!(attr);
+passthrough_attribute!(main);
 
 #[proc_macro_derive(Value)]
 pub fn derive_value(_: TokenStream) -> TokenStream {
@@ -507,7 +507,7 @@ pub fn derive_value(_: TokenStream) -> TokenStream {
     let args = ["run", "--experimental-proc-macro", "worker", "--time"];
     let (ok, actual, err) = zago_no_pm(&args, &manifest, &sc.0.join("zust"));
     assert!(ok && err.contains("proc-macro worker worker built by zustc"), "{err}");
-    for name in ["add", "attr", "input", "constant", "text", "Value"] {
+    for name in ["add", "main", "input", "constant", "text", "Value"] {
         assert!(err.contains(&format!("expanded {name}:")), "{err}");
     }
     assert_eq!(actual, expected);
