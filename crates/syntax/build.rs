@@ -247,7 +247,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
-            "__LinkedListIter" | "__ResultIter" => Some(w),
+            "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -331,6 +331,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
+        ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
         ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),

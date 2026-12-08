@@ -2146,6 +2146,17 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Other prelude helpers can introduce Result even when user collects are infallible.
+    if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
+        || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
+            let bytes = src.as_bytes();
+            // Debug format specifiers such as "{:?}" cannot be a postfix ?.
+            src.match_indices('?').any(|(at, _)| at == 0 || bytes[at - 1] != b':')
+                && crate::lexer::tokenize(bytes).iter().any(|&(_, start, end)| &bytes[start..end] == b"?")
+        }))
+    {
+        need.insert("__result_from_iter");
+    }
     let user_kind = need.contains("kind");
     // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
     // own name)

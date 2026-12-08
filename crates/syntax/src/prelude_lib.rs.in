@@ -4280,7 +4280,7 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` / `Result<Vec<T>, E>`: 途中で None / Err があればそれ
+// `Option<Vec<T>>` stops at the first None.
 impl<T> __FromIter for Option<Vec<T>> {
     fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
         let mut it = it;
@@ -4295,17 +4295,30 @@ impl<T> __FromIter for Option<Vec<T>> {
     }
 }
 
-impl<T, E> __FromIter for Result<Vec<T>, E> {
-    fn __from_iter<I: Iterator>(it: I) -> Result<Vec<T>, E> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Ok(y) => v.push(y),
-                Err(e) => return Err(e),
+struct __ExrResultValues<'a, I, E>(I, &'a mut Option<E>);
+
+impl<I: Iterator<Item = Result<T, E>>, T, E> Iterator for __ExrResultValues<'_, I, E> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self.0.next()? {
+            Ok(value) => Some(value),
+            Err(failure) => {
+                *self.1 = Some(failure);
+                None
             }
         }
-        Ok(v)
+    }
+}
+
+impl<C, E> __FromIter for Result<C, E> {
+    fn __from_iter<I: Iterator>(input: I) -> Result<C, E> {
+        let mut error: Option<E> = None;
+        let value: C = __ExrResultValues(input, &mut error).collect();
+        match error {
+            Some(error) => Err(error),
+            None => Ok(value),
+        }
     }
 }
 
