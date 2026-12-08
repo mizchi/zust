@@ -16746,6 +16746,7 @@ impl Session {
                                         .or_else(|| e.find("cannot use `for` loop in a constant"))
                                         .or_else(|| e.find("`?` is not allowed in a constant"))
                                         .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
+                                        .or_else(|| e.find("casting `&").filter(|&m| e[m..].ends_with("is invalid (E0606)")))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
                                         let tys = &e[m..];
                                         let unsized_ty = |t: &str| t == "str" || t.starts_with('[') && !t.contains(';') || t.starts_with("dyn ");
