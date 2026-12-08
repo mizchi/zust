@@ -3518,7 +3518,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
-        || need.contains("ExactSizeIterator");
+        || need.contains("ExactSizeIterator")
+        // (a type of the program's that derefs to a slice, `impl Deref for BigDigits { type Target = [u64]; .. }`
+        // (num-bigint): its `x.iter_mut()` is the slice's, through deref_mut)
+        || (need.contains("iter") || need.contains("iter_mut")) && sc.has_text("Target = [");
     // Ordering: `<` is no identifier, so names that suggest comparison (Ord / sort / cmp and so on) add the glue
     // (an iterator's max / min use `>=` inside too)
     const ORD_NAMES: &[&str] = &[

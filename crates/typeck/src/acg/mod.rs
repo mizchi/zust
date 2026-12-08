@@ -1206,6 +1206,26 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     out.insert(n);
                 }
             }
+            // (`x %= &b` with the program's `impl RemAssign<&BigUint> for u32`: its `rem_assign(&mut self, ..)`, as
+            // compound assignment lowers it)
+            Expr::AssignOp(op, r, ..) if !mm.is_empty() => {
+                let m = match op.as_str() {
+                    "+" => "add_assign",
+                    "-" => "sub_assign",
+                    "*" => "mul_assign",
+                    "/" => "div_assign",
+                    "%" => "rem_assign",
+                    "&" => "bitand_assign",
+                    "|" => "bitor_assign",
+                    "^" => "bitxor_assign",
+                    "<<" => "shl_assign",
+                    ">>" => "shr_assign",
+                    _ => "",
+                };
+                if mm.contains(m) && let Some(n) = root(r) {
+                    out.insert(n);
+                }
+            }
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
