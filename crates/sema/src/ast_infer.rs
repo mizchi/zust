@@ -190,7 +190,14 @@ fn diverging_macro(p: &Path) -> bool {
 }
 
 /// 必ず発散する式 (`return` / `break` / `continue` / `panic!(..)`)
-fn diverges(e: &Expr) -> bool {
+fn diverges(mut e: &Expr) -> bool {
+    e = crate::program::strip_parens(e);
+    // An expansion can wrap a return in a parenthesized block. A labelled
+    // block can also complete through a break to its label.
+    while let Expr::Block(None, _, block) = e {
+        let Some(Stmt::Expr(tail, _)) = block.stmts.last() else { return false };
+        e = crate::program::strip_parens(tail);
+    }
     match e {
         Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
         Expr::Macro(p, _, _) => diverging_macro(p),
