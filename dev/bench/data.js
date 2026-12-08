@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796710475592,
+  "lastUpdate": 1796710481217,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -363711,6 +363711,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0222504a8007ffe84681afb8bf40d7c85cf067a2"
         },
         "date": 1796709786812,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1663,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6042,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "530ef29bb63004a71b09178ea18d4373a60d8fd3",
+          "message": "Region check part 118: closures as hidden types of impl Fn results, use<..> lists in every edition, calls of results whose hidden type holds no reference (#1492)\n\nRegion check part 118: closures as hidden types of impl Fn results, use<..> lists in every edition, calls of results whose hidden type holds no reference",
+          "timestamp": "2026-12-08T15:02:31+09:00",
+          "tree_id": "73064d1b5f9d6d8780df91dc0d168fc654e3b70f",
+          "url": "https://github.com/mizchi/zust/commit/530ef29bb63004a71b09178ea18d4373a60d8fd3"
+        },
+        "date": 1796710480314,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
