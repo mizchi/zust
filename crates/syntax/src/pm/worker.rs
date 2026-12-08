@@ -215,13 +215,18 @@ impl Worker {
         }
         let call = Instant::now();
         let process = self.process.as_mut().expect("worker started");
-        let Some(reply) = process.call(request).map_err(io_error)? else {
-            let status = process.exit_status().map_err(io_error)?;
-            if status.and_then(|s| s.code()) == Some(101) {
-                return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked")));
+        let reply = match process.call(request) {
+            Ok(Some(reply)) => reply,
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => return Err(io_error(error)),
+            result => {
+                let status = process.exit_status().map_err(io_error)?;
+                if status.and_then(|s| s.code()) == Some(101) {
+                    return Err(ExpandError::Macro(format!("the proc macro `{name}` panicked")));
+                }
+                let reason = result.err().map_or_else(|| "closed stdout before replying".into(), |error| error.to_string());
+                let status = status.map_or_else(String::new, |status| format!(" ({status})"));
+                return Err(ExpandError::Worker(format!("{reason}{status}")));
             }
-            let status = status.map_or_else(String::new, |status| format!(" ({status})"));
-            return Err(ExpandError::Worker(format!("closed stdout before replying{status}")));
         };
         let round_trip = call.elapsed();
         let decoded_at = Instant::now();
@@ -377,20 +382,27 @@ mod tests {
     fn failed_worker_reports_the_phase_and_can_start_again() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("zust-worker-recovery-{}", std::process::id()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("zust-worker-recovery-{}-{now}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("worker");
         let script = |source| {
             std::fs::write(&path, source).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         };
-        let mut worker = Worker { path: path.clone(), process: None, dylib: None, time: false };
+        // A NUL path fails at spawn even on hosts where an exec error is reported by the child.
+        let mut worker = Worker { path: PathBuf::from("\0"), process: None, dylib: None, time: false };
+        let err = worker.expand(Kind::Bang, "probe", None, "", &[]).unwrap_err().to_string();
+        assert!(err.contains("start"), "{err}");
+        worker.path = path.clone();
         let mut expand = || worker.expand(Kind::Bang, "probe", None, "", &[]);
-        assert!(expand().unwrap_err().to_string().contains("start"), "missing executable");
 
         script("#!/bin/sh\nread -r request\nexit 17\n");
         let err = expand().unwrap_err().to_string();
         assert!(err.contains("closed stdout") && err.contains("17"), "{err}");
+
+        script("#!/bin/sh\nread -r request\nexit 101\n");
+        assert!(matches!(expand(), Err(ExpandError::Macro(ref message)) if message.contains("panicked")));
 
         script("#!/bin/sh\nread -r request\nprintf 'ZPM3\\tbad\\t00\\n'\n");
         let err = expand().unwrap_err().to_string();
