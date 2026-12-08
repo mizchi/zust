@@ -11,5 +11,6 @@ default = ["build"]
 build = ["dep:zust-codegen"]
 
 [dependencies]
+memchr = "2"
 zust-typeck = { path = "../typeck" }
 zust-codegen = { path = "../codegen", optional = true }

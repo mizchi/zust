@@ -1,3 +1,17 @@
+/// Associated types and supertraits of standard traits with complete declarations here.
+pub const STANDARD_ASSOC_TRAITS: &[(&str, &[&str], &[&str])] = &[
+    ("Deref", &["Target"], &[]),
+    ("DerefMut", &[], &["std::Deref"]),
+    ("Index", &["Output"], &[]),
+    ("IndexMut", &[], &["std::Index"]),
+    ("Iterator", &["Item"], &[]),
+    ("DoubleEndedIterator", &[], &["std::Iterator"]),
+    ("ExactSizeIterator", &[], &["std::Iterator"]),
+    ("FusedIterator", &[], &["std::Iterator"]),
+    ("IntoIterator", &["Item", "IntoIter"], &[]),
+    ("Future", &["Output"], &[]),
+];
+
 /// When these names appear, the program is taken to use Iterator
 pub(crate) const ITER_NAMES: &[&str] = &[
     "Iterator", "next", "map", "filter", "filter_map", "collect", "sum", "product", "count",

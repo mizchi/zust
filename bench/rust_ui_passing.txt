@@ -172,6 +172,7 @@ compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-impl.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-58022.rs
 compile-fail	associated-consts/issue-63496.rs
+compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg.rs
@@ -351,6 +352,7 @@ compile-fail	associated-types/hr-associated-type-bound-param-3.rs
 compile-fail	associated-types/hr-associated-type-bound-param-4.rs
 compile-fail	associated-types/hr-associated-type-bound-param-5.rs
 compile-fail	associated-types/hr-associated-type-bound-param-6.rs
+compile-fail	associated-types/ident-from-macro-expansion.rs
 check-pass	associated-types/impl-trait-member-type-resolution-57399.rs
 compile-fail	associated-types/impl-wf-cycle-1.rs
 compile-fail	associated-types/impl-wf-cycle-2.rs
@@ -364,11 +366,13 @@ run-pass	associated-types/issue-18655.rs
 check-pass	associated-types/issue-19081.rs
 check-pass	associated-types/issue-19129-1.rs
 check-pass	associated-types/issue-19129-2.rs
+compile-fail	associated-types/issue-19883.rs
 compile-fail	associated-types/issue-20005.rs
 check-pass	associated-types/issue-20763-1.rs
 check-pass	associated-types/issue-20763-2.rs
 check-pass	associated-types/issue-20825-2.rs
 check-pass	associated-types/issue-21726.rs
+compile-fail	associated-types/issue-22037.rs
 check-pass	associated-types/issue-22066.rs
 compile-fail	associated-types/issue-22560.rs
 run-pass	associated-types/issue-22828.rs
@@ -3984,8 +3988,10 @@ check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
 check-pass	impl-trait/in-trait/default-method-constraint.rs
 compile-fail	impl-trait/in-trait/doesnt-satisfy.rs
 compile-fail	impl-trait/in-trait/dont-consider-unconstrained-rpitits.rs
+compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-2.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-3.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-4.rs
+compile-fail	impl-trait/in-trait/dont-probe-missing-item-name.rs
 compile-fail	impl-trait/in-trait/dont-project-to-rpitit-with-no-value.rs
 compile-fail	impl-trait/in-trait/dyn-compatibility.rs
 check-pass	impl-trait/in-trait/early.rs
@@ -4128,6 +4134,7 @@ compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
 check-pass	impl-trait/rpit/unit-impl-default-36379.rs
 compile-fail	impl-trait/stashed-diag-issue-121504.rs
 compile-fail	impl-trait/static-return-lifetime-infered.rs
+compile-fail	impl-trait/stranded-opaque.rs
 check-pass	impl-trait/struct-field-fragment-in-name.rs
 compile-fail	impl-trait/suggest-calling-rpit-closure.rs
 check-pass	impl-trait/trait_resolution.rs
@@ -8255,6 +8262,7 @@ compile-fail	span/send-is-not-static-std-sync-2.rs
 compile-fail	span/slice-borrow.rs
 compile-fail	span/suggestion-non-ascii.rs
 compile-fail	span/suggestion-raw-68962.rs
+compile-fail	span/type-binding.rs
 compile-fail	span/typo-suggestion.rs
 run-pass	span/unused-warning-point-at-identifier.rs
 compile-fail	span/vec-macro-outlives-issue-15480.rs
@@ -8956,6 +8964,7 @@ check-pass	trait-bounds/issue-94680.rs
 check-pass	trait-bounds/issue-94999.rs
 compile-fail	trait-bounds/maybe-bound-generics-deny.rs
 compile-fail	trait-bounds/maybe-bound-has-path-args.rs
+compile-fail	trait-bounds/maybe-bound-with-assoc.rs
 compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
 compile-fail	trait-bounds/projection-predicate-not-satisfied-69455.rs

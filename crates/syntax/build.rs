@@ -159,6 +159,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
         (!suffix.is_empty()).then_some(suffix.strip_suffix("_fn").unwrap_or(suffix))
     }).collect();
     names.extend(helpers);
+    names.extend(prelude_names::STANDARD_ASSOC_TRAITS.iter().map(|(name, ..)| *name));
     names.extend(["trim_left", "trim_right", "trim_left_matches", "trim_right_matches"]);
     names.extend([
             "Some", "None", "Ok", "Err", "core", "std", "Box", "dyn", "Drop", "vec", "to_string",

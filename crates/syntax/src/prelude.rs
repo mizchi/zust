@@ -17,6 +17,7 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::sync::OnceLock;
 
 use crate::lexer::{ItemKind, SrcItem};
+pub use crate::prelude_names::STANDARD_ASSOC_TRAITS;
 use crate::prelude_names::{ITER_NAMES, method_call_at};
 
 /// A prelude item: SrcItem's fields, the identifiers borrowed from build.rs's table (copying them for every item was
@@ -1601,6 +1602,8 @@ pub struct SelectCache {
     pub items: Option<Vec<SrcItem>>,
     /// The last selection's source writes `vec::Drain` (std_vec_drain)
     pub vec_drain: bool,
+    /// User items name a standard trait with a known associated type declaration.
+    pub associated_trait: bool,
 }
 
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
@@ -2128,6 +2131,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         chain |= c;
         cache.map.insert(it.hash, (names, c));
     }
+    cache.associated_trait = STANDARD_ASSOC_TRAITS.iter().any(|(name, ..)| need.contains(name));
     // A method may parse into Self with bool named only on its impl header.
     // Match the current header after reading the cached names of the method.
     if need.contains("parse") && !need.contains(&BOOL_PARSE)
