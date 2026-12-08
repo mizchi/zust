@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796735907417,
+  "lastUpdate": 1796735914061,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -229528,6 +229528,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 249.16,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "791f33de1a54b4aa976bc1b30cc323a564333878",
+          "message": "Evaluate array layout from typed function items in const initializers (#1533)\n\nResolve layout helper callbacks and validate the count before evaluation. Match the count against the callback signature, load dependencies for forward type layouts, and accept explicit Rust ABI qualifiers. Cover valid and invalid calls in the native compiler tests.",
+          "timestamp": "2026-12-08T22:08:13+09:00",
+          "tree_id": "a8f581569c6db99890a8c6c987ad7a294181a8fb",
+          "url": "https://github.com/mizchi/zust/commit/791f33de1a54b4aa976bc1b30cc323a564333878"
+        },
+        "date": 1796735913048,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.548,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.323,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.892,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.274,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.503,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.295,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.047,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 424.522,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 248.582,
             "unit": "MiB"
           }
         ]
