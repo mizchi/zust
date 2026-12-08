@@ -444,6 +444,20 @@ fn main() {
 }
 
 #[test]
+fn impl_trait_is_checked_in_nested_type_positions() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let valid = "fn accept(_: impl Iterator<Item = Option<impl Copy>>) {}\nfn main() {}";
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let nested = "trait Outer<T> {}\nfn invalid(_: impl Outer<Option<\nimpl\nCopy>>) {}\nfn main() {}";
+    let diagnostics = check(nested);
+    assert!(diagnostics.iter().any(|error| error.line == 3 && error.msg.contains("nested `impl Trait` is not allowed")), "{diagnostics:?}");
+    let projected = "trait Outer<T> { type Part; }\nfn invalid(_: <() as Outer<\nimpl\nCopy>>::Part) {}\nfn main() {}";
+    let diagnostics = check(projected);
+    assert!(diagnostics.iter().any(|error| error.line == 3 && error.msg.contains("`impl Trait` is not allowed in paths")), "{diagnostics:?}");
+}
+
+#[test]
 fn byte_literals_reject_unescaped_non_ascii() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let diagnostics = check(r#"fn main() { let _ = b'\xE9'; let _ = b"\xE9"; let _ = br"abc"; let _ = "é"; }"#);
