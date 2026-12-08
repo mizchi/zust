@@ -407,6 +407,8 @@ pub struct GenericConst {
     pub trait_args: Option<(String, Vec<Ty>)>,
     /// The initializer itself names an impl parameter or `Self`.
     pub init_uses_params: bool,
+    /// A zero-argument const constructor called through Self in the same inherent impl.
+    pub(crate) constructor: Option<u32>,
 }
 
 /// The impl block of an associated const of a group (Program::const_groups)
@@ -3675,7 +3677,7 @@ impl Program {
                             } else {
                                 None
                             };
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params });
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params, constructor: None });
                         }
                     }
                 }
@@ -4372,6 +4374,7 @@ impl Program {
                 }
             }
         }
+        p.note_associated_const_constructors(items, sums);
         // 4. Trait impls (from the summaries of the impl headers)
         // (traits with an impl for `&T` of a type parameter T)
         // (the traits of `impl<T> Tr for &T` / `&mut T` (whether mut), and of `impl<T> Tr for T`)
@@ -9693,6 +9696,44 @@ impl Program {
             Some(it) => (it.wrap(v), Some(it)),
             None => (v, t),
         }))
+    }
+
+    fn note_associated_const_constructors(&mut self, items: &[SrcItem], sums: &[Summary]) {
+        use crate::lexer::ItemKind;
+        use crate::parse::Expr;
+
+        let constructors: Vec<_> = self.const_generics.iter().filter_map(|(&index, decl)| {
+            let constant = &self.consts[index as usize];
+            if decl.value_ty != Some(decl.self_ty) || !constant.expr.trim_start().starts_with("Self") {
+                return None;
+            }
+            let ItemKind::ImplMember(owner) = items[constant.item as usize].kind else { return None };
+            if sums[owner as usize].impl_trait.is_some() {
+                return None;
+            }
+            let Expr::Call(callee, args) = crate::parse::parse_expr(&constant.expr).ok()? else { return None };
+            let Expr::Path(None, path) = strip_parens(&callee) else { return None };
+            let [self_, method] = path.segs.as_slice() else { return None };
+            if path.global || self_.name != "Self" || !self_.args.is_empty() || !method.args.is_empty() || !args.is_empty() {
+                return None;
+            }
+            let Expr::Call(callee, _) = self.const_initializer(&constant.name, &constant.expr).ok()? else { return None };
+            let Expr::Path(None, path) = strip_parens(&callee) else { return None };
+            let function = self.fn_by_p(&PPath::of(path), None)?;
+            let item = self.item_of[function as usize]?;
+            let signature = &self.sigs[function as usize];
+            if !matches!(items[item as usize].kind, ItemKind::ImplMember(header) if header == owner)
+                || !signature.is_const || signature.is_unsafe || !signature.params.is_empty()
+                || signature.generics.len() != decl.params.len() || signature.ret != decl.self_ty
+                || self.const_fn_name(path) != Some(self.names[function as usize].as_str())
+            {
+                return None;
+            }
+            Some((index, function))
+        }).collect();
+        for (index, function) in constructors {
+            self.const_generics.get_mut(&index).unwrap().constructor = Some(function);
+        }
     }
 
     /// Parse an associated constant in the context of its declaring implementation.
