@@ -30,6 +30,7 @@ mod dyncompat;
 mod ffi;
 mod lifetimes;
 mod parens;
+mod receiver;
 #[cfg(feature = "build")]
 pub use build::*;
 
@@ -2907,6 +2908,9 @@ impl Session {
         }
         // (E0191 at a `dyn Tr` in a type that leaves one of the trait's associated types without a value; before
         // E0038, as rustc)
+        if let Some(error) = receiver::check(&prog, &src, &items, user) {
+            return Err(error);
+        }
         // (one look at the program's own text for `dyn`, for this and E0038's check)
         let has_dyn = items[..user].last().is_some_and(|l| src[..l.end.min(src.len())].contains("dyn"));
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user])).flatten() {

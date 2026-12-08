@@ -1544,6 +1544,53 @@ fn associated_type_feature_gates() {
 }
 
 #[test]
+fn receiver_types_follow_the_declared_self() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let valid = r#"use std::{pin::Pin, rc::Rc, sync::Arc};
+struct Owner<T>(T);
+type Owned<T> = Box<Rc<Arc<T>>>;
+trait Trait {
+    fn pinned(self: Pin<Box<Self>>);
+}
+impl<T> Trait for Owner<T> {
+    fn pinned(self: Pin<Box<Self>>) {}
+}
+impl<T> Owner<T> {
+    fn owned(self: Owned<Self>) {}
+    fn nested(self: &&Self) {}
+}
+fn main() {}
+"#;
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let raw = "struct S;\nimpl S { fn invalid(self: *const Self) {} }\nfn main() {}";
+    let invalid = "trait Test<T> {\n    fn invalid(self: T);\n}\nfn main() {}";
+    let wrapper = r#"struct Wrapper<T: ?Sized>(Box<T>);
+impl<T: ?Sized> std::ops::Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &*self.0 }
+}
+struct S;
+impl S { fn invalid(self: Box<Wrapper<Self>>) {} }
+fn main() {}
+"#;
+    let trait_wrapper = wrapper.replace("impl S { fn invalid(self: Box<Wrapper<Self>>) {} }",
+        "trait Method { fn invalid(self: Box<Wrapper<Self>>); }");
+    for (source, line, message) in [
+        (raw, 2, "without the `arbitrary_self_types_pointers` feature"),
+        (invalid, 2, "invalid `self` parameter type: `T`"),
+        (wrapper, 7, "without the `arbitrary_self_types` feature"),
+        (&trait_wrapper, 7, "without the `arbitrary_self_types` feature"),
+    ] {
+        let errors = check(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, line, "{errors:?}");
+        assert!(errors[0].msg.contains(message), "{errors:?}");
+    }
+}
+
+#[test]
 fn receiver_syntax_is_restricted_to_the_first_parameter() {
     let mut session = Session::new(Options { edition: 2024, ..Options::default() });
     for (source, line, col, message) in [
