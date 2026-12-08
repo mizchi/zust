@@ -473,6 +473,22 @@ fn byte_literals_reject_unescaped_non_ascii() {
 }
 
 #[test]
+fn trait_method_argument_opaque_parameters_are_part_of_the_signature() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "trait Accept { fn accept(_: Option<impl Copy>); }\n\
+                  impl Accept for () { fn accept(_: Option<impl Copy>) {} }\n\
+                  fn main() {}";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let named = source.replace("fn accept(_: Option<impl Copy>) {}", "fn accept<__impl0: Copy>(_: Option<__impl0>) {}");
+    let diagnostics = check(&named);
+    assert!(diagnostics.iter().any(|error| error.line == 2 && error.msg.contains("E0643")), "{diagnostics:?}");
+    let concrete = source.replace("fn accept(_: Option<impl Copy>) {}", "fn accept(_: Option<i32>) {}");
+    let diagnostics = check(&concrete);
+    assert!(diagnostics.iter().any(|error| error.line == 2 && error.msg.contains("E0049")), "{diagnostics:?}");
+}
+
+#[test]
 fn nested_shared_closure_requires_fn() {
     let source = r#"
 fn accept<F: Fn(&str) -> usize>(_: F) {}

@@ -337,6 +337,8 @@ pub struct SigSyn {
     pub has_self: bool,
     /// The type parameters and the trait bounds of each. A fn inside a trait has `Self` first
     pub generics: Vec<(String, Vec<String>)>,
+    /// The number of trailing type parameters introduced by argument-position `impl Trait`.
+    pub argument_opaques: u8,
     /// For a fn declared inside a trait, the trait's name
     pub trait_of: Option<String>,
     /// Whether it has a body (false for a fn that is only a declaration in a trait)

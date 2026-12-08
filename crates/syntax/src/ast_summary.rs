@@ -1040,6 +1040,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
     }
     let mut own_unsized = adt_unsized(&sig.generics);
+    let declared_generics = generics.len();
     let mut lifted_params: Vec<(usize, PTy)> = vec![];
     for (k, (_, t)) in sig.params.iter().enumerate() {
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
@@ -1183,6 +1184,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
+        argument_opaques: (generics.len() - declared_generics).min(u8::MAX as usize) as u8,
         generics: generics,
         trait_of: owner.filter(|o| o.is_trait).map(|o| o.base.clone()),
         has_body: true,

@@ -3966,6 +3966,7 @@ run-pass	impl-header-lifetime-elision/path-underscore.rs
 run-pass	impl-header-lifetime-elision/ref-underscore.rs
 compile-fail	impl-header-lifetime-elision/trait-elided.rs
 run-pass	impl-header-lifetime-elision/trait-underscore.rs
+compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
@@ -3999,6 +4000,7 @@ compile-fail	impl-trait/extra-impl-in-trait-impl.rs
 check-pass	impl-trait/fallback.rs
 compile-fail	impl-trait/feature-self-return-type.rs
 check-pass	impl-trait/fresh-lifetime-from-bare-trait-obj-114664.rs
+compile-fail	impl-trait/impl-generic-mismatch.rs
 check-pass	impl-trait/impl-subtyper.rs
 check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
@@ -4174,6 +4176,7 @@ check-pass	impl-trait/trait_resolution.rs
 compile-fail	impl-trait/trait_type.rs
 check-pass	impl-trait/transmute/in-defining-scope.rs
 check-pass	impl-trait/transmute/outside-of-defining-scope.rs
+compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
 compile-fail	impl-trait/type_parameters_captured.rs
 compile-fail	impl-trait/universal-mismatched-type.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
