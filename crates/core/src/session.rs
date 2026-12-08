@@ -1515,8 +1515,8 @@ impl Session {
             self.sum_keep = Some(FxMap::default());
         }
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
+        let marks = crate::prep::hoist_marks(&src);
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
-            let marks = crate::prep::hoist_marks(&src);
             items.iter().map(|it| {
                 let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
                 source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
@@ -1653,7 +1653,7 @@ impl Session {
                             let line_start = src[..it.start.min(src.len())].rfind('\n').map_or(0, |p| p + 1);
                             let hoisted = src[line_start..].starts_with(crate::prep::HOIST_MARK) || src[it.start.min(src.len())..].starts_with(crate::prep::HOIST_MARK);
                             let unseen = hoisted || ["`Self` is only available in impls", "cannot find type `", "cannot find value `"].iter().any(|m| e.contains(m));
-                            if unseen && self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+                            if unseen && self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
                                 if let Some(o) = outer_generics(src0, &crate::lexer::tokenize(src0.as_bytes())) {
                                     return o;
                                 }
@@ -1693,7 +1693,7 @@ impl Session {
         }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
-        if self.ctx.map.inputs.is_empty() && src.contains(crate::prep::HOIST_MARK) {
+        if self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -1707,7 +1707,7 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
-        let item_cols = item_columns(&src, src0, &items[..user_src]);
+        let item_cols = item_columns(&src, src0, &items[..user_src], &marks);
         let written = expanded.as_deref().unwrap_or(src0);
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
@@ -2836,7 +2836,6 @@ impl Session {
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
-        let marks = crate::prep::hoist_marks(&src);
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
@@ -2959,6 +2958,7 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
@@ -4722,21 +4722,20 @@ fn attr_denies(src: &str) -> bool {
 
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
 /// so each prefix on a line with multiple items is counted only once.
-fn item_columns(src: &str, original: &str, items: &[SrcItem]) -> Vec<u32> {
-    let Some(last) = items.last() else { return Vec::new() };
+fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
     let mut prev = 0;
-    let hoisted = items.iter().any(|it| {
+    let hoisted = !marks.is_empty() && items.iter().any(|it| {
         let gap = src.get(prev..it.start).unwrap_or("");
         prev = prev.max(it.end);
-        gap.contains(crate::prep::HOIST_MARK)
+        crate::prep::has_hoist_mark(gap)
     });
-    let marks = if hoisted { crate::prep::hoist_marks(&src[..last.end]) } else { Vec::new() };
+    let marks = if hoisted { marks } else { &[] };
     let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { original.split('\n').collect() };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
-        if let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+        if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
             let first = text.split('\n').next().unwrap_or("");
             let end = first.floor_char_boundary(first.len().min(40));
