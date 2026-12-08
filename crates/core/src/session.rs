@@ -2700,13 +2700,14 @@ impl Session {
                 return Err(e);
             }
         }
-        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements: allowed by default, looked
-        // at only where an attribute denies or forbids something and the source names one of them or their group)
+        // (elided_lifetimes_in_paths, redundant_lifetimes, explicit_outlives_requirements, impl_trait_overcaptures,
+        // impl_trait_redundant_captures: allowed by default, looked at only where an attribute denies or forbids
+        // something and the source names one of them or their group)
         if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol) {
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition()) {
                 return Err(e);
             }
         }

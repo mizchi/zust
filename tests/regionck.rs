@@ -10286,3 +10286,134 @@ fn part116_calls_of_impl_trait_results_that_capture_no_lifetime() {
         assert!(d.is_empty(), "+ 'static, edition {ed}\n{d:?}");
     }
 }
+
+#[test]
+fn part117_precise_capturing_lists_and_impl_trait_capture_lints() {
+    // (each case as rustc 1.97, in editions 2021 and 2024 unless said)
+    let err = |src: &str, ed: u16, line: usize, msg: &str| {
+        let d = check_ed(src, ed);
+        assert!(d.len() == 1 && d[0].0 == line && d[0].1.contains(msg), "edition {ed}\n{src}\n{d:?}");
+    };
+    let ok = |src: &str, ed: u16| {
+        let d = check_ed(src, ed);
+        assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}");
+    };
+    // (a lifetime the other bounds name is captured whatever `use<..>` says, so the list must name it: through `Self`
+    // of an impl, a trait's own lifetime parameters for its method, the elided lifetime a `'_` or a `&` gives)
+    let not_listed = "captures lifetime parameter, but it is not mentioned in `use<...>` precise captures list";
+    for (src, line) in [
+        ("trait Tr { type Assoc; }\nstruct W<'a>(&'a ());\nimpl Tr for W<'_> { type Assoc = (); }\nimpl<'a> W<'a> {\n    fn good1() -> impl Into<<W<'a> as Tr>::Assoc> + use<'a> {}\n    fn bad1() -> impl Into<<Self as Tr>::Assoc> + use<> {}\n}\nfn main() {}\n", 6),
+        ("trait Foo<'a> {\n    fn hello() -> impl PartialEq + use<Self>;\n}\nfn main() {}\n", 2),
+        ("fn f(x: &u8) -> impl Sized + '_ + use<> { let _ = x; }\nfn main() {}\n", 1),
+        ("struct S;\nimpl S { fn g(&self) -> impl Sized + '_ + use<> {} }\nfn main() {}\n", 2),
+        ("fn f(x: &u8) -> impl Iterator<Item = &u8> + use<> { std::iter::once(x) }\nfn main() {}\n", 1),
+    ] {
+        for ed in [2021, 2024] {
+            err(src, ed, line, not_listed);
+        }
+    }
+    for src in [
+        "struct S;\nimpl S { fn g<'a>(&'a self) -> impl Sized + '_ + use<'a> {} }\nfn h<'a>(x: &'a u8) -> impl Sized + '_ + use<'a> { let _ = x; }\nfn k(x: &u8) -> impl Sized + '_ + use<'_> { let _ = x; }\nfn main() {}\n",
+        "fn f(_x: &u8) -> impl Fn(&u8) + use<> { |_| () }\nfn g(_x: &u8) -> impl for<'b> Fn(&'b u8) -> &'b u8 + use<> { |y| y }\nfn main() {}\n",
+        "struct W<'a>(&'a ());\nimpl<'a> W<'a> { fn g(&self) -> impl Sized + use<'_> {} }\nfn main() {}\n",
+    ] {
+        for ed in [2021, 2024] {
+            ok(src, ed);
+        }
+    }
+    // (an impl's `impl Trait` may not capture more of the method's lifetimes than its trait's: neither by its list,
+    // nor without one against a trait's `use<Self>`)
+    let more = "return type captures more lifetimes than trait definition";
+    for (src, line) in [
+        ("trait Foo {\n    fn bar<'tr: 'tr>(&'tr mut self) -> impl Sized + use<Self>;\n}\nimpl Foo for () {\n    fn bar<'im: 'im>(&'im mut self) -> impl Sized + use<'im> {}\n}\nfn main() {}\n", 5),
+        ("trait T { fn f(&self) -> impl Sized + use<Self>; }\nimpl T for () { fn f(&self) -> impl Sized {} }\nfn main() {}\n", 2),
+    ] {
+        for ed in [2021, 2024] {
+            err(src, ed, line, more);
+        }
+    }
+    let src = "trait Tr<'a> { fn h() -> impl Sized + use<'a, Self>; fn k(&self) -> impl Sized + use<'a, '_, Self>; }\nimpl<'a> Tr<'a> for () { fn h() -> impl Sized + use<'a> {} fn k(&self) -> impl Sized + use<'a, '_> {} }\ntrait U { fn m<'x>(&self, y: &'x u8) -> impl Sized + use<'x, Self>; }\nimpl U for () { fn m<'x>(&self, y: &'x u8) -> impl Sized + use<'x> { let _ = y; } }\ntrait V { fn m(&self, y: &u8) -> impl Sized; }\nimpl V for () { fn m(&self, y: &u8) -> impl Sized + use<'_> { let _ = y; } }\nfn main() {}\n";
+    for ed in [2021, 2024] {
+        ok(src, ed);
+    }
+    // (impl_trait_overcaptures, before edition 2024: an `impl Trait` without `use<..>` that edition 2024 would make
+    // capture a lifetime in scope it does not capture now; not where the one it does capture is shorter and the
+    // lifetime is only in the parameters' types)
+    let over = "will capture more lifetimes than possibly intended in edition 2024";
+    let lint = "#![deny(impl_trait_overcaptures)]\n";
+    for (body, line) in [
+        ("fn named<'a>(x: &'a i32) -> impl Sized { *x }\n", 2),
+        ("fn implicit(x: &i32) -> impl Sized { *x }\n", 2),
+        ("struct W;\nimpl W {\n    fn hello(&self, x: &i32) -> impl Sized + '_ { let _ = x; self }\n}\n", 4),
+        ("trait Higher<'a> { type Output; }\nimpl Higher<'_> for () { type Output = (); }\nfn hrtb() -> impl for<'a> Higher<'a, Output = impl Sized> {}\n", 4),
+        ("fn apit(_: &impl Sized) -> impl Sized {}\n", 2),
+        ("pub fn parens(x: &i32) -> &impl Clone { x }\n", 2),
+        ("fn f<'a, 'b>(x: &'a u8, y: &'b mut &'b u8) -> impl Sized + 'a { let _ = (x, y); }\n", 2),
+        ("fn f<'a>(x: &'a u8) -> (impl Sized, &'a u8) { ((), x) }\n", 2),
+        ("struct S<'a>(&'a u8);\nimpl<'a> S<'a> { fn f() -> impl Sized {} }\n", 3),
+        ("fn f<'a, 'b>(x: &'a &'b u8) -> impl Sized + 'b { let _ = x; }\n", 2),
+    ] {
+        let src = format!("{lint}{body}fn main() {{}}\n");
+        err(&src, 2018, line, over);
+        ok(&src, 2024);
+    }
+    for body in [
+        "struct Ctxt<'tcx>(&'tcx ());\nimpl<'tcx> Ctxt<'tcx> { fn compute(&self) -> impl Sized + '_ {} }\n",
+        "fn f<'a, 'b: 'a>(x: &'a u8, y: &'b u8) -> impl Sized + 'a { let _ = (x, y); }\n",
+        "fn f<'a, 'b>(x: &'a &'b u8) -> impl Sized + 'a { let _ = x; }\n",
+        "fn f<T>(x: T) -> impl Sized { x }\nfn g(x: &'static u8) -> impl Sized { *x }\n",
+        "fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { let _ = x; }\n",
+        "trait T { fn f(&self) -> impl Sized; }\nimpl T for () { fn f(&self) -> impl Sized {} }\n",
+    ] {
+        ok(&format!("{lint}{body}fn main() {{}}\n"), 2018);
+    }
+    // (impl_trait_redundant_captures: in edition 2024, or of a trait's method, a `use<..>` listing every parameter in
+    // scope)
+    let redundant = "all possible in-scope parameters are already captured";
+    let lint = "#![deny(impl_trait_redundant_captures)]\n";
+    for (body, line) in [
+        ("fn hello<'a>() -> impl Sized + use<'a> {}\n", 2),
+        ("struct Inherent;\nimpl Inherent {\n    fn inherent(&self) -> impl Sized + use<'_> {}\n}\n", 4),
+        ("trait Test<'a> {\n    fn in_trait() -> impl Sized + use<'a, Self>;\n}\n", 3),
+        ("fn start_position() -> impl use<> + Sized {}\n", 2),
+    ] {
+        err(&format!("{lint}{body}fn main() {{}}\n"), 2024, line, redundant);
+    }
+    for body in [
+        "fn f<'a>(x: &'a u8) -> impl Sized + use<> { let _ = x; }\n",
+        "struct S;\nimpl S { fn f(&self, x: &u8) -> impl Sized + use<'_> { let _ = x; } }\n",
+    ] {
+        ok(&format!("{lint}{body}fn main() {{}}\n"), 2024);
+    }
+    // (an `impl Trait` argument's type is in scope, and no list can name it)
+    for ed in [2021, 2024] {
+        err("fn f(_: impl Sized) -> impl Sized + use<> {}\nfn g(_: &impl Sized) -> impl Sized + use<> {}\nfn main() {}\n", ed, 1, "`impl Trait` must mention all type parameters in scope");
+    }
+    ok(&format!("{lint}fn hello<'a>() -> impl Sized + use<'a> {{}}\nfn main() {{}}\n"), 2021);
+}
+
+#[test]
+fn part117_calls_of_impl_trait_results_that_name_an_elided_lifetime() {
+    // (before edition 2024 an `impl Trait` result captures the lifetime the elision gives where its bounds write `'_`
+    // or an elided `&`; and in any edition, borrow checking keeps live only the region of an outlives bound that is
+    // the only lifetime the bounds name (rustc's FreeRegionsVisitor), whatever else the result captures. Each as rustc
+    // 1.97)
+    let class = "fn class(k: &u8) -> impl Iterator<Item = u8> + '_ {\n    let s: &'static [u8] = if *k == 0 { &[1] } else { &[2] };\n    s.iter().copied()\n}\n";
+    let meth = "struct S(Vec<u8>);\nimpl S { fn it(&self, k: &u8) -> impl Iterator<Item = u8> + '_ { let _ = k; self.0.iter().copied() } }\n";
+    let cases: &[(String, Option<(usize, &str)>)] = &[
+        (format!("{class}fn main() {{ let it = {{ let k = 0u8; class(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), Some((5, "`k` does not live long enough"))),
+        ("fn f(x: &u8) -> impl Iterator<Item = &u8> { std::iter::once(x) }\nfn main() { let it = { let k = 0u8; f(&k) }; for x in it { println!(\"{x}\"); } }\n".into(), Some((2, "`k` does not live long enough"))),
+        (format!("{meth}fn main() {{ let s = S(vec![1]); let it = {{ let k = 0u8; s.it(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), None),
+        (format!("{meth}fn main() {{ let k = 0u8; let it = {{ let s = S(vec![1]); s.it(&k) }}; for x in it {{ println!(\"{{x}}\"); }} }}\n"), Some((3, "`s` does not live long enough"))),
+        ("fn f(x: &u8) -> impl Iterator<Item = u8> + '_ { std::iter::once(*x) }\nfn g(x: &u8) -> impl Iterator<Item = u8> + '_ { f(x) }\nfn main() { let k = 0u8; for x in g(&k) { println!(\"{x}\"); } }\n".into(), None),
+    ];
+    for (src, e) in cases {
+        for ed in [2021, 2024] {
+            let d = check_ed(src, ed);
+            match e {
+                None => assert!(d.is_empty(), "edition {ed}\n{src}\n{d:?}"),
+                Some((line, msg)) => assert!(d.len() == 1 && d[0].0 == *line && d[0].1.contains(msg), "edition {ed}\n{src}\n{d:?}"),
+            }
+        }
+    }
+}

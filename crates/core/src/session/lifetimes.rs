@@ -3,7 +3,9 @@
 //! to a type or a trait of the program's with lifetime parameters that writes none), redundant_lifetimes (a lifetime parameter
 //! that the item's bounds and the well-formedness of its signature prove equal to an earlier one, or to 'static) and
 //! explicit_outlives_requirements (an outlives bound of a struct, an enum or a union that rustc infers from its fields
-//! anyway). Looked at only where the source names one of them or the group.
+//! anyway); and, of `impl Trait` results, impl_trait_overcaptures (group `rust_2024_compatibility`: before edition
+//! 2024, one that edition 2024 would make capture a lifetime it does not capture now) and impl_trait_redundant_captures
+//! (a `use<..>` that lists every parameter in scope). Looked at only where the source names one of them or the group.
 
 use super::parens::{self, Levels, ScopedLevel};
 use crate::fxhash::FxMap;
@@ -13,15 +15,23 @@ use crate::parse::{Bound, Fields, FnSig, GArg, GParam, Generics, ItemKind, Path,
 const ELIDED: usize = 0;
 const REDUNDANT: usize = 1;
 const OUTLIVES: usize = 2;
-const LINTS: [(&str, &str); 3] = [
+const OVERCAPTURES: usize = 3;
+const REDUNDANT_CAPTURES: usize = 4;
+const LINTS: [(&str, &str); 5] = [
     ("elided_lifetimes_in_paths", "rust_2018_idioms"),
     ("redundant_lifetimes", "redundant_lifetimes"),
     ("explicit_outlives_requirements", "rust_2018_idioms"),
+    ("impl_trait_overcaptures", "rust_2024_compatibility"),
+    ("impl_trait_redundant_captures", "impl_trait_redundant_captures"),
 ];
 
 /// Whether the source names one of the lints or their group: the gate before any work
 pub(super) fn named(src0: &str) -> bool {
-    src0.contains("_lifetimes") || src0.contains("explicit_outlives_requirements") || src0.contains("rust_2018_idioms")
+    src0.contains("_lifetimes")
+        || src0.contains("explicit_outlives_requirements")
+        || src0.contains("rust_2018_idioms")
+        || src0.contains("impl_trait_")
+        || src0.contains("rust_2024_compatibility")
 }
 
 /// A lint's levels the items' texts do not show: the crate's, and those of the modules, impls and traits around
@@ -985,6 +995,295 @@ fn hidden<'t>(t: &'t Ty, m: &Model, tparams: &[&str], out: &mut Vec<&'t Path>, d
     }
 }
 
+/// Where a fn is: free or in an inherent impl, a trait, or a trait's impl (its trait's path)
+#[derive(Clone, Copy)]
+enum Place<'p> {
+    Free,
+    Trait,
+    TraitImpl(&'p Path),
+}
+
+/// Whether a `use<..>` bound
+fn is_use(b: &Bound) -> bool {
+    matches!(b, Bound::Trait(_, p) if p.segs.len() == 1 && p.segs[0].name == "use" && !p.global)
+}
+
+/// Whether t elides a lifetime the elision rules of a fn's result give (`&T`, `'_`, `S` for `S<'a>`), also in an
+/// `impl Trait`'s bounds: not in a fn pointer's or an `Fn(..)` bound's types, nor in a `use<..>`
+fn elided_in(t: &Ty, m: &Model, d: u32) -> bool {
+    if d > 24 {
+        return false;
+    }
+    match t {
+        Ty::Ref(l, _, i) => l.as_deref().is_none_or(|l| l == "'_") || elided_in(i, m, d + 1),
+        Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => elided_in(i, m, d + 1),
+        Ty::Tuple(ts) => ts.iter().any(|t| elided_in(t, m, d + 1)),
+        Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| match b {
+            Bound::Lifetime(l) => l == "'_",
+            Bound::Trait(_, p) => !is_use(b) && path_elides(p, m, false, d),
+        }),
+        Ty::Path(None, p) => path_elides(p, m, true, d),
+        _ => false,
+    }
+}
+
+fn path_elides(p: &Path, m: &Model, ty: bool, d: u32) -> bool {
+    let n = p.segs.len();
+    p.segs.iter().enumerate().any(|(j, s)| {
+        s.args.iter().any(|a| match a {
+            GArg::Lifetime(l) => l == "'_",
+            GArg::Ty(t) | GArg::Bind(_, t) => elided_in(t, m, d + 1),
+            _ => false,
+        }) || (ty
+            && j + 1 == n
+            && s.fn_args.is_none()
+            && !s.args.iter().any(|a| matches!(a, GArg::Lifetime(_)))
+            && m.adt_names.contains_key(&s.name)
+            && m.lts.get(&s.name).is_some_and(|&c| c > 0 && c != u32::MAX))
+    })
+}
+
+/// The `impl Trait`s in t, outer ones first, each with the lifetimes of the binders around it (`impl for<'a>
+/// Tr<'a, Output = impl Sized>`'s `'a`, named in the outer bound and not in scope)
+fn opaques<'t>(t: &'t Ty, scope: &[String], binder: &[String], out: &mut Vec<(&'t [Bound], Vec<String>)>, d: u32) {
+    if d > 24 {
+        return;
+    }
+    let args = |p: &'t Path, binder: &[String], out: &mut Vec<(&'t [Bound], Vec<String>)>| {
+        for s in &p.segs {
+            for a in &s.args {
+                if let GArg::Ty(t) | GArg::Bind(_, t) = a {
+                    opaques(t, scope, binder, out, d + 1);
+                }
+            }
+        }
+    };
+    match t {
+        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => opaques(i, scope, binder, out, d + 1),
+        Ty::Tuple(ts) => ts.iter().for_each(|t| opaques(t, scope, binder, out, d + 1)),
+        Ty::Path(None, p) => args(p, binder, out),
+        Ty::Impl(bs) => {
+            out.push((bs, binder.to_vec()));
+            for b in bs.iter().filter(|b| !is_use(b)) {
+                let Bound::Trait(_, p) = b else { continue };
+                let mut inner = binder.to_vec();
+                let mut named = vec![];
+                path_names(p, &mut named);
+                for l in named {
+                    if l != "'static" && l != "'_" && !scope.contains(&l) && !inner.contains(&l) {
+                        inner.push(l);
+                    }
+                }
+                args(p, &inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether lifetime l is in t where the fn's variance of it is not contravariant: under `&mut` or `*mut`, in a trait
+/// object's or an `impl Trait`'s trait arguments, or in a fn pointer's types (Self: self_ty)
+fn not_contravariant(t: &Ty, l: &str, inv: bool, self_ty: Option<&Ty>, d: u32) -> bool {
+    if d > 24 {
+        return false;
+    }
+    let mut names = vec![];
+    match t {
+        Ty::Ref(r, m, i) => (inv && r.as_deref() == Some(l)) || not_contravariant(i, l, inv || *m, self_ty, d + 1),
+        Ty::Ptr(m, i) => not_contravariant(i, l, inv || *m, self_ty, d + 1),
+        Ty::Slice(i) | Ty::Array(i, _) => not_contravariant(i, l, inv, self_ty, d + 1),
+        Ty::Tuple(ts) => ts.iter().any(|t| not_contravariant(t, l, inv, self_ty, d + 1)),
+        Ty::Fn(..) => {
+            names_in(t, &mut names);
+            names.iter().any(|n| n == l)
+        }
+        Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| match b {
+            Bound::Lifetime(r) => inv && r == l,
+            Bound::Trait(_, p) => {
+                path_names(p, &mut names);
+                names.iter().any(|n| n == l)
+            }
+        }),
+        Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self" => self_ty.is_some_and(|s| not_contravariant(s, l, inv, None, d + 1)),
+        Ty::Path(q, p) => {
+            let cell = p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell"));
+            q.as_deref().is_some_and(|q| not_contravariant(q, l, true, self_ty, d + 1))
+                || p.segs.iter().any(|s| {
+                    s.args.iter().any(|a| match a {
+                        GArg::Lifetime(r) => (inv || cell) && r == l,
+                        GArg::Ty(t) => not_contravariant(t, l, inv || cell, self_ty, d + 1),
+                        GArg::Bind(_, t) => not_contravariant(t, l, true, self_ty, d + 1),
+                        _ => false,
+                    }) || s.fn_args.as_ref().is_some_and(|(ins, o)| {
+                        ins.iter().chain(o.as_deref()).any(|t| {
+                            let mut v = vec![];
+                            names_in(t, &mut v);
+                            v.iter().any(|n| n == l)
+                        })
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// impl_trait_overcaptures (lints.0, before edition 2024) and impl_trait_redundant_captures (lints.1) of a fn's
+/// `impl Trait` results (rustc's impl_trait_overcaptures.rs), where the one first found fires: the path of the bound
+/// it is reported at (the opaque's first trait bound, or its `use<..>`), whether that is the `use<..>`, and the message.
+/// - overcaptures: an `impl Trait` without `use<..>`, of a free fn or an inherent impl's (a trait's or a trait impl's
+///   captures every lifetime in scope), that does not capture a lifetime in scope. Before edition 2024 it captures
+///   the lifetimes its bounds name; edition 2024 captures all of them, and the binders' around it. Left out, as rustc
+///   does, where one it does capture is shorter than the lifetime (by the where clauses and the implied bounds of the
+///   parameters' types: `impl<'tcx> Ctxt<'tcx> { fn compute(&self) -> impl Sized + '_ }`) and the fn's variance of
+///   the lifetime is contravariant (only in the parameters' types, not under `&mut`)
+/// - redundant captures: in edition 2024, or of a trait's method, a top-level `use<..>` that lists every lifetime, type
+///   and const parameter in scope (`fn f(&self) -> impl Sized + use<'_>`)
+fn captures<'s>(cx: &Cx, sig: &'s FnSig, pg: &Generics, self_ty: Option<&Ty>, place: Place, edition: u16, lints: (bool, bool)) -> Option<(&'s Path, bool, String)> {
+    if !matches!(place, Place::Free) && !lints.1 {
+        return None;
+    }
+    let ret = sig.ret.as_ref()?;
+    // (the lifetimes in scope: the header's, its self type's elided ones, the fn's and its parameters' elided ones)
+    let mut fresh = 0u32;
+    let self_named = self_ty.map(|s| {
+        let mut s = s.clone();
+        name_elided(&mut s, cx.m, &mut fresh, false, 0);
+        s
+    });
+    let mut scope: Vec<String> = lifetimes(pg).cloned().collect();
+    let add = |t: &Ty, scope: &mut Vec<String>| {
+        let mut v = vec![];
+        names_in(t, &mut v);
+        for l in v {
+            if l.starts_with("'#") && !scope.contains(&l) {
+                scope.push(l);
+            }
+        }
+    };
+    if let Some(s) = &self_named {
+        add(s, &mut scope);
+    }
+    scope.extend(lifetimes(&sig.generics).cloned());
+    let named = |t: &Ty, fresh: &mut u32| {
+        let mut t = t.clone();
+        name_elided(&mut t, cx.m, fresh, false, 0);
+        t
+    };
+    let recv = sig.recv_ty.as_ref().map(|t| named(t, &mut fresh));
+    let params: Vec<Ty> = sig.params.iter().map(|p| named(&p.1, &mut fresh)).collect();
+    for t in recv.iter().chain(&params) {
+        add(t, &mut scope);
+    }
+    // (the lifetime elision gives the result: the receiver's reference's, else the parameters' only one)
+    let target = match &recv {
+        Some(Ty::Ref(Some(l), ..)) => Some(l.clone()),
+        _ => {
+            let mut v: Vec<String> = vec![];
+            for t in recv.iter().chain(&params) {
+                names_in(t, &mut v);
+            }
+            v.dedup();
+            v.sort();
+            v.dedup();
+            (v.len() == 1).then(|| v.remove(0))
+        }
+    };
+    let async_fn = sig.quals.iter().any(|q| q == "async");
+    // impl_trait_redundant_captures
+    if lints.1 && !async_fn && (edition >= 2024 || matches!(place, Place::Trait)) {
+        if let Ty::Impl(bs) = ret {
+            if let Some(Bound::Trait(_, u)) = bs.iter().find(|b| is_use(b)) {
+                let mut listed: Vec<String> = vec![];
+                for a in &u.segs[0].args {
+                    match a {
+                        GArg::Lifetime(l) if l == "'_" => listed.extend(target.clone()),
+                        GArg::Lifetime(l) => listed.push(l.clone()),
+                        GArg::Ty(Ty::Path(None, q)) if q.segs.len() == 1 => listed.push(q.segs[0].name.clone()),
+                        _ => {}
+                    }
+                }
+                let consts = |g: &Generics| g.params.iter().filter_map(|p| if let GParam::Const(n, ..) = p { Some(n.clone()) } else { None }).collect::<Vec<_>>();
+                let mut all: Vec<String> = scope.clone();
+                all.extend(type_params(&sig.generics).chain(type_params(pg)).map(str::to_string));
+                all.extend(consts(&sig.generics));
+                all.extend(consts(pg));
+                if matches!(place, Place::Trait) {
+                    all.push("Self".into());
+                }
+                // (an `impl Trait` argument's type, or an elided lifetime of a trait impl's trait, no list can name)
+                let apit = sig.params.iter().any(|p| {
+                    let mut out = vec![];
+                    opaques(&p.1, &scope, &[], &mut out, 0);
+                    !out.is_empty()
+                });
+                let hidden = matches!(place, Place::TraitImpl(tr) if path_elides(tr, cx.m, true, 0));
+                if !apit && !hidden && all.iter().all(|x| listed.contains(x)) {
+                    return Some((u, true, "all possible in-scope parameters are already captured, so `use<...>` syntax is redundant".into()));
+                }
+            }
+        }
+    }
+    // impl_trait_overcaptures
+    if !lints.0 || !matches!(place, Place::Free) {
+        return None;
+    }
+    let mut found = vec![];
+    opaques(ret, &scope, &[], &mut found, 0);
+    if found.is_empty() {
+        return None;
+    }
+    // (the outlives the where clauses and the parameters' types give: longer, shorter)
+    let cx = Cx { m: cx.m, tparams: cx.tparams.clone(), self_ty: self_named.as_ref() };
+    let mut edges = vec![];
+    written(&cx, &sig.generics, &mut edges);
+    written(&cx, pg, &mut edges);
+    for t in recv.iter().chain(&params) {
+        implied(&cx, t, &mut edges, 0);
+    }
+    let outlives = |a: &str, b: &str| {
+        let mut seen: Vec<&str> = vec![a];
+        let mut k = 0;
+        while k < seen.len() {
+            let x = seen[k];
+            if x == b {
+                return true;
+            }
+            for (l, s) in &edges {
+                if l == x && !seen.contains(&s.as_str()) {
+                    seen.push(s);
+                }
+            }
+            k += 1;
+        }
+        false
+    };
+    let mut output = vec![];
+    names_in(ret, &mut output);
+    if elided_in(ret, cx.m, 0) {
+        output.extend(target.clone());
+    }
+    for (bs, binder) in found {
+        if bs.iter().any(is_use) {
+            continue;
+        }
+        let mut captured = vec![];
+        bounds_names(bs, &mut captured);
+        if elided_in(&Ty::Impl(bs.to_vec()), cx.m, 0) {
+            captured.extend(target.clone());
+        }
+        captured.retain(|l| scope.contains(l));
+        let contravariant = |l: &str| !output.iter().any(|o| o == l) && !recv.iter().chain(&params).any(|t| not_contravariant(t, l, false, self_named.as_ref(), 0));
+        let missed = binder.iter().any(|l| !captured.contains(l))
+            || scope.iter().any(|l| !captured.contains(l) && !(contravariant(l) && captured.iter().any(|c| outlives(l, c))));
+        if missed {
+            let Some(Bound::Trait(_, p)) = bs.iter().find(|b| matches!(b, Bound::Trait(..))) else { continue };
+            let t = crate::parse::ty_text(&Ty::Impl(bs.to_vec()));
+            return Some((p, false, format!("`{t}` will capture more lifetimes than possibly intended in edition 2024")));
+        }
+    }
+    None
+}
+
 /// Where offset o of an item's text is in the source as written (l0: its lines' starts): at the same token of the
 /// same tokens there (module flattening renames an item, `structs__Name` for `Name`, and drops its indentation), at its
 /// start, its end or the `'` before it. None where they differ (what a macro wrote)
@@ -1008,7 +1307,7 @@ fn written_at(src: &str, src0: &str, l0: &[usize], it: &SrcItem, o: usize) -> Op
 
 /// The first of the lints where it is denied, in the crate's own items: `line:col: message`. `own0`: the crate's own
 /// text as written, at `offset` in src0
-pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize) -> Option<String> {
+pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize, edition: u16) -> Option<String> {
     let scopes: Vec<Option<Scope>> = LINTS.iter().map(|&l| Scope::new(own0, offset, l)).collect();
     if scopes.iter().all(Option::is_none) {
         return None;
@@ -1036,12 +1335,12 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
             }
         }
     };
-    let denied: Vec<[bool; 3]> = items
+    let denied: Vec<[bool; LINTS.len()]> = items
         .iter()
         .map(|it| {
             // (not a workspace dependency's, after the crate's own lines)
             if own_lines > 0 && it.line > own_lines {
-                return [false; 3];
+                return [false; LINTS.len()];
             }
             let text = &src[it.start..it.end];
             let at = orig(it, super::leading_attrs(text).len());
@@ -1083,6 +1382,34 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
             Some(ItemKind::Trait(_, g, _, _)) => (g, None, false),
             _ => (&none, None, false),
         };
+        // impl_trait_overcaptures, impl_trait_redundant_captures
+        if denied[k][OVERCAPTURES] || denied[k][REDUNDANT_CAPTURES] {
+            if let ItemKind::Fn(sig, _) = &item.kind {
+                let place = match parent {
+                    Some(ItemKind::Trait(..)) => Place::Trait,
+                    Some(ItemKind::Impl(_, Some((_, tr)), ..)) => Place::TraitImpl(tr),
+                    _ => Place::Free,
+                };
+                let tparams: Vec<&str> = type_params(&sig.generics).chain(type_params(pg)).collect();
+                let cx = Cx { m: &m, tparams, self_ty: None };
+                let lints = (denied[k][OVERCAPTURES] && edition < 2024, denied[k][REDUNDANT_CAPTURES]);
+                if let Some((p, use_bound, msg)) = captures(&cx, sig, pg, self_ty, place, edition, lints) {
+                    let toks = toks();
+                    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+                    let o = starts.get((p.pos.line as usize).wrapping_sub(1)).and_then(|&ls| text[ls..].char_indices().nth(p.pos.col as usize).map(|(i, _)| ls + i));
+                    // (rustc's span: the `use<..>`, or the `impl` of the opaque)
+                    let arrow = toks.iter().position(|t| t.1 > 0 && &text[t.1..t.2] == ">" && text.as_bytes()[t.1 - 1] == b'-');
+                    let at = match o {
+                        Some(o) if use_bound => Some(o),
+                        Some(o) => toks.iter().rev().find(|t| t.1 < o && &text[t.1..t.2] == "impl").map(|t| t.1),
+                        None => arrow.and_then(|a| toks[a..].iter().find(|t| &text[t.1..t.2] == if use_bound { "use" } else { "impl" })).map(|t| t.1),
+                    };
+                    if let Some(at) = at.filter(|&at| arrow.is_some_and(|a| at > toks[a].1)) {
+                        return Some(report(it, at, &msg));
+                    }
+                }
+            }
+        }
         // explicit_outlives_requirements
         if denied[k][OUTLIVES] {
             if let Some(&i) = adt_at.get(&k) {
