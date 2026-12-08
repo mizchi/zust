@@ -4079,6 +4079,9 @@ compile-fail	impl-trait/issues/issue-54966.rs
 check-pass	impl-trait/issues/issue-55608-captures-empty-region.rs
 check-pass	impl-trait/issues/issue-56445.rs
 check-pass	impl-trait/issues/issue-57464-unexpected-regions.rs
+compile-fail	impl-trait/issues/issue-57979-deeply-nested-impl-trait-in-assoc-proj.rs
+compile-fail	impl-trait/issues/issue-57979-impl-trait-in-path.rs
+compile-fail	impl-trait/issues/issue-57979-nested-impl-trait-in-assoc-proj.rs
 compile-fail	impl-trait/issues/issue-58956.rs
 compile-fail	impl-trait/issues/issue-62742.rs
 check-pass	impl-trait/issues/issue-65581.rs

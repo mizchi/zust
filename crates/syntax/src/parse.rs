@@ -2397,6 +2397,20 @@ impl Parser<'_> {
             self.outer_bounds = saved.0;
             self.pred_binder = saved.1;
             let bs = bs?;
+            if !self.fragment && self.deferred.is_none() {
+                // An opaque type can appear in an associated type equality, but not
+                // in the positional type arguments of an enclosing opaque's bound.
+                let nested = bs.iter().filter_map(|bound| match bound {
+                    Bound::Trait(_, path) => Some(path),
+                    _ => None,
+                }).flat_map(|path| &path.segs).find_map(|segment| {
+                    segment.args.iter().find_map(|arg| match arg {
+                        GArg::Ty(ty) => opaque_bound_pos(ty),
+                        _ => None,
+                    }).or_else(|| segment.fn_args.as_ref()?.0.iter().find_map(opaque_bound_pos))
+                });
+                self.defer_opaque_type(at + 1, nested, "nested `impl Trait` is not allowed");
+            }
             // (E0657: an `impl` type in the arguments of an outer `impl` / `dyn` type's higher-ranked bound that names
             // its binder's lifetime (`impl for<'a> Foo<'a, Assoc = impl Sized + 'a>`): the hidden type cannot capture
             // a lifetime that is a different one for each use of the bound. In an argument's `impl` type, rustc says
@@ -2491,19 +2505,7 @@ impl Parser<'_> {
         }
         if self.is_punct("<") {
             // `<T as Trait>::Name`
-            self.i += 1;
-            let q = self.ty()?;
-            let mut path = Path { call_origin: None, global: false, segs: Vec::new(), pos: self.pos() };
-            if self.eat_ident("as") {
-                let st = self.i;
-                path = self.path(true)?;
-                if !self.fragment {
-                    constraint_check(&self.toks, &path, st)?;
-                }
-            }
-            if !self.eat_close_angle() {
-                return Err(self.err("expected `>`"));
-            }
+            let (q, mut path) = self.qualified_path_prefix()?;
             while self.eat_punct("::") {
                 let n = self.ident()?;
                 // (`<T as Tr>::Gat<'a>`: the arguments of a generic associated type)
@@ -2527,6 +2529,43 @@ impl Parser<'_> {
             return Ok(Ty::Path(None, p));
         }
         Err(self.err("expected a type"))
+    }
+
+    /// The portion in angle brackets in `<T as Trait>::Item` or `<T>::item`.
+    fn qualified_path_prefix(&mut self) -> R<(Ty, Path)> {
+        self.i += 1;
+        let start = self.i;
+        let qualifier = self.ty()?;
+        let mut path = Path { call_origin: None, global: false, segs: Vec::new(), pos: self.pos() };
+        if self.eat_ident("as") {
+            let at = self.i;
+            path = self.path(true)?;
+            if !self.fragment {
+                constraint_check(&self.toks, &path, at)?;
+            }
+        }
+        if !self.eat_close_angle() {
+            return Err(self.err("expected `>`"));
+        }
+        if !self.fragment && self.deferred.is_none() {
+            let opaque = opaque_bound_pos(&qualifier).or_else(|| path_opaque_bound_pos(&path));
+            self.defer_opaque_type(start, opaque, "`impl Trait` is not allowed in paths");
+        }
+        Ok((qualifier, path))
+    }
+
+    fn defer_opaque_type(&mut self, start: usize, bound: Option<Pos>, message: &str) {
+        let Some(bound) = bound else { return };
+        // The AST retains the first trait bound's position. Find its `impl`
+        // keyword so the diagnostic also follows types split across lines.
+        let tokens = &self.toks[start..self.i];
+        let end = tokens.partition_point(|token| {
+            let pos = self.shift(token.line, token.col);
+            (pos.line, pos.col) < (bound.line, bound.col)
+        });
+        if let Some(index) = tokens[..end].iter().rposition(|token| token.kind == TokKind::Ident && token.text == "impl" && !token.is_raw()) {
+            self.defer(start + index, message);
+        }
     }
 
     fn ty_ref_rest(&mut self) -> R<Ty> {
@@ -3618,22 +3657,9 @@ impl Parser<'_> {
                 }
                 if t.text == "<" {
                     // `<T>::f` / `<T as Tr>::f`
-                    self.i += 1;
-                    let q = self.ty()?;
-                    let mut path = Path { call_origin: None, global: false, segs: Vec::new(), pos: self.pos() };
-                    let mut had_as = None;
-                    if self.eat_ident("as") {
-                        let st = self.i;
-                        path = self.path(true)?;
-                        if !self.fragment {
-                            constraint_check(&self.toks, &path, st)?;
-                        }
-                        had_as = Some(());
-                    }
-                    if !self.eat_close_angle() {
-                        return Err(self.err("expected `>`"));
-                    }
+                    let (q, mut path) = self.qualified_path_prefix()?;
                     let of_trait = path.segs.len();
+                    let mut had_as = (of_trait != 0).then_some(());
                     while self.eat_punct("::") {
                         let n = self.ident()?;
                         let mut seg = Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() };
@@ -5412,6 +5438,41 @@ pub fn bind_is_bound(s: &Seg, n: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn opaque_bound_pos(ty: &Ty) -> Option<Pos> {
+    match ty {
+        Ty::Impl(bounds) => bounds.iter().find_map(|bound| match bound {
+            Bound::Trait(_, path) => Some(path.pos),
+            _ => None,
+        }),
+        Ty::Path(q, path) => q.as_deref().and_then(opaque_bound_pos).or_else(|| path_opaque_bound_pos(path)),
+        Ty::Ref(_, _, inner) | Ty::Ptr(_, inner) | Ty::Slice(inner) | Ty::Array(inner, _) => opaque_bound_pos(inner),
+        Ty::Tuple(types) => types.iter().find_map(opaque_bound_pos),
+        Ty::Fn(params, ret) => params.iter().find_map(opaque_bound_pos).or_else(|| opaque_bound_pos(ret)),
+        Ty::Dyn(bounds) => bounds.iter().find_map(|bound| match bound {
+            Bound::Trait(_, path) => path_opaque_bound_pos(path),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn path_opaque_bound_pos(path: &Path) -> Option<Pos> {
+    path.segs.iter().find_map(|segment| {
+        segment.args.iter().find_map(|arg| match arg {
+            // `Item: Copy` is represented as a synthetic opaque but contains no `impl` keyword.
+            GArg::Bind(name, Ty::Impl(bounds)) if bind_is_bound(segment, name) => bounds.iter().find_map(|bound| match bound {
+                Bound::Trait(_, path) => path_opaque_bound_pos(path),
+                _ => None,
+            }),
+            GArg::Ty(ty) | GArg::Bind(_, ty) => opaque_bound_pos(ty),
+            _ => None,
+        }).or_else(|| {
+            let (params, ret) = segment.fn_args.as_ref()?;
+            params.iter().find_map(opaque_bound_pos).or_else(|| ret.as_deref().and_then(opaque_bound_pos))
+        })
+    })
 }
 
 pub fn path_text(p: &Path) -> String {
