@@ -26,6 +26,7 @@ pub type R<T> = Result<T, String>;
 mod bodies;
 mod build;
 mod dead;
+mod docattrs;
 mod dyncompat;
 mod ffi;
 mod lifetimes;
@@ -6637,9 +6638,21 @@ fn crate_only_attr_msg(line: usize, name: &str) -> String {
     format!("{line}:1: crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`")
 }
 
-/// Outer crate attributes on inline modules disappear when those modules are flattened.
-fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels) -> Option<(usize, String)> {
-    if !crate::cfg::has_outer_crate_attr(src) || !src.contains("mod") {
+/// Outer attributes on inline modules disappear when those modules are flattened.
+fn attrs_on_inline_module(
+    src: &str, cfg: &crate::cfg::CfgSet, root: parens::Levels, root_doc: &impl Fn() -> docattrs::Levels,
+    leading: for<'a> fn(&'a str) -> Vec<(usize, &'a str, &'a str)>,
+    builtin_doc_error: &impl Fn() -> bool,
+) -> Option<(usize, String)> {
+    if !src.contains("mod") {
+        return None;
+    }
+    let has_doc = src.contains("doc") && src.match_indices('#').any(|(at, _)| {
+        let Some(rest) = crate::cfg::trim_trivia(&src[at + 1..]).strip_prefix('[') else { return false };
+        let name = crate::cfg::trim_trivia(rest).trim_start_matches("r#");
+        name.starts_with("doc") || name.starts_with("cfg_attr") && name[..name.find(']').unwrap_or(name.len())].contains("doc")
+    });
+    if !has_doc && !crate::cfg::has_outer_crate_attr(src) {
         return None;
     }
     let configured = crate::cfg::strip(src, cfg);
@@ -6650,6 +6663,7 @@ fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::
     let tok = |i: usize| toks.get(i).map_or(b"".as_slice(), |&(_, a, z)| &b[a..z]);
     let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
     let around = std::cell::OnceCell::new();
+    let doc_scopes = docattrs::Scopes::new(src);
     let mut k = 0;
     while k < toks.len() {
         // Macro input can contain module headers that never become items.
@@ -6661,25 +6675,36 @@ fn crate_only_attr_on_module(src: &str, cfg: &crate::cfg::CfgSet, root: parens::
             }
         }
         if tok(k) == b"#" && tok(k + 1) == b"[" && ends[k + 1] != usize::MAX {
-            let close = ends[k + 1];
-            let from = toks[k + 1].2;
-            let to = toks[close].1;
-            let names = attr_entries(&src[from..to]);
-            if let Some(name) = names.into_iter().find_map(|input| {
-                let name = crate::cfg::trim_trivia(input);
-                let name = name.strip_prefix("r#").unwrap_or(name);
-                let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(name.len());
-                CRATE_ONLY_ATTRS.iter().copied().find(|&outer| outer == &name[..end])
-            }) {
-                let header = crate::cfg::item_head(b, &toks, close + 1);
-                let name_at = attribute_ident(b, &toks, header + 1);
-                if tok(header) == b"mod" && ident(name_at) && tok(name_at + 1) == b"{" {
+            let mut close = ends[k + 1];
+            while tok(close + 1) == b"#" && tok(close + 2) == b"[" && ends[close + 2] != usize::MAX {
+                close = ends[close + 2];
+            }
+            let header = crate::cfg::item_head(b, &toks, close + 1);
+            let name_at = attribute_ident(b, &toks, header + 1);
+            if tok(header) == b"mod" && ident(name_at) && tok(name_at + 1) == b"{" {
+                let start = toks[k].1;
+                let text = &src[start..toks[header].1];
+                let attrs = leading(text);
+                if let Some((at, name)) = docattrs::metadata(text, &attrs).find_map(|entry| {
+                    let name = docattrs::name_and_input(entry).0;
+                    CRATE_ONLY_ATTRS.contains(&name).then_some((docattrs::offset(text, entry), name))
+                }) {
                     let scopes = around.get_or_init(|| parens::levels_around(src, 0, "unused_attributes", false).unwrap_or_default());
                     let mut levels = root;
                     parens::apply_surrounding(&mut levels, scopes, toks[name_at + 1].1);
                     if parens::denied(levels) {
-                        let line = src[..toks[k].1].matches('\n').count() + 1;
+                        let line = src[..start + at].matches('\n').count() + 1;
                         return Some((line, crate_only_attr_msg(line, name)));
+                    }
+                }
+                if has_doc && docattrs::first_doc(text, &attrs).is_some() {
+                    let module = crate::parse::pos_at(src, toks[name_at + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                    let line = src[..start].matches('\n').count() + 1;
+                    let levels = doc_scopes.apply(root_doc(), module.line as usize, module.col as usize).with_attrs(text, &attrs);
+                    let name = std::str::from_utf8(tok(name_at)).ok();
+                    if let Some(error) = docattrs::check(text, line, &attrs, docattrs::Target::Item(name), levels, builtin_doc_error) {
+                        let line = error.split(':').next().and_then(|line| line.parse().ok()).unwrap_or(line);
+                        return Some((line, error));
                     }
                 }
             }
@@ -6699,7 +6724,7 @@ fn lint_forbid_group(name: &str) -> Option<&'static str> {
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
         | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
-        | "unused" | "nonstandard_style" | "warnings" => Some(""),
+        | "invalid_doc_attributes" | "unused" | "nonstandard_style" | "warnings" => Some(""),
         _ => None,
     }
 }
@@ -6898,6 +6923,25 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         .map(|(at, name, input)| (at + shebang_end, name, input))
         .take_while(|&(at, _, _)| attribute_open(head.as_bytes(), at).is_some_and(|(_, inner)| inner))
         .collect();
+    let doc_levels = std::cell::OnceCell::new();
+    let doc_scopes = std::cell::OnceCell::new();
+    let root_doc = || *doc_levels.get_or_init(|| docattrs::Levels::default().with_attrs(head, &inner_at));
+    // Unqualified compile_error! can be shadowed by a source or dependency macro.
+    let builtin_doc_error = || {
+        if !standalone {
+            return false;
+        }
+        let tokens = lexer::tokenize(src0.as_bytes());
+        let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &src0[a..b]);
+        let named = |i| matches!(word(attribute_ident(src0.as_bytes(), &tokens, i)), "compile_error" | "r#compile_error");
+        !(0..tokens.len()).any(|i| match word(i) {
+            "macro_rules" if word(i + 1) == "!" => named(i + 2),
+            "macro" => named(i + 1),
+            "use" => (i + 1..tokens.len()).take_while(|&k| word(k) != ";")
+                .any(|k| named(k) || word(k) == "*"),
+            _ => false,
+        })
+    };
     let mut forbid = Vec::new();
     let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
         if !matches!(mode, "allow" | "expect" | "warn") || forbidden.is_empty() {
@@ -6962,6 +7006,15 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     }
     if let Some(err) = crate_attr_value_error(head, &inner_at) {
         return Some(err);
+    }
+    if inner_at.iter().any(|&(_, name, input)| name == "doc" || input.contains("doc"))
+        && let Some(error) = docattrs::check(
+            head, 1, &inner_at, docattrs::Target::Crate,
+            root_doc(),
+            &builtin_doc_error,
+        )
+    {
+        return Some(error);
     }
     // (the unsafe attributes, which `#[unsafe(..)]` may wrap; `naked` needs it in every edition, the others in 2024, or
     // where `unsafe_attr_outside_unsafe` is denied)
@@ -7121,8 +7174,9 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     // (whether the source has an attribute at all: the scans of attributes inside items and anywhere are not run
     // otherwise)
     let any_attr = has_byte(src0.as_bytes(), b'#');
-    let module_error = (any_attr || expanded_lints.is_some())
-        .then(|| crate_only_attr_on_module(lint_source, cfg, unused_levels)).flatten();
+    let module_error = (any_attr || expanded_lints.is_some()).then(|| attrs_on_inline_module(
+        lint_source, cfg, unused_levels, &root_doc, leading, &builtin_doc_error,
+    )).flatten();
     for it in items {
         if let Some((_, msg)) = module_error.as_ref().filter(|(line, _)| *line < it.line) {
             return Some(msg.clone());
@@ -7317,6 +7371,27 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if standalone && unknown(name) && text[at..].starts_with("#[") && !text.contains("<<<<<<<") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: cannot find attribute `{name}` in this scope"));
+            }
+        }
+        if attrs.iter().any(|&(_, name, input)| name == "doc" || input.contains("doc"))
+            && let Some(meta) = docattrs::first_doc(text, &attrs)
+        {
+            let at = docattrs::offset(text, meta);
+            let row = it.line + text[..at].bytes().filter(|&c| c == b'\n').count();
+            let before = split[..it.start + at].rsplit('\n').next().unwrap_or_default();
+            let column = map.fix_col(row as u32, before.chars().count() as u32) as usize;
+            let written = crate::prep::hoisted_at(hoisted.get_or_init(|| crate::prep::hoist_marks(split)), row).unwrap_or(row);
+            let levels = doc_scopes.get_or_init(|| docattrs::Scopes::new(lint_source))
+                .apply(root_doc(), written, column).with_attrs(text, &attrs);
+            let target = if it.kind == ItemKind::ImplHeader {
+                docattrs::Target::NoAlias("implementation block")
+            } else if extern_block(text.as_bytes(), leading_attrs(text).len()) {
+                docattrs::Target::NoAlias("foreign module")
+            } else {
+                docattrs::Target::Item(written_item_name(text))
+            };
+            if let Some(error) = docattrs::check(text, it.line, &attrs, target, levels, &builtin_doc_error) {
+                return Some(error);
             }
         }
         // (an attribute on an item of a kind it does not apply to: `#[inline] struct S;`)
