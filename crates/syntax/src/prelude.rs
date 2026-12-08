@@ -3090,13 +3090,18 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             }
         }
     }
-    // `u32::from_le_bytes` as a function value: the prelude's `__exr_u32_from_le_bytes` (a call is built in)
-    if sc.has("::from_le_bytes") || sc.has("::from_be_bytes") || sc.has("::from_ne_bytes") {
-        for (_, name, _) in items() {
-            if let Some(n) = name.as_deref() {
-                if let Some((t, m)) = n.strip_prefix("__exr_").and_then(|r| r.split_once('_')).filter(|(_, m)| m.starts_with("from_") && m.ends_with("_bytes")) {
-                    if sc.has(&format!("{t}::{m}")) {
-                        need.insert(n);
+    // `u32::from_le_bytes` as a function value: the prelude's `__exr_u32_from_le_bytes` (a call is built in); by
+    // the owners the source writes before the name (`u32 :: from_le_bytes` too), all of the method's where one is
+    // not a primitive's name (`Word::from_le_bytes` with `type Word = u32;`)
+    if sc.has("from_le_bytes") || sc.has("from_be_bytes") || sc.has("from_ne_bytes") {
+        let owners = from_bytes_owners(sc.src);
+        if !owners.is_empty() {
+            for (_, name, _) in items() {
+                if let Some(n) = name.as_deref() {
+                    if let Some((t, m)) = n.strip_prefix("__exr_").and_then(|r| r.split_once('_')).filter(|(_, m)| m.starts_with("from_") && m.ends_with("_bytes")) {
+                        if owners.iter().any(|(o, om)| *om == m && (*o == t || !is_prim_num(o))) {
+                            need.insert(n);
+                        }
                     }
                 }
             }
@@ -4755,4 +4760,42 @@ mod borrow_gate_tests {
             assert_eq!(borrow_impl(&mut sc, src), want, "{src}");
         }
     }
+}
+
+/// The owners written before `from_le_bytes` / `from_be_bytes` / `from_ne_bytes` in a path (`u32::from_le_bytes`,
+/// `Word :: from_be_bytes`), with the method's name
+fn from_bytes_owners(src: &str) -> Vec<(&str, &'static str)> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = vec![];
+    for m in ["from_le_bytes", "from_be_bytes", "from_ne_bytes"] {
+        for (i, _) in src.match_indices(m) {
+            if b.get(i + m.len()).is_some_and(|&c| ident(c)) {
+                continue;
+            }
+            let mut j = i;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            if j < 2 || &b[j - 2..j] != b"::" {
+                continue;
+            }
+            j -= 2;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && ident(b[j - 1]) {
+                j -= 1;
+            }
+            if j < end {
+                out.push((&src[j..end], m));
+            }
+        }
+    }
+    out
+}
+
+fn is_prim_num(n: &str) -> bool {
+    matches!(n, "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }

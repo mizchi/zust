@@ -66,6 +66,15 @@ impl Cx<'_> {
         }
     }
 
+    /// sid's type has an inherent method `m` of `self` beside its other impls' (`impl S { fn add(&self, u8) }` beside
+    /// `impl Add for S`): an operator's desugared call then names its trait (Program::self_method_at)
+    fn inherent_beside(&self, sid: u32, m: &str) -> bool {
+        let key = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        self.prog.overloads.get(&key).is_some_and(|g| {
+            g.iter().any(|&c| self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none())
+        })
+    }
+
     pub(crate) fn unary(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Unary(op, x, _) = e else { unreachable!() };
         let op = op.as_str();
@@ -75,6 +84,10 @@ impl Cx<'_> {
             if self.prog.method(sid, m).is_some() {
                 let ne = mcall(paren(x), m, vec![]);
                 let ne = self.keep_expr(ne);
+                // (the operator's trait where an inherent `neg(&self)` is a candidate too, as binary ones do)
+                if self.inherent_beside(sid, m) {
+                    self.explicit_traits.insert(ne as *const Expr as usize, if op == "-" { "Neg" } else { "Not" }.to_string());
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -443,11 +456,7 @@ impl Cx<'_> {
                     });
                     // (only where an inherent method of the name is a candidate too: among the trait's own impls
                     // (`Add<usize>` / `Add<LengthHint>`) the ordinary choice by the operands stays)
-                    let key = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
-                    let inherent = self.prog.overloads.get(&key).is_some_and(|g| {
-                        g.iter().any(|&c| self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none())
-                    });
-                    if inherent {
+                    if self.inherent_beside(sid, m) {
                         self.explicit_traits.insert(method as *const Expr as usize, tr);
                     }
                     // A compound assignment reserves its mutable borrow while evaluating the right operand.
