@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796697485506,
+  "lastUpdate": 1796697491960,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -357033,6 +357033,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5e65a6719acd1ea56226aefe7cdfa89242ab13d1"
         },
         "date": 1796696755128,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1662,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6033,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "46ed6a0d483de8bd678e5eaa7238144d9990d7d2",
+          "message": "Resolve redefined macro_rules callbacks at the call site (#1467)\n\n* Resolve redefined macro_rules callbacks at the call site\n\n* Preserve imported macro bindings during shadowing resolution",
+          "timestamp": "2026-12-08T11:17:59+09:00",
+          "tree_id": "ae80181410adf1070a126824a5c71e94ccc182ad",
+          "url": "https://github.com/mizchi/zust/commit/46ed6a0d483de8bd678e5eaa7238144d9990d7d2"
+        },
+        "date": 1796697490823,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
