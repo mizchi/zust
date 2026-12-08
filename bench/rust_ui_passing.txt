@@ -26,6 +26,7 @@ run-pass	abi/extern/extern-return-TwoU16s.rs
 run-pass	abi/extern/extern-return-TwoU32s.rs
 run-pass	abi/extern/extern-return-TwoU64s.rs
 run-pass	abi/extern/extern-return-TwoU8s.rs
+compile-fail	abi/invalid-self-parameter-type-56806.rs
 run-pass	abi/issues/issue-62350-sysv-neg-reg-counts.rs
 run-pass	abi/issues/issue-97463-broken-abi-leaked-uninit-data.rs
 run-pass	abi/mir/mir_codegen_calls_variadic.rs
@@ -558,6 +559,7 @@ check-pass	async-await/issue-63832-await-short-temporary-lifetime-1.rs
 check-pass	async-await/issue-63832-await-short-temporary-lifetime.rs
 check-pass	async-await/issue-64130-4-async-move.rs
 check-pass	async-await/issue-64391.rs
+compile-fail	async-await/issue-66312.rs
 compile-fail	async-await/issue-66387-if-without-else.rs
 compile-fail	async-await/issue-67651.rs
 compile-fail	async-await/issue-67765-async-diagnostic.rs
@@ -676,6 +678,9 @@ compile-fail	attributes/crate-type-macro-not-crate.rs
 compile-fail	attributes/crate-type-non-crate.rs
 compile-fail	attributes/custom_attr_multisegment_error.rs
 check-pass	attributes/decl_macro_ty_in_attr_macro.rs
+compile-fail	attributes/doc-attr-compile-error.rs
+compile-fail	attributes/doc-attr.rs
+compile-fail	attributes/doc-test-literal.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
 check-pass	attributes/fn-align-nameres-ambiguity-143834.rs
@@ -1249,6 +1254,7 @@ compile-fail	borrowck/moved-value-in-closure-suggestion-64559.rs
 compile-fail	borrowck/moved-value-suggest-reborrow-issue-127285.rs
 compile-fail	borrowck/multiple-mutable-borrows-error-65131.rs
 compile-fail	borrowck/mut-borrow-conflict-in-closures-vec.rs
+compile-fail	borrowck/mut-borrow-in-loop-2.rs
 compile-fail	borrowck/mut-borrow-in-loop.rs
 compile-fail	borrowck/mut-borrow-of-mut-ref.rs
 compile-fail	borrowck/mut-borrow-outside-loop.rs
@@ -1271,6 +1277,7 @@ compile-fail	borrowck/reassignment_immutable_fields_twice.rs
 check-pass	borrowck/reborrow-in-loop-match-recursive-enum.rs
 run-pass	borrowck/reborrow-in-match-ref-mut-option.rs
 compile-fail	borrowck/reborrow-in-match-suggest-deref.rs
+compile-fail	borrowck/reborrow-sugg-move-then-borrow.rs
 run-pass	borrowck/ref-mut-rebind-does-not-affect-outer.rs
 run-pass	borrowck/refcell-borrow-comparison-12033.rs
 run-pass	borrowck/region-checker-map-closure-13665.rs
@@ -3212,6 +3219,8 @@ compile-fail	feature-gates/feature-gate-allocator_internals.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable-struct.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable.rs
 compile-fail	feature-gates/feature-gate-apx-target-feature.rs
+compile-fail	feature-gates/feature-gate-arbitrary-self-types.rs
+compile-fail	feature-gates/feature-gate-arbitrary_self_types-raw-pointer.rs
 compile-fail	feature-gates/feature-gate-asm_const_ptr.rs
 compile-fail	feature-gates/feature-gate-asm_goto_with_outputs.rs
 compile-fail	feature-gates/feature-gate-asm_unwind.rs
@@ -3250,6 +3259,7 @@ compile-fail	feature-gates/feature-gate-diagnostic-on-move.rs
 check-pass	feature-gates/feature-gate-diagnostic-on-type-error-malformed-args.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-type-error.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-unmatched-args.rs
+compile-fail	feature-gates/feature-gate-dispatch-from-dyn-cell.rs
 compile-fail	feature-gates/feature-gate-doc_cfg.rs
 compile-fail	feature-gates/feature-gate-doc_masked.rs
 compile-fail	feature-gates/feature-gate-doc_notable_trait.rs
@@ -4845,7 +4855,11 @@ compile-fail	lint/ice-const-prop-unions-known-panics-lint-123710.rs
 build-pass	lint/ice-unions-known-panics-lint-issue-121534.rs
 run-pass	lint/improper-ctypes/allow-phantomdata-in-ffi.rs
 check-pass	lint/improper-ctypes/ice-irregular-recursive-types.rs
+compile-fail	lint/improper-ctypes/lint-113436-1.rs
 compile-fail	lint/improper-ctypes/lint-cstr.rs
+compile-fail	lint/improper-ctypes/lint-fn.rs
+compile-fail	lint/improper-ctypes/lint-non-recursion-limit.rs
+compile-fail	lint/improper-ctypes/lint-option-nonnull-unsized.rs
 check-pass	lint/improper-ctypes/mustpass-113436.rs
 check-pass	lint/improper-ctypes/mustpass-113900.rs
 check-pass	lint/improper-ctypes/mustpass-134060.rs
@@ -4854,6 +4868,7 @@ check-pass	lint/improper-ctypes/mustpass-73249-4.rs
 check-pass	lint/improper-ctypes/mustpass-73249.rs
 check-pass	lint/improper-ctypes/mustpass-73747.rs
 compile-fail	lint/improper-ctypes/nonzero-char.rs
+compile-fail	lint/improper-ctypes/repr-rust-is-undefined.rs
 check-pass	lint/inert-attr-macro.rs
 check-pass	lint/int_to_ptr-no_std.rs
 check-pass	lint/int_to_ptr-unsized.rs
@@ -6098,6 +6113,7 @@ compile-fail	numeric/uppercase-base-prefix.rs
 check-pass	object-lifetime/object-lifetime-default-assoc-ty-self-ty-static.rs
 run-pass	object-lifetime/object-lifetime-default-default-to-static.rs
 compile-fail	object-lifetime/object-lifetime-default-elision.rs
+check-pass	object-lifetime/object-lifetime-default-enum-variant.rs
 compile-fail	object-lifetime/object-lifetime-default-from-box-error.rs
 run-pass	object-lifetime/object-lifetime-default-from-ref-struct.rs
 compile-fail	object-lifetime/object-lifetime-default-from-rptr-box-error.rs
@@ -6106,7 +6122,6 @@ run-pass	object-lifetime/object-lifetime-default-from-rptr-mut.rs
 compile-fail	object-lifetime/object-lifetime-default-from-rptr-struct-error.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr-struct.rs
 run-pass	object-lifetime/object-lifetime-default-from-rptr.rs
-check-pass	object-lifetime/object-lifetime-default-enum-variant.rs
 check-pass	object-lifetime/object-lifetime-default-inferred-args.rs
 compile-fail	object-lifetime/object-lifetime-default-mybox.rs
 check-pass	object-lifetime/object-lifetime-default-resolved-gat.rs
@@ -6240,6 +6255,7 @@ compile-fail	parser/attribute/attr-incomplete.rs
 compile-fail	parser/attribute/attr-stmt-expr-attr-bad.rs
 compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
+compile-fail	parser/attribute/attrs-after-extern-mod.rs
 compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
 compile-fail	parser/bad-fn-ptr-qualifier.rs
@@ -6360,6 +6376,7 @@ compile-fail	parser/fn-header-semantic-fail.rs
 check-pass	parser/fn-header-syntactic-pass.rs
 check-pass	parser/fn-returns-fn-pointer.rs
 compile-fail	parser/foreign-const-semantic-fail.rs
+compile-fail	parser/foreign-const-syntactic-fail.rs
 compile-fail	parser/foreign-escapes.rs
 compile-fail	parser/foreign-static-semantic-fail.rs
 check-pass	parser/foreign-static-syntactic-pass.rs
@@ -8003,8 +8020,14 @@ compile-fail	rust-2024/unsafe-extern-blocks/safe-impl-trait.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-trait.rs
 compile-fail	rustdoc/cfg-rustdoc.rs
 compile-fail	rustdoc/check-doc-alias-attr-location.rs
+compile-fail	rustdoc/check-doc-alias-attr.rs
+compile-fail	rustdoc/deny-invalid-doc-attrs.rs
+compile-fail	rustdoc/doc-alias-same-name.rs
 check-pass	rustdoc/doc-alias-use-item-list-stem.rs
+compile-fail	rustdoc/doc-primitive.rs
 check-pass	rustdoc/doc-test-attr-pass.rs
+compile-fail	rustdoc/doc-test-attr.rs
+compile-fail	rustdoc/duplicate_doc_alias.rs
 compile-fail	rustdoc/feature-gate-doc_primitive.rs
 check-pass	rustdoc/hidden-doc-associated-item.rs
 compile-fail	rustdoc/unterminated-doc-comment.rs
@@ -8020,6 +8043,7 @@ compile-fail	self/arbitrary_self_types_pin_needing_borrow.rs
 run-pass	self/builtin-superkinds-self-type.rs
 run-pass	self/by-value-self-in-mut-slot.rs
 compile-fail	self/class-missing-self.rs
+compile-fail	self/dispatch-dyn-incompatible-that-does-not-deref.rs
 check-pass	self/dispatch-from-dyn-layout-2.rs
 run-pass	self/dyn-compatibility-sized-self-by-value-self.rs
 run-pass	self/dyn-compatibility-sized-self-generic-method.rs
@@ -8158,6 +8182,7 @@ compile-fail	span/issue-24805-dropck-trait-has-items.rs
 compile-fail	span/issue-24895-copy-clone-dropck.rs
 compile-fail	span/issue-25199.rs
 compile-fail	span/issue-26656.rs
+compile-fail	span/issue-27522.rs
 compile-fail	span/issue-29106.rs
 compile-fail	span/issue-29595.rs
 compile-fail	span/issue-33884.rs
