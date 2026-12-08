@@ -1,5 +1,5 @@
 use super::*;
-use crate::parse::{Expr, Path};
+use crate::parse::{Expr, Path, expr_pos};
 use crate::types::{Ty, intern};
 use lit::Lit;
 
@@ -74,7 +74,11 @@ pub(crate) fn parse_fmt(
         if k > i + 1 && k < cs.len() && !matches!(cs[k], '}' | ':') {
             return err(span, format!("\u{6}{k}\u{6}invalid format string: expected `}}`, found `{}`", cs[k]));
         }
-        let Some(end) = cs[i..].iter().position(|&x| x == '}').map(|p| p + i) else {
+        // A closing brace at the start of the format spec can be a fill character.
+        let end = (i + 1..cs.len()).find(|&at| {
+            cs[at] == '}' && !(cs[at - 1] == ':' && matches!(cs.get(at + 1), Some('<' | '>' | '^')))
+        });
+        let Some(end) = end else {
             return err(span, format!("\u{6}{}\u{6}invalid format string: expected `}}` but string was terminated", cs.len()));
         };
         let inner: String = cs[i + 1..end].iter().collect();
@@ -133,7 +137,7 @@ pub(crate) fn parse_fmt(
             spec.flags |= 4;
             j += 1;
         }
-        if sc.get(j) == Some(&'0') {
+        if sc.get(j) == Some(&'0') && sc.get(j + 1) != Some(&'$') {
             spec.flags |= 1;
             j += 1;
         }
@@ -397,15 +401,20 @@ impl Cx<'_> {
         // Positional arguments and `name = expr`
         let mut pos: Vec<&Expr> = vec![];
         let mut named: Vec<String> = vec![];
-        let mut named_e: Vec<&Expr> = vec![];
+        let mut named_e = vec![];
         for a in rest {
             match a {
                 Expr::Assign(left, right) => {
                     let Expr::Path(_, p) = &**left else {
                         return err(SP, "expected `name = value`");
                     };
-                    named.push(ident_of(p).map(|i| i.strip_prefix("r#").unwrap_or(i).to_string()).unwrap_or_default());
-                    named_e.push(&**right);
+                    let key = ident_of(p).map(|i| i.strip_prefix("r#").unwrap_or(i)).unwrap_or_default();
+                    let at = expr_pos(left);
+                    if !key.is_empty() && named.iter().any(|existing| existing == key) {
+                        return Err(self.at(at, format!("duplicate argument named `{key}`")));
+                    }
+                    named.push(key.to_owned());
+                    named_e.push((&**right, at));
                 }
                 e => pos.push(e),
             }
@@ -424,6 +433,49 @@ impl Cx<'_> {
                 None => m,
             }
         })?;
+        // Dynamic width and precision also consume formatting arguments. Only
+        // the arguments written at the call site can be unused.
+        let provided = pos.len() + named_e.len();
+        let total = pos.len() + names.len();
+        let mut used = vec![false; provided];
+        let mut width_args = Vec::new();
+        let mut missing = false;
+        for piece in &pieces {
+            if let FmtPiece::Arg { arg, spec, .. } = piece {
+                let counts = [spec.width_arg, spec.prec_arg].into_iter().flatten();
+                for index in std::iter::once(*arg).chain(counts.clone()) {
+                    if let Some(used) = used.get_mut(index) {
+                        *used = true;
+                    }
+                    missing |= index >= total;
+                }
+                width_args.extend(counts);
+            }
+        }
+        if !missing && let Some(first) = used.iter().position(|&used| !used) {
+            let mut referenced_names = Vec::new();
+            if first < pos.len() {
+                // Start with no explicit names so the parser records only identifiers referenced by the format.
+                parse_fmt(&fmt_s, pos.len(), &mut referenced_names, span)?;
+            }
+            let mut redundant = pos.iter().zip(&used).filter_map(|(expr, used)| {
+                let (false, Expr::Path(_, path)) = (*used, *expr) else { return None };
+                let ident = ident_of(path)?;
+                let ident = ident.strip_prefix("r#").unwrap_or(ident);
+                referenced_names.iter().any(|name| name == ident).then(|| expr_pos(expr))
+            });
+            if let Some(at) = redundant.next() {
+                let message = if redundant.next().is_some() { "redundant arguments" } else { "redundant argument" };
+                return Err(self.at(at, message.to_owned()));
+            }
+            let (at, message) = if first < pos.len() {
+                (expr_pos(pos[first]), "argument never used")
+            } else {
+                (named_e[first - pos.len()].1, "named argument never used")
+            };
+            let message = if used[first + 1..].contains(&false) { "multiple unused formatting arguments" } else { message };
+            return Err(self.at(at, message.to_owned()));
+        }
         if newline {
             pieces.push(FmtPiece::Lit("\n".into()));
         }
@@ -437,9 +489,9 @@ impl Cx<'_> {
             if let Expr::Path(_, p) = &mut pe {
                 p.pos = lit_pos;
             }
-            named_e.push(self.keep_expr(pe));
+            named_e.push((self.keep_expr(pe), lit_pos));
         }
-        let all: Vec<&Expr> = pos.into_iter().chain(named_e).collect();
+        let all: Vec<&Expr> = pos.into_iter().chain(named_e.into_iter().map(|(expr, _)| expr)).collect();
         // The Formatter to write to
         let fty = self.formatter_ty().or_else(|e| err(span, e))?;
         let fref = Ty::Ref(true, intern(fty));
@@ -527,15 +579,6 @@ impl Cx<'_> {
         };
         // Each argument is evaluated once (without moving) and made into an address
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
-        // Arguments used for the width (`{:w$}`) are usize
-        let width_args: Vec<usize> = pieces
-            .iter()
-            .flat_map(|p| match p {
-                FmtPiece::Arg { spec, .. } => vec![spec.width_arg, spec.prec_arg],
-                _ => vec![],
-            })
-            .flatten()
-            .collect();
         self.in_fmt_args += 1;
         let r = self.fmt_eval_args(&all, &width_args, &mut vals);
         self.in_fmt_args -= 1;
