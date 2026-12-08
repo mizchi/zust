@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796749587219,
+  "lastUpdate": 1796749594510,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -378220,6 +378220,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6094,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5eac425610c2efbdf96d596d81ba808a1f6b24aa",
+          "message": "Check generic trait method and associated type signatures (#1546)\n\n* Check generic trait item signature types\n\n* Keep trait signature checks from selecting unrelated projections\n\n* Compare the written outer shapes of nested opaque return types\n\n* Avoid allocating common trait signature substitutions\n\n* Skip substitution for matching concrete signature types\n\n* Record trait methods as signatures are registered\n\n* Format trait implementation locations only on errors\n\n* Borrow derived trait names in implementation checks\n\n* Skip redundant substitution for matching trait signatures\n\n* Reuse the user impl method list for signature and lifetime checks\n\n* Record newly diagnosed trait signature UI fixtures\n\n* Validate trait signatures in their owning crate",
+          "timestamp": "2026-12-09T01:50:57+09:00",
+          "tree_id": "7f6b1ded1613f2326a08ae33ec949cad32f6f731",
+          "url": "https://github.com/mizchi/zust/commit/5eac425610c2efbdf96d596d81ba808a1f6b24aa"
+        },
+        "date": 1796749593474,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.51,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2175,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.84,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1665,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 82.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6107,
             "unit": "tests"
           }
         ]
