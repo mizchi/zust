@@ -23284,6 +23284,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         .filter(|sm| !sm.adt_bounds.is_empty())
         .filter_map(|sm| sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone())))
         .collect();
+    let bounded_traits: Vec<_> = sums[..user.min(sums.len())].iter().filter_map(|sm| {
+        let name = sm.trait_decl.as_deref()?;
+        sm.trait_generics.iter().any(|(param, bounds)| !param.starts_with('#') && param != "Self" && !bounds.is_empty())
+            .then_some((name, &sm.trait_generics))
+    }).collect();
     // (a type that writes a lifetime the fn does not declare, or an elided reference: a bound's binder's)
     fn binder_lt(t: &crate::parse::Ty, own: &[&str]) -> bool {
         use crate::parse::{GArg, Ty as PTy};
@@ -23303,35 +23308,41 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             _ => false,
         }
     }
-    // (the signatures of the program's free fns: `fn explode(x: Foo<u32>)` with `struct Foo<T: Trait>`)
+    // The signatures of free functions and the bounds written on trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
-        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(items[ii].kind, ItemKind::Normal) {
+        let item = &items[ii];
+        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
             continue;
         }
         for (_, sig) in &sm.fns {
-            if sig.impl_of.is_some() || sig.trait_of.is_some() || sig.is_extern {
+            if sig.impl_of.is_some() || sig.is_extern {
                 continue;
             }
             let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
             let mut ns = vec![];
-            for t in sig.params.iter().chain([&sig.ret]) {
-                if let Ok(t) = prog.resolve_g(t, &gn) {
-                    needs(prog, sums, user, t, &mut ns, 0);
+            if sig.trait_of.is_none() {
+                for t in sig.params.iter().chain([&sig.ret]) {
+                    if let Ok(t) = prog.resolve_g(t, &gn) {
+                        needs(prog, sums, user, t, &mut ns, 0);
+                    }
                 }
             }
             // (the signature only: a bound written in the body is no bound of the fn's)
-            let raw_head = src.get(items[ii].start..items[ii].end).unwrap_or("").split('{').next().unwrap_or("");
-            let names_bounded = bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
-            if ns.is_empty() && !names_bounded {
+            let raw_head = src.get(item.start..item.end).unwrap_or("").split('{').next().unwrap_or("");
+            let names_bounded = sig.trait_of.is_none() && bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
+            let names_bounded_traits = bounded_traits.iter().any(|(name, _)| raw_head.contains(name));
+            if ns.is_empty() && !names_bounded && !names_bounded_traits {
                 continue;
             }
-            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-            let head = text.split('{').next().unwrap_or("").to_string();
+            let text = blank_comments(src.get(item.start..item.end).unwrap_or(""));
+            let head = text.split('{').next().unwrap_or("");
+            let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
+            let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
             // (and the types the fn's bounds write, `F: FnOnce(NeedsBound<T>)`, `F: Tr<NeedsBound<T>>`, where the
             // head names a bounded struct: those under no binder, as rustc checks them at the fn; a bound that
             // declares a lifetime, `for<'a>` or an elided one of `Fn(&X)`, is left to its uses)
-            if names_bounded {
-                if let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end())) {
+            if names_bounded || names_bounded_traits {
+                if let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))) {
                     if let Some(crate::parse::ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) {
                         let own: Vec<&str> = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Lifetime(l) = p { Some(l.as_str()) } else { None }).collect();
                         let bound_tys = fs.generics.params.iter().filter_map(|p| if let crate::parse::GParam::Ty(_, bs, _) = p { Some(bs.as_slice()) } else { None }).chain(fs.generics.preds.iter().map(|(_, bs)| bs.as_slice()));
@@ -23339,6 +23350,34 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                             for b in bs {
                                 let crate::parse::Bound::Trait(_, bp) = b else { continue };
                                 let Some(sg) = bp.segs.last() else { continue };
+                                // The trait's declaration can bound an argument independently of the
+                                // type on the left of the predicate: `T: ExtraCopy<U>` needs `U: Copy`.
+                                if !bp.global && bp.segs.len() == 1 && !sg.args.is_empty()
+                                    && let Some((_, params)) = bounded_traits.iter().find(|(name, _)| *name == sg.name)
+                                {
+                                    let params = params.iter().filter(|(name, _)| !name.starts_with('#') && name != "Self");
+                                    let args: Vec<_> = sg.args.iter().filter(|arg| !matches!(arg, crate::parse::GArg::Lifetime(_) | crate::parse::GArg::Bind(..))).collect();
+                                    if params.clone().count() == args.len() {
+                                        for ((_, required), arg) in params.zip(args) {
+                                            let crate::parse::GArg::Ty(crate::parse::Ty::Path(None, path)) = arg else { continue };
+                                            let [param] = path.segs.as_slice() else { continue };
+                                            if path.global || !param.args.is_empty() || param.fn_args.is_some() {
+                                                continue;
+                                            }
+                                            let Some(index) = gn.iter().position(|name| *name == param.name) else { continue };
+                                            let obligations: Vec<_> = required.iter().filter(|bound| {
+                                                bound.as_str() != "Sized" && bound.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                                            }).map(|bound| (Ty::Param(index as u8), bound.clone())).collect();
+                                            if let Some(message) = failing(&obligations, &gens, &bounds, head) {
+                                                let line = item.line + (path.pos.line as usize).max(1) - 1;
+                                                return Some(format!("{line}:{}: {message}", path.pos.col + 1));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !names_bounded {
+                                    continue;
+                                }
                                 let mut tys: Vec<&crate::parse::Ty> = sg.args.iter().filter_map(|a| if let crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) = a { Some(t) } else { None }).collect();
                                 if let Some((ps, r)) = &sg.fn_args {
                                     tys.extend(ps.iter());
@@ -23361,10 +23400,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             if ns.is_empty() {
                 continue;
             }
-            let gens: Vec<String> = gn.iter().map(|s| s.to_string()).collect();
-            let bounds = |n: &str| sig.generics.iter().find(|g| g.0 == n).map(|g| g.1.clone()).unwrap_or_default();
-            if let Some(m) = failing(&ns, &gens, &bounds, &head) {
-                return Some(format!("{}:1: {m}", items[ii].line));
+            if let Some(m) = failing(&ns, &gens, &bounds, head) {
+                return Some(format!("{}:1: {m}", item.line));
             }
         }
     }
