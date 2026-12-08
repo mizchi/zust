@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796711255432,
+  "lastUpdate": 1796711261572,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -364082,6 +364082,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/530ef29bb63004a71b09178ea18d4373a60d8fd3"
         },
         "date": 1796710480314,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 90.47,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2174,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 91.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1663,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 92.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 125,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 81.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6042,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c5352183643dfee579ff29cfb1205c589a896956",
+          "message": "Preserve template parameters across metavariable let bindings (#1501)",
+          "timestamp": "2026-12-08T15:08:43+09:00",
+          "tree_id": "b30616a7a20e102e271d3fac5c422b1fec6c6b61",
+          "url": "https://github.com/mizchi/zust/commit/c5352183643dfee579ff29cfb1205c589a896956"
+        },
+        "date": 1796711260594,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
