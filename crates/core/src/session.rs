@@ -2255,10 +2255,23 @@ impl Session {
         }
         // (the modules `src0` declares, read at the first attribute path that asks)
         let declared_mods = std::cell::OnceCell::new();
+        let extern_lints = std::cell::OnceCell::new();
         for (i, it) in items[..user_src].iter().enumerate() {
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
-            let ext = extern_block(head.as_bytes(), 0);
+            let ext_body = extern_block_body(head.as_bytes(), 0);
+            let ext = ext_body.is_some();
+            let attrs_end = head.starts_with('#').then(|| leading_attrs(head).len());
+            let foreign_at = ext_body.map(|body| (0, body)).or_else(|| {
+                let at = attrs_end?;
+                Some((at, extern_block_body(head.as_bytes(), at)?))
+            });
+            if let Some((at, body)) = foreign_at
+                && let Some(error) = extern_lints.get_or_init(|| ExternBlockLints::new(src0, &src[..own_end], has_attrs || item_attrs))
+                    .check(it, head, at, body, item_edition(i), &marks, &self.ctx)
+            {
+                return Err(error);
+            }
             if ext || head.starts_with('#') {
                 // (an item's outer attributes, not its body; an extern block's items are read whole)
                 let end = if ext { Some(it.end) } else { gated_attrs_len(head.as_bytes()).map(|n| it.start + n) };
@@ -2280,7 +2293,7 @@ impl Session {
             // (E0433: an outer attribute's path whose first segment is no tool and no module of the crate's
             // (`#[foo::bar]`), or a module's that has no such attribute (`#[existent::nonexistent]`))
             if head.starts_with("#[") {
-                if let Some(e) = attr_path_error(&src, src0, &declared_mods, it.start, leading_attrs(head).len(), it.line) {
+                if let Some(e) = attr_path_error(&src, src0, &declared_mods, it.start, attrs_end.unwrap_or(0), it.line) {
                     return Err(e);
                 }
             }
@@ -24538,16 +24551,20 @@ fn gated_attrs_len(b: &[u8]) -> Option<usize> {
 /// An extern block starts at b[i..]: `extern "C" {` / `unsafe extern {`, not an `extern "C" fn` (whose body's macro
 /// arguments are no attributes)
 fn extern_block(b: &[u8], i: usize) -> bool {
+    extern_block_body(b, i).is_some()
+}
+
+fn extern_block_body(b: &[u8], i: usize) -> Option<usize> {
     // (most items start with neither `extern` nor `unsafe`)
     if !matches!(b.get(i), Some(b'e' | b'u')) {
-        return false;
+        return None;
     }
     let mut j = i;
     if b[j..].starts_with(b"unsafe") {
         j = skip_space(b, j + 6);
     }
     if !b[j..].starts_with(b"extern") {
-        return false;
+        return None;
     }
     j = skip_space(b, j + 6);
     // (the ABI: `"C"`, or a raw string `r"C"` / `r#"C"#`)
@@ -24566,7 +24583,112 @@ fn extern_block(b: &[u8], i: usize) -> bool {
         }
         j = skip_space(b, j + 1 + hashes);
     }
-    b.get(j) == Some(&b'{')
+    (b.get(j) == Some(&b'{')).then_some(j + 1)
+}
+
+fn extern_member_safety(body: &str) -> Option<usize> {
+    if !body.contains("safe") {
+        return None;
+    }
+    let declarations = body.trim_end().strip_suffix('}')?;
+    let bytes = declarations.as_bytes();
+    for item in lexer::split(declarations).ok()? {
+        let head = &declarations[item.start..item.end];
+        let mut pos = item.start + leading_attrs(head).len();
+        if bytes[pos..].starts_with(b"pub") {
+            pos = skip_space(bytes, pos + 3);
+            if bytes.get(pos) == Some(&b'(') {
+                pos = skip_space(bytes, pos + bytes[pos..].iter().position(|&b| b == b')')? + 1);
+            }
+        }
+        let Some(safety) = ["unsafe", "safe"].into_iter().find(|word| declarations[pos..].starts_with(word)) else { continue };
+        let after = skip_space(bytes, pos + safety.len());
+        if after > pos + safety.len()
+            && ["fn", "static"].into_iter().any(|word| {
+                declarations[after..].starts_with(word)
+                    && skip_space(bytes, after + word.len()) > after + word.len()
+            })
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+struct ExternBlockLints<'a> {
+    written: &'a str,
+    configured: &'a str,
+    missing: bool,
+    unsafe_code: bool,
+    lines: std::cell::OnceCell<Vec<usize>>,
+    migration_scopes: std::cell::OnceCell<Vec<parens::ScopedLevel>>,
+    unsafe_scopes: std::cell::OnceCell<Vec<parens::ScopedLevel>>,
+}
+
+impl<'a> ExternBlockLints<'a> {
+    fn new(written: &'a str, configured: &'a str, has_attrs: bool) -> Self {
+        let has = |lint: &str| has_attrs && (written.contains(lint) || configured.contains(lint));
+        Self {
+            written, configured,
+            missing: has("missing_unsafe_on_extern") || has("rust_2024_compatibility"),
+            unsafe_code: has("unsafe_code"),
+            lines: Default::default(), migration_scopes: Default::default(), unsafe_scopes: Default::default(),
+        }
+    }
+
+    fn check(&self, item: &SrcItem, head: &str, at: usize, body: usize, edition: u16, marks: &[(usize, usize)], ctx: &CrateCtx) -> Option<String> {
+        let unsafe_block = head[at..].starts_with("unsafe");
+        let position = |at| {
+            let line = item.line + head[..at].bytes().filter(|&b| b == b'\n').count();
+            let start = self.configured[..item.start + at].rfind('\n').map_or(0, |i| i + 1);
+            (line, self.configured[start..item.start + at].chars().count())
+        };
+        if !unsafe_block && edition >= 2024 {
+            let (line, col) = position(at);
+            return Some(format!("{line}:{}: extern blocks must be unsafe", col + 1));
+        }
+        if !unsafe_block && let Some(member) = extern_member_safety(&head[body..]) {
+            let (line, col) = position(body + member);
+            return Some(format!("{line}:{}: items in `extern` blocks without an `unsafe` qualifier cannot have safety qualifiers", col + 1));
+        }
+        if !self.missing && !self.unsafe_code {
+            return None;
+        }
+        let (line, col) = position(at);
+        if ctx.own_lines != 0 && !own_line(marks, ctx.own_lines as usize, line) {
+            return None;
+        }
+        let (lint, group, scopes, msg) = match unsafe_block {
+            true if self.unsafe_code => ("unsafe_code", "unsafe_code", &self.unsafe_scopes, "usage of an `unsafe extern` block [unsafe_code]"),
+            false if self.missing => ("missing_unsafe_on_extern", "rust_2024_compatibility", &self.migration_scopes, "extern blocks should be unsafe [missing_unsafe_on_extern]"),
+            _ => return None,
+        };
+        let mut level = parens::crate_levels_in_group(self.configured, lint, group, (0, false));
+        let written = crate::prep::hoisted_at(marks, line).unwrap_or(line);
+        let lines = self.lines.get_or_init(|| std::iter::once(0).chain(self.written.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        if let Some(&start) = written.checked_sub(1).and_then(|i| lines.get(i)) {
+            let written_col = ctx.map.fix_col(written as u32, col as u32) as usize;
+            let row = self.written[start..].split('\n').next().unwrap_or_default();
+            let offset = row.char_indices().nth(written_col).map_or(row.len(), |(i, _)| i);
+            let scopes = scopes.get_or_init(|| parens::levels_around_in_group(self.written, 0, lint, group, false).unwrap_or_default());
+            parens::apply_surrounding(&mut level, scopes, start + offset);
+        }
+        for (start, inner) in [(0, false), (body, true)] {
+            let bytes = head.as_bytes();
+            let mut cursor = skip_space(bytes, start);
+            while let Some((open, _)) = attribute_open(bytes, cursor).filter(|&(_, found)| found == inner) {
+                let Some(close) = attr_close(bytes, open) else { break };
+                for entry in attr_entries(&head[open + 1..close]) {
+                    let entry: String = blank_comments(entry).chars().filter(|c| !c.is_whitespace()).collect();
+                    if let Some((set, names)) = lint_attr_in_group(&entry, lint, group) {
+                        parens::apply(&mut level, set, names);
+                    }
+                }
+                cursor = skip_space(bytes, close + 1);
+            }
+        }
+        parens::denied(level).then(|| format!("{line}:{}: {msg}", col + 1))
+    }
 }
 
 /// The index of the first byte at or after i that is not whitespace or a comment (`//..`, nested `/* .. */`)

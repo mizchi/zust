@@ -5061,6 +5061,7 @@ check-pass	lint/unknown-lints/allow-unknown-unstable-lint-inline.rs
 check-pass	lint/unknown-lints/suggestions.rs
 check-pass	lint/unknown-lints/warn-unknown-unstable-lint-inline.rs
 check-pass	lint/unreachable-async-fn.rs
+compile-fail	lint/unsafe_code/unsafe-extern-blocks.rs
 compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
 check-pass	lint/unused-braces-while-let-with-mutable-value.rs
@@ -8074,6 +8075,8 @@ compile-fail	rust-2024/unsafe-before_exec-suggestion.rs
 compile-fail	rust-2024/unsafe-env-suggestion.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-impl-trait.rs
 compile-fail	rust-2024/unsafe-extern-blocks/safe-trait.rs
+compile-fail	rust-2024/unsafe-extern-blocks/unsafe-extern-suggestion.rs
+compile-fail	rust-2024/unsafe-extern-blocks/unsafe-on-extern-block-issue-126756.rs
 compile-fail	rustdoc/cfg-rustdoc.rs
 compile-fail	rustdoc/check-doc-alias-attr-location.rs
 compile-fail	rustdoc/check-doc-alias-attr.rs
