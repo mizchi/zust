@@ -1861,6 +1861,7 @@ impl Cx<'_> {
         }
         // (an unannotated `let`'s initializer (`let p = P(v);`): its expected type is only what inference found)
         let let_hint = std::mem::take(&mut self.bk.exp_hint);
+        let hint_ann = if let_hint { self.bk.hint_ann_next.take() } else { None };
         // (where the return value is written: not passed to calls inside the field expressions)
         let hint = self.dst_hint.take();
         // (nor the object a `Box::new(..)` argument is coerced to: that binds the boxed value's own type, not a call's
@@ -1913,6 +1914,21 @@ impl Cx<'_> {
         let mut vals = vec![];
         // (the type arguments the fields before have given, where the expected type is only a hint)
         let mut hint_sol = (let_hint && inst.is_some()).then(|| sol.clone());
+        // (an annotation with holes, `let o: (&mut u8, _) = (v, w);`: its written arguments are known, a hole is not.
+        // Of another shape (an alias, a coercion), no hint)
+        if let (Some(hs), Some(a)) = (&mut hint_sol, hint_ann) {
+            match a {
+                Ty::Struct(a) if self.prog.base_of(a) == self.prog.base_of(base) && self.prog.structs[a as usize].args.len() == n_gen => {
+                    for (h, &x) in hs.iter_mut().zip(&self.prog.structs[a as usize].args) {
+                        if x != Ty::Param(crate::program::HOLE) {
+                            h.get_or_insert(x);
+                        }
+                    }
+                }
+                Ty::Param(crate::program::HOLE) => {}
+                _ => hint_sol = None,
+            }
+        }
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
@@ -1934,6 +1950,16 @@ impl Cx<'_> {
             }
             // (nor for what such a field holds: `(Box::new(v), 1)`, `Some(P(v))`)
             self.bk.hint_next = param_field;
+            if param_field {
+                self.bk.hint_ann_next = None;
+            } else if let Some(hint) = &hint_sol {
+                // (nor where the annotation gives the field's type with holes: `let o: Option<Rc<_>> = Some(Rc::new(v));`)
+                let ft = self.prog.partial_subst(gen_fields[fi].1, hint);
+                if has_hole(self.prog, ft) {
+                    self.bk.hint_next = true;
+                    self.bk.hint_ann_next = Some(ft);
+                }
+            }
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
                 return Ok((None, Ty::Never));
@@ -2583,6 +2609,51 @@ impl Cx<'_> {
         Ok(Some((start, end)))
     }
 
+    /// For an array literal or `vec![..]`: whether its element type is not known before its first element, which
+    /// rustc coerces to a fresh type (no coercion site, a `&mut` place there is moved), the later ones to the first's
+    /// type. So where nothing is expected, or only what inference found (an unannotated `let`'s initializer, an argument
+    /// for a type parameter not known yet: Bk::exp_hint), or an annotation whose element is a hole (`[_; 1]`,
+    /// `Vec<_>`). Some(written element) where the annotation gives it with holes inside (`Vec<Option<_>>`)
+    pub(crate) fn elems_first_open(&mut self, expected: Option<Ty>, vec: bool) -> Option<Option<Ty>> {
+        let let_hint = std::mem::take(&mut self.bk.exp_hint);
+        let hint_ann = if let_hint { self.bk.hint_ann_next.take() } else { None };
+        if !self.bk_on() {
+            return None;
+        }
+        if expected.is_none() || let_hint && hint_ann.is_none() {
+            return Some(None);
+        }
+        let elem_of = |a: Ty| match a {
+            Ty::Array(x, _) | Ty::Slice(x) if !vec => Some(*x),
+            Ty::Struct(sid) if vec => {
+                let base = self.prog.base_of(sid);
+                (self.prog.is_prelude_ty(Ty::Struct(base)) && crate::prelude::unrenamed(&self.prog.structs[base as usize].name) == "Vec")
+                    .then(|| self.prog.structs[sid as usize].args.first().copied())
+                    .flatten()
+            }
+            _ => None,
+        };
+        match hint_ann.and_then(elem_of) {
+            Some(Ty::Param(crate::program::HOLE)) => Some(None),
+            Some(x) if has_hole(self.prog, x) => Some(Some(x)),
+            _ => None,
+        }
+    }
+
+    /// Before the first element of such a literal: a place moved in, a hint for what the element is built of
+    /// (`vec![Some(v)]`). Whether it is moved
+    pub(crate) fn elem_first_hint(&mut self, open: Option<Option<Ty>>, e: &Expr, elem: Option<Ty>) -> bool {
+        let Some(ann) = open else { return false };
+        let moved = ann.is_none() && matches!(strip_paren(e), Expr::Path(..) | Expr::Field(..));
+        if moved {
+            self.bk.move_mut_next = true;
+            self.bk.move_mut_hint = elem.is_some();
+        }
+        self.bk.hint_next = true;
+        self.bk.hint_ann_next = ann;
+        moved
+    }
+
     pub(crate) fn tuple_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Tuple(elems) = e else { unreachable!() };
         let base = self.prog.tuple_base(elems.len());
@@ -2592,6 +2663,7 @@ impl Cx<'_> {
 
     pub(crate) fn array_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Array(elems) = e else { unreachable!() };
+        let first_open = self.elems_first_open(expected, false);
         let mut elem = match expected {
             Some(Ty::Array(t, _)) | Some(Ty::Slice(t)) => Some(*t),
             // (`v == []` / `v == [1, 2]`: the element type of the Vec it is compared with)
@@ -2636,14 +2708,15 @@ impl Cx<'_> {
         // (an element type the context gives: each element is coerced to it by deref, as at a coercion site
         // (`[&x]` with x: `&[u8]` where `[&[u8]; 1]` is expected))
         let given = !soft && matches!(elem, Some(Ty::Ref(..)));
-        for e in elems {
+        for (k, e) in elems.iter().enumerate() {
+            let moved = k == 0 && self.elem_first_hint(first_open, e, elem);
             let (v, t) = self.expr(e, elem)?;
             if t == Ty::Never {
                 return Ok((None, Ty::Never));
             }
             // (a coercion site, as a struct literal's field: a place of a `&mut` is reborrowed, and the array holds the
             // loan (`[rr]` of rr: `&mut &mut i32` as a `[&mut i32; 1]`, then `**rr = 1` while it lives, E0506))
-            if let (true, Some(w @ Ty::Ref(..))) = (given, elem) {
+            if let (true, Some(w @ Ty::Ref(..)), false) = (given, elem, moved) {
                 self.bk_reborrow_let(e, w);
             }
             let (v, t) = match elem {

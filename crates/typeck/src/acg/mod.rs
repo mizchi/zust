@@ -4549,10 +4549,15 @@ impl Cx<'_> {
                         };
                         self.gen_pending = g.map(|g| (name.clone(), self.scopes.len(), g));
                     }
+                    // (the annotation as written, where it has holes: Bk::hint_ann_next)
+                    let mut holed = None;
                     let ann = match ann_ty {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
                             let a = self.parse_let_ty(t, st)?;
+                            if self.bk_on() && has_hole(self.prog, a) {
+                                holed = Some(a);
+                            }
                             // (a written type that names a struct of the program's whose parameter's bound does not
                             // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
                             if self.user_code {
@@ -4660,7 +4665,8 @@ impl Cx<'_> {
                     self.bk.move_mut_next = ann_ty.is_none();
                     // (`let b = a;`: what the type inference found is not an annotation; not of a macro's `let`)
                     self.bk.move_mut_hint = ann_ty.is_none() && !name.starts_with("__exr_") && matches!(strip_paren(init), Expr::Path(None, _));
-                    self.bk.hint_next = ann_ty.is_none() && !name.starts_with("__exr_");
+                    self.bk.hint_next = (ann_ty.is_none() || holed.is_some()) && !name.starts_with("__exr_");
+                    self.bk.hint_ann_next = holed;
                     let ext0 = self.bk.direct.len();
                     let ext1 = self.bk.extended.len();
                     if self.bk_on() {
@@ -4887,6 +4893,7 @@ impl Cx<'_> {
                     self.bk.move_mut_next = last && !*semi;
                     // (a statement's value has no expected type: `Box::new(v);` moves a `&mut` place in)
                     self.bk.hint_next = exp.is_none();
+                    self.bk.hint_ann_next = None;
                     // (a statement's temporaries borrowed by its outermost call, or by an assignment (`x = &f();`: no
                     // `let` extends them): they go away at its end)
                     let ext0 = self.bk.direct.len();

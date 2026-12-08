@@ -10683,3 +10683,84 @@ fn part120_placeholder_checks_of_fns_calling_lifetime_bounded_fns() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part121_mut_refs_moved_under_inferred_and_holed_lets() {
+    // (a `&mut` place where the expected type is a type parameter not known yet is moved, not reborrowed, also where
+    // only an unannotated `let`'s inferred type or a hole of its annotation gives it: a generic fn's argument
+    // (`Rc::new(v)`, `Cell::new(v)`, `W::new2(v)`), an ADT literal's field or a tuple element under `Option<_>` /
+    // `(_, u8)` / `W<_>`, `Box::new(v)` under `Box<_>`, and the first element of `vec![..]` or an array literal (the later
+    // ones are coerced to the first's type, reborrowed). With the type known before (an annotation, a turbofish, the
+    // receiver, an earlier argument or field), it is reborrowed. Each as rustc 1.97)
+    const MOVED: &str = "moved value";
+    let w = "struct W<T>(T);\nimpl<T> W<T> { fn new2(t: T) -> W<T> { W(t) } fn put(&self, t: T) -> T { t } }\n";
+    let two = "fn two<T>(a: T, b: T) -> (T, T) { (a, b) }\n";
+    let p = "struct P<T> { a: T, b: T }\n";
+    let cases = [
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _r = Rc::new(v); *v = 1; }\n".to_string(), Some((2, MOVED))),
+        ("use std::cell::Cell;\nfn f(v: &mut u8) { let _c = Cell::new(v); *v = 1; }\n".to_string(), Some((2, MOVED))),
+        ("use std::cell::RefCell;\nfn f(v: &mut u8) { let _c = RefCell::new(v); *v = 1; }\n".to_string(), Some((2, MOVED))),
+        (format!("{w}fn f(v: &mut u8) {{ let _o = W::new2(v); *v = 1; }}\n"), Some((3, MOVED))),
+        (format!("{w}fn f(v: &mut u8) {{ let _o: W<_> = W::new2(v); *v = 1; }}\n"), Some((3, MOVED))),
+        ("fn f(v: &mut u8) { let _o: Option<_> = Some(v); *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _o: (_, u8) = (v, 1); *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _o: Box<_> = Box::new(v); *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _o: Option<Rc<_>> = Some(Rc::new(v)); *v = 1; }\n".to_string(), Some((2, MOVED))),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _o = Rc::new(Some(v)); *v = 1; }\n".to_string(), Some((2, MOVED))),
+        ("fn f(v: &mut u8) { let _w = vec![v]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { vec![v]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _w: Vec<_> = vec![v]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _w = vec![Some(v)]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _w: Vec<Option<_>> = vec![Some(v)]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8, w: &mut u8) { let _x = vec![v, w]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8, w: &mut u8) { let _x = [v, w]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { let _x: [_; 1] = [v]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        ("fn f(v: &mut u8) { [v]; *v = 1; }\n".to_string(), Some((1, MOVED))),
+        (format!("{two}fn f(r: &mut u8, v: &mut u8) {{ let _x = two(r, v); *r = 1; }}\n"), Some((2, MOVED))),
+        (format!("{p}fn f(v: &mut u8, w: &mut u8) {{ let _p: P<_> = P {{ a: v, b: w }}; *v = 1; }}\n"), Some((2, MOVED))),
+        ("fn f(v: &mut u8, w: &mut u8) { let _p: (&mut u8, _) = (v, w); *w = 1; }\n".to_string(), Some((1, MOVED))),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _o = Some::<&mut u8>(v); *v = 1; }\n".to_string(), None),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _o: Rc<&mut u8> = Rc::new(v); *v = 1; }\n".to_string(), None),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _p = Rc::new(&mut *v); *v = 1; }\n".to_string(), None),
+        ("use std::rc::Rc;\nfn f(v: &mut u8) { let _r = Rc::new(v); }\n".to_string(), None),
+        (format!("{w}fn f(v: &mut u8) {{ let _o = W::<&mut u8>::new2(v); *v = 1; }}\n"), None),
+        (format!("{w}fn f(v: &mut u8) {{ let _o: W<&mut u8> = W::new2(v); *v = 1; }}\n"), None),
+        (format!("{w}fn f(x: &W<&mut u8>, v: &mut u8) {{ let _o = x.put(v); *v = 1; }}\n"), None),
+        (format!("{two}fn f(r: &mut u8, v: &mut u8) {{ let _x = two(r, v); *v = 1; }}\n"), None),
+        (format!("{p}fn f(v: &mut u8, w: &mut u8) {{ let _p = P {{ a: v, b: w }}; *w = 1; }}\n"), None),
+        (format!("{p}fn f(v: &mut u8, w: &mut u8) {{ let _p: P<_> = P {{ a: v, b: w }}; *w = 1; }}\n"), None),
+        ("fn f(v: &mut u8, w: &mut u8) { let _p: (&mut u8, _) = (v, w); *v = 1; }\n".to_string(), None),
+        ("fn f(v: &mut u8, w: &mut u8) { let _x = vec![v, w]; *w = 1; }\n".to_string(), None),
+        ("fn f(v: &mut u8, w: &mut u8) { let _x = [v, w]; *w = 1; }\n".to_string(), None),
+        ("fn f(v: &mut u8) { let _w: Vec<&mut u8> = vec![v]; *v = 1; }\n".to_string(), None),
+        ("fn f(v: &mut u8) { let _x: [&mut u8; 1] = [v]; *v = 1; }\n".to_string(), None),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part121_reborrows_held_by_generic_results_and_vec_elements() {
+    // (an argument for a type parameter the expected result gives (`let r: &mut u8 = one(v);`, a non-hint expected
+    // type) is at a coercion site: v is reborrowed, not moved (a false "moved value" before), and the result holds the
+    // reborrow, as `one::<&mut u8>(v)`'s does; so does a Vec of the elements of `vec![..]` coerced to a reference type
+    // (the expected one's, or the first element's). Each as rustc 1.97)
+    const BORROWED: &str = "cannot assign to `*v` because it is borrowed";
+    let one = "fn one<T>(a: T) -> T { a }\nfn take(_: &mut u8) {}\n";
+    let cases = [
+        (format!("{one}fn f(v: &mut u8) {{ let r: &mut u8 = one(v); drop(r); *v = 1; }}\n"), None),
+        (format!("{one}fn f(v: &mut u8) {{ let r: &mut u8 = one(v); *v = 1; drop(r); }}\n"), Some((3, BORROWED))),
+        (format!("{one}fn f(v: &mut u8) {{ let r: &u8 = one(v); drop(r); *v = 1; }}\n"), None),
+        (format!("{one}fn f(v: &mut u8) {{ let r: &u8 = one(v); *v = 1; drop(r); }}\n"), Some((3, BORROWED))),
+        (format!("{one}fn f(v: &mut u8) {{ take(one(v)); *v = 1; }}\n"), None),
+        (format!("{one}fn f(v: &mut u8) {{ let r = one::<&mut u8>(v); *v = 1; drop(r); }}\n"), Some((3, BORROWED))),
+        (format!("{one}fn f(v: &mut u8) {{ let r = one::<&mut u8>(v); drop(r); *v = 1; }}\n"), None),
+        ("fn f(v: &mut u8) { let x: Vec<&mut u8> = vec![v]; *v = 1; drop(x); }\n".to_string(), Some((1, BORROWED))),
+        ("fn f(v: &mut u8) { let x: Vec<&mut u8> = vec![v]; drop(x); *v = 1; }\n".to_string(), None),
+        ("fn f(w: &mut u8, v: &mut u8) { let x = vec![w, v]; *v = 1; drop(x); }\n".to_string(), Some((1, BORROWED))),
+        ("fn f(w: &mut u8, v: &mut u8) { let x = vec![w, v]; drop(x); *v = 1; }\n".to_string(), None),
+        ("fn f(w: &mut u8, v: &mut u8) { let x = [w, v]; *v = 1; drop(x); }\n".to_string(), Some((1, BORROWED))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, e)| (s.as_str(), *e, *e)).collect();
+    part118_cases(&cases);
+}
