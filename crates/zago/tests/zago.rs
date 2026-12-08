@@ -271,6 +271,60 @@ pub fn describe(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn multiple_proc_macro_workers_run_without_the_toolchain_server() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("multiple-proc-macro-workers");
+    let macro_manifest = |name| {
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+"#
+        )
+    };
+    let macro_source = |name, value| {
+        format!(
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
+"#
+        )
+    };
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nfirst_macro = { path = \"first_macro\" }\nsecond_macro = { path = \"second_macro\" }\n[workspace]\n"),
+        ("src/main.rs", r#"fn main() { println!("{}", first_macro::first!() + second_macro::second!()); }"#),
+        ("first_macro/Cargo.toml", &macro_manifest("first_macro")),
+        ("first_macro/src/lib.rs", &macro_source("first", 19)),
+        ("second_macro/Cargo.toml", &macro_manifest("second_macro")),
+        ("second_macro/src/lib.rs", &macro_source("second", 23)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (cargo_ok, expected, cargo_err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(cargo_ok, "{cargo_err}");
+    assert_eq!(expected, "42\n");
+    let (ok, got, err) = zago_no_pm(
+        &[
+            "run", "--offline", "--time",
+            "--experimental-proc-macro", "first_macro",
+            "--experimental-proc-macro", "second_macro",
+        ],
+        &manifest,
+        &sc.0.join("zust"),
+    );
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(err.contains("proc-macro worker first_macro built by zustc"), "{err}");
+    assert!(err.contains("proc-macro worker second_macro built by zustc"), "{err}");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_function_and_attribute_macros() {
     let sc = Scratch::new("proc-macro-worker-kinds");
     sc.write(&[
