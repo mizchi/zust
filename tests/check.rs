@@ -2,6 +2,22 @@
 use zustc::{Options, Session};
 
 #[test]
+fn extern_items_are_parsed_before_configuration() {
+    let check = |source| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (source, line, message) in [
+        ("fn main() {}\n#[cfg(any())]\nextern \"C\" {\n    const X: u8;\n}", 4, "extern items cannot be `const`"),
+        ("fn main() {}\nextern \"C\" {\n    #[cfg(any())]\n    #[allow(dead_code)]\n}", 3, "expected item after attributes"),
+    ] {
+        let diagnostics = check(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].line, line, "{diagnostics:?}");
+        assert!(diagnostics[0].msg.contains(message), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() {}\nextern \"C\" { #[cfg(any())] static X: u8; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);
