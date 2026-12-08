@@ -2020,12 +2020,16 @@ pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
     }
 }
 
-/// `Iterator<Item = T>` の (Item, T)
-pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+/// Associated type bindings written in a trait bound, such as `Iterator<Item = T>`.
+pub fn assoc_constraints(b: &str) -> Vec<(String, crate::types::TySyn)> {
     if !b.contains('=') || crate::ast_summary::parse_fn_bound(b).is_some() {
-        return None;
+        return Vec::new();
     }
-    crate::ast_summary::assoc_bindings(b).into_iter().next()
+    crate::ast_summary::assoc_bindings(b)
+}
+
+pub fn assoc_constraint(b: &str) -> Option<(String, crate::types::TySyn)> {
+    assoc_constraints(b).into_iter().next()
 }
 
 pub fn strip_paren(e: &Expr) -> &Expr {
